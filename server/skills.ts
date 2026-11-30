@@ -250,7 +250,8 @@ async function diskOf(cwd: string | undefined): Promise<Disk> {
 //
 // Claude 는 첫 지시를 받아야 로그를 만들고 skill_listing 을 남긴다. 그 전에는 같은 폴더에서 연 다른 세션의 로그에서 목록을
 // 빌린다 — 켜진 플러그인과 내장 스킬이 같다. 첫 행(전체 목록)은 로그 앞머리에 있으니 앞쪽만 읽는다. 빌릴 로그도 없으면 디스크의
-// 머리말만으로 채운다(내장 스킬은 파일이 없어 빠진다).
+// 머리말만으로 채운다(내장 스킬은 파일이 없어 빠진다). 첫 목록 행에서 멈춘다 — 실제 로그에서 0.1~0.85MB 자리라 4MB 를
+// 다 훑는 것(파일마다 10~40ms)보다 가볍다. 대화 중에 나중에 더해진 스킬은 놓치지만, 빌린 목록이라 그 정도는 받아들인다.
 
 /** 빌려 올 로그에서 읽는 앞머리. skill_listing 첫 행은 첫 지시 바로 곁에 있다. */
 const BORROW_HEAD = 4 * 1024 * 1024;
@@ -272,6 +273,7 @@ async function headListing(path: string): Promise<Map<string, string>> {
         const a = (JSON.parse(line) as { attachment?: unknown }).attachment as { type?: unknown; names?: unknown; content?: unknown } | undefined;
         if (a?.type !== "skill_listing" || !Array.isArray(a.names) || typeof a.content !== "string") continue;
         for (const [name, description] of describe(a.names.filter((n): n is string => typeof n === "string"), a.content)) skills.set(name, description);
+        break;
       } catch {
         // 앞머리 끝에서 잘린 행이나 깨진 행은 건너뛴다.
       }
