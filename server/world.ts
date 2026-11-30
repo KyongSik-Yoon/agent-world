@@ -810,9 +810,11 @@ export class World {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
     if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd, lang);
-    // AGY 는 첫 지시 전에는 세션도 로그도 없다 — 목록은 디스크에서만 나오므로 pane 의 폴더만 있으면 된다.
+    // 첫 지시 전에는 로그가 없다 — AGY 는 디스크에서, Claude 는 같은 폴더의 다른 로그나 디스크에서 목록을 얻으니 pane 의 폴더만 있으면 된다.
     const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === agentId);
-    if (pane && harnessFor((pane.agent ?? "").toLowerCase())?.vendor === "agy") return agySkills(pane.foreground_cwd || pane.cwd, lang);
+    const vendor = pane && harnessFor((pane.agent ?? "").toLowerCase())?.vendor;
+    if (pane && vendor === "agy") return agySkills(pane.foreground_cwd || pane.cwd, lang);
+    if (pane && vendor === "claude") return claudeSkills(undefined, pane.foreground_cwd || pane.cwd, lang);
     return undefined;
   }
 

@@ -172,6 +172,8 @@ interface Disk {
   modelOnly: Set<string>;
   /** 머리말의 argument-hint. */
   hints: Map<string, string>;
+  /** 사람이 부를 수 있는 것 전부 — 로그에 목록이 아직 없을 때 쓴다. */
+  all: Map<string, Skill>;
 }
 
 const disks = new Map<string, Disk>();
@@ -190,6 +192,7 @@ async function scanRoot(root: string, prefix: string, into: Disk): Promise<void>
     if (!front) return;
     const name = prefix + (front.name && !prefix ? front.name : fallback);
     if (front.hint) into.hints.set(name, front.hint);
+    if (!front.modelOnly && !into.all.has(name)) into.all.set(name, { name, description: clean(front.description ?? ""), hint: front.hint });
     if (front.modelOnly) into.modelOnly.add(name);
     else if (front.userOnly) into.userOnly.set(name, { name, description: clean(front.description ?? ""), hint: front.hint });
   };
@@ -234,7 +237,7 @@ async function diskOf(cwd: string | undefined): Promise<Disk> {
   const key = cwd ?? "";
   const cached = disks.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached;
-  const disk: Disk = { at: Date.now(), userOnly: new Map(), modelOnly: new Set(), hints: new Map() };
+  const disk: Disk = { at: Date.now(), userOnly: new Map(), modelOnly: new Set(), hints: new Map(), all: new Map() };
   const projects = projectRoots(cwd);
   await scanRoot(configDir(), "", disk);
   for (const p of projects) await scanRoot(p, "", disk);
@@ -243,12 +246,70 @@ async function diskOf(cwd: string | undefined): Promise<Disk> {
   return disk;
 }
 
+// ── 로그가 아직 없을 때 ──────────────────────────────────────────────────────────────────────
+//
+// Claude 는 첫 지시를 받아야 로그를 만들고 skill_listing 을 남긴다. 그 전에는 같은 폴더에서 연 다른 세션의 로그에서 목록을
+// 빌린다 — 켜진 플러그인과 내장 스킬이 같다. 첫 행(전체 목록)은 로그 앞머리에 있으니 앞쪽만 읽는다. 빌릴 로그도 없으면 디스크의
+// 머리말만으로 채운다(내장 스킬은 파일이 없어 빠진다).
+
+/** 빌려 올 로그에서 읽는 앞머리. skill_listing 첫 행은 첫 지시 바로 곁에 있다. */
+const BORROW_HEAD = 4 * 1024 * 1024;
+const BORROW_FILES = 5;
+const borrowed = new Map<string, { at: number; skills: Map<string, string> }>();
+
+/** cwd 로 만든 Claude 의 프로젝트 폴더 이름 — 영숫자가 아닌 글자를 모두 `-` 로 바꾼다. */
+function projectSlug(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, "-");
+}
+
+async function headListing(path: string): Promise<Map<string, string>> {
+  const skills = new Map<string, string>();
+  const stream = createReadStream(path, { end: BORROW_HEAD - 1 });
+  try {
+    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+      if (!line.includes(LISTING_MARK)) continue;
+      try {
+        const a = (JSON.parse(line) as { attachment?: unknown }).attachment as { type?: unknown; names?: unknown; content?: unknown } | undefined;
+        if (a?.type !== "skill_listing" || !Array.isArray(a.names) || typeof a.content !== "string") continue;
+        for (const [name, description] of describe(a.names.filter((n): n is string => typeof n === "string"), a.content)) skills.set(name, description);
+      } catch {
+        // 앞머리 끝에서 잘린 행이나 깨진 행은 건너뛴다.
+      }
+    }
+  } finally {
+    stream.destroy();
+  }
+  return skills;
+}
+
+async function borrowedListing(cwd: string | undefined): Promise<Map<string, string>> {
+  if (!cwd) return new Map();
+  const cached = borrowed.get(cwd);
+  if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
+  const dir = join(configDir(), "projects", projectSlug(cwd));
+  const files = await Promise.all(
+    (await readdir(dir).catch(() => [] as string[]))
+      .filter((f) => f.endsWith(".jsonl"))
+      .map(async (f) => ({ path: join(dir, f), mtime: (await stat(join(dir, f)).catch(() => undefined))?.mtimeMs ?? 0 })),
+  );
+  let skills = new Map<string, string>();
+  for (const f of files.sort((a, b) => b.mtime - a.mtime).slice(0, BORROW_FILES)) {
+    skills = await headListing(f.path).catch(() => new Map<string, string>());
+    if (skills.size > 0) break;
+  }
+  if (borrowed.size > 200) borrowed.clear();
+  borrowed.set(cwd, { at: Date.now(), skills });
+  return skills;
+}
+
 /**
  * 그 세션에서 빗금으로 부를 수 있는 것. 내장 명령이 맨 앞이고, 스킬은 로그의 차례(개인 → 플러그인 → 내장)를 따르며 빗금
  * 전용은 뒤에 붙인다. 같은 이름의 스킬이 있으면 내장 명령이 이긴다 — Claude 도 그 이름을 내장 명령으로 받는다.
  */
-export async function claudeSkills(logPath: string, cwd: string | undefined, lang?: Lang): Promise<Skill[]> {
-  const [listing, disk] = await Promise.all([listingOf(logPath), diskOf(cwd)]);
+export async function claudeSkills(logPath: string | undefined, cwd: string | undefined, lang?: Lang): Promise<Skill[]> {
+  const [own, disk] = await Promise.all([logPath ? listingOf(logPath) : new Map<string, string>(), diskOf(cwd)]);
+  let listing = own.size > 0 ? own : await borrowedListing(cwd);
+  if (listing.size === 0) listing = new Map([...disk.all].map(([name, s]) => [name, s.description]));
   const out: Skill[] = BUILTINS.map((b) => ({ name: b.name, description: say(b.description, lang), hint: b.hint && say(b.hint, lang) }));
   const taken = new Set(out.map((s) => s.name));
   for (const [name, description] of listing) {
