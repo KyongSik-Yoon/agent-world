@@ -286,8 +286,18 @@ export function prose(text: string): DocumentFragment {
  */
 export function fitCompose(input: HTMLTextAreaElement): void {
   if (!input.isConnected) return;
-  // 한 줄 배치의 폭에서 재서 정한다 — 넓어진 폭에서 재면 줄 수가 줄어 두 배치 사이를 오간다.
   const box = input.parentElement;
+  if (input.value === "") {
+    box?.classList.remove("tall");
+    if (input.style.height !== "") input.style.height = "";
+    return;
+  }
+  // 한 줄 상태이고 줄바꿈이 없으며 아직 넘치지 않았으면 DOM 을 건드리지 않는다 — 매 키 입력마다 .tall 토글과
+  // height: auto 로 강제 리플로우를 일으키지 않게.
+  if (!box?.classList.contains("tall") && !input.value.includes("\n") && input.scrollHeight <= input.clientHeight + 2) {
+    return;
+  }
+  // 한 줄 배치의 폭에서 재서 정한다 — 넓어진 폭에서 재면 줄 수가 줄어 두 배치 사이를 오간다.
   box?.classList.remove("tall");
   input.style.height = "auto";
   const style = getComputedStyle(input);
@@ -296,7 +306,8 @@ export function fitCompose(input: HTMLTextAreaElement): void {
     box.classList.add("tall");
     input.style.height = "auto";
   }
-  input.style.height = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+  const next = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+  if (input.style.height !== next) input.style.height = next;
 }
 
 /** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */

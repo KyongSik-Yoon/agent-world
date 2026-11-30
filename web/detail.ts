@@ -253,7 +253,6 @@ export class DetailPanel {
 
     // 높이를 먼저 맞추고 스킬 목록을 놓는다 — 목록은 입력줄 위의 빈자리를 재서 편다.
     growCompose(this.input);
-    this.input.addEventListener("input", () => this.capInput());
     // 창 높이(자판이 오르내릴 때), 머리, 입력 묶음(빠른 키·붙인 그림·알림 줄)이 바뀔 때만 다시 잰다.
     let capping = false;
     const watch = new ResizeObserver(() => {
@@ -266,8 +265,16 @@ export class DetailPanel {
       });
     });
     for (const el of [this.root, this.head, this.dock]) watch.observe(el);
-    this.input.addEventListener("input", () => this.updateSkills());
-    this.input.addEventListener("blur", () => this.closeSkills());
+    this.input.addEventListener("input", () => {
+      this.noteTyping();
+      this.updateSkills();
+    });
+    this.input.addEventListener("compositionstart", () => this.noteTyping());
+    this.input.addEventListener("compositionupdate", () => this.noteTyping());
+    this.input.addEventListener("blur", () => {
+      this.endTyping();
+      this.closeSkills();
+    });
     // 단추와 목록을 누르는 동안 입력창이 초점을 잃어 목록이 먼저 닫히지 않게 한다.
     this.skillPop.addEventListener("pointerdown", (e) => e.preventDefault());
     this.input.addEventListener("keydown", (e) => {
@@ -332,9 +339,27 @@ export class DetailPanel {
     document.addEventListener("selectionchange", () => this.flushHeld());
   }
 
-  /** 지금 다시 그리면 사용자가 하던 일이 끊기는지 — 창 안의 무언가를 누르는 중이거나, 창 안의 글을 골라 두었다. */
+  /** 타이핑 직후 스냅샷 다시 그리기를 잠시 미뤄 두는 상태. */
+  private typing = false;
+  private typingTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private noteTyping(): void {
+    this.typing = true;
+    clearTimeout(this.typingTimer);
+    this.typingTimer = setTimeout(() => this.endTyping(), 450);
+  }
+
+  private endTyping(): void {
+    if (!this.typing) return;
+    this.typing = false;
+    clearTimeout(this.typingTimer);
+    this.typingTimer = undefined;
+    this.flushHeld();
+  }
+
+  /** 지금 다시 그리면 사용자가 하던 일이 끊기는지 — 누르는 중이거나, 글을 골라 두었거나, 입력창에 치는 중이다. */
   private interacting(): boolean {
-    if (this.pressing) return true;
+    if (this.pressing || this.typing) return true;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || !selection.anchorNode) return false;
     return this.head.contains(selection.anchorNode) || this.body.contains(selection.anchorNode);
@@ -621,13 +646,15 @@ export class DetailPanel {
       row.addEventListener("click", () => this.chooseSkill(s));
       return row;
     });
+    const opening = this.skillPop.hidden;
     this.skillPop.replaceChildren(...(empty ? [h("div", { class: "skill-empty" }, empty)] : rows));
-    // 목록은 입력창 위로 편다. 상태 창 위 끝을 넘지 않게 높이를 그때그때 맞춘다(휴대폰 자판이 올라오면 줄어든다).
-    const room = (this.input.parentElement?.getBoundingClientRect().top ?? 0) - this.root.getBoundingClientRect().top - 16;
-    this.skillPop.style.maxHeight = `${Math.max(120, Math.min(360, room))}px`;
-    this.skillPop.hidden = false;
-    this.input.setAttribute("aria-expanded", "true");
-    this.markSkill();
+    // 목록은 입력창 위로 편다. 처음 펼 때 한 번 높이를 맞춘다 — 글자마다 getBoundingClientRect 로 리플로우를 내지 않게.
+    if (opening) {
+      const room = (this.input.parentElement?.getBoundingClientRect().top ?? 0) - this.root.getBoundingClientRect().top - 16;
+      this.skillPop.style.maxHeight = `${Math.max(120, Math.min(360, room))}px`;
+      this.skillPop.hidden = false;
+      this.input.setAttribute("aria-expanded", "true");
+    }
   }
 
   private markSkill(): void {
