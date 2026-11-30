@@ -145,8 +145,9 @@ export class World {
   /**
    * 월드에서 들일 때 고른 모델·수준. 하네스는 첫 응답을 적기 전까지 로그에 모델을 남기지 않아, 그동안 상세가 비어 있으면
    * 고른 것이 들어갔는지 알 수 없다. 로그가 모델을 말하기 시작하면 지운다. seen 은 그 pane 이 에이전트로 보인 적이 있는지.
+   * Code Mode 도 같다 — 로그의 repl-mode 행은 첫 턴에야 적혀, 그 전에는 캐릭터가 기본 차림으로 선다.
    */
-  private readonly started = new Map<string, { model?: string; effort?: string; seen?: boolean }>();
+  private readonly started = new Map<string, { model?: string; effort?: string; codeMode?: boolean; seen?: boolean }>();
   /** pane → 그 pane 에서 읽고 있는 맨 위 세션, 그리고 하네스가 모르는 세션을 받기 시작한 시각. */
   private readonly mainOf = new Map<string, { id: string; unknownSince?: number }>();
   private readonly usage = new UsageWatch();
@@ -324,10 +325,13 @@ export class World {
     const started = this.started.get(pane.pane_id);
     if (started) {
       started.seen = true;
-      if (view.model) this.started.delete(pane.pane_id);
+      if (view.model && (!started.codeMode || view.codeMode)) this.started.delete(pane.pane_id);
       else {
-        view.model = started.model;
-        view.effort ??= started.effort;
+        if (!view.model) {
+          view.model = started.model;
+          view.effort ??= started.effort;
+        }
+        if (started.codeMode) view.codeMode = true;
       }
     }
 
@@ -664,9 +668,10 @@ export class World {
     return true;
   }
 
-  /** 월드에서 고른 모델·수준으로 들였다고 적는다. 고르지 않은 칸(하네스의 기본값)은 비워 둔다. */
-  agentStarted(paneId: string, chosen: { model?: string; effort?: string }): void {
-    if (chosen.model || chosen.effort) this.started.set(paneId, { model: chosen.model || undefined, effort: chosen.effort || undefined });
+  /** 월드에서 고른 모델·수준(과 Code Mode)으로 들였다고 적는다. 고르지 않은 칸(하네스의 기본값)은 비워 둔다. */
+  agentStarted(paneId: string, chosen: { model?: string; effort?: string; codeMode?: boolean }): void {
+    if (chosen.model || chosen.effort || chosen.codeMode)
+      this.started.set(paneId, { model: chosen.model || undefined, effort: chosen.effort || undefined, codeMode: chosen.codeMode || undefined });
     else this.started.delete(paneId);
   }
 
