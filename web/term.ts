@@ -539,11 +539,54 @@ export function displayCols(text: string, trimRightGap = false): number {
 /** 윗테두리 뒤에 짧은 표시가 붙은 줄(Claude Code 의 플랜 승인 상자: `╭───╮ [-]`)도 상자 줄이다 — 빼면 그 줄만 상자 밖에서 화면 끝까지 그어진다.
  *  창이 상자보다 넓으면 표시는 창의 오른쪽 끝에 놓여 모서리와 여러 칸 떨어진다. 표시는 낱말 둘일 수도 있다(desk-look 의 복사 상자: `╭───╮ ⧉ copy`). */
 const BOX_ROW = /^\s*(?:[\u2502\u2503\u2551\u256D\u2570\u250C\u2514\u251C\u2554\u255A\u2560][\s\S]*[\u2500-\u257F]|[\u256D\u250C\u2554][\u2500\u2550]+[\u256E\u2510\u2557] +[^\u2500-\u257F\s][^\u2500-\u257F]{0,23})\s*$/;
+/** 외곽 테두리 없는 표의 머리글 구분선(예: `───┼───┼───`, `---+---`, `---|---`). */
+const TABLE_SEP = /^\s*(?:[─━═]|:?-{2,})[ :─━═-]*[┼╋╪╬+|│┃║][ :─━═-]*(?:[─━═]|-{2,}:?)[ :─━═┼╋╪╬+|│┃║-]*\s*$/;
+const TABLE_JOINT_CHAR = /[┼╋╪╬+|│┃║]/;
+const TABLE_COL_CHAR = /[|│┃║]/;
 /** 상자 글자와 공백 말고 다른 글자가 있는 줄 — 가로줄만 이어진 묶음은 표가 아니다. */
 const HAS_TEXT = /[^\s\u2500-\u257F]/;
 
+/** 구분선 줄에서 열 교차점(┼ + | │ 등)이 놓인 표시 칸 위치들. */
+function sepJointCols(text: string): number[] {
+  const cols: number[] = [];
+  let col = 0;
+  let prev = 0;
+  for (const ch of text) {
+    const w = (prev = charCols(ch, prev));
+    if (!w || ch === VS16) {
+      col += w;
+      continue;
+    }
+    if (TABLE_JOINT_CHAR.test(ch)) cols.push(col);
+    col += w;
+  }
+  return cols;
+}
+
+/** 외곽 테두리 없는 표의 줄인지: 구분선이거나, 구분선의 교차점 칸에 세로 구분자(| │ ┃ ║)가 하나 이상 맞는다. */
+function isBorderlessTableRow(text: string, jointCols: readonly number[]): boolean {
+  if (TABLE_SEP.test(text)) return true;
+  if (!text.trim() || !TABLE_COL_CHAR.test(text)) return false;
+  let col = 0;
+  let prev = 0;
+  let j = 0;
+  for (const ch of text) {
+    const w = (prev = charCols(ch, prev));
+    if (!w || ch === VS16) {
+      col += w;
+      continue;
+    }
+    while (j < jointCols.length && jointCols[j]! < col) j += 1;
+    if (j < jointCols.length && jointCols[j] === col && TABLE_COL_CHAR.test(ch)) return true;
+    if (j >= jointCols.length) break;
+    col += w;
+  }
+  return false;
+}
+
 /**
- * 표처럼 칸이 맞아야 읽히는 상자 구간들 `[start, end)`. 상자 줄이 둘 넘게 이어지고 그중에 글이 든 줄이 있으면 하나로 본다.
+ * 표처럼 칸이 맞아야 읽히는 상자·표 구간들 `[start, end)`. 상자 줄(`BOX_ROW`)이나 외곽선 없는 표(`TABLE_SEP` + 인접 열 구분자 줄)가
+ * 둘 넘게 이어지고 그중에 글이 든 줄이 있으면 하나로 본다.
  * 줄을 접어 보이는 화면에서 이런 줄을 접으면 세로선이 흩어져 표가 깨진다 — 묶음째 접지 않고 폭에 맞춰 줄인다.
  */
 export function gridRanges(lines: readonly string[], limit: number): Array<[number, number]> {
@@ -562,6 +605,41 @@ export function gridRanges(lines: readonly string[], limit: number): Array<[numb
     }
     if (text && i - start >= 2) ranges.push([start, i]);
   }
+  // 상자 묶음 밖에서 외곽선 없는 표(agy·Markdown 스타일: `시나리오 | 장면/s` + `───┼───`)를 찾는다.
+  const gaps: Array<[number, number]> = [];
+  let cursor = 0;
+  for (const [from, to] of ranges) {
+    if (cursor < from) gaps.push([cursor, from]);
+    cursor = to;
+  }
+  if (cursor < limit) gaps.push([cursor, limit]);
+  let added = false;
+  for (const [gapStart, gapEnd] of gaps) {
+    let floor = gapStart;
+    for (let k = gapStart; k < gapEnd; k += 1) {
+      if (!TABLE_SEP.test(lines[k]!)) continue;
+      const joints = sepJointCols(lines[k]!);
+      if (joints.length === 0) continue;
+      let start = k;
+      while (start > floor && isBorderlessTableRow(lines[start - 1]!, joints)) start -= 1;
+      let end = k + 1;
+      while (end < gapEnd && isBorderlessTableRow(lines[end]!, joints)) end += 1;
+      let text = false;
+      for (let r = start; r < end; r += 1) {
+        if (!TABLE_SEP.test(lines[r]!) && HAS_TEXT.test(lines[r]!)) {
+          text = true;
+          break;
+        }
+      }
+      if (text && end - start >= 2) {
+        ranges.push([start, end]);
+        added = true;
+        floor = end;
+        k = end - 1;
+      }
+    }
+  }
+  if (added) ranges.sort((a, b) => a[0] - b[0]);
   return ranges;
 }
 
@@ -687,6 +765,7 @@ export function blankColumns(texts: readonly string[]): boolean[] | null {
  * 그 밖의 상자(선택지 대화상자, 고친 파일 목록)는 글을 담은 틀일 뿐이다.
  */
 export function isTable(texts: readonly string[]): boolean {
+  if (texts.some((t) => TABLE_SEP.test(t))) return true;
   for (let i = 1; i < texts.length - 1; i += 1) {
     const t = texts[i]!;
     if (!HAS_TEXT.test(t) && /[\u2500\u2501\u2550\u253C\u254B\u256A]/.test(t)) return true;
