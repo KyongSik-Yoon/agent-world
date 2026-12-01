@@ -76,6 +76,8 @@ export class TailedLog<S> {
   loads = 0;
   start = 0;
   private loaded = false;
+  /** 마지막으로 볼 때 파일이 그 자리에 없었다 — 지워졌거나 다른 폴더로 옮겨졌다. */
+  gone = false;
 
   constructor(
     readonly path: string,
@@ -110,8 +112,10 @@ export class TailedLog<S> {
     try {
       info = await stat(this.path);
     } catch {
+      this.gone = true;
       return false;
     }
+    this.gone = false;
     if (this.loaded && info.size === this.size && info.mtimeMs === this.mtimeMs) return false;
 
     if (!this.loaded || info.size < this.offset) {

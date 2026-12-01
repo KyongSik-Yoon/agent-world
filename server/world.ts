@@ -169,6 +169,7 @@ export class World {
     const key = `${harness.vendor}:${sessionId}`;
     this.used.add(key);
     let entry = this.tracked.get(key);
+    if (entry && knownPath && knownPath !== entry.path) entry = undefined;
     if (!entry) {
       const missedAt = this.unresolved.get(key);
       if (!knownPath && !eager && missedAt !== undefined && Date.now() - missedAt < RESOLVE_RETRY_MS) return undefined;
@@ -183,6 +184,20 @@ export class World {
     }
     try {
       await entry.tail.refresh();
+      // 읽던 로그가 그 자리에 없다. 세션이 워크트리로 들어가면(나오면) Claude Code 가 로그를 그 폴더 아래로 옮기므로, 옛 자리만
+      // 보고 있으면 상태 창이 옮기기 전에서 멈춘다. 새 자리를 찾았을 때만 갈아 끼운다 — 못 찾으면 읽어 둔 것을 그대로 둔다.
+      if (entry.tail.gone) {
+        const missedAt = this.unresolved.get(key);
+        if (missedAt === undefined || Date.now() - missedAt >= RESOLVE_RETRY_MS) {
+          const path = await harness.resolve(sessionId);
+          if (path && path !== entry.path) {
+            this.unresolved.delete(key);
+            entry = { harness, path, tail: new TailedLog(path, harness.reader) };
+            this.tracked.set(key, entry);
+            await entry.tail.refresh();
+          } else this.unresolved.set(key, Date.now());
+        }
+      }
       // 다시 띄운 서버의 꼬리 창은 마지막 지시까지만 읽는다 — 그 앞에 남은 리뷰 보고를 한 번 찾아 이어 붙인다.
       const tail = entry.tail;
       if (harness.vendor === "claude" && entry.reviewScan !== tail.loads) {

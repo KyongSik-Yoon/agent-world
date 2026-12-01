@@ -361,8 +361,16 @@ export const claudeReader: LogReader<LogSummary> = {
 const pathCache = new Map<string, string>();
 
 async function findSessionFile(sessionId: string): Promise<string | null> {
+  // 워크트리로 들어가거나 나오면 Claude Code 가 로그를 그 폴더의 slug 아래로 옮긴다 — 기억해 둔 자리에 아직 있는지 보고 쓴다.
   const cached = pathCache.get(sessionId);
-  if (cached) return cached;
+  if (cached) {
+    try {
+      await stat(cached);
+      return cached;
+    } catch {
+      pathCache.delete(sessionId);
+    }
+  }
   let dirs: string[];
   try {
     dirs = await readdir(root());
