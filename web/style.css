@@ -4598,6 +4598,12 @@ dialog.dlg .warn {
   field-sizing: content;
 }
 
+/* 초점 표시는 상세 입력줄(.compose)과 같다 — 두지 않으면 브라우저 기본의 흰 테두리가 뜬다. */
+.rv-note:focus {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
 /* 상태 창의 리뷰 보고 카드: 한 줄 안내와 읽기 단추. 좁으면 단추가 아래로 내려간다. */
 .review-card {
   display: flex;
