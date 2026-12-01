@@ -30,7 +30,7 @@ import {
 import { agy } from "./adapters/agy.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
 import { AnswerError } from "./asking.ts";
-import { claudeComposer, squash } from "./composer.ts";
+import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, imagePath, saveImage } from "./images.ts";
 import { ModelError, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
 import { termTheme } from "./termtheme.ts";
@@ -265,7 +265,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
     const composer = async () => claudeComposer(await herdrScreen(paneId));
     const until = Date.now() + SUBMIT_CHECK_MS;
     await herdrInput(paneId, prompt, undefined);
-    while (!holds(await composer())) {
+    let box: string | undefined;
+    while (!holds((box = await composer()))) {
       if (Date.now() > until) {
         throw new Reject(
           L("지시가 에이전트의 입력창에 나타나지 않았습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "The prompt did not show up in the agent's input. Check the terminal before sending it again."),
@@ -274,6 +275,22 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
         );
       }
       await Bun.sleep(SUBMIT_POLL_MS);
+    }
+    // 입력창에 쓰던 글이 있었으면 넣은 글이 그 뒤에 붙는다. 그대로 Enter 를 누르면 둘이 한 지시로 들어가고, 화면은 보낸 글로
+    // 시작하는 지시를 기다리다 "받은 흔적이 없다"고 한다(응답 전에 끊은 지시를 Claude Code 가 입력창에 되돌려 놓았을 때 그랬다).
+    // 넣은 글만 지우고 알린다 — 쓰던 글은 사람이 터미널에서 치던 것일 수 있어 건드리지 않는다.
+    if (box !== undefined && composerDraft(box, mark)) {
+      const typed = mark !== "" && squash(box).includes(mark);
+      const chars = typed ? [...new Intl.Segmenter().segment(prompt.trimEnd())].length : 1;
+      for (let left = chars; left > 0; left -= 64) await herdrInput(paneId, undefined, Array<string>(Math.min(64, left)).fill("backspace"));
+      throw new Reject(
+        L(
+          "에이전트의 입력창에 쓰던 글이 남아 있어 보내지 않았습니다. 터미널 화면에서 그 글을 보내거나 지운 뒤 다시 보내 주세요.",
+          "There is unsent text in the agent's input, so this was not sent. Send or clear it in the terminal, then try again.",
+        ),
+        409,
+        "composer_draft",
+      );
     }
     for (let press = 1; ; press++) {
       await herdrInput(paneId, undefined, ["enter"]);
