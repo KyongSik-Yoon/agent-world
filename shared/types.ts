@@ -83,6 +83,12 @@ export interface AgentView {
   review?: number;
   /** 그 보고를 두고 월드의 '고치게 하기'로 지시를 보냈다. */
   reviewSent?: boolean;
+  /**
+   * desk-look 이 터미널 옆 미리보기 패널에 띄운 마지막 마크다운 문서가 고쳐진 시각(ms)과 그 파일 이름.
+   * 있으면 `/api/doc` 으로 그 글을 읽을 수 있다.
+   */
+  doc?: number;
+  docName?: string;
   focused: boolean;
   cwd: string;
   sessionId?: string;

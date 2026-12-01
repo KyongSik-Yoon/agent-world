@@ -130,6 +130,12 @@ Worth knowing:
   it was fixed or why it was left. Pick open findings and skipped cleanups, add a note if you like, and `Fix` sends
   them to the agent; all open findings start picked. The card stays through follow-up questions; once you send fixes it
   shrinks to `Open review` and stays until the next review, also across a restart of Agent World.
+- **Documents from desk-look's preview pane.** [desk-look](https://github.com/KyongSik-Yoon/cc-desktop-mod/tree/main/desk-look)
+  opens a Markdown file Claude wrote during a turn (a merge request description, a report), or one opened with its
+  `preview` tool, in a pane next to the terminal. The status window shows that file's name with `Read` (`M`), which
+  fetches the file and shows it in the same window as a plan. It is read-only and follows the file when the agent
+  rewrites it. It stays until the next document, also through follow-up questions and across a restart of Agent
+  World. A `.md` written in a session without desk-look, or under `.claude/` (memory, plans), gets no button.
 - **Another PWA on the same host's default port can take the notifications.** Seen on Android Chrome: with another
   app installed from the same tailnet address on port 443, notifications appeared under that app's name. Moving that
   app to another port, removing it from the phone and turning the bell on again fixed it.
@@ -212,7 +218,7 @@ remembers it and plain `http://127.0.0.1:4780` works. `bun run url` prints the a
 Camera: drag to rotate, `Space`+drag (or middle/right-button drag) to pan, wheel to zoom. `⌂` (`H`) resets position,
 zoom and angle.
 
-Shortcuts: `N` next agent to check · `C` talk · `` ` `` terminal · `D` mark as seen · `R` read review · `B` build a house · `Enter` open
+Shortcuts: `N` next agent to check · `C` talk · `` ` `` terminal · `D` mark as seen · `R` read review · `M` read document · `B` build a house · `Enter` open
 in herdr · `/` search · `H` home · `T` day/night (follow the device → day → night; it starts by following the device's light/dark) · `Esc` close. Shortcuts are off while you type in an input or the terminal.
 
 This server shows your terminal screens and can type into your terminals. So:

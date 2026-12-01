@@ -2,6 +2,7 @@
 import { basename } from "node:path";
 
 import type { Activity, ActivityKind, PendingRequest } from "../shared/types.ts";
+import type { DocMark } from "./doc.ts";
 import type { ReviewMark } from "./review.ts";
 import { type LogReader, readLineAt } from "./tail.ts";
 
@@ -58,6 +59,14 @@ export interface LogSummary {
   review?: ReviewMark;
   /** 리뷰 보고 호출을 봤지만 아직 결과 행이 오지 않았다. 훅이 거절한(is_error) 호출은 보고가 아니다. */
   reviewCall?: ReviewMark;
+  /**
+   * desk-look 이 옆 패널에 띄운 마지막 문서(server/doc.ts). 리뷰 보고처럼 다음 문서가 올 때까지 남긴다.
+   * docCalls 는 아직 결과 행이 오지 않은 호출들 — 실패한 Write 나 거절된 preview 는 문서가 아니다.
+   */
+  doc?: DocMark;
+  docCalls?: Map<string, DocMark>;
+  /** 이 세션에 desk-look 이 붙었다고 알리는 행을 봤다. */
+  deskLook?: boolean;
   /** 로그의 마지막 사건이 컴팩션(대화 요약)이다 — 그 뒤로 지시도 응답도 없었다. */
   compacted?: boolean;
   /** 사람이 친 `/compact` 를 받았고 그 요약이 아직 적히지 않았다(agy). */

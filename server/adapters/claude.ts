@@ -23,6 +23,7 @@ import {
   type LogSummary,
 } from "../summary.ts";
 import { REVIEW_FIX_PROMPT } from "../../shared/types.ts";
+import { announcesDeskLook, docOfCall } from "../doc.ts";
 import { REVIEW_TOOL } from "../review.ts";
 import type { Harness, LogFile } from "./types.ts";
 
@@ -162,6 +163,8 @@ function feedAssistant(s: LogSummary, row: Record<string, unknown>, at: string):
       const id = str(part.id);
       if (id) s.open.set(id, pendingRequest(name, part.input, at));
       if (id && name === REVIEW_TOOL && s.row) s.reviewCall = { pos: s.row.pos, id, at };
+      const doc = id ? docOfCall(name, part.input, str(row.cwd), at) : undefined;
+      if (id && doc) (s.docCalls ??= new Map()).set(id, doc);
     }
   }
   const stop = str(message.stop_reason);
@@ -175,6 +178,8 @@ function feedAssistant(s: LogSummary, row: Record<string, unknown>, at: string):
 /** 사람이 보낸 지시가 월드 리뷰 창의 '고치게 하기'면 그 보고에 답한 것으로 적는다. 보고 자체는 남긴다. */
 function noteReviewReply(s: LogSummary, text: string): void {
   s.reviewCall = undefined;
+  // 새 지시가 왔다 — 결과 없이 끊긴 호출은 더 기다리지 않는다.
+  s.docCalls = undefined;
   if (s.review && REVIEW_FIX_PROMPT.test(text)) s.review = { ...s.review, sent: true };
 }
 
@@ -226,6 +231,11 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
       if (id && id === s.reviewCall?.id) {
         if (part.is_error !== true) s.review = s.reviewCall;
         s.reviewCall = undefined;
+      }
+      const doc = id ? s.docCalls?.get(id) : undefined;
+      if (id && doc) {
+        s.docCalls?.delete(id);
+        if (part.is_error !== true) s.doc = doc;
       }
       if (part.is_error !== true) continue;
       // 방금 부른 도구가 실패했다 — 가장 최근 도구 활동에 표시한다.
@@ -314,6 +324,7 @@ export const claudeReader: LogReader<LogSummary> = {
       }
       case "attachment": {
         const a = row.attachment;
+        if (row.isSidechain !== true && announcesDeskLook(a)) s.deskLook = true;
         if (row.isSidechain === true || !isRecord(a) || a.type !== "queued_command" || !isRecord(a.origin) || a.origin.kind !== "human") break;
         // 이미지를 붙인 지시는 글 하나가 아니라 사용자 행처럼 조각 배열([{type:"text"}, {type:"image"}])로 남는다.
         const parts = Array.isArray(a.prompt) ? a.prompt.filter((p) => isRecord(p) && p.type === "text").map((p) => str(p.text) ?? "") : [str(a.prompt) ?? ""];

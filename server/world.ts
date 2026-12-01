@@ -17,6 +17,7 @@ import { herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSess
 import { asText, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
+import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
 import { NameStore, SeenStore } from "./seen.ts";
 import { splitAgyModel } from "./models.ts";
@@ -89,6 +90,11 @@ interface Tracked {
   tail: TailedLog<LogSummary>;
   /** 꼬리 창 앞의 리뷰 보고를 찾아본 로드(TailedLog.loads). 로그를 새로 읽을 때마다 한 번만 찾는다. */
   reviewScan?: number;
+  /** 꼬리 창 앞의 문서(server/doc.ts)와 desk-look 을 알리는 행을 찾아본 로드. */
+  docScan?: number;
+  lookScan?: number;
+  /** 문서 파일을 들여다본 때의 로그 시각과 그 경로, 고쳐진 시각. 로그가 움직일 때만 다시 본다. */
+  doc?: { scan: number; path: string; at: number | undefined };
   /** 내놓은 글(server/artifact.ts)을 찾아본 때의 로그 시각과 찾은 것, 그 가운데 보여 주는 글. 로그가 움직일 때만 대화 폴더를 다시 본다. */
   artifact?: { scan: number; dir: string; found: ArtifactMarks; mark?: ArtifactMark };
 }
@@ -187,6 +193,20 @@ export class World {
           if (found && !tail.state.review) tail.state.review = found;
         }
       }
+      // 앞 턴에 desk-look 이 띄운 문서도 같다.
+      if (harness.vendor === "claude" && entry.docScan !== tail.loads) {
+        entry.docScan = tail.loads;
+        if (!tail.state.doc && tail.start > 0) {
+          const found = await findDoc(entry.path, tail.start);
+          if (found && !tail.state.doc) tail.state.doc = found;
+        }
+      }
+      // 쓴 문서는 desk-look 이 있는 세션에서만 패널에 뜬다. 그것을 알리는 행은 로그 머리에 있어, 문서가 생긴 때 한 번 찾는다.
+      const doc = tail.state.doc;
+      if (doc && !doc.shown && !tail.state.deskLook && tail.start > 0 && entry.lookScan !== tail.loads) {
+        entry.lookScan = tail.loads;
+        if (await deskLookIn(entry.path, tail.start)) tail.state.deskLook = true;
+      }
     } catch {
       // 열 수 없는 로그(권한이 다르거나, 확인한 사이에 지워졌다) 하나가 스냅샷 전체를 깨뜨리지 않게 한다.
       // 그 에이전트는 로그 없이 herdr 가 알려 주는 것만으로 선다.
@@ -243,6 +263,13 @@ export class World {
     if (Number.isFinite(reviewAt)) {
       view.review = reviewAt;
       if (s.review?.sent) view.reviewSent = true;
+    }
+    if (s.doc && (s.doc.shown || s.deskLook)) {
+      if (entry.doc?.scan !== entry.tail.mtimeMs || entry.doc.path !== s.doc.path) entry.doc = { scan: entry.tail.mtimeMs, path: s.doc.path, at: await docMtime(s.doc.path) };
+      if (entry.doc.at !== undefined) {
+        view.doc = entry.doc.at;
+        view.docName = basename(s.doc.path);
+      }
     }
     const dir = harness.artifactDir?.(sessionId);
     if (dir) {
@@ -315,7 +342,8 @@ export class World {
       harnessTitle = undefined;
       view.recent = [];
       view.activity = view.lastPrompt = view.lastReply = view.pending = undefined;
-      view.contextTokens = view.review = view.reviewSent = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
+      view.contextTokens = view.review = view.reviewSent = view.doc = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
+      view.docName = undefined;
     }
     if (typed?.queued) view.queued = typed.queued;
     // 내놓은 글에 답한 지시는 AGY 가 턴을 시작해야 로그에 적힌다(일하는 중이면 그 턴이 끝난 뒤). 입력 기록에 줄 선 것이
@@ -768,6 +796,14 @@ export class World {
     const key = this.logOf.get(agentId);
     const found = key ? this.tracked.get(key)?.artifact : undefined;
     return found?.mark ? readArtifact(found.dir, found.mark.path) : undefined;
+  }
+
+  /** desk-look 이 옆 패널에 띄운 마지막 문서. 스냅샷에 실린 것(view.doc)만 읽는다 — 경로는 화면에서 받지 않는다. */
+  async docText(agentId: string): Promise<DocText | undefined> {
+    const key = this.logOf.get(agentId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    const s = entry?.tail.state;
+    return s?.doc && (s.doc.shown || s.deskLook) ? readDoc(s.doc.path) : undefined;
   }
 
   /** 마지막 턴의 리뷰 보고. 그 뒤로 새 지시가 갔거나 로그를 놓았으면 undefined. */

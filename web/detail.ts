@@ -22,6 +22,7 @@ export type Action =
   | { type: "plan"; agent: AgentView }
   | { type: "artifact"; agent: AgentView }
   | { type: "review"; agent: AgentView }
+  | { type: "doc"; agent: AgentView }
   | { type: "approve-plan"; agent: AgentView }
   | { type: "new-agent"; workspaceId: string; paneId?: string }
   | { type: "new-tab"; workspaceId: string }
@@ -946,6 +947,7 @@ export class DetailPanel {
       ["ask", blocked ? this.askCard(a) : null],
       ["review", a.review && !blocked ? this.reviewCard(a) : null],
       ["artifact", a.artifact && !blocked ? this.artifactCard(a) : null],
+      ["doc", a.doc && !blocked ? this.docCard(a) : null],
       ["now", nowEl],
       ["facts", this.facts(a)],
       ["actions", this.actions(a)],
@@ -988,6 +990,15 @@ export class DetailPanel {
         : t("에이전트가 남긴 글을 읽습니다.");
     const title = done ? t("아티팩트") : report ? t("읽을 아티팩트가 있어요") : t("승인을 기다리는 아티팩트가 있어요");
     return h("section", { class: done ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, title), h("span", {}, note)), read);
+  }
+
+  /**
+   * desk-look 이 터미널 옆 패널에 띄운 문서. 그 패널은 터미널 안의 그림이라 따로 띄워 읽는다. 답을 바라는 글이 아니고 다음
+   * 문서가 올 때까지 남으므로 눈에 덜 띄게 둔다.
+   */
+  private docCard(a: AgentView): HTMLElement {
+    const read = this.button(t("읽기"), () => this.callbacks.act({ type: "doc", agent: a }), { cls: "btn", icon: "file", title: t("에이전트가 쓴 문서를 읽습니다 (M)") });
+    return h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), h("span", {}, t("desk-look 미리보기에 뜬 문서"))), read);
   }
 
   /** 확인 필요: 무엇을 묻는지 — 로그에 남은 요청과, 화면에 떠 있는 대화상자를 함께 보여 준다. */

@@ -45,12 +45,12 @@ interface Draft {
   unsent?: boolean;
 }
 
-/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, 또는 AGY 가 승인을 바라고 남긴 글. */
-type Kind = "plan" | "artifact";
+/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 승인을 바라고 남긴 글, desk-look 이 옆 패널에 띄운 문서(읽기만 한다 — server/doc.ts). */
+type Kind = "plan" | "artifact" | "doc";
 
 /** 그 글이 고쳐진 시각 — 없으면 읽을 것이 없다. */
 function stampOf(a: AgentView, kind: Kind): number | undefined {
-  return kind === "plan" ? a.plan : a.artifact;
+  return kind === "plan" ? a.plan : kind === "doc" ? a.doc : a.artifact;
 }
 
 /** 서버가 받는 길이(control.ts MAX_REVISE). */
@@ -110,11 +110,12 @@ export class PlanReader {
     this.locked = false;
     const editable =
       this.canApprove() &&
+      kind !== "doc" &&
       (kind === "plan" ? this.onApprove !== undefined && this.onRevise !== undefined : this.onArtifactSend !== undefined && a.paneId !== undefined && a.artifactReport !== true && a.artifactAnswered !== true);
     const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
     const file = h("span", {});
     const body = h("div", { class: "prose plan-body", tabindex: "-1" }, h("p", { class: "plan-wait" }, kind === "plan" ? t("플랜을 읽는 중…") : t("글을 읽는 중…")));
-    const name = kind === "plan" ? t("플랜 — {title}", { title: a.title }) : t("아티팩트 — {title}", { title: a.title });
+    const name = kind === "plan" ? t("플랜 — {title}", { title: a.title }) : kind === "doc" ? t("문서 — {title}", { title: a.title }) : t("아티팩트 — {title}", { title: a.title });
     const head = h("header", {}, icon("file"), h("div", { class: "names" }, h("b", {}, name), file));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (editable) {
@@ -122,6 +123,8 @@ export class PlanReader {
       lineBtn.addEventListener("click", () => this.toggleLines());
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
+    } else if (kind === "doc") {
+      dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 글입니다. 할 말은 닫고 입력줄로 보내세요.")));
     } else if (kind === "artifact") {
       dlg.append(h("p", { class: "plan-note" }, a.artifactReport ? t("읽기만 하는 글입니다. 할 말은 닫고 입력줄로 보내세요.") : a.artifactAnswered ? t("이미 답한 글입니다. 더 할 말은 닫고 입력줄로 보내세요.") : t("읽기만 하는 창입니다.")));
     } else {

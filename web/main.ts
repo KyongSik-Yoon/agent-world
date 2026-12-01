@@ -218,6 +218,9 @@ function act(action: Action): void {
     case "review":
       reviewReader.open(action.agent);
       break;
+    case "doc":
+      planReader.open(action.agent, "doc");
+      break;
     case "approve-plan":
       approvePlan(action.agent);
       break;
@@ -972,6 +975,11 @@ window.addEventListener("keydown", (e) => {
       const a = hud.selected;
       // 상태 창의 카드와 같은 조건 — 확인 필요일 때는 질문 카드가 먼저다.
       if (a?.review && a.status !== "blocked") reviewReader.open(a);
+      break;
+    }
+    case "m": {
+      const a = hud.selected;
+      if (a?.doc && a.status !== "blocked") planReader.open(a, "doc");
       break;
     }
     case "n":
