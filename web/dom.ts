@@ -108,7 +108,9 @@ export const STATUS_VAR: Record<AgentStatus, string> = {
   unknown: "var(--idle)",
 };
 
-const INLINE = /(`[^`\n]+`|\*\*[^\n]+?\*\*|~~[^~\n]+~~|(?<![\w*])\*(?![\s*])[^*\n]+?(?<![\s*])\*(?![\w*])|\[[^\]\n]+\]\((?:https?|file):[^)\s]+\)|https?:\/\/[^\s<>()\[\]`"']+)/g;
+// 링크는 주소의 모양을 가리지 않는다 — 문서의 링크는 대개 저장소 안의 상대 경로다(`[Writer.kt](backend/…/Writer.kt)`).
+// 앞이 글자나 `]` 면 링크가 아니라 코드 조각이다(`handlers[i](event)`).
+const INLINE = /(`[^`\n]+`|\*\*[^\n]+?\*\*|~~[^~\n]+~~|(?<![\w*])\*(?![\s*])[^*\n]+?(?<![\s*])\*(?![\w*])|(?<![\w\]])\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<>()\[\]`"']+)/g;
 
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크. */
 function inline(target: Node, text: string): void {
