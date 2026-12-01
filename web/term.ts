@@ -229,8 +229,9 @@ function css(s: Style): string {
   // 글자 배경은 칸(줄 높이)만큼만 칠한다. 그냥 칠하면 글꼴의 위아래 여백(content area)까지 덮어 줄 높이(1.22em)를 넘치고,
   // 다음 줄 배경이 윗줄 글자 위에 그려진다 — Claude Code 캐릭터의 눈(검은 배경)이 머리 위 띠와 눈 사이 선으로 번진다.
   // 위아래 여백(padding)으로 칠할 자리를 넓혀 두고(줄 배치는 그대로), 가운데에 줄 높이 + 1px 띠를 깐다(이웃 줄과 0.5px
-  // 겹쳐 소수점 경계에 틈이 없다 — 블록 문자 칸과 같다).
-  if (bg) out += `background:linear-gradient(${bg},${bg}) 0 50%/100% calc(var(--term-line, 1.22) * 1em + 1px) no-repeat;padding:0.2em 0;`;
+  // 겹쳐 소수점 경계에 틈이 없다 — 블록 문자 칸과 같다). 이 띠는 글꼴 상자의 가운데에 놓여 줄과 조금 어긋나므로, 직접 그리는
+  // 칸(.blk)은 제 칸에 배경을 따로 칠한다(--tbg, 사분면은 오리지 않게 --tclip — cells.ts).
+  if (bg) out += `--tbg:${bg};--tclip:none;background:linear-gradient(${bg},${bg}) 0 50%/100% calc(var(--term-line, 1.22) * 1em + 1px) no-repeat;padding:0.2em 0;`;
   if (s.bold) out += "font-weight:var(--term-bold,700);";
   if (s.dim) out += "opacity:.62;";
   if (s.italic) out += "font-style:italic;";
@@ -413,6 +414,9 @@ function styleKey(s: Style): string {
   return `${s.fg ?? ""}|${s.bg ?? ""}|${flags}\n`;
 }
 
+/** 제 칸에 배경까지 직접 칠하는 글자(블록 문자, cells.ts 의 BLOCKS)로만 된 조각. */
+const OWN_BG = /^[\u2580-\u259F]+$/;
+
 /**
  * SGR 이 섞인 줄 하나를 요소로 바꾼다. style 은 앞줄에서 이어받은 스타일이다.
  * reflow 면 좁은 곳에서 읽기 좋게 줄 끝 공백을 걷어 낸 줄이 온다(줄은 CSS 가 접는다).
@@ -432,6 +436,9 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
     if (!rule) return cells(chunk, line);
     const span = document.createElement("span");
     span.style.cssText = rule;
+    // 블록 문자뿐인 조각은 칸마다 제 배경을 칠하므로(--tbg) 띠를 깔지 않는다 — 어긋난 띠가 칸 위로 비어져 나와 캐릭터 머리 위에
+    // 눈 색의 실금이 섰다(배율 1.5).
+    if (OWN_BG.test(chunk) && rule.includes("--tbg")) span.style.background = "none";
     cells(chunk, span);
     line.append(span);
   };

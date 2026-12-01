@@ -12,6 +12,11 @@
  * 칸을 8×8 로 보고 글자 모양을 다각형 하나로 적는다(빈 배열은 칸 전체, 수는 음영의 진하기). 조각 여러 개를 깔면 조각마다
  * 따로 픽셀에 맞춰져 그 사이에 1px 틈이 생기므로, 조각이 둘 이상인 사분면(▙▚▛▜▞▟)은 한 덩어리로 오려 낸다(clip-path).
  * 네모 하나인 글자는 배경 한 장으로 깐다(오리기는 칸마다 무거워, 블록이 많은 화면에서 느려진다).
+ *
+ * 배경색이 깔린 글 조각 안의 칸은 그 배경도 제 칸에 직접 칠한다(--tbg, term.ts 의 css 가 넘긴다). 글 조각의 배경 띠는
+ * 글꼴 상자의 가운데에 놓여 줄의 가운데와 1px 가까이 어긋나고(글자 크기마다 다르다), 한 줄로 맞춘 줄(.fit)은 넘치는 것을
+ * 잘라 아랫줄 칸이 0.5px 올라와 덮어 주지도 못한다 — Claude Code 캐릭터의 눈(검은 배경의 ▛) 아래에 바탕색 점이 보였다.
+ * 조각 여러 개인 사분면은 배경이 있으면 오리지 않고, 칸을 글자색으로 채운 위에 빈 사분면만 배경색 네모로 덮는다.
  */
 const BLOCKS: Record<string, number[] | number> = (() => {
   const rect = (l: number, t: number, r: number, b: number) => [l, t, r, t, r, b, l, b];
@@ -43,17 +48,34 @@ const BLOCKS: Record<string, number[] | number> = (() => {
   return map;
 })();
 
+const CELL_BG = "var(--tbg,transparent)";
+
 function blockRule(spec: number[] | number): string {
-  if (typeof spec === "number") return `background:color-mix(in srgb,currentColor ${spec * 100}%,transparent)`;
+  if (typeof spec === "number") return `background:color-mix(in srgb,currentColor ${spec * 100}%,${CELL_BG})`;
   if (spec.length === 0) return "background:currentColor";
   if (spec.length === 8) {
     const [l, t, , , r, b] = spec as [number, number, number, number, number, number];
     const at = (start: number, size: number) => (size >= 8 ? 0 : (start / (8 - size)) * 100);
-    return `background:linear-gradient(currentColor,currentColor) ${at(l, r - l)}% ${at(t, b - t)}%/${((r - l) / 8) * 100}% ${((b - t) / 8) * 100}% no-repeat`;
+    return `background:linear-gradient(currentColor,currentColor) ${at(l, r - l)}% ${at(t, b - t)}%/${((r - l) / 8) * 100}% ${((b - t) / 8) * 100}% no-repeat ${CELL_BG}`;
   }
   const points: string[] = [];
   for (let i = 0; i < spec.length; i += 2) points.push(`${(spec[i]! / 8) * 100}% ${(spec[i + 1]! / 8) * 100}%`);
-  return `background:currentColor;clip-path:polygon(${points.join(",")})`;
+  // 빈 사분면: 네 사분면의 가운데가 다각형 밖인 것. 배경이 없으면(--tbg 없음) 투명한 네모라 아무것도 칠하지 않고 오려 낸다.
+  const empty: string[] = [];
+  for (const [x, y] of [[2, 2], [6, 2], [2, 6], [6, 6]] as const) {
+    if (!inside(spec, x, y)) empty.push(`linear-gradient(${CELL_BG},${CELL_BG}) ${x < 4 ? 0 : 100}% ${y < 4 ? 0 : 100}%/50% 50% no-repeat`);
+  }
+  return `background:${empty.join(",")}${empty.length ? "," : ""}currentColor;clip-path:var(--tclip,polygon(${points.join(",")}))`;
+}
+
+/** 점이 다각형 안인지(홀짝 규칙). */
+function inside(poly: number[], x: number, y: number): boolean {
+  let hit = false;
+  for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+    const [xi, yi, xj, yj] = [poly[i]!, poly[i + 1]!, poly[j]!, poly[j + 1]!];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) hit = !hit;
+  }
+  return hit;
 }
 
 // ── 상자 테두리 문자 ──────────────────────────────────────────────────────────────────────────
@@ -265,7 +287,7 @@ function mosaicRule(points: number[]): string {
     const isRect = xs.every((x) => x === l || x === r) && ys.every((y) => y === t || y === b);
     if (isRect) {
       const at = (start: number, size: number) => (size >= 1 ? 0 : start / (1 - size));
-      return `background:linear-gradient(currentColor,currentColor) ${pct(at(l, r - l))} ${pct(at(t, b - t))}/${pct(r - l)} ${pct(b - t)} no-repeat`;
+      return `background:linear-gradient(currentColor,currentColor) ${pct(at(l, r - l))} ${pct(at(t, b - t))}/${pct(r - l)} ${pct(b - t)} no-repeat ${CELL_BG}`;
     }
   }
   const list: string[] = [];
