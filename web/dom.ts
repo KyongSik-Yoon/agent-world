@@ -110,9 +110,18 @@ export const STATUS_VAR: Record<AgentStatus, string> = {
 
 // 링크는 주소의 모양을 가리지 않는다 — 문서의 링크는 대개 저장소 안의 상대 경로다(`[Writer.kt](backend/…/Writer.kt)`).
 // 앞이 글자나 `]` 면 링크가 아니라 코드 조각이다(`handlers[i](event)`).
-const INLINE = /(`[^`\n]+`|\*\*[^\n]+?\*\*|~~[^~\n]+~~|(?<![\w*])\*(?![\s*])[^*\n]+?(?<![\s*])\*(?![\w*])|(?<![\w\]])\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<>()\[\]`"']+)/g;
+// 글에 섞어 쓴 HTML 은 꾸밈 몇 가지와 링크만 받는다(`<a href="…">글</a>`, `<b>`, `<br>`). 그 밖의 태그와 속성은 글자로 남는다.
+const INLINE = /(`[^`\n]+`|\*\*[^\n]+?\*\*|~~[^~\n]+~~|(?<![\w*])\*(?![\s*])[^*\n]+?(?<![\s*])\*(?![\w*])|(?<![\w\]])\[[^\]\n]+\]\([^)\s]+\)|<a\s[^<>]*>[\s\S]*?<\/a>|<(?<tag>b|strong|i|em|code|kbd|s|del|sub|sup)>[\s\S]*?<\/\k<tag>>|<br\s*\/?>|https?:\/\/[^\s<>()\[\]`"']+)/g;
+const HTML_TAG = { b: "b", strong: "b", i: "i", em: "i", s: "s", del: "s", sub: "sub", sup: "sup" } as const;
 
-/** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크. */
+/** 링크 하나. 글이 주소 그대로면 다시 풀지 않는다 — 링크 안에 링크가 생긴다. */
+function anchor(target: Node, href: string, label: string): void {
+  const a = target.appendChild(h("a", { href, target: "_blank", rel: "noreferrer" }));
+  if (/^https?:\/\/\S+$/.test(label)) a.append(label);
+  else inline(a, label);
+}
+
+/** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
 function inline(target: Node, text: string): void {
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
@@ -126,8 +135,21 @@ function inline(target: Node, text: string): void {
     else if (token.startsWith("[")) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
       // 로컬 파일 링크는 브라우저가 열 수 없으니 이름만 코드로 보여 준다.
-      if (link[2]!.startsWith("http")) inline(target.appendChild(h("a", { href: link[2]!, target: "_blank", rel: "noreferrer" })), link[1]!);
+      if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!);
       else target.appendChild(h("code", {}, link[1]!));
+    } else if (token.startsWith("<")) {
+      const tag = /^<([a-z]+)/.exec(token)![1]!;
+      const open = token.indexOf(">");
+      const body = token.slice(open + 1, token.lastIndexOf("</"));
+      if (tag === "br") target.appendChild(h("br"));
+      else if (tag === "code" || tag === "kbd") target.appendChild(h("code", {}, body));
+      else if (tag === "a") {
+        // 주소만 읽고 나머지 속성은 버린다. http(s) 가 아니면(javascript:, 상대 경로) 글만 남긴다.
+        const href = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(token.slice(0, open));
+        const url = (href?.[1] ?? href?.[2] ?? "").trim();
+        if (/^https?:\/\//.test(url)) anchor(target, url, body);
+        else inline(target, body);
+      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body);
     } else {
       // 맨 주소. 문장 끝의 구두점은 주소에 넣지 않는다.
       const tail = /[.,;:!?]+$/.exec(token)?.[0] ?? "";

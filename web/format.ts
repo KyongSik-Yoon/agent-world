@@ -62,10 +62,11 @@ export function activityParts(a: Activity): { icon?: IconName; text: string } {
   }
 }
 
-/** 마크다운 기호를 걷어낸 한 줄 — 링크는 글자만 남긴다. */
+/** 마크다운 기호와 글에 섞인 HTML 태그(dom.ts 의 inline 이 받는 것)를 걷어낸 한 줄 — 링크는 글자만 남긴다. */
 export function plain(text: string): string {
   return text
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/<\/?(?:a|b|strong|i|em|code|kbd|s|del|sub|sup|br)(?:\s[^<>]*)?\/?>/g, "")
     .replace(/[*`]|^#+\s*|^>\s*/g, "")
     .replace(/\s+/g, " ")
     .trim();

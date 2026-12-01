@@ -177,7 +177,7 @@ const STATUS_TEXT: Partial<Record<AgentStatus, Text>> = {
 function firstLine(text: string | undefined, max: number): string {
   const line = (text ?? "")
     .split("\n")
-    .map((l) => l.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/[*`]|^#+\s*|^>\s*/g, "").replace(/\s+/g, " ").trim())
+    .map((l) => l.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/<\/?(?:a|b|strong|i|em|code|kbd|s|del|sub|sup|br)(?:\s[^<>]*)?\/?>/g, "").replace(/[*`]|^#+\s*|^>\s*/g, "").replace(/\s+/g, " ").trim())
     .find((l) => l);
   if (!line) return "";
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
