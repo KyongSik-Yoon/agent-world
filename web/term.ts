@@ -1989,8 +1989,9 @@ export class TermScreen {
       if (!this.raw) return;
       const began = performance.now();
       this.draw(this.raw);
-      // 배치까지 여기서 끝내 그 값을 잰다 — 어차피 이 프레임에 치를 값이다.
-      void this.el.offsetHeight;
+      // 크게 보기는 배치까지 여기서 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
+      // rAF 한복판에서 문서 전체의 강제 리플로우를 유발하므로 생략한다.
+      if (!this.options.ride) void this.el.offsetHeight;
       const now = performance.now();
       this.restUntil = now + Math.min(DRAW_REST_MAX_MS, (now - began) * DRAW_REST);
     };

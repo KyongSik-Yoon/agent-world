@@ -162,6 +162,33 @@ export class DetailPanel {
   /** 마지막 응답은 읽으려고 여는 것이라 펼쳐 두고, 필요할 때 접는다. 지시와 터미널 미리보기는 접어 둔다. */
   private readonly open = { prompt: false, reply: true, screen: false };
   private readonly sectionOf: { prompt?: { stamp: string; el: HTMLElement }; reply?: { stamp: string; el: HTMLElement } } = {};
+  /** 바뀌지 않은 에이전트 구획을 스냅샷마다 새로 짓지 않기 위한 캐시. */
+  private statusCache: { sig: string; el: HTMLElement; age: HTMLElement } | undefined;
+  private nowCache: { sig: string; el: HTMLElement } | undefined;
+  private factsCache: { sig: string; el: HTMLElement | null } | undefined;
+  private actionsCache: { sig: string; el: HTMLElement } | undefined;
+  private reviewCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
+  private artifactCache: { sig: string; el: HTMLElement } | undefined;
+  private docCache: { sig: string; el: HTMLElement; sub: HTMLElement } | undefined;
+  private logCache: { sig: string; el: HTMLElement; list: HTMLOListElement; rows: Map<string, { sig: string; el: HTMLLIElement }> } | undefined;
+  /** 집 보기에서 15초마다 경과 시간 문구만 제자리 갱신할 목록. */
+  private houseAges: Array<{ el: HTMLElement; agentId: string }> = [];
+  /** 직전 render 가 그린 대상 — 다른 에이전트만 바뀐 patch 에서는 상태 창을 건드리지 않는다. */
+  private lastRender: {
+    id: string;
+    agent?: AgentView;
+    pane?: PaneView;
+    ws?: WorkspaceView;
+    tab?: unknown;
+    houseRefs?: readonly unknown[];
+    control: boolean;
+    staged: boolean;
+    covered: boolean;
+    asleep: boolean;
+    stopping: boolean;
+  } | null = null;
+  /** 본문 DOM 이 실제로 바뀌기 직전에만 한 번 캡처하는 스크롤 고정 정보. */
+  private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
   /** 활동 로그에서 펼친 줄(logKey). 원문은 펼칠 때 서버에서 받아 둔다 — 스냅샷에는 한 줄 요약만 온다. */
   private logOpen: string | null = null;
   /** logKey → 받아 온 원문(받는 중이면 빈 객체). 그려 둔 상자도 같이 둬서 스냅샷마다 다시 짓지 않는다. */
@@ -507,6 +534,46 @@ export class DetailPanel {
     return true;
   }
 
+  /** 15초마다 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 본문 전체를 다시 짓고 리플로우하지 않게. */
+  refreshAges(): void {
+    if (this.root.hidden || !this.selectedId || !this.snapshot) return;
+    const agent = this.snapshot.agents.find((a) => a.id === this.selectedId);
+    if (agent) {
+      if (this.statusCache) {
+        const next = statusAge(agent);
+        if (this.statusCache.age.textContent !== next) this.statusCache.age.textContent = next;
+      }
+      if (this.reviewCache && agent.review) {
+        const next = this.aged(agent.review, this.reviewCache.note);
+        if (this.reviewCache.sub.textContent !== next) this.reviewCache.sub.textContent = next;
+      }
+      if (this.docCache && agent.doc) {
+        const next = this.aged(agent.doc, t("desk-look 미리보기에 뜬 문서"));
+        if (this.docCache.sub.textContent !== next) this.docCache.sub.textContent = next;
+      }
+      return;
+    }
+    if (this.houseAges.length > 0) {
+      const byId = new Map(this.snapshot.agents.map((a) => [a.id, a]));
+      for (const item of this.houseAges) {
+        const a = byId.get(item.agentId);
+        if (!a) continue;
+        const next = `${a.seen ? t("확인함") : STATUS_LABEL[a.status]} · ${statusAge(a)}`;
+        if (item.el.textContent !== next) item.el.textContent = next;
+      }
+    }
+  }
+
+  /** 본문 DOM 을 실제로 고치기 직전에만 스크롤 위치와 기준 요소(pinPoint)를 한 번 잰다. */
+  private ensurePinned(): void {
+    const ctx = this.pendingScroll;
+    if (!ctx || !ctx.same || ctx.captured) return;
+    const top = this.body.scrollTop;
+    const pin = this.logPin ?? this.pinPoint();
+    this.logPin = null;
+    ctx.captured = { top, pin };
+  }
+
   /** force: 사용자가 창 안에서 한 일(펼치기, 보내기)에 따른 다시 그리기 — 미루지 않는다. */
   render(snapshot: WorldSnapshot, selectedId: string | null, force = false): void {
     // 창은 스냅샷마다 머리와 본문을 새로 짓는다. 사용자가 그 안의 글을 골라 두었거나 단추를 누르는 중이면, 다시 지으면
@@ -517,29 +584,64 @@ export class DetailPanel {
       return;
     }
     this.held = false;
-    // 스크롤 위치는 본문을 짓기 전에 읽는다 — 다시 쓰는 노드(응답 글·미리보기)가 새 본문으로 옮겨 가는 순간
-    // 옛 본문이 짧아져, 그 뒤에 읽으면 이미 위로 밀린 값이 나온다.
-    const top = selectedId === this.selectedId ? this.body.scrollTop : 0;
-    // 보던 자리를 붙든다. 스크롤 값만 되돌리면 그 위의 덩어리(바뀐 응답 글, 맨 위에 새 줄이 붙은 활동 로그)의 높이가
-    // 바뀐 만큼 보던 글이 위아래로 밀린다. 펼친 원문은 옛 본문에서 빠져나가기 전에, 짓기 전에 잰다.
-    // 활동 로그의 줄을 눌러 다시 그릴 때는 누른 그 줄을 붙든다. 다른 원문을 펼쳐 둔 채 누르면 pinPoint 는 그 원문을
-    // 고르는데, 이번에 접혀 빠지므로 기댈 데가 없어져 스크롤이 맨 위로 끌려갔다.
-    const pin: { node?: Element; key?: string; top: number } | undefined = selectedId === this.selectedId ? (this.logPin ?? this.pinPoint()) : undefined;
-    this.logPin = null;
-    if (selectedId !== this.selectedId) {
-      this.open.prompt = this.open.screen = false;
-      this.open.reply = true;
-      this.sent = null;
-      this.logOpen = null;
-      this.logText.clear();
-      this.stuckWatch.disconnect();
-    }
-    this.snapshot = snapshot;
-    this.selectedId = selectedId;
 
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
     const pane = !agent && selectedId ? snapshot.panes.find((p) => p.id === selectedId) : undefined;
     const ws = selectedId?.startsWith("ws:") ? snapshot.workspaces.find((w) => workspaceKey(w.id) === selectedId) : undefined;
+    const paneWs = pane ? snapshot.workspaces.find((w) => w.id === pane.workspaceId) : undefined;
+    const paneTab = pane ? snapshot.tabs.find((tb) => tb.id === pane.tabId) : undefined;
+    const houseRefs = ws
+      ? [
+          ws,
+          ...snapshot.agents.filter((a) => a.workspaceId === ws.id),
+          ...snapshot.panes.filter((p) => p.workspaceId === ws.id),
+          ...snapshot.tabs.filter((tb) => tb.workspaceId === ws.id),
+          ...(ws.worktree?.repoKey ? snapshot.workspaces.filter((w) => w.id !== ws.id && w.worktree?.repoKey === ws.worktree?.repoKey) : []),
+        ]
+      : undefined;
+    const stopping = Boolean(agent?.paneId && this.stopping.has(agent.paneId));
+
+    // 다른 에이전트만 바뀌어 온 스냅샷 패치에서는 고른 대상의 참조가 그대로다 — DOM 읽기와 재구축을 통째로 건너뛴다.
+    const prev = this.lastRender;
+    if (
+      !force &&
+      selectedId !== null &&
+      selectedId === this.selectedId &&
+      !this.root.hidden &&
+      prev &&
+      prev.id === selectedId &&
+      prev.control === snapshot.control &&
+      prev.staged === this.staged &&
+      prev.covered === this.covered &&
+      prev.asleep === this.asleep &&
+      prev.stopping === stopping &&
+      ((agent !== undefined && prev.agent === agent) ||
+        (pane !== undefined && prev.pane === pane && prev.ws === paneWs && prev.tab === paneTab) ||
+        (ws !== undefined && prev.ws === ws && prev.houseRefs !== undefined && houseRefs !== undefined && prev.houseRefs.length === houseRefs.length && prev.houseRefs.every((r, i) => r === houseRefs[i])))
+    ) {
+      this.snapshot = snapshot;
+      if (agent && this.sent && !this.sent.confirmed) this.confirmDelivery(agent);
+      return;
+    }
+
+    const sameTarget = selectedId === this.selectedId;
+    this.pendingScroll = { same: sameTarget };
+    if (!sameTarget) {
+      this.open.prompt = this.open.screen = false;
+      this.open.reply = true;
+      this.sent = null;
+      this.logOpen = null;
+      this.logPin = null;
+      this.logText.clear();
+      this.stuckWatch.disconnect();
+      this.statusCache = this.nowCache = this.factsCache = this.actionsCache = this.reviewCache = this.artifactCache = this.docCache = this.logCache = undefined;
+    }
+    this.houseAges = [];
+    this.snapshot = snapshot;
+    this.selectedId = selectedId;
+
+    const prevPreviewParent = this.preview.el.parentElement;
+    const prevPreviewPane = this.preview.pane;
 
     let wantPreview: string | null = null;
     if (agent) wantPreview = this.renderAgent(agent);
@@ -547,23 +649,48 @@ export class DetailPanel {
     else if (ws) this.renderHouse(ws);
     else {
       this.root.hidden = true;
+      this.lastRender = null;
+      this.pendingScroll = null;
       this.setDock(null);
       this.preview.stop();
       this.syncStage(false);
       return;
     }
+    this.lastRender = {
+      id: selectedId!,
+      agent,
+      pane,
+      ws: pane ? paneWs : ws,
+      tab: paneTab,
+      houseRefs,
+      control: snapshot.control,
+      staged: this.staged,
+      covered: this.covered,
+      asleep: this.asleep,
+      stopping,
+    };
+
     // 확인 필요일 때 무대가 없으면 질문 카드가 미리보기를 제 안에 품는다 — 답하는 단추 곁에 있어야 한다. 무대가 있으면
     // 화면은 무대에 남는다: 거기서 바로 답을 칠 수 있고, 치던 중에 질문이 떠도 화면과 초점이 옮겨 가지 않는다.
     this.syncStage(this.staged && wantPreview !== null && !this.body.contains(this.preview.el));
-    this.root.hidden = false;
-    this.body.scrollTop = top;
-    if (pin) {
-      const el = pin.node?.isConnected ? pin.node : [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === pin.key);
-      if (el) this.body.scrollTop += el.getBoundingClientRect().top - pin.top;
+    if (this.root.hidden) this.root.hidden = false;
+
+    const scroll = this.pendingScroll;
+    this.pendingScroll = null;
+    if (!sameTarget) {
+      this.body.scrollTop = 0;
+    } else if (scroll?.captured) {
+      this.body.scrollTop = scroll.captured.top;
+      const pin = scroll.captured.pin;
+      if (pin) {
+        const el = pin.node?.isConnected ? pin.node : [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === pin.key);
+        if (el) this.body.scrollTop += el.getBoundingClientRect().top - pin.top;
+      }
     }
     // 접기를 눌렀으면 접힌 그 줄이 보이는 자리로 돌아간다 — 긴 원문의 끝에서 접어도 길을 잃지 않게.
     if (this.logReveal?.isConnected) this.logReveal.scrollIntoView({ block: "nearest" });
     this.logReveal = null;
+    this.logPin = null;
 
     // 에이전트의 미리보기는 상태줄을 접지 않고 보여 준다. 확인 필요일 때도 같다 — 질문 카드는 입력창 위에 떠 상태줄이
     // 그대로 남고, 입력창을 대신해 뜨는 대화상자는 footerStart 가 입력창 모양이 아니라고 보고 평소대로 접는다.
@@ -576,7 +703,8 @@ export class DetailPanel {
     if (wantPreview !== this.preview.pane) this.stageKeys.ime.blur();
     if (wantPreview && !this.covered && !this.asleep) this.preview.start(wantPreview);
     else this.preview.stop();
-    this.preview.restoreScroll();
+    // 미리보기 노드가 다른 자리로 옮겨 붙었거나 pane 이 바뀐 때만 스크롤을 되살린다 — 안 그러면 매초 강제 리플로우가 난다.
+    if (this.preview.el.parentElement !== prevPreviewParent || wantPreview !== prevPreviewPane) this.preview.restoreScroll();
 
     const control = snapshot.control;
     if (agent?.paneId && control) this.setDock({ paneId: agent.paneId, agent: true });
@@ -882,9 +1010,21 @@ export class DetailPanel {
   }
 
   /** 다시 쓰는 노드는 제자리에 두고 그 앞뒤만 바꾼다. replaceChildren 은 모두 떼었다 붙여, 붙어 있던 노드 안의
-   *  가로 스크롤(표·코드 블록)이 처음으로 돌아가고 밀던 터치가 끊긴다. */
+   *  가로 스크롤(표·코드 블록)이 처음으로 돌아가고 밀던 터치가 끊긴다. 구성이 그대로면 DOM 과 레이아웃을 건드리지 않는다. */
   private setBody(...children: Child[]): void {
     const next = children.filter((c): c is Node | string => Boolean(c)).map((c) => (typeof c === "string" ? document.createTextNode(c) : c));
+    const cur = this.body.childNodes;
+    if (cur.length === next.length) {
+      let same = true;
+      for (let i = 0; i < cur.length; i += 1) {
+        if (cur[i] !== next[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    this.ensurePinned();
     const keep = new Set(next);
     for (const old of [...this.body.childNodes]) if (!keep.has(old)) old.remove();
     let at = this.body.firstChild;
@@ -923,25 +1063,12 @@ export class DetailPanel {
       a.name ? `${where} · ${a.name}` : where,
     );
     setLogoActive(tile, working);
-    this.stageTitle.textContent = a.title;
-    this.stageSub.textContent = where;
+    if (this.stageTitle.textContent !== a.title) this.stageTitle.textContent = a.title;
+    if (this.stageSub.textContent !== where) this.stageSub.textContent = where;
 
-    const source = a.statusSource === "herdr" ? t("herdr 가 알려준 상태") : a.statusSource === "card" ? t("질문 카드가 답을 기다리는 중") : a.statusSource === "dialog" ? t("터미널의 확인 창이 답을 기다리는 중") : a.statusSource === "prompt" ? t("보낸 첫 지시를 시작하는 중") : t("로그 시각으로 추정한 상태");
-    const badge = h("span", { class: "badge", title: source }, a.seen ? t("확인함") : STATUS_LABEL[a.status]);
-    badge.style.setProperty("--c", STATUS_VAR[a.status]);
-    // 상태의 출처는 herdr 가 알려 준 평소의 경우에는 적지 않는다 — 다른 데서 짐작한 때에만 눈여겨볼 값이다.
-    const statusLine = h("div", { class: "status-line" }, badge, h("span", { class: "age" }, statusAge(a)), a.statusSource === "herdr" ? null : h("span", { class: "src" }, source));
-    if (a.seen && a.paneId) {
-      const undo = this.button(t("되돌리기"), () => this.callbacks.act({ type: "seen", paneId: a.paneId!, undo: true }), { cls: "link" });
-      statusLine.append(undo);
-    }
-    if (a.status === "working" && a.paneId && this.snapshot?.control) statusLine.append(this.stopButton(a, a.paneId));
-
+    const statusLine = this.statusLineEl(a);
     const blocked = a.status === "blocked" && a.paneId !== undefined;
-    const now = a.status === "working" ? bubbleParts(a) : null;
-    // 지금 하는 일은 한 줄로 자른다 — 글 길이를 따라 높이가 바뀌면 갱신마다 그 아래가 위아래로 들썩인다. 다 보려면
-    // 활동 로그의 맨 윗줄을 눌러 펼친다.
-    const nowEl = now ? h("div", { class: "now line", title: now.text }, ...(now.icon ? [icon(now.icon)] : []), now.text) : null;
+    const nowEl = this.nowEl(a);
     // 열쇠(data-k)는 다시 지은 본문에서 보던 덩어리를 다시 찾는 데 쓴다(pinPoint).
     const keyed: Array<[string, HTMLElement | null]> = [
       ["status", statusLine],
@@ -957,9 +1084,52 @@ export class DetailPanel {
       ["screen", a.paneId && !blocked && !this.staged ? this.screenSection(a.paneId) : null],
       ["log", a.recent.length > 0 ? this.logSection(a) : null],
     ];
-    for (const [k, el] of keyed) if (el) el.dataset.k = k;
+    for (const [k, el] of keyed) if (el && el.dataset.k !== k) el.dataset.k = k;
     this.setBody(...keyed.map(([, el]) => el));
     return a.paneId && (blocked || this.open.screen || this.staged) ? a.paneId : null;
+  }
+
+  private latestAgent(fallback: AgentView): AgentView {
+    return this.snapshot?.agents.find((x) => x.id === fallback.id) ?? fallback;
+  }
+
+  private statusLineEl(a: AgentView): HTMLElement {
+    const stopping = Boolean(a.paneId && this.stopping.has(a.paneId));
+    const sig = `${a.id}|${a.status}|${a.seen ? 1 : 0}|${a.statusSource}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}|${stopping ? 1 : 0}`;
+    const ageText = statusAge(a);
+    if (this.statusCache?.sig === sig) {
+      if (this.statusCache.age.textContent !== ageText) this.statusCache.age.textContent = ageText;
+      return this.statusCache.el;
+    }
+    const source = a.statusSource === "herdr" ? t("herdr 가 알려준 상태") : a.statusSource === "card" ? t("질문 카드가 답을 기다리는 중") : a.statusSource === "dialog" ? t("터미널의 확인 창이 답을 기다리는 중") : a.statusSource === "prompt" ? t("보낸 첫 지시를 시작하는 중") : t("로그 시각으로 추정한 상태");
+    const badge = h("span", { class: "badge", title: source }, a.seen ? t("확인함") : STATUS_LABEL[a.status]);
+    badge.style.setProperty("--c", STATUS_VAR[a.status]);
+    const age = h("span", { class: "age" }, ageText);
+    // 상태의 출처는 herdr 가 알려 준 평소의 경우에는 적지 않는다 — 다른 데서 짐작한 때에만 눈여겨볼 값이다.
+    const statusLine = h("div", { class: "status-line" }, badge, age, a.statusSource === "herdr" ? null : h("span", { class: "src" }, source));
+    if (a.seen && a.paneId) {
+      const paneId = a.paneId;
+      const undo = this.button(t("되돌리기"), () => this.callbacks.act({ type: "seen", paneId, undo: true }), { cls: "link" });
+      statusLine.append(undo);
+    }
+    if (a.status === "working" && a.paneId && this.snapshot?.control) statusLine.append(this.stopButton(a, a.paneId));
+    this.statusCache = { sig, el: statusLine, age };
+    return statusLine;
+  }
+
+  private nowEl(a: AgentView): HTMLElement | null {
+    const now = a.status === "working" ? bubbleParts(a) : null;
+    if (!now) {
+      this.nowCache = undefined;
+      return null;
+    }
+    const sig = `${now.icon ?? ""}\n${now.text}`;
+    if (this.nowCache?.sig === sig) return this.nowCache.el;
+    // 지금 하는 일은 한 줄로 자른다 — 글 길이를 따라 높이가 바뀌면 갱신마다 그 아래가 위아래로 들썩인다. 다 보려면
+    // 활동 로그의 맨 윗줄을 눌러 펼친다.
+    const el = h("div", { class: "now line", title: now.text }, ...(now.icon ? [icon(now.icon)] : []), now.text);
+    this.nowCache = { sig, el };
+    return el;
   }
 
   /**
@@ -968,9 +1138,19 @@ export class DetailPanel {
    */
   private reviewCard(a: AgentView): HTMLElement {
     const sent = a.reviewSent === true;
-    const read = this.button(sent ? t("리뷰 다시 보기") : t("리뷰 읽기"), () => this.callbacks.act({ type: "review", agent: a }), { cls: "btn", icon: "search", title: t("리뷰 보고를 열어 고칠 항목을 고릅니다 (R)") });
     const note = sent ? t("고칠 항목을 보냈어요. 다음 리뷰가 오면 바뀝니다.") : this.snapshot?.control ? t("남은 결함을 읽고 고칠 것을 골라 보냅니다.") : t("남은 결함과 고친 것을 읽습니다.");
-    return h("section", { class: sent ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, sent ? t("리뷰 보고") : t("리뷰 보고가 있어요")), h("span", {}, this.aged(a.review, note))), this.cardButtons(read, a, "review"));
+    const sig = `${a.id}|${sent ? 1 : 0}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
+    const subText = this.aged(a.review, note);
+    if (this.reviewCache?.sig === sig) {
+      if (this.reviewCache.sub.textContent !== subText) this.reviewCache.sub.textContent = subText;
+      this.reviewCache.note = note;
+      return this.reviewCache.el;
+    }
+    const read = this.button(sent ? t("리뷰 다시 보기") : t("리뷰 읽기"), () => this.callbacks.act({ type: "review", agent: this.latestAgent(a) }), { cls: "btn", icon: "search", title: t("리뷰 보고를 열어 고칠 항목을 고릅니다 (R)") });
+    const sub = h("span", {}, subText);
+    const el = h("section", { class: sent ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, sent ? t("리뷰 보고") : t("리뷰 보고가 있어요")), sub), this.cardButtons(read, a, "review"));
+    this.reviewCache = { sig, el, sub, note };
+    return el;
   }
 
   /**
@@ -980,8 +1160,10 @@ export class DetailPanel {
    */
   private artifactCard(a: AgentView): HTMLElement {
     const done = a.artifactAnswered === true;
-    const read = this.button(done ? t("다시 읽기") : t("읽기"), () => this.callbacks.act({ type: "artifact", agent: a }), { cls: "btn", icon: "file" });
     const report = a.artifactReport === true;
+    const sig = `${a.id}|${done ? 1 : 0}|${report ? 1 : 0}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
+    if (this.artifactCache?.sig === sig) return this.artifactCache.el;
+    const read = this.button(done ? t("다시 읽기") : t("읽기"), () => this.callbacks.act({ type: "artifact", agent: this.latestAgent(a) }), { cls: "btn", icon: "file" });
     const note = done
       ? report
         ? t("다음 글이 오면 바뀝니다.")
@@ -990,7 +1172,9 @@ export class DetailPanel {
         ? t("읽고 승인하거나 고칠 점을 보냅니다.")
         : t("에이전트가 남긴 글을 읽습니다.");
     const title = done ? t("아티팩트") : report ? t("읽을 아티팩트가 있어요") : t("승인을 기다리는 아티팩트가 있어요");
-    return h("section", { class: done ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, title), h("span", {}, note)), read);
+    const el = h("section", { class: done ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, title), h("span", {}, note)), read);
+    this.artifactCache = { sig, el };
+    return el;
   }
 
   /**
@@ -998,8 +1182,17 @@ export class DetailPanel {
    * 문서가 올 때까지 남으므로 눈에 덜 띄게 둔다.
    */
   private docCard(a: AgentView): HTMLElement {
-    const read = this.button(t("읽기"), () => this.callbacks.act({ type: "doc", agent: a }), { cls: "btn", icon: "file", title: t("에이전트가 쓴 문서를 읽습니다 (M)") });
-    return h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), h("span", {}, this.aged(a.doc, t("desk-look 미리보기에 뜬 문서")))), this.cardButtons(read, a, "doc"));
+    const sig = `${a.id}|${a.docName ?? ""}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
+    const subText = this.aged(a.doc, t("desk-look 미리보기에 뜬 문서"));
+    if (this.docCache?.sig === sig) {
+      if (this.docCache.sub.textContent !== subText) this.docCache.sub.textContent = subText;
+      return this.docCache.el;
+    }
+    const read = this.button(t("읽기"), () => this.callbacks.act({ type: "doc", agent: this.latestAgent(a) }), { cls: "btn", icon: "file", title: t("에이전트가 쓴 문서를 읽습니다 (M)") });
+    const sub = h("span", {}, subText);
+    const el = h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), sub), this.cardButtons(read, a, "doc"));
+    this.docCache = { sig, el, sub };
+    return el;
   }
 
   /** 카드의 안내 글 앞에 그 보고·문서가 언제 것인지 붙인다 — 다음 것이 올 때까지 남는 카드라, 지난 일의 것인지 알아보게. */
@@ -1017,7 +1210,7 @@ export class DetailPanel {
     if (!a.paneId || !this.snapshot?.control) return row;
     const label = card === "review" ? t("리뷰 보고 카드 닫기") : t("문서 카드 닫기");
     const btn = h("button", { class: "btn icon rv-close", type: "button", title: label, "aria-label": label }, icon("close"));
-    btn.addEventListener("click", () => this.callbacks.act({ type: "close-card", agent: a, card }));
+    btn.addEventListener("click", () => this.callbacks.act({ type: "close-card", agent: this.latestAgent(a), card }));
     row.append(btn);
     return row;
   }
@@ -1068,6 +1261,30 @@ export class DetailPanel {
    *  이름–값 표로 한 줄씩 세우면 휴대폰에서 창 높이의 절반을 먹어 마지막 지시·응답이 화면 밖으로 밀려난다.
    *  모르는 값은 자리를 만들지 않고, 로그가 없어 비는 까닭은 같은 카드 끝에 적는다. */
   private facts(a: AgentView): HTMLElement | null {
+    const busy = a.status === "working" || a.status === "blocked";
+    const sig = JSON.stringify([
+      a.id,
+      a.vendor,
+      a.model,
+      a.effort,
+      a.paneId,
+      Boolean(this.snapshot?.control),
+      busy,
+      a.contextTokens,
+      a.contextWindow,
+      a.permissionMode,
+      a.subagents,
+      a.branch,
+      a.cwd,
+      a.harnessVersion,
+      a.title,
+      a.tabLabel,
+      a.paneLabel,
+      a.hasLog,
+      a.sessionId,
+      a.readable,
+    ]);
+    if (this.factsCache?.sig === sig) return this.factsCache.el;
     const card = h("div", { class: "spec" });
     const top: Child[] = [];
     if (a.model) top.push(h("b", { class: "model" }, a.model));
@@ -1080,8 +1297,7 @@ export class DetailPanel {
     // 모델은 턴 사이에만 바꾼다. 그 세션에만 바꾸는 길이 없는 하네스(agy)는 띄울 때만 고른다.
     let change: HTMLButtonElement | null = null;
     if (a.paneId && this.snapshot?.control && LIVE_MODEL_KINDS.includes(a.vendor)) {
-      const busy = a.status === "working" || a.status === "blocked";
-      change = this.button(t("바꾸기…"), () => this.callbacks.act({ type: "model", agent: a }), {
+      change = this.button(t("바꾸기…"), () => this.callbacks.act({ type: "model", agent: this.latestAgent(a) }), {
         cls: "link",
         disabled: busy,
         title: busy ? t("일하는 중이거나 답을 기다리는 동안에는 모델을 바꾸지 않습니다") : t("이 세션의 모델과 사고 수준을 바꿉니다 — 이 세션에만 적용됩니다"),
@@ -1128,7 +1344,9 @@ export class DetailPanel {
           : t("이 하네스의 로그는 아직 읽지 못합니다. herdr 가 알려 준 제목과 상태만 보여 줍니다.");
       card.append(h("div", { class: "fact-note" }, icon("info"), h("span", {}, note)));
     }
-    return card.childElementCount > 0 ? card : null;
+    const el = card.childElementCount > 0 ? card : null;
+    this.factsCache = { sig, el };
+    return el;
   }
 
   /** 글 없이 아이콘만 든 단추. 무엇을 하는지는 말풍선과 읽어 주는 이름으로 남긴다. */
@@ -1142,12 +1360,17 @@ export class DetailPanel {
    *  아이콘으로 물러난다 — 큰 단추가 둘이면 휴대폰 폭에서 아이콘 묶음이 다음 줄로 밀려 줄이 하나 더 생긴다. */
   private actions(a: AgentView): HTMLElement {
     const control = this.snapshot?.control === true;
+    const sig = `${a.id}|${a.status}|${a.paneId ?? ""}|${a.sessionId ?? ""}|${a.workspaceId}|${control ? 1 : 0}|${touchFirst.matches ? 1 : 0}`;
+    if (this.actionsCache?.sig === sig) return this.actionsCache.el;
     const row = h("div", { class: "actions" });
     const tools = h("div", { class: "tools" });
     const openTitle = !a.paneId ? t("herdr 밖에서 도는 세션이라 옮겨 갈 pane 이 없습니다.") : control ? t("herdr 화면을 이 pane 으로 옮깁니다 (Enter)") : t("보기 전용으로 띄운 서버라 herdr 화면을 옮기지 않습니다.");
-    const openHerdr = (): void => this.callbacks.act({ type: "open-herdr", agent: a });
+    const openHerdr = (): void => this.callbacks.act({ type: "open-herdr", agent: this.latestAgent(a) });
     const done = a.status === "done" && a.paneId && control;
-    if (done) row.append(this.button(t("확인 완료"), () => this.callbacks.act({ type: "seen", paneId: a.paneId!, undo: false }), { cls: "btn primary", icon: "check", title: t("읽었다고 표시하고 집으로 돌려보냅니다 (D)") }));
+    if (done) {
+      const paneId = a.paneId!;
+      row.append(this.button(t("확인 완료"), () => this.callbacks.act({ type: "seen", paneId, undo: false }), { cls: "btn primary", icon: "check", title: t("읽었다고 표시하고 집으로 돌려보냅니다 (D)") }));
+    }
     // 손가락 기기에서는 큰 단추로 두지 않는다. 그 기기는 대개 PC 앞이 아니어서 PC 의 herdr 화면을 옮길 일이 드문데, 누르면 PC 의
     // 터미널 창이 앞으로 튀어나오고 완료 표시가 풀린다 — 머리 바로 밑의 넓은 단추라 스크롤하다·알림을 닫다 잘못 눌리기 쉽다.
     if (done || touchFirst.matches) {
@@ -1165,13 +1388,15 @@ export class DetailPanel {
     if (a.paneId && control) {
       const paneId = a.paneId;
       tools.append(
-        this.tool("pencil", t("이 pane 의 이름을 바꿉니다"), () => this.callbacks.act({ type: "rename", kind: "pane", id: paneId, current: a.paneLabel ?? "", what: t("pane 이름") })),
+        this.tool("pencil", t("이 pane 의 이름을 바꿉니다"), () => this.callbacks.act({ type: "rename", kind: "pane", id: paneId, current: this.latestAgent(a).paneLabel ?? "", what: t("pane 이름") })),
         this.tool("house", t("집 보기"), () => this.callbacks.act({ type: "select", id: workspaceKey(a.workspaceId) })),
         this.tool("trash", t("이 pane 을 닫습니다 — 에이전트도 함께 꺼집니다"), () => this.callbacks.act({ type: "close", kind: "pane", id: paneId }), true),
       );
     }
     if (tools.childElementCount > 0) row.append(tools);
-    return h("div", { class: "action-group" }, row);
+    const el = h("div", { class: "action-group" }, row);
+    this.actionsCache = { sig, el };
+    return el;
   }
 
   /**
@@ -1226,43 +1451,82 @@ export class DetailPanel {
   }
 
   private logSection(a: AgentView): HTMLElement {
-    const list = h("ol", { class: "log" });
+    const openGot = this.logOpen ? this.logText.get(this.logOpen) : undefined;
+    const openState = this.logOpen ? `${this.logOpen}:${openGot?.text !== undefined ? "ok" : openGot?.error ? `err:${openGot.error}` : "wait"}` : "";
+    const sig = `${a.id}|${openState}|${this.logRevealKey ?? ""}|${a.recent.map((r) => `${r.at}\t${r.kind}\t${r.error ? 1 : 0}\t${r.text}`).join("\n")}`;
+    if (this.logCache?.sig === sig) return this.logCache.el;
+
+    let cache = this.logCache;
+    if (!cache) {
+      const list = h("ol", { class: "log" });
+      const el = h("section", {}, h("h3", {}, t("활동 로그")), list);
+      cache = { sig: "", el, list, rows: new Map() };
+      this.logCache = cache;
+    }
+
     const seen = new Map<string, number>();
+    const nextRows = new Map<string, { sig: string; el: HTMLLIElement }>();
+    const nodes: HTMLElement[] = [];
     [...a.recent].reverse().forEach((item, i) => {
       const same = `${item.at}\n${item.text}`;
       const n = seen.get(same) ?? 0;
       seen.set(same, n + 1);
-      const ref = expandable(item) ? logKey(item, n) : undefined;
+      const key = logKey(item, n);
+      const ref = expandable(item) ? key : undefined;
       const open = ref !== undefined && ref === this.logOpen;
       const cls = [item.error ? "err" : "", i === 0 ? "latest" : "", ref ? "more" : "", open ? "open" : ""].filter(Boolean).join(" ");
-      const { icon: kind, text: line } = activityParts(item);
-      const text = h("span", {}, item.error ? t("{line} — 실패", { line }) : line);
-      text.title = line;
-      const row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text);
-      row.dataset.k = `log:${logKey(item, n)}`;
-      if (ref) {
-        // 줄 전체가 펼치는 단추다. 글을 골라 두고 뗀 손은 펼치지 않는다.
-        row.tabIndex = 0;
-        row.setAttribute("role", "button");
-        row.setAttribute("aria-expanded", String(open));
-        row.addEventListener("click", () => {
-          if (!window.getSelection()?.isCollapsed) return;
-          this.toggleLog(a.id, item, n);
-        });
-        row.addEventListener("keydown", (e) => {
-          if (e.key !== "Enter" && e.key !== " ") return;
-          e.preventDefault();
-          this.toggleLog(a.id, item, n);
-        });
+      const rowSig = `${item.kind}|${cls}`;
+      const prev = cache!.rows.get(key);
+      let row: HTMLLIElement;
+      if (prev && prev.sig === rowSig) {
+        row = prev.el;
+      } else {
+        const { icon: kind, text: line } = activityParts(item);
+        const text = h("span", {}, item.error ? t("{line} — 실패", { line }) : line);
+        text.title = line;
+        row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text);
+        row.dataset.k = `log:${key}`;
+        if (ref) {
+          // 줄 전체가 펼치는 단추다. 글을 골라 두고 뗀 손은 펼치지 않는다.
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+          row.setAttribute("aria-expanded", String(open));
+          row.addEventListener("click", () => {
+            if (!window.getSelection()?.isCollapsed) return;
+            this.toggleLog(a.id, item, n);
+          });
+          row.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            this.toggleLog(a.id, item, n);
+          });
+        }
       }
       if (ref && ref === this.logRevealKey) {
         this.logReveal = row;
         this.logRevealKey = null;
       }
-      list.append(row);
-      if (open) list.append(this.logDetail(a.id, item, n));
+      nextRows.set(key, { sig: rowSig, el: row });
+      nodes.push(row);
+      if (open) nodes.push(this.logDetail(a.id, item, n));
     });
-    return h("section", {}, h("h3", {}, t("활동 로그")), list);
+    cache.rows = nextRows;
+    cache.sig = sig;
+    const list = cache.list;
+    const cur = list.childNodes;
+    let sameList = cur.length === nodes.length;
+    for (let i = 0; sameList && i < cur.length; i += 1) if (cur[i] !== nodes[i]) sameList = false;
+    if (!sameList) {
+      if (cache.el.isConnected) this.ensurePinned();
+      const keep = new Set<Node>(nodes);
+      for (const old of [...list.childNodes]) if (!keep.has(old)) old.remove();
+      let at = list.firstChild;
+      for (const node of nodes) {
+        if (node === at) at = at.nextSibling;
+        else list.insertBefore(node, at);
+      }
+    }
+    return cache.el;
   }
 
   /**
@@ -1323,6 +1587,7 @@ export class DetailPanel {
     // 받는 사이에 다른 주민으로 옮겼으면 버린다(옮길 때 받아 둔 것을 비웠다).
     if (this.selectedId !== agentId || !this.logText.has(ref)) return;
     this.logText.set(ref, got);
+    this.lastRender = null;
     // 사용자가 창 안의 글을 고르는 중이면 다시 그리기를 미루는 평소 경로로 그린다.
     if (this.snapshot) this.render(this.snapshot, this.selectedId);
   }
@@ -1470,8 +1735,10 @@ export class DetailPanel {
       );
     }
 
-    const row = (tile: Node, title: string, sub2: string, id: string, status?: AgentView["status"]): HTMLElement => {
-      const el = h("button", { class: "prow", type: "button" }, tile, h("span", { class: "title" }, title), h("span", { class: "sub" }, sub2));
+    const row = (tile: Node, title: string, sub2: string, id: string, status?: AgentView["status"], trackAgeId?: string): HTMLElement => {
+      const subEl = h("span", { class: "sub" }, sub2);
+      if (trackAgeId) this.houseAges.push({ el: subEl, agentId: trackAgeId });
+      const el = h("button", { class: "prow", type: "button" }, tile, h("span", { class: "title" }, title), subEl);
       if (status) el.dataset.status = status;
       el.addEventListener("click", () => this.callbacks.act({ type: "select", id }));
       return el;
@@ -1506,14 +1773,14 @@ export class DetailPanel {
         const section = h("section", { class: "tab" }, head);
         for (const p of panes.filter((x) => x.tabId === tab.id)) {
           const a = p.agentId ? agents.find((x) => x.id === p.agentId) : undefined;
-          if (a) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${a.seen ? t("확인함") : STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status));
+          if (a) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${a.seen ? t("확인함") : STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status, a.id));
           else section.append(row(h("span", { class: "shell-tile" }, ">_"), p.label || p.title || t("터미널"), t("셸 · {where}", { where: shortPath(p.cwd) }), p.id));
         }
         parts.push(section);
       }
     } else {
       const section = h("section", {}, h("h3", {}, t("세션")));
-      for (const a of agents) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status));
+      for (const a of agents) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status, a.id));
       parts.push(section);
     }
     this.setBody(...parts);

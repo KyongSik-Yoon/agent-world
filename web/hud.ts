@@ -158,8 +158,8 @@ export class Hud {
       this.search.focus();
     });
     this.syncSearchClear();
-    // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다.
-    setInterval(() => this.render(), 15_000);
+    // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
+    setInterval(() => this.refreshAges(), 15_000);
     // 알림이 떠 있는 동안 머리줄이나 옆 창의 자리가 바뀌면(창 폭, 상태 창 여닫기·폭 조절) 따라 옮긴다.
     const moved = new ResizeObserver(() => {
       if (this.toasts.childElementCount > 0) this.placeToasts();
@@ -248,6 +248,20 @@ export class Hud {
 
   private applyFilter(): void {
     this.callbacks.onFilter(this.statusFilter || this.query ? (a) => this.pass(a) : null);
+  }
+
+  /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
+  private refreshAges(): void {
+    const snap = this.snapshot;
+    if (!snap) return;
+    for (const a of snap.agents) {
+      const row = this.rows.get(a.id);
+      if (!row) continue;
+      const age = row.children[2] as HTMLElement | undefined;
+      const ageText = statusAge(a);
+      if (age && age.textContent !== ageText) age.textContent = ageText;
+    }
+    this.panel.refreshAges();
   }
 
   private render(): void {

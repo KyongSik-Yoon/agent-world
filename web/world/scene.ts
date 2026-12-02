@@ -161,6 +161,8 @@ export class WorldScene {
   private easeUntil = 0;
   private shadowAt = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** 예약된 requestAnimationFrame 핸들 — 중복 tick 루프를 막는다. */
+  private raf = 0;
   /** 다른 화면(터미널 크게 보기)에 덮여 보이지 않는다 — 그리지 않는다. */
   private covered = false;
   /** 덮여 있어 다음 프레임을 걸지 않고 멈춰 있다. */
@@ -171,6 +173,8 @@ export class WorldScene {
   private chained = false;
   /** 조작 중에 그리지 않고 넘길 남은 박자 수 — 빠른 화면에서 초당 60장 언저리로 묶는다(ACTIVE_FRAME_MS). */
   private skip = 0;
+  /** 지금 평소(30장) 박자 거르기 중이다 — 조작이 들어오면(wake) 남은 거르기를 즉시 푼다. */
+  private idling = false;
   /** 이름표 층을 다시 놓아야 하는 프레임 수(스냅샷·크기·고르기가 바뀐 직후). */
   private labelsDirty = 3;
   private readonly lastCamera = new THREE.Matrix4();
@@ -272,7 +276,7 @@ export class WorldScene {
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
     this.overview(false);
-    requestAnimationFrame(this.tick);
+    this.scheduleFrame();
     document.addEventListener("visibilitychange", () => this.setAway(document.visibilityState === "hidden"));
   }
 
@@ -707,13 +711,22 @@ export class WorldScene {
     return target !== null && this.container.contains(target);
   }
 
+  /** 다음 화면 박자에 tick 을 한 번만 건다. */
+  private scheduleFrame(): void {
+    if (this.raf === 0) this.raf = requestAnimationFrame(this.tick);
+  }
+
   /** 느긋하게 쉬는 중이었으면 다음 차례를 기다리지 않고 바로 그린다. */
   private wake(): void {
+    if (this.idling) {
+      this.idling = false;
+      this.skip = 0;
+    }
     if (this.timer === undefined) return;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.dueAt = 0;
-    requestAnimationFrame(this.tick);
+    this.scheduleFrame();
   }
 
   /** 캐릭터의 크기·밝기가 바뀌어 가는 동안은 주사율 그대로 그린다 — 장면 밖에서 시킨 일이어도 전환은 매끄러워야 한다. */
@@ -777,7 +790,7 @@ export class WorldScene {
     if (covered || !this.parked) return;
     this.parked = false;
     this.clock.getDelta(); // 덮여 있던 동안은 흐르지 않은 것으로 친다 — 걷히는 순간 캐릭터가 건너뛰지 않게.
-    requestAnimationFrame(this.tick);
+    this.scheduleFrame();
   }
 
   /**
@@ -793,14 +806,14 @@ export class WorldScene {
   /**
    * 한 프레임을 그리고 다음 차례를 잡는다.
    *
-   * 쉬는 동안에는 requestAnimationFrame 을 매번 걸지 않는다 — 걸어 두면 그리지 않는 프레임에도 브라우저가
-   * 초당 60번 깨어나 화면 합성까지 돈다. 쉴 만큼 타이머로 기다렸다가 그때 한 번만 건다.
-   *
-   * 쉬는 간격은 화면이 바뀌는 간격의 배수로 맞추고, 지난 프레임이 아니라 시각표(dueAt)에서 센다. 화면에 따로 도는
-   * 애니메이션이 없으면 브라우저는 다음 화면 박자를 기다리지 않고 요청받은 즉시 그리므로, "조금 일찍 걸면 다음 박자에
-   * 그려진다"에 기대면 간격이 타이머만큼으로 줄고(60Hz 에서 30장이 50장이 됐다) 박자와도 어긋나 걸음이 떨린다.
+   * 조작 중(60장)과 평소(30장)는 rAF 박자 거르기(skip)로 화면 박자에 딱 맞춰 그린다.
+   * 평소 30장을 타이머(setTimeout)로 쉬면 유휴 상태에서 브라우저가 즉시 그리며 직전 박자 시각을 돌려주거나
+   * 4ms 여유를 넘겨 다음 박자로 밀려, 60Hz 에서 16.7ms↔50.0ms 로 번갈아 뚝뚝 끊겼다. 그리는 것이 없는
+   * 박자는 크롬이 화면을 내보내지 않고, 박자 거르기 동안 주사율(60Hz↔120Hz)도 계속 잴 수 있다.
+   * 곁눈질 화면(초당 3장, 333ms)만 타이머로 푹 쉰다.
    */
   private readonly tick = (stamp?: number): void => {
+    this.raf = 0;
     if (this.covered) {
       this.parked = true;
       this.dueAt = 0;
@@ -808,15 +821,12 @@ export class WorldScene {
     }
     const chained = this.chained;
     this.chained = false;
-    // 걸러 넘기는 박자에서도 rAF 를 이어 건다 — 타이머로 쉬면 박자를 놓쳐 간격이 들쭉날쭉하고, 주사율도 잴 수 없다.
-    // 그리는 것이 없으면 크롬은 화면을 내보내지 않는다 — 그래서 페이지에 박자마다 도는 것(CSS transition·애니메이션)을 두지
-    // 않는다. 이름표가 비켜 서는 것도 장면의 프레임에서 넘긴다(labels.ts).
     if (chained && this.skip > 0) {
       this.skip -= 1;
       if (stamp !== undefined && this.lastStamp > 0) this.sampleRefresh(stamp - this.lastStamp);
       this.lastStamp = stamp ?? 0;
       this.chained = true;
-      requestAnimationFrame(this.tick);
+      this.scheduleFrame();
       return;
     }
     this.frame();
@@ -828,33 +838,36 @@ export class WorldScene {
       this.ambient = !this.ambient;
       document.body.toggleAttribute("data-ambient", this.ambient);
     }
-    if (pace === 0) {
+    if (pace === 0 || pace === IDLE_FRAME_MS) {
       // 연달아 온 프레임 사이의 간격이 화면이 바뀌는 간격이다. 창을 다른 모니터로 옮기면 따라 바뀐다.
       if (chained && stamp !== undefined && this.lastStamp > 0) this.sampleRefresh(stamp - this.lastStamp);
       this.lastStamp = stamp ?? 0;
       this.dueAt = 0;
       this.chained = true;
-      // 60Hz 이하면 0, 120Hz 면 1. 측정 오차(119.9Hz 등)로 한 박자를 덜 거르지 않게 조금 얹어 내림한다.
-      this.skip = FORCED_SKIP || Math.max(0, Math.floor(ACTIVE_FRAME_MS / this.refreshMs + 0.05) - 1);
-      requestAnimationFrame(this.tick);
+      this.idling = pace === IDLE_FRAME_MS;
+      // 조작 중: 60Hz 이하 0, 120Hz 면 1(60장). 평소: 60Hz 면 1(30장), 120Hz 면 3(30장).
+      this.skip =
+        pace === 0
+          ? FORCED_SKIP || Math.max(0, Math.floor(ACTIVE_FRAME_MS / this.refreshMs + 0.05) - 1)
+          : Math.max(0, Math.ceil((IDLE_FRAME_MS - 1) / this.refreshMs) - 1);
+      this.scheduleFrame();
       return;
     }
+    this.idling = false;
     this.skip = 0;
     this.lastStamp = 0;
-    // 간격을 화면 박자의 배수로 올림한다: 60Hz 에서 24ms → 두 박자(30장), 333ms → 스무 박자(3장).
+    // 곁눈질 화면(초당 3장): 간격을 화면 박자의 배수로 올림해 타이머로 쉰다.
     const period = Math.ceil((pace - 1) / this.refreshMs) * this.refreshMs;
-    // 시각표를 이어 간다. 처음이거나 한 주기 넘게 밀렸으면(탭이 가려졌다 돌아왔다) 이 프레임에서 다시 센다.
     const base = this.dueAt > 0 && Math.abs(this.lastFrameAt - this.dueAt) < period ? this.dueAt : this.lastFrameAt;
     this.dueAt = base + period;
-    // requestAnimationFrame 이 알려 주는 시각은 화면 박자 위에 있다. 시각표를 그 박자에 붙여 두면, 브라우저가 박자를
-    // 기다려 그리는 때와 즉시 그리는 때(이름표가 미끄러지는 transition 이 도는 동안은 기다린다)가 섞여도 간격이 고르다.
     if (stamp !== undefined) this.dueAt = stamp + Math.round((this.dueAt - stamp) / this.refreshMs) * this.refreshMs;
     const wait = this.dueAt - now;
-    if (wait < 6) requestAnimationFrame(this.tick);
+    if (wait < 6) this.scheduleFrame();
     else {
+      clearTimeout(this.timer);
       this.timer = setTimeout(() => {
         this.timer = undefined;
-        requestAnimationFrame(this.tick);
+        this.scheduleFrame();
       }, wait - 4);
     }
   };
