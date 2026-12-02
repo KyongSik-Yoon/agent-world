@@ -100,11 +100,11 @@ terminal.onPlan = (paneId) => {
   if (agent) planReader.open(agent);
 };
 
-// AGY 의 글에 대한 답은 평범한 지시다. 실패는 창이 제 안에 적고, 닿았으면 창이 닫히므로 토스트로 알린다.
-planReader.onArtifactSend = async (a, text, approve) => {
+// 아티팩트·문서에 대한 답은 평범한 지시다. 실패는 창이 제 안에 적고, 닿았으면 창이 닫히므로 토스트로 알린다.
+planReader.onArtifactSend = async (a, text, reply) => {
   if (!a.paneId) throw new Error(t("이 세션은 herdr 밖에서 돌아 지시를 보낼 pane 이 없습니다."));
   await post("/api/prompt", { paneId: a.paneId, text });
-  hud.toast(approve ? t("승인을 보냈습니다") : t("고칠 점을 보냈습니다"), a.title, "var(--accent)");
+  hud.toast(reply === "approve" ? t("승인을 보냈습니다") : reply === "comment" ? t("코멘트를 보냈습니다") : t("고칠 점을 보냈습니다"), a.title, "var(--accent)");
 };
 
 // 마지막 턴의 리뷰 보고를 읽고 고칠 항목을 골라 보내는 창.
@@ -167,12 +167,15 @@ function markSeen(a: AgentView, undo: boolean): void {
     .catch((e: Error) => hud.toast(t("확인 처리 실패"), e.message, "var(--blocked)"));
 }
 
-/** 상태 창의 리뷰 보고·문서 카드를 닫는다(또는 되돌린다). 월드 서버가 기억하고, 다음 보고·문서가 오면 카드는 다시 뜬다. */
-function closeCard(a: AgentView, card: "review" | "doc", undo: boolean): void {
+/** 상태 창의 리뷰 보고·문서·아티팩트 카드를 닫는다(또는 되돌린다). 월드 서버가 기억하고, 다음 글이 오면 카드는 다시 뜬다. */
+function closeCard(a: AgentView, card: "review" | "doc" | "artifact", undo: boolean): void {
   if (!a.paneId || !hud.latest?.control) return;
   void post<{ closed?: boolean }>("/api/card/close", { paneId: a.paneId, card, undo })
     .then((res) => {
-      if (!undo && res.closed) hud.undoToast(card === "review" ? t("리뷰 보고 카드를 닫았습니다") : t("문서 카드를 닫았습니다"), a.title, () => closeCard(a, card, true));
+      if (!undo && res.closed) {
+        const title = card === "review" ? t("리뷰 보고 카드를 닫았습니다") : card === "doc" ? t("문서 카드를 닫았습니다") : t("아티팩트 카드를 닫았습니다");
+        hud.undoToast(title, a.title, () => closeCard(a, card, true));
+      }
     })
     .catch((e: Error) => hud.toast(t("카드 닫기 실패"), e.message, "var(--blocked)"));
 }

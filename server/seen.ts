@@ -124,12 +124,12 @@ export class SeenStore extends PaneStore<number> {
   }
 }
 
-export type CardKind = "review" | "doc";
+export type CardKind = "review" | "doc" | "artifact";
 
 type Closed = Partial<Record<CardKind, string>>;
 
 const isClosed = (v: unknown): v is Closed =>
-  typeof v === "object" && v !== null && Object.entries(v).every(([k, s]) => (k === "review" || k === "doc") && typeof s === "string");
+  typeof v === "object" && v !== null && Object.entries(v).every(([k, s]) => (k === "review" || k === "doc" || k === "artifact") && typeof s === "string");
 
 export class ClosedStore extends PaneStore<Closed> {
   constructor() {

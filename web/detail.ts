@@ -32,7 +32,7 @@ export type Action =
   | { type: "model"; agent: AgentView }
   | { type: "close"; kind: "workspace" | "tab" | "pane"; id: string }
   | { type: "seen"; paneId: string; undo: boolean }
-  | { type: "close-card"; agent: AgentView; card: "review" | "doc" }
+  | { type: "close-card"; agent: AgentView; card: "review" | "doc" | "artifact" }
   | { type: "roster" };
 
 export interface DetailCallbacks {
@@ -168,7 +168,7 @@ export class DetailPanel {
   private factsCache: { sig: string; el: HTMLElement | null } | undefined;
   private actionsCache: { sig: string; el: HTMLElement } | undefined;
   private reviewCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
-  private artifactCache: { sig: string; el: HTMLElement } | undefined;
+  private artifactCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private docCache: { sig: string; el: HTMLElement; sub: HTMLElement } | undefined;
   private logCache: { sig: string; el: HTMLElement; list: HTMLOListElement; rows: Map<string, { sig: string; el: HTMLLIElement }> } | undefined;
   /** 집 보기에서 15초마다 경과 시간 문구만 제자리 갱신할 목록. */
@@ -550,6 +550,10 @@ export class DetailPanel {
       if (this.reviewCache && agent.review) {
         const next = this.aged(agent.review, this.reviewCache.note);
         if (this.reviewCache.sub.textContent !== next) this.reviewCache.sub.textContent = next;
+      }
+      if (this.artifactCache && agent.artifact) {
+        const next = this.aged(agent.artifact, this.artifactCache.note);
+        if (this.artifactCache.sub.textContent !== next) this.artifactCache.sub.textContent = next;
       }
       if (this.docCache && agent.doc) {
         const next = this.aged(agent.doc, t("desk-look 미리보기에 뜬 문서"));
@@ -1165,9 +1169,6 @@ export class DetailPanel {
   private artifactCard(a: AgentView): HTMLElement {
     const done = a.artifactAnswered === true;
     const report = a.artifactReport === true;
-    const sig = `${a.id}|${done ? 1 : 0}|${report ? 1 : 0}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
-    if (this.artifactCache?.sig === sig) return this.artifactCache.el;
-    const read = this.button(done ? t("다시 읽기") : t("읽기"), () => this.callbacks.act({ type: "artifact", agent: this.latestAgent(a) }), { cls: "btn", icon: "file" });
     const note = done
       ? report
         ? t("다음 글이 오면 바뀝니다.")
@@ -1175,9 +1176,18 @@ export class DetailPanel {
       : !report && this.snapshot?.control && a.paneId
         ? t("읽고 승인하거나 고칠 점을 보냅니다.")
         : t("에이전트가 남긴 글을 읽습니다.");
+    const sig = `${a.id}|${done ? 1 : 0}|${report ? 1 : 0}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
+    const subText = this.aged(a.artifact, note);
+    if (this.artifactCache?.sig === sig) {
+      if (this.artifactCache.sub.textContent !== subText) this.artifactCache.sub.textContent = subText;
+      this.artifactCache.note = note;
+      return this.artifactCache.el;
+    }
+    const read = this.button(done ? t("다시 읽기") : t("읽기"), () => this.callbacks.act({ type: "artifact", agent: this.latestAgent(a) }), { cls: "btn", icon: "file" });
     const title = done ? t("아티팩트") : report ? t("읽을 아티팩트가 있어요") : t("승인을 기다리는 아티팩트가 있어요");
-    const el = h("section", { class: done ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, title), h("span", {}, note)), read);
-    this.artifactCache = { sig, el };
+    const sub = h("span", {}, subText);
+    const el = h("section", { class: done ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, title), sub), this.cardButtons(read, a, "artifact"));
+    this.artifactCache = { sig, el, sub, note };
     return el;
   }
 
@@ -1208,11 +1218,11 @@ export class DetailPanel {
    * 카드를 닫는 단추. 카드는 다음 보고·문서가 올 때까지 남는데, 한 세션을 여러 일에 이어 쓰면 지난 일의 카드가 계속 떠 있다.
    * 닫은 것은 월드 서버가 기억해 다른 기기에서도 사라지고, 새 보고·문서가 오면 다시 뜬다. 보기 전용이면 두지 않는다.
    */
-  private cardButtons(read: HTMLElement, a: AgentView, card: "review" | "doc"): HTMLElement {
+  private cardButtons(read: HTMLElement, a: AgentView, card: "review" | "doc" | "artifact"): HTMLElement {
     // 한 묶음으로 둔다 — 좁은 화면에서 줄이 넘어갈 때 닫기 단추만 혼자 아랫줄로 떨어지지 않게.
     const row = h("div", { class: "rv-card-btns" }, read);
     if (!a.paneId || !this.snapshot?.control) return row;
-    const label = card === "review" ? t("리뷰 보고 카드 닫기") : t("문서 카드 닫기");
+    const label = card === "review" ? t("리뷰 보고 카드 닫기") : card === "doc" ? t("문서 카드 닫기") : t("아티팩트 카드 닫기");
     const btn = h("button", { class: "btn icon rv-close", type: "button", title: label, "aria-label": label }, icon("close"));
     btn.addEventListener("click", () => this.callbacks.act({ type: "close-card", agent: this.latestAgent(a), card }));
     row.append(btn);

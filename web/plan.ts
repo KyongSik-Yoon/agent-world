@@ -8,9 +8,10 @@
 // 보낼 때 댓글마다 파일:줄과 그 줄 원문을 붙여 고칠 점 글 앞에 싣는다(desk-plan 의 reviseReason 과 같은 모양).
 // 적던 것은 창을 닫아도 그 카드가 떠 있는 동안 남는다.
 //
-// AGY 가 남긴 글(아티팩트, server/artifact.ts)도 이 창으로 읽는다. 승인을 바라지 않는 보고서는 읽기만 한다. 승인을 바란
-// 글은 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신 지시로 보낸다(/api/prompt, 받음 확인까지).
-// 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해 진행하라고 함께 싣는다.
+// AGY 가 남긴 글(아티팩트, server/artifact.ts)과 desk-look 문서(server/doc.ts)도 이 창으로 읽는다. 승인을 바란 아티팩트는
+// 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신 지시로 보낸다(/api/prompt,
+// 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해 진행하라고 함께 싣는다.
+// 보고서·답한 아티팩트·desk-look 문서는 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
@@ -33,8 +34,10 @@ interface LineNote {
   sent?: { name: string; lines: string[] };
 }
 
-/** 한 카드에 적던 것. */
+/** 한 카드(또는 문서)에 적던 것. */
 interface Draft {
+  agentId: string;
+  kind: Kind;
   card: number | undefined;
   text: string;
   notes: LineNote[];
@@ -45,8 +48,14 @@ interface Draft {
   unsent?: boolean;
 }
 
-/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 승인을 바라고 남긴 글, desk-look 이 옆 패널에 띄운 문서(읽기만 한다 — server/doc.ts). */
+/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 남긴 아티팩트, desk-look 이 옆 패널에 띄운 문서(server/doc.ts). */
 type Kind = "plan" | "artifact" | "doc";
+
+/** 창의 조작 방식: Claude 플랜 카드, AGY 승인 요청, 줄 댓글·코멘트 전용(보고서·답한 아티팩트·문서), 읽기 전용. */
+type Mode = "plan" | "approve" | "comment" | "readonly";
+
+/** 아티팩트·문서에서 보내는 지시의 성격. */
+export type PromptReply = "approve" | "revise" | "comment";
 
 /** 그 글이 고쳐진 시각 — 없으면 읽을 것이 없다. */
 function stampOf(a: AgentView, kind: Kind): number | undefined {
@@ -62,6 +71,7 @@ export class PlanReader {
   private file: HTMLElement | undefined;
   private agentId = "";
   private kind: Kind = "plan";
+  private mode: Mode = "readonly";
   /** 지금 보여 주는(또는 받아 오는 중인) 글이 고쳐진 시각. */
   private at = 0;
   /** 받아 온 플랜. */
@@ -72,13 +82,13 @@ export class PlanReader {
   private pick: { from: number; to: number } | undefined;
   private sending = false;
   /**
-   * 답을 적던 AGY 의 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은 그대로
-   * 둔다. 창을 닫으면 적던 것이 사라지고, 단추가 살아 있으면 같은 승인이 또 가거나 뒤에 쓰인 보고서에 승인이 간다.
+   * 답을 적던 AGY 의 승인 요청 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은
+   * 그대로 둔다. 창을 닫으면 적던 것이 사라지고, 단추가 살아 있으면 같은 승인이 또 가거나 뒤에 쓰인 보고서에 승인이 간다.
    */
   private locked = false;
-  /** 에이전트마다 적던 것 — 창을 닫았다 열어도 남는다. 다른 카드가 뜨면 줄 댓글은 버린다(줄 번호가 옛 플랜의 것이다). */
+  /** 에이전트·글 종류마다 적던 것 — 창을 닫았다 열어도 남는다. 다른 카드나 새 판이면 줄 댓글은 버린다(줄 번호가 옛 글의 것이다). */
   private readonly drafts = new Map<string, Draft>();
-  private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve: HTMLButtonElement; count: HTMLElement; error: HTMLElement } | undefined;
+  private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve?: HTMLButtonElement; count: HTMLElement; error: HTMLElement } | undefined;
   /** 닫힌 뒤에 부른다 — 크게 보기가 열려 있으면 입력을 다시 그리로 돌린다. */
   onClose: (() => void) | undefined;
   /** 이 월드가 pane 을 조작할 수 있는지(보기 전용이 아닌지). */
@@ -89,11 +99,15 @@ export class PlanReader {
   onRevise: ((a: AgentView, card: number, text: string) => Promise<void>) | undefined;
   /** 보낸 고칠 점이 카드와 함께 사라졌다(창은 카드를 따라 닫힌다). text 는 보낸 글. */
   onLost: ((a: AgentView, message: string, text: string) => void) | undefined;
-  /** AGY 의 글에 대한 답(승인·고칠 점)을 지시로 보낸다. 닿지 않으면 던진다 — 적던 것은 그대로 둔다. */
-  onArtifactSend: ((a: AgentView, text: string, approve: boolean) => Promise<void>) | undefined;
+  /** 아티팩트·문서에 대한 답(승인·고칠 점·코멘트)을 지시로 보낸다. 닿지 않으면 던진다 — 적던 것은 그대로 둔다. */
+  onArtifactSend: ((a: AgentView, text: string, reply: PromptReply) => Promise<void>) | undefined;
 
   get isOpen(): boolean {
     return this.dlg !== undefined;
+  }
+
+  private draftKey(): string {
+    return `${this.agentId}:${this.kind}`;
   }
 
   /** kind 를 주지 않으면 승인 카드의 플랜이 있으면 그것을, 없으면 AGY 의 글을 연다. */
@@ -108,27 +122,37 @@ export class PlanReader {
     this.pick = undefined;
     this.sending = false;
     this.locked = false;
-    const editable =
-      this.canApprove() &&
-      kind !== "doc" &&
-      (kind === "plan" ? this.onApprove !== undefined && this.onRevise !== undefined : this.onArtifactSend !== undefined && a.paneId !== undefined && a.artifactReport !== true && a.artifactAnswered !== true);
+    const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
+    const mode: Mode =
+      kind === "plan"
+        ? this.canApprove() && this.onApprove !== undefined && this.onRevise !== undefined
+          ? "plan"
+          : "readonly"
+        : kind === "doc"
+          ? canSend
+            ? "comment"
+            : "readonly"
+          : canSend
+            ? a.artifactReport || a.artifactAnswered
+              ? "comment"
+              : "approve"
+            : "readonly";
+    this.mode = mode;
     const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
     const file = h("span", {});
     const body = h("div", { class: "prose plan-body", tabindex: "-1" }, h("p", { class: "plan-wait" }, kind === "plan" ? t("플랜을 읽는 중…") : t("글을 읽는 중…")));
     const name = kind === "plan" ? t("플랜 — {title}", { title: a.title }) : kind === "doc" ? t("문서 — {title}", { title: a.title }) : t("아티팩트 — {title}", { title: a.title });
     const head = h("header", {}, icon("file"), h("div", { class: "names" }, h("b", {}, name), file));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
-    if (editable) {
+    if (mode !== "readonly") {
       const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다") }, icon("chat"), h("span", {}, t("줄 댓글")));
       lineBtn.addEventListener("click", () => this.toggleLines());
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
-    } else if (kind === "doc") {
-      dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 글입니다. 할 말은 닫고 입력줄로 보내세요.")));
-    } else if (kind === "artifact") {
-      dlg.append(h("p", { class: "plan-note" }, a.artifactReport ? t("읽기만 하는 글입니다. 할 말은 닫고 입력줄로 보내세요.") : a.artifactAnswered ? t("이미 답한 글입니다. 더 할 말은 닫고 입력줄로 보내세요.") : t("읽기만 하는 창입니다.")));
-    } else {
+    } else if (kind === "plan") {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다. 승인하거나 고치려면 닫고 터미널에서 답하세요.")));
+    } else {
+      dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
     }
     head.append(close);
     this.dlg = dlg;
@@ -153,7 +177,7 @@ export class PlanReader {
       dlg.remove();
       if (this.dlg !== dlg) return;
       // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다.
-      if (this.locked) this.drafts.delete(this.agentId);
+      if (this.locked) this.drafts.delete(this.draftKey());
       this.locked = false;
       this.dlg = this.body = this.file = this.ui = this.plan = undefined;
       this.onClose?.();
@@ -166,8 +190,15 @@ export class PlanReader {
   }
 
   private footer(a: AgentView, lineBtn: HTMLButtonElement): HTMLElement {
-    const plan = this.kind === "plan";
-    const note = h("textarea", { class: "rv-note", rows: "1", maxlength: String(MAX_REVISE), placeholder: plan ? t("고칠 점 — 플랜 모드에 남아 고쳐 다시 묻습니다") : t("고칠 점 — 글을 고쳐 다시 묻습니다"), "aria-label": t("고칠 점") });
+    const plan = this.mode === "plan";
+    const comment = this.mode === "comment";
+    const note = h("textarea", {
+      class: "rv-note",
+      rows: "1",
+      maxlength: String(MAX_REVISE),
+      placeholder: plan ? t("고칠 점 — 플랜 모드에 남아 고쳐 다시 묻습니다") : comment ? t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다") : t("고칠 점 — 글을 고쳐 다시 묻습니다"),
+      "aria-label": comment ? t("코멘트") : t("고칠 점"),
+    });
     note.value = this.draft().text;
     note.addEventListener("input", () => {
       this.draft().text = note.value;
@@ -180,24 +211,36 @@ export class PlanReader {
         void this.send(a);
       }
     });
-    const send = h("button", { class: "btn", type: "button", title: plan ? t("적은 것을 플랜 카드의 고칠 점으로 보냅니다 (Ctrl+Enter)") : t("적은 것을 고쳐 달라는 지시로 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("고쳐 달라고 하기")));
+    const send = h(
+      "button",
+      {
+        class: comment ? "btn primary" : "btn",
+        type: "button",
+        title: plan ? t("적은 것을 플랜 카드의 고칠 점으로 보냅니다 (Ctrl+Enter)") : comment ? t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") : t("적은 것을 고쳐 달라는 지시로 보냅니다 (Ctrl+Enter)"),
+      },
+      icon("enter"),
+      h("span", {}, comment ? t("코멘트 보내기") : t("고쳐 달라고 하기")),
+    );
     send.addEventListener("click", () => void this.send(a));
-    const approve = plan
-      ? h("button", { class: "btn primary", type: "button", title: t("플랜 카드의 Approve and start 를 누릅니다 (1)") }, icon("check"), h("span", {}, t("승인하고 시작")))
-      : h("button", { class: "btn primary", type: "button", title: t("승인한다는 지시를 보냅니다. 적은 것이 있으면 반영해 진행하라고 함께 보냅니다") }, icon("check"), h("span", {}, t("승인하고 진행")));
-    approve.addEventListener("click", () => (plan ? this.onApprove?.(a) : void this.send(a, true)));
+    const approve = comment
+      ? undefined
+      : plan
+        ? h("button", { class: "btn primary", type: "button", title: t("플랜 카드의 Approve and start 를 누릅니다 (1)") }, icon("check"), h("span", {}, t("승인하고 시작")))
+        : h("button", { class: "btn primary", type: "button", title: t("승인한다는 지시를 보냅니다. 적은 것이 있으면 반영해 진행하라고 함께 보냅니다") }, icon("check"), h("span", {}, t("승인하고 진행")));
+    approve?.addEventListener("click", () => (plan ? this.onApprove?.(a) : void this.send(a, true)));
     const count = h("span", { class: "plan-count", hidden: "" });
     const error = h("p", { class: "rv-error", role: "alert", hidden: "" });
     this.ui = { lineBtn, note, send, approve, count, error };
     this.updateFoot();
-    return h("footer", { class: "plan-foot rv-foot" }, error, note, h("div", { class: "plan-acts" }, count, send, approve));
+    return h("footer", { class: "plan-foot rv-foot" }, error, note, h("div", { class: "plan-acts" }, count, send, approve ?? null));
   }
 
-  /** 이 에이전트에 적던 것. 지금 카드와 다른 카드에 적은 줄 댓글은 버린다. */
+  /** 이 에이전트·글 종류에 적던 것. 지금 카드(또는 글 판)와 다른 판에 적은 줄 댓글은 버린다. */
   private draft(): Draft {
     const card = this.plan?.card;
-    let d = this.drafts.get(this.agentId);
-    if (!d) this.drafts.set(this.agentId, (d = { card, text: "", notes: [] }));
+    const key = this.draftKey();
+    let d = this.drafts.get(key);
+    if (!d) this.drafts.set(key, (d = { agentId: this.agentId, kind: this.kind, card, text: "", notes: [] }));
     if (card !== undefined && d.card !== card) {
       if (d.card !== undefined && !d.unsent) d.notes = [];
       else if (d.unsent && this.plan) this.carry(d, this.plan);
@@ -215,9 +258,9 @@ export class PlanReader {
     ui.count.hidden = n === 0;
     ui.count.textContent = t("줄 댓글 {n}개", { n });
     ui.send.disabled = this.locked || this.sending || this.plan?.card === undefined || (!d.text.trim() && n === 0);
-    ui.send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : t("고쳐 달라고 하기");
+    ui.send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : this.mode === "comment" ? t("코멘트 보내기") : t("고쳐 달라고 하기");
     // 승인 카드의 승인은 키 하나라 글을 기다리지 않는다. AGY 의 승인은 지시라 받은 글이 있어야 무엇을 승인하는지 안다.
-    if (this.kind === "artifact") ui.approve.disabled = this.locked || this.sending || this.plan === undefined;
+    if (this.mode === "approve" && ui.approve) ui.approve.disabled = this.locked || this.sending || this.plan === undefined;
   }
 
   private toggleLines(): void {
@@ -308,7 +351,7 @@ export class PlanReader {
     if (!pick) this.body?.focus({ preventScroll: true });
   }
 
-  /** 보낼 글: 줄 댓글(파일:줄, 그 줄 원문, 댓글)과 고칠 점. desk-plan 이 이 글을 "고쳐 달라"는 사유로 감싸 Claude 에게 준다. */
+  /** 보낼 글: 줄 댓글(파일:줄, 그 줄 원문, 댓글)과 덧붙인 말. */
   private compose(): string {
     const plan = this.plan;
     const d = this.draft();
@@ -316,7 +359,8 @@ export class PlanReader {
     if (!plan || d.notes.length === 0) return wish;
     const src = lines(plan.text);
     const blocks = d.notes.map((c) => noteBlock(plan.name, c, src.slice(c.from - 1, c.to)));
-    const notes = [`Comments on lines of the plan file (line numbers are the file's, each quoting the lines as they were):`, ...blocks].join("\n\n");
+    const what = this.kind === "plan" ? "the plan file" : plan.name;
+    const notes = [`Comments on lines of ${what} (line numbers are the file's, each quoting the lines as they were):`, ...blocks].join("\n\n");
     return wish ? `${notes}\n\nAlso:\n\n${wish}` : notes;
   }
 
@@ -342,7 +386,7 @@ export class PlanReader {
   }
 
   private async send(a: AgentView, approve = false): Promise<void> {
-    if (this.kind === "artifact") return this.sendArtifact(a, approve);
+    if (this.mode !== "plan") return this.sendArtifact(a, approve);
     const ui = this.ui;
     const plan = this.plan;
     const card = plan?.card;
@@ -364,7 +408,7 @@ export class PlanReader {
     try {
       await this.onRevise(a, card, text);
       // 닿았다 — 적던 것은 버린다. 창은 다음 스냅샷에서 닫힌다.
-      this.drafts.delete(a.id);
+      this.drafts.delete(this.draftKey());
     } catch (e) {
       // 카드는 내려갔는데 닿지 않았다 — 창은 카드를 따라 닫히므로 밖에서 알리고, 적던 것은 다음 카드까지 둔다.
       if (e instanceof ApiError && e.status === 502) this.onLost?.(a, e.message, text);
@@ -379,19 +423,22 @@ export class PlanReader {
   }
 
   /**
-   * AGY 의 글에 답한다. 고칠 점이면 글을 고쳐 다시 묻게 하고, 승인이면 진행하게 한다 — 적은 것이 있으면 반영하라고 함께 싣는다.
-   * 지시는 받음 확인까지 기다린다. 닿으면 적던 것을 버리고 창을 닫는다(로그에 지시가 적히면 카드가 접힌다).
+   * 아티팩트·문서에 대한 답(승인·고칠 점·코멘트)을 지시로 보낸다. 지시는 받음 확인까지 기다린다.
+   * 닿으면 적던 것을 버리고 창을 닫는다.
    */
   private async sendArtifact(a: AgentView, approve: boolean): Promise<void> {
     const ui = this.ui;
     const plan = this.plan;
-    if (!ui || !plan || !this.onArtifactSend || this.sending || (approve ? ui.approve.disabled : ui.send.disabled)) return;
+    const comment = this.mode === "comment";
+    if (!ui || !plan || !this.onArtifactSend || this.sending || (approve ? ui.approve?.disabled !== false : ui.send.disabled)) return;
     const body = this.compose();
-    const head = approve
-      ? body
-        ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
-        : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
-      : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
+    const head = comment
+      ? t("{name} 에 대한 코멘트입니다.", { name: plan.name })
+      : approve
+        ? body
+          ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
+          : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
+        : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
     const text = body ? `${head}\n\n${body}` : head;
     if (text.length > MAX_REVISE) {
       this.showError(t("고칠 점이 너무 깁니다."));
@@ -402,8 +449,8 @@ export class PlanReader {
     this.showError("");
     this.updateFoot();
     try {
-      await this.onArtifactSend(a, text, approve);
-      this.drafts.delete(a.id);
+      await this.onArtifactSend(a, text, comment ? "comment" : approve ? "approve" : "revise");
+      this.drafts.delete(this.draftKey());
       if (this.dlg === dlg) dlg?.close();
     } catch (e) {
       if (this.dlg === dlg) this.showError((e as Error).message);
@@ -420,12 +467,15 @@ export class PlanReader {
     el.hidden = !message;
   }
 
-  /** 새 스냅샷에 맞춘다: 카드가 내려갔으면(승인·거절·세션 종료) 닫고, 에이전트가 플랜을 고쳤으면 다시 읽는다. */
+  /** 새 스냅샷에 맞춘다: 카드가 내려갔으면(승인·거절·닫힘·세션 종료) 닫고, 에이전트가 글을 고쳤으면 다시 읽는다. */
   sync(agents: readonly AgentView[]): void {
     // 열어 둔 창에 적던 것은 보내는 중이거나 잠긴 동안 둔다 — 보내는 중에는 닿기 전에 답한 것으로 보일 수 있고, 잠긴 창은
     // 적던 것을 보여 주고 있다.
-    const held = this.dlg && (this.sending || this.locked) ? this.agentId : undefined;
-    for (const [id, d] of this.drafts) if (!d.unsent && id !== held && !agents.some((a) => a.id === id && (a.plan || (a.artifact && !a.artifactReport && !a.artifactAnswered)))) this.drafts.delete(id);
+    const held = this.dlg && (this.sending || this.locked) ? this.draftKey() : undefined;
+    for (const [key, d] of this.drafts) {
+      if (d.unsent || key === held) continue;
+      if (!agents.some((a) => a.id === d.agentId && stampOf(a, d.kind) !== undefined)) this.drafts.delete(key);
+    }
     if (!this.dlg) return;
     const agent = agents.find((a) => a.id === this.agentId);
     const stamp = agent && stampOf(agent, this.kind);
@@ -433,7 +483,7 @@ export class PlanReader {
       this.dlg.close();
       return;
     }
-    if (this.kind === "artifact") {
+    if (this.mode === "approve") {
       // 보내는 중에는 건드리지 않는다 — 닿으면 창이 닫히고, 닿지 않으면 다음 스냅샷에서 잠근다.
       if (this.sending) return;
       if (this.ui && !this.locked && (agent.artifactReport || agent.artifactAnswered)) this.lock();
@@ -463,8 +513,8 @@ export class PlanReader {
     void get<Plan>(`/api/${this.kind}?agent=${encodeURIComponent(this.agentId)}`)
       .then((plan) => {
         if (this.dlg !== dlg || this.at !== at) return;
-        // AGY 의 글에는 카드가 없다 — 고쳐진 시각을 카드 삼아, 글이 바뀌면 옛 줄 번호에 단 댓글을 놓는다.
-        if (this.kind === "artifact") plan.card = plan.at;
+        // 아티팩트·문서에는 카드가 없다 — 고쳐진 시각을 카드 삼아, 글이 바뀌면 옛 줄 번호에 단 댓글을 놓는다.
+        if (this.kind !== "plan") plan.card = plan.at;
         const again = this.plan !== undefined;
         // 다른 카드의 글이면 고르던 줄도 놓는다.
         if (this.plan?.card !== plan.card) this.pick = undefined;

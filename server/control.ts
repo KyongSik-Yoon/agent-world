@@ -620,7 +620,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
     "/api/card/close": mutate(async (body) => {
       const paneId = await need("pane", text(body, "paneId"));
       const card = text(body, "card");
-      if (card !== "review" && card !== "doc") throw new Reject(L("닫을 수 없는 카드입니다.", "That card cannot be closed."), 400);
+      if (card !== "review" && card !== "doc" && card !== "artifact") throw new Reject(L("닫을 수 없는 카드입니다.", "That card cannot be closed."), 400);
       return { closed: world.closeCard(paneId, card, body.undo === true) };
     }),
 

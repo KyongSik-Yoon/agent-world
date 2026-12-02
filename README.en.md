@@ -121,7 +121,8 @@ Worth knowing:
   wrote, line comments included, asking it to revise the document and ask again. Approving with notes written sends
   them along to be applied while proceeding (Claude's approve does not carry notes). Once you answer, the card folds
   and stays as `Read again` until the next document. A document left without asking for approval (a research or
-  audit report) gets `There is an artifact to read` and is read-only.
+  audit report) gets `There is an artifact to read`; both reports and answered artifacts still let you attach line
+  comments and send them with `Send comment`.
 - **Review reports from desk-review.** When [desk-review](https://github.com/KyongSik-Yoon/cc-desktop-mod/tree/main/desk-review)'s
   `/desk-review:simplify-review` finishes, the status window gets `Read review` (`R`). The report is drawn in a side
   pane next to the terminal, which is hard to see on a phone, so the button reads the same report from the session log
@@ -133,11 +134,12 @@ Worth knowing:
 - **Documents from desk-look's preview pane.** [desk-look](https://github.com/KyongSik-Yoon/cc-desktop-mod/tree/main/desk-look)
   opens a Markdown file Claude wrote during a turn (a merge request description, a report), or one opened with its
   `preview` tool, in a pane next to the terminal. The status window shows that file's name with `Read` (`M`), which
-  fetches the file and shows it in the same window as a plan. It is read-only and follows the file when the agent
-  rewrites it. It stays until the next document, also through follow-up questions and across a restart of Agent
-  World. A `.md` written in a session without desk-look, or under `.claude/` (memory, plans), gets no button.
-- **Old cards say how old they are, and close.** Both cards show when the report or document is from ("3h ago"), and
-  `×` closes a card left over from earlier work. A closed card comes back when the next review or document arrives.
+  fetches the file and shows it in the same window as a plan. You can attach line comments and send them with
+  `Send comment`, and the view follows the file when the agent rewrites it. It stays until the next document, also
+  through follow-up questions and across a restart of Agent World. A `.md` written in a session without desk-look, or
+  under `.claude/` (memory, plans), gets no button.
+- **Old cards say how old they are, and close.** Review, document and artifact cards show when they are from ("3h ago"),
+  and `×` closes a card left over from earlier work. A closed card comes back when the next or updated one arrives.
 - **Another PWA on the same host's default port can take the notifications.** Seen on Android Chrome: with another
   app installed from the same tailnet address on port 443, notifications appeared under that app's name. Moving that
   app to another port, removing it from the phone and turning the bell on again fixed it.

@@ -111,10 +111,13 @@ function innerSize(rect: { width: number; height: number } | undefined, viewport
 }
 
 
-/** 카드가 가리키는 보고·문서의 표식 — 로그에서 그 호출이 적힌 시각(문서는 경로와 함께). 다시 띄운 서버도 같은 값을 읽는다. */
-function cardStamp(s: LogSummary, kind: CardKind): string | undefined {
+/** 카드가 가리키는 보고·문서·아티팩트의 표식 — 다시 띄운 서버도 같은 값을 읽는다. */
+function cardStamp(entry: Tracked, kind: CardKind): string | undefined {
+  const s = entry.tail.state;
   if (kind === "review") return s.review?.at;
-  return s.doc ? `${s.doc.path}@${s.doc.at}` : undefined;
+  if (kind === "doc") return s.doc ? `${s.doc.path}@${s.doc.at}` : undefined;
+  const mark = entry.artifact?.mark;
+  return mark ? `${mark.path}@${mark.at}:${mark.asked}` : undefined;
 }
 
 export class World {
@@ -285,7 +288,7 @@ export class World {
     view.compaction = s.compaction;
     const reviewAt = s.review ? Date.parse(s.review.at) : NaN;
     const shut = (kind: CardKind): boolean => {
-      const stamp = view.paneId ? cardStamp(s, kind) : undefined;
+      const stamp = view.paneId ? cardStamp(entry, kind) : undefined;
       return stamp !== undefined && this.closed.has(view.paneId!, kind, stamp);
     };
     if (Number.isFinite(reviewAt) && !shut("review")) {
@@ -307,7 +310,7 @@ export class World {
       // 승인을 바란 글에 아직 답하지 않았으면, 그 뒤에 보고서가 쓰였어도 그 글이 앞선다 — 답을 기다리는 것이 묻히면 안 된다.
       const mark = ask && !(prompted > ask.asked) ? ask : latest;
       entry.artifact.mark = mark;
-      if (mark) {
+      if (mark && !shut("artifact")) {
         view.artifact = mark.at;
         if (!mark.ask) view.artifactReport = true;
         if (prompted > mark.asked) view.artifactAnswered = true;
@@ -726,7 +729,7 @@ export class World {
   }
 
   /**
-   * 상태 창의 리뷰 보고·문서 카드를 닫는다(또는 되돌린다). 지금 떠 있는 그 보고·문서만 가리므로, 다음 리뷰·문서가 오면
+   * 상태 창의 리뷰 보고·문서·아티팩트 카드를 닫는다(또는 되돌린다). 지금 떠 있는 그 글만 가리므로, 다음 글이 오면
    * 카드는 다시 뜬다. 닫을 것이 없으면 false.
    */
   closeCard(paneId: string, kind: CardKind, undo: boolean): boolean {
@@ -735,8 +738,8 @@ export class World {
       return true;
     }
     const key = this.logOf.get(paneId);
-    const s = key ? this.tracked.get(key)?.tail.state : undefined;
-    const stamp = s ? cardStamp(s, kind) : undefined;
+    const entry = key ? this.tracked.get(key) : undefined;
+    const stamp = entry ? cardStamp(entry, kind) : undefined;
     if (stamp === undefined) return false;
     this.closed.close(paneId, kind, stamp);
     return true;
