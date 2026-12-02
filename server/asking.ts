@@ -6,8 +6,10 @@
 // 그것을 쓰지 않는다(0.9.5 실측). 로그에도 도구 호출은 답한 뒤에야 적힌다.
 //
 // 그래서 desk-look(0.81.5~)이 카드가 떠 있는 동안 두는 표식 파일을 읽는다: `<런타임 폴더>/desk-look/waiting/<세션 id>.json`
-// 에 pane·소켓·fifo·pid 를 적고, 답·닫기·중단 때 지운다. 창을 닫거나 강제로 죽은 세션의 표식은 남으므로, 적은
-// 에이전트가 살아 있고 답 파이프(fifo)가 남아 있을 때만 믿는다.
+// 에 pane·소켓·fifo·pid 를 적고, 답·닫기·중단 때 지운다. 창을 닫거나 강제로 죽은 세션, 또는 카드가 뜬 채 턴이 중간에
+// 끊겨 정리가 누락된 세션(예: Code Mode 에서 선택지 대신 새 지시를 입력해 REPL 이 중단된 경우)은 표식과 fifo 가 그대로
+// 남는다. 그래서 에이전트가 살아 있고 fifo 가 남아 있을 뿐 아니라, Linux(/proc)에서는 그 에이전트 아래에 실제로 fifo 를
+// 읽으며 기다리는 `cat` 프로세스가 살아 있을 때만 믿는다(9분마다 다시 여는 틈과 카드가 막 뜬 직후는 짧게 유예한다).
 //
 // 플랜 카드에는 답도 그 파이프로 보낸다(answerPlan). 카드의 글 칸은 터미널 안의 그림이라 키를 흉내 내 채우면 붙여넣기
 // 타이밍에 글을 잃는다 — 카드 단추가 하는 것처럼 답(JSON 한 덩어리)을 파이프에 써 넣는다.
@@ -18,6 +20,11 @@ import { basename, join, resolve } from "node:path";
 import { herdrSocketPath } from "./herdr.ts";
 
 const HAS_PROC = existsSync("/proc/self/environ");
+/** 읽는 쪽(cat)은 9분마다 시간이 다 돼 끊기고 곧바로 다시 뜬다. 그 틈과 표식 직후 cat 이 뜨기 전을 메우는 유예. */
+const READER_GRACE_MS = 5_000;
+/** 에이전트 아래에서 cat 을 찾는 최대 깊이·프로세스 수. desk-look·desk-plan 은 에이전트의 직접 자식(깊이 1)으로 띄운다. */
+const READER_MAX_DEPTH = 2;
+const READER_MAX_PROCS = 64;
 
 interface Marker {
   v?: unknown;
@@ -62,6 +69,72 @@ async function holdsPane(pid: number, pane: string): Promise<boolean> {
   }
 }
 
+/** pid 의 직접 자식 pid 목록. 커널이 `/proc/<pid>/task/<tid>/children` 을 제공하지 않으면 null. */
+async function childrenOf(pid: number): Promise<number[] | null> {
+  let tids: string[];
+  try {
+    tids = await readdir(`/proc/${pid}/task`);
+  } catch {
+    return [];
+  }
+  const out = new Set<number>();
+  let readable = false;
+  await Promise.all(
+    tids.map(async (tid) => {
+      try {
+        const raw = await readFile(`/proc/${pid}/task/${tid}/children`, "utf8");
+        readable = true;
+        for (const tok of raw.trim().split(/\s+/)) {
+          const n = Number(tok);
+          if (n > 0) out.add(n);
+        }
+      } catch {
+        // 그 사이에 끝난 스레드이거나 커널이 children 을 제공하지 않는다.
+      }
+    }),
+  );
+  return readable ? [...out] : null;
+}
+
+/** pid 가 그 fifo 를 읽고 있는 `cat <fifo>` 프로세스인지. 답을 써 넣는 `tee <fifo>` 는 제외한다. */
+async function isCatOf(pid: number, targetFifo: string): Promise<boolean> {
+  try {
+    const argv = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0").filter(Boolean);
+    return argv.length === 2 && basename(argv[0]!) === "cat" && resolve(argv[1]!) === targetFifo;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 에이전트(rootPid) 아래에 fifo 를 읽으며 기다리는 cat 프로세스가 살아 있는지.
+ * open(O_RDONLY) 에서 블록된 cat 은 /proc/<pid>/fd 에 fifo 가 나타나지 않으므로 cmdline 으로 본다.
+ * /proc 이나 children 을 읽을 수 없는 환경에서는 판별 불가(null)를 돌려준다.
+ */
+export async function fifoReaderAlive(rootPid: number, fifo: string): Promise<boolean | null> {
+  if (!HAS_PROC) return null;
+  const target = resolve(fifo);
+  const seen = new Set<number>([rootPid]);
+  let frontier = [rootPid];
+  for (let depth = 0; depth < READER_MAX_DEPTH && frontier.length > 0; depth++) {
+    const lists = await Promise.all(frontier.map(childrenOf));
+    if (depth === 0 && lists[0] === null) return null;
+    const next: number[] = [];
+    for (const list of lists) {
+      if (!list) continue;
+      for (const cpid of list) {
+        if (seen.has(cpid) || seen.size >= READER_MAX_PROCS) continue;
+        seen.add(cpid);
+        next.push(cpid);
+      }
+    }
+    if (next.length === 0) break;
+    if ((await Promise.all(next.map((p) => isCatOf(p, target)))).some(Boolean)) return true;
+    frontier = next;
+  }
+  return false;
+}
+
 /** 떠 있는 카드 하나. */
 export interface Card {
   /** 플랜 승인 카드인지(desk-plan) — 아니면 질문 카드다. */
@@ -77,10 +150,11 @@ export interface Card {
 }
 
 /** 지금 카드를 띄워 답을 기다리는 pane 들. 이 서버가 붙은 herdr 세션의 pane 만 — pane id 는 세션마다 따로 매긴다. */
-async function scan(socket: string): Promise<Map<string, Card>> {
+async function scan(socket: string, readers: Map<string, number>, graceMs = READER_GRACE_MS, dirs = markerDirs()): Promise<Map<string, Card>> {
   const found = new Map<string, Card>();
+  const now = Date.now();
   await Promise.all(
-    markerDirs().map(async (dir) => {
+    dirs.map(async (dir) => {
       let names: string[];
       try {
         names = (await readdir(dir)).filter((n) => n.endsWith(".json"));
@@ -92,14 +166,25 @@ async function scan(socket: string): Promise<Map<string, Card>> {
           try {
             const m = JSON.parse(await readFile(join(dir, name), "utf8")) as Marker;
             if (typeof m.pane !== "string" || typeof m.socket !== "string" || typeof m.fifo !== "string" || typeof m.pid !== "number") return;
-            if (resolve(m.socket) !== socket || !(await holdsPane(m.pid, m.pane)) || !(await isFifo(m.fifo))) return;
-            found.set(m.pane, {
-              plan: m.kind === "plan",
-              sessionId: typeof m.sessionId === "string" ? m.sessionId : undefined,
-              since: typeof m.since === "number" ? m.since : undefined,
-              fifo: m.fifo,
-              v: typeof m.v === "number" ? m.v : undefined,
-            });
+            const fifo = resolve(m.fifo);
+            if (resolve(m.socket) !== socket || !(await holdsPane(m.pid, m.pane)) || !(await isFifo(fifo))) return;
+            const since = typeof m.since === "number" ? m.since : undefined;
+            const live = await fifoReaderAlive(m.pid, fifo);
+            if (live === true) readers.set(fifo, now);
+            else if (live === false) {
+              const ref = readers.get(fifo) ?? since;
+              if (ref === undefined || now - ref >= graceMs) return;
+            }
+            const prev = found.get(m.pane);
+            if (!prev || (since ?? 0) >= (prev.since ?? 0)) {
+              found.set(m.pane, {
+                plan: m.kind === "plan",
+                sessionId: typeof m.sessionId === "string" ? m.sessionId : undefined,
+                since,
+                fifo,
+                v: typeof m.v === "number" ? m.v : undefined,
+              });
+            }
           } catch {
             // 쓰는 중이거나 그 사이에 지워졌다.
           }
@@ -107,15 +192,25 @@ async function scan(socket: string): Promise<Map<string, Card>> {
       );
     }),
   );
+  for (const [fifo, at] of readers) {
+    if (now - at >= graceMs) readers.delete(fifo);
+  }
   return found;
 }
 
 export class AskingPanes {
   private running: Promise<ReadonlyMap<string, Card>> | undefined;
+  /** 마지막으로 읽는 프로세스(cat)를 본 시각(fifo → ms). 9분마다 다시 여는 틈을 메운다. */
+  private readonly readers = new Map<string, number>();
+
+  constructor(
+    private readonly graceMs = READER_GRACE_MS,
+    private readonly dirs?: () => string[],
+  ) {}
 
   /** 카드를 띄워 놓고 답을 기다리는 pane 들. 동시에 부르면 한 번만 읽는다. */
-  check(): Promise<ReadonlyMap<string, Card>> {
-    this.running ??= scan(resolve(herdrSocketPath())).finally(() => {
+  check(socket = resolve(herdrSocketPath())): Promise<ReadonlyMap<string, Card>> {
+    this.running ??= scan(socket, this.readers, this.graceMs, this.dirs ? this.dirs() : markerDirs()).finally(() => {
       this.running = undefined;
     });
     return this.running;
