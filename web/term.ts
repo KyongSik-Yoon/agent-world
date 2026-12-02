@@ -831,6 +831,235 @@ function edgeLooks(line: string, from: number): [string, string] {
   return [first, last];
 }
 
+/** 줄을 앞 n 칸과 나머지로 가른다(무정규식 빠른 경로). 색상 코드는 칸을 따라간다. */
+function splitAtCol(line: string, n: number): [string, string] {
+  let i = 0;
+  let col = 0;
+  let prev = 0;
+  const len = line.length;
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 0x1b) {
+      if (col >= n) break;
+      const next = line.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        let j = i + 2;
+        while (j < len) {
+          const b = line.charCodeAt(j);
+          j += 1;
+          if (b >= 0x40 && b <= 0x7e) break;
+        }
+        i = j;
+      } else if (next === 0x5d) {
+        let j = i + 2;
+        while (j < len) {
+          const b = line.charCodeAt(j);
+          if (b === 0x07) {
+            j += 1;
+            break;
+          }
+          if (b === 0x1b && line.charCodeAt(j + 1) === 0x5c) {
+            j += 2;
+            break;
+          }
+          j += 1;
+        }
+        i = j;
+      } else {
+        i = Math.min(len, i + 2);
+      }
+      continue;
+    }
+    if (c >= 0x20 && c < 0x7f) {
+      if (col >= n) break;
+      col += 1;
+      prev = 1;
+      i += 1;
+      continue;
+    }
+    const cp = line.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    let w: number;
+    if (cp >= 0xac00 && cp <= 0xd7a3) w = 2;
+    else if (cp === 0xfe0f) w = prev === 1 ? 1 : 0;
+    else {
+      const ch = step === 2 ? line.slice(i, i + 2) : line[i]!;
+      w = JOINS.test(ch) ? 0 : WIDE.test(ch) ? 2 : 1;
+    }
+    if (col >= n && w > 0 && cp !== 0xfe0f) break;
+    col += w;
+    if (cp !== 0xfe0f) prev = w;
+    else if (w === 1) prev = 2;
+    i += step;
+  }
+  return [line.slice(0, i), line.slice(i)];
+}
+
+/** 선행 ANSI 코드를 건너뛴 첫 가시 글자가 세로 구분선(│┃║)인지. */
+function startsWithDivider(s: string): boolean {
+  let i = 0;
+  const len = s.length;
+  while (i < len && s.charCodeAt(i) === 0x1b) {
+    const next = s.charCodeAt(i + 1);
+    if (next === 0x5b) {
+      let j = i + 2;
+      while (j < len) {
+        const b = s.charCodeAt(j);
+        j += 1;
+        if (b >= 0x40 && b <= 0x7e) break;
+      }
+      i = j;
+    } else if (next === 0x5d) {
+      let j = i + 2;
+      while (j < len) {
+        const b = s.charCodeAt(j);
+        if (b === 0x07) {
+          j += 1;
+          break;
+        }
+        if (b === 0x1b && s.charCodeAt(j + 1) === 0x5c) {
+          j += 2;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+    } else {
+      i = Math.min(len, i + 2);
+    }
+  }
+  if (i >= len) return false;
+  const c = s.charCodeAt(i);
+  return c === 0x2502 || c === 0x2503 || c === 0x2551;
+}
+
+/** 첫 가시 글자 전에 SGR 초기화(\x1b[0m 또는 \x1b[m)가 나오는지 — 앞 조각의 끝 스타일을 이어받지 않아도 된다. */
+function startsWithReset(s: string): boolean {
+  let i = 0;
+  const len = s.length;
+  while (i < len && s.charCodeAt(i) === 0x1b) {
+    const next = s.charCodeAt(i + 1);
+    if (next === 0x5b) {
+      let j = i + 2;
+      while (j < len) {
+        const b = s.charCodeAt(j);
+        j += 1;
+        if (b >= 0x40 && b <= 0x7e) {
+          if (b === 0x6d) {
+            const p = s.slice(i + 2, j - 1);
+            if (p === "" || p === "0") return true;
+          }
+          break;
+        }
+      }
+      i = j;
+    } else if (next === 0x5d) {
+      let j = i + 2;
+      while (j < len) {
+        const b = s.charCodeAt(j);
+        if (b === 0x07) {
+          j += 1;
+          break;
+        }
+        if (b === 0x1b && s.charCodeAt(j + 1) === 0x5c) {
+          j += 2;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+    } else {
+      i = Math.min(len, i + 2);
+    }
+  }
+  return false;
+}
+
+interface SplitRegion {
+  col: number;
+  start: number;
+  end: number;
+  pairs: Array<[string, string]>;
+}
+
+/**
+ * 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)을 찾는다.
+ * 직전 프레임의 분할 칸(hintCol)이 유지되면 전체 구분선 탐색을 건너뛰고 한 번의 스캔으로 가른다.
+ */
+function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion | null {
+  const minRows = Math.max(SPLIT_MIN_ROWS, Math.ceil(lines.length * SPLIT_SHARE));
+  let withBar = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const l = lines[i]!;
+    if (l.includes("│") || l.includes("┃") || l.includes("║")) withBar += 1;
+  }
+  if (withBar < minRows) return null;
+
+  const isJoint = (idx: number, col: number): boolean => {
+    const line = lines[idx];
+    if (!line) return false;
+    return TABLE_JOINT.test(charAt(plain(line), col));
+  };
+
+  if (hintCol >= SPLIT_MIN_SIDE) {
+    let runStart = -1;
+    let bestStart = 0;
+    let bestEnd = 0;
+    const all: Array<[string, string] | undefined> = new Array(lines.length);
+    for (let i = 0; i < lines.length; i += 1) {
+      const l = lines[i]!;
+      const has = l.includes("│") || l.includes("┃") || l.includes("║");
+      if (has) {
+        const pair = splitAtCol(l, hintCol);
+        if (startsWithDivider(pair[1])) {
+          all[i] = pair;
+          if (runStart < 0) runStart = i;
+          if (i + 1 - runStart > bestEnd - bestStart) {
+            bestStart = runStart;
+            bestEnd = i + 1;
+          }
+          continue;
+        }
+      }
+      runStart = -1;
+    }
+    if (bestEnd - bestStart >= minRows && !isJoint(bestStart - 1, hintCol) && !isJoint(bestEnd, hintCol)) {
+      const pairs: Array<[string, string]> = [];
+      for (let i = bestStart; i < bestEnd; i += 1) pairs.push(all[i]!);
+      return { col: hintCol, start: bestStart, end: bestEnd, pairs };
+    }
+  }
+
+  const texts = lines.map(plain);
+  const infos = texts.map(dividerCols);
+  let width = 0;
+  for (const [, c] of infos) if (c > width) width = c;
+  const runs = new Map<number, number>();
+  let best = { col: -1, start: 0, end: 0 };
+  infos.forEach(([at], i) => {
+    const here = new Set<number>();
+    for (const c of at) if (c >= SPLIT_MIN_SIDE && c < width - SPLIT_MIN_SIDE) here.add(c);
+    for (const c of [...runs.keys()]) if (!here.has(c)) runs.delete(c);
+    for (const c of here) {
+      const start = runs.get(c) ?? i;
+      runs.set(c, start);
+      if (i + 1 - start > best.end - best.start) best = { col: c, start, end: i + 1 };
+    }
+  });
+  const { col, start, end } = best;
+  if (col < 0 || end - start < minRows) return null;
+  if (isJoint(start - 1, col) || isJoint(end, col)) return null;
+  const pairs: Array<[string, string]> = [];
+  let boxed = 0;
+  for (let i = start; i < end; i += 1) {
+    const pair = splitAtCol(lines[i]!, col);
+    pairs.push(pair);
+    if (BOXED_OPEN.test(plain(pair[0]))) boxed += 1;
+  }
+  if (boxed * 2 > end - start) return null;
+  return { col, start, end, pairs };
+}
+
 /** 줄을 앞 n 칸과 나머지로 가른다. 색상 코드는 칸을 따라간다. */
 export function splitColumns(line: string, n: number): [string, string] {
   let head = "";
@@ -1304,14 +1533,139 @@ function mascotBand(): MascotBand {
   return { node, art, side, arts: new Map(), texts: new Map() };
 }
 
-/** parent 의 자식을 nodes 로 맞춘다. 남는 것은 붙어 있는 채로 두고, 빠진 것만 떼고 새것만 끼운다. */
+/**
+ * 직전 줄 목록(prev)에서 이번 줄 목록(lines)의 Row 를 최대한 같은 상대 순서로 재사용한다.
+ * 스크롤 시 빈 줄처럼 같은 키의 줄이 여럿 있어도 감지한 시프트에 맞춰 기존 노드를 먼저 찜해 두므로,
+ * syncChildren 에서 멀쩡한 줄이 insertBefore 로 대량 재배치되지 않는다.
+ *
+ * 반환값 same 이 true 면 prev 와 노드 순서가 완전히 같아 syncChildren 을 건너뛸 수 있다.
+ */
+function matchRows(
+  prev: readonly Row[],
+  lines: readonly string[],
+  startStyle: Style,
+  reflow: boolean,
+  resetEach = false,
+): { rows: Row[]; end: Style; same: boolean } {
+  const n = lines.length;
+  const pn = prev.length;
+  // 1. 고유한 줄로 스크롤 시프트(i - prevIdx) 추정
+  let shift = 0;
+  if (pn > 0 && n > 0) {
+    const unique = new Map<string, number>();
+    for (let j = 0; j < pn; j += 1) {
+      const k = prev[j]!.line;
+      if (k.trim() === "") continue;
+      unique.set(k, unique.has(k) ? -1 : j);
+    }
+    const votes = new Map<number, number>();
+    let bestCount = 0;
+    for (let i = 0; i < n; i += 1) {
+      const j = unique.get(lines[i]!);
+      if (j === undefined || j < 0) continue;
+      const d = i - j;
+      const c = (votes.get(d) ?? 0) + 1;
+      votes.set(d, c);
+      if (c > bestCount) {
+        bestCount = c;
+        shift = d;
+      }
+    }
+  }
+  // 2. 시프트 위치에서 줄 원문이 일치하는 기존 노드를 먼저 찜한다(빈 줄 포함 상대 순서 보존).
+  const reserved = new Uint8Array(pn);
+  for (let i = 0; i < n; i += 1) {
+    const j = i - shift;
+    if (j >= 0 && j < pn && prev[j]!.line === lines[i]!) reserved[j] = 1;
+  }
+  // 3. 찜되지 않은 기존 노드만 보조 풀에 둔다.
+  const pool = new Map<string, Row[]>();
+  for (let j = pn - 1; j >= 0; j -= 1) {
+    if (reserved[j]) continue;
+    const row = prev[j]!;
+    const bucket = pool.get(row.key);
+    if (bucket) bucket.push(row);
+    else pool.set(row.key, [row]);
+  }
+  let style = startStyle;
+  let same = n === pn;
+  const rows: Row[] = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const full = lines[i]!;
+    const line = reflow ? trimTrailing(full) : full;
+    const s = resetEach ? (i === 0 ? startStyle : {}) : style;
+    const key = styleKey(s) + line;
+    const j = i - shift;
+    let row: Row | undefined;
+    if (j >= 0 && j < pn && reserved[j] === 1 && prev[j]!.key === key) {
+      reserved[j] = 2;
+      row = prev[j]!;
+    } else {
+      row = pool.get(key)?.pop();
+    }
+    if (!row) row = renderLine(line, s, reflow);
+    if (same && row !== prev[i]) same = false;
+    rows[i] = row;
+    style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+  }
+  return { rows, end: style, same };
+}
+
+/**
+ * parent 의 자식을 nodes 로 맞춘다.
+ * 기존 자식 중 상대 순서가 유지되는 가장 긴 부분 수열(LIS)은 그대로 두고,
+ * 빠진 것만 떼고 새 노드와 순서가 어긋난 최소한의 노드만 insertBefore 로 끼운다.
+ */
 function syncChildren(parent: HTMLElement, nodes: readonly Node[]): void {
-  const keep = new Set<Node>(nodes);
-  for (const child of [...parent.childNodes]) if (!keep.has(child)) child.remove();
-  let at = parent.firstChild;
-  for (const node of nodes) {
-    if (at === node) at = at.nextSibling;
-    else parent.insertBefore(node, at);
+  const target = new Map<Node, number>();
+  for (let i = 0; i < nodes.length; i += 1) target.set(nodes[i]!, i);
+  const kept: number[] = [];
+  for (let c = parent.firstChild; c; ) {
+    const next = c.nextSibling;
+    const idx = target.get(c);
+    if (idx === undefined) c.remove();
+    else kept.push(idx);
+    c = next;
+  }
+  // 남은 기존 자식들이 이미 목표 순서 그대로고 개수도 같으면 DOM 을 건드리지 않는다.
+  const k = kept.length;
+  let sorted = true;
+  for (let i = 1; i < k; i += 1) {
+    if (kept[i]! <= kept[i - 1]!) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted && k === nodes.length) return;
+  // 기존 자식 중 움직이지 않아도 되는 최장 증가 부분 수열(LIS)을 구한다.
+  const stay = new Uint8Array(nodes.length);
+  if (sorted) {
+    for (let i = 0; i < k; i += 1) stay[kept[i]!] = 1;
+  } else if (k > 0) {
+    const tails: number[] = [];
+    const tailPos: number[] = [];
+    const prevPos = new Int32Array(k).fill(-1);
+    for (let i = 0; i < k; i += 1) {
+      const v = kept[i]!;
+      let lo = 0;
+      let hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tails[mid]! < v) lo = mid + 1;
+        else hi = mid;
+      }
+      tails[lo] = v;
+      tailPos[lo] = i;
+      if (lo > 0) prevPos[i] = tailPos[lo - 1]!;
+    }
+    for (let p = tailPos[tails.length - 1]!; p >= 0; p = prevPos[p]!) stay[kept[p]!] = 1;
+  }
+  // 뒤에서 앞으로 훑으며 LIS 에 없는 노드(새 노드·순서가 엇갈린 노드)만 바로 뒤 노드 앞에 끼운다.
+  let after: Node | null = null;
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node = nodes[i]!;
+    if (!stay[i]) parent.insertBefore(node, after);
+    after = node;
   }
 }
 
@@ -1352,6 +1706,22 @@ export class TermScreen {
   private boxForms = new Map<string, BoxForm>();
   /** 크게 보기가 정해 준 글자 크기(px)와 칸을 기기 픽셀에 맞출지. 없으면 스타일시트의 크기를 쓴다. */
   private font: { px: number; snap: boolean; min: number } | undefined;
+  /** cellFit 이 맞춘 1칸 폭(px)과 현재 줄 높이 배수 — 휠 좌표·줄 수 계산에서 getComputedStyle 호출을 피한다. */
+  private cellPx = 0;
+  private fontPx = 0;
+  private lineEm = LINE_EM;
+  /** 칸 지킴 모드에서 감지된 좌우 분할 상태(desk-look·플랜 옆 창). 좌·우 DOM 풀을 따로 두어 한쪽 스크롤 시 반대쪽을 건드리지 않는다. */
+  private splitHint = 0;
+  private splitView:
+    | {
+        node: HTMLDivElement;
+        left: HTMLDivElement;
+        right: HTMLDivElement;
+        leftRows: Row[];
+        rightRows: Row[];
+        col: number;
+      }
+    | undefined;
   /** 칸 눈금을 아직 맞추지 않았다 — 문서에 붙은 뒤 첫 그리기에서 맞춘다. */
   private untuned = true;
 
@@ -1412,6 +1782,8 @@ export class TermScreen {
     this.flowing = on;
     this.el.classList.toggle("flow", on);
     this.rows = [];
+    this.splitView = undefined;
+    this.splitHint = 0;
     this.redraw();
   }
 
@@ -1419,6 +1791,11 @@ export class TermScreen {
   setFont(px: number, snap: boolean, min = 0): void {
     this.font = { px, snap, min };
     this.tune();
+  }
+
+  /** 크게 보기가 정한 줄 높이 배수(--term-line)를 기록한다. */
+  setLine(em: number): void {
+    this.lineEm = em > 0 ? em : LINE_EM;
   }
 
   /** 지금 글자 크기의 칸 눈금을 맞춘다(cellFit). 문서에 붙어 있어야 잴 수 있다. */
@@ -1432,11 +1809,15 @@ export class TermScreen {
     const px = this.font?.px ?? (style.removeProperty("font-size"), parseFloat(getComputedStyle(this.el).fontSize));
     const fit = px > 0 ? cellFit(px, this.font?.snap ?? false, this.font?.min) : undefined;
     if (!fit) {
+      this.fontPx = this.font?.px ?? (px > 0 ? px : MIN_FONT_PX);
+      this.cellPx = 0;
       if (this.font) style.fontSize = `${this.font.px.toFixed(2)}px`;
       style.removeProperty("--cell");
       style.removeProperty("letter-spacing");
       return;
     }
+    this.fontPx = fit.size;
+    this.cellPx = fit.cell;
     if (this.font) style.fontSize = `${fit.size}px`;
     style.setProperty("--cell", `${fit.cell}px`);
     style.letterSpacing = `${fit.spacing}px`;
@@ -1470,9 +1851,33 @@ export class TermScreen {
     return this.paneId;
   }
 
-  /** 지금 글자 크기에서 한 줄의 높이(px). */
+  /** 지금 글자 크기·줄 간격에서 한 줄의 높이(px). */
   get linePx(): number {
-    return (parseFloat(getComputedStyle(this.el).fontSize) || MIN_FONT_PX) * LINE_EM;
+    const px = this.fontPx || parseFloat(getComputedStyle(this.el).fontSize) || MIN_FONT_PX;
+    return px * this.lineEm;
+  }
+
+  /** 현재 좌우 분할 화면의 구분선 열(0-based, 즉 왼쪽은 1..splitCol, 오른쪽은 splitCol+1..cols). 분할이 아니면 0. */
+  get splitCol(): number {
+    return this.splitView?.col ?? 0;
+  }
+
+  /** 화면 좌표(clientX, clientY)를 SGR 마우스 1-based 셀 좌표(col, row)로 바꾼다. */
+  cellAt(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } {
+    const maxCols = Math.max(1, cols);
+    const maxRows = Math.max(1, rows || 10);
+    const fallback = { col: Math.max(1, Math.floor(maxCols / 2)), row: Math.max(1, Math.floor(maxRows / 2)) };
+    if (this.flowing) return fallback;
+    const first = this.el.firstElementChild;
+    if (!first) return fallback;
+    const rect = first.getBoundingClientRect();
+    const cell = this.cellPx > 0 ? this.cellPx : rect.width / maxCols;
+    const line = this.linePx;
+    if (!(cell > 0 && line > 0)) return fallback;
+    return {
+      col: Math.max(1, Math.min(maxCols, Math.floor((clientX - rect.left) / cell) + 1)),
+      row: Math.max(1, Math.min(maxRows, Math.floor((clientY - rect.top) / line) + 1)),
+    };
   }
 
   get scrollback(): number {
@@ -1556,6 +1961,8 @@ export class TermScreen {
 
   private clear(message: string): void {
     this.rows = [];
+    this.splitView = undefined;
+    this.splitHint = 0;
     this.el.textContent = message;
   }
 
@@ -1713,6 +2120,118 @@ export class TermScreen {
       if (same) same.push(row);
       else pool.set(row.key, [row]);
     }
+
+    // 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)은 좌·우를 독립 풀·컨테이너로 그린다.
+    // 합쳐진 1줄을 통째로 키로 삼으면 한쪽만 굴려도 모든 줄의 키가 달라져 85줄(2,400+ span)을 매 프레임 갈아엎는다.
+    const split = !reflow && !tail && this.back === 0 ? findSplitRegion(raw, this.splitHint) : null;
+    if (split) {
+      this.splitHint = split.col;
+      const prev = this.splitView;
+      const take = (p: Map<string, Row[]>, line: string, start: Style): Row => p.get(styleKey(start) + line)?.pop() ?? renderLine(line, start, false);
+      let style: Style = {};
+      const topRows: Row[] = [];
+      for (let i = 0; i < split.start; i += 1) {
+        const row = take(pool, raw[i]!, style);
+        style = row.end;
+        topRows.push(row);
+      }
+      const pairCount = split.pairs.length;
+      const leftLines: string[] = new Array(pairCount);
+      const rightLines: string[] = new Array(pairCount);
+      let allIsolated = true;
+      for (let i = 0; i < pairCount; i += 1) {
+        const [l, r] = split.pairs[i]!;
+        leftLines[i] = l;
+        rightLines[i] = r;
+        if (allIsolated && (!startsWithReset(r) || !(r.endsWith("\x1b[0m") || r.endsWith("\x1b[m")))) allIsolated = false;
+      }
+      let leftRows: Row[];
+      let rightRows: Row[];
+      let leftSame = false;
+      let rightSame = false;
+      if (allIsolated) {
+        // 오른쪽 모든 줄이 SGR 초기화로 시작하고 끝나므로(desk-look·플랜 창) 좌·우를 완전히 독립 매칭한다.
+        const lm = matchRows(prev?.leftRows ?? [], leftLines, style, false, true);
+        const rm = matchRows(prev?.rightRows ?? [], rightLines, {}, false, true);
+        leftRows = lm.rows;
+        rightRows = rm.rows;
+        leftSame = lm.same;
+        rightSame = rm.same;
+        style = {};
+      } else {
+        const leftPool = new Map<string, Row[]>();
+        const rightPool = new Map<string, Row[]>();
+        if (prev) {
+          for (let i = prev.leftRows.length - 1; i >= 0; i -= 1) {
+            const row = prev.leftRows[i]!;
+            const same = leftPool.get(row.key);
+            if (same) same.push(row);
+            else leftPool.set(row.key, [row]);
+          }
+          for (let i = prev.rightRows.length - 1; i >= 0; i -= 1) {
+            const row = prev.rightRows[i]!;
+            const same = rightPool.get(row.key);
+            if (same) same.push(row);
+            else rightPool.set(row.key, [row]);
+          }
+        }
+        leftRows = [];
+        rightRows = [];
+        for (let i = 0; i < pairCount; i += 1) {
+          const leftRow = take(leftPool, leftLines[i]!, style);
+          const rightStart = startsWithReset(rightLines[i]!) ? {} : leftRow.end;
+          const rightRow = take(rightPool, rightLines[i]!, rightStart);
+          style = rightRow.end;
+          leftRows.push(leftRow);
+          rightRows.push(rightRow);
+        }
+      }
+      const bottomRows: Row[] = [];
+      for (let i = split.end; i < raw.length; i += 1) {
+        const row = take(pool, raw[i]!, style);
+        style = row.end;
+        bottomRows.push(row);
+      }
+      let view = prev;
+      if (!view) {
+        const node = document.createElement("div");
+        node.className = "term-split";
+        const left = document.createElement("div");
+        left.className = "term-pane left";
+        const right = document.createElement("div");
+        right.className = "term-pane right";
+        node.append(left, right);
+        view = { node, left, right, leftRows: [], rightRows: [], col: -1 };
+        this.splitView = view;
+      }
+      if (view.col !== split.col) {
+        view.col = split.col;
+        view.node.style.setProperty("--split-cols", String(split.col));
+      }
+      view.leftRows = leftRows;
+      view.rightRows = rightRows;
+      this.rows = [...topRows, ...bottomRows];
+      if (!leftSame) syncChildren(view.left, leftRows.map((r) => r.node));
+      if (!rightSame) syncChildren(view.right, rightRows.map((r) => r.node));
+      const nodes: Node[] = [];
+      for (const r of topRows) nodes.push(r.node);
+      nodes.push(view.node);
+      for (const r of bottomRows) nodes.push(r.node);
+      syncChildren(this.el, nodes);
+      if (this.pinned) this.el.scrollTop = this.el.scrollHeight;
+      return;
+    }
+    if (this.splitView) {
+      this.splitView = undefined;
+      this.splitHint = 0;
+    }
+    if (!reflow && !tail && this.back === 0) {
+      const m = matchRows(this.rows, raw, {}, false);
+      this.rows = m.rows;
+      if (!m.same) syncChildren(this.el, m.rows.map((r) => r.node));
+      if (this.pinned) this.el.scrollTop = this.el.scrollHeight;
+      return;
+    }
     let style: Style = {};
     let rows = (reflow ? liftSideBoxes(stackPanes(raw) ?? raw) : raw).map((full) => {
       const line = reflow ? trimTrailing(full) : full;
@@ -1804,13 +2323,7 @@ export class TermScreen {
     if (drop) rows = rows.filter((_, i) => !drop.has(i));
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
-    const keep = new Set<Node>(rows.map((r) => r.node));
-    for (const child of [...this.el.childNodes]) if (!keep.has(child)) child.remove();
-    let at = this.el.firstChild;
-    for (const { node } of rows) {
-      if (at === node) at = at.nextSibling;
-      else this.el.insertBefore(node, at);
-    }
+    syncChildren(this.el, rows.map((r) => r.node));
     // 지금 화면(크게 보기)도 창보다 길면 입력줄이 있는 아래에 붙인다 — 사용자가 위로 올려 둔 동안에는 그대로 둔다.
     if (tail || this.back === 0 ? this.pinned : stick) this.el.scrollTop = this.el.scrollHeight;
   }
@@ -2163,9 +2676,11 @@ export class TermOverlay {
    * 끊기는 PageUp 보다 손을 잘 따라온다. 이때 paged 는 횟수가 아니라 "올려 두었다"는 표시이고, 돌아갈 때는 Ctrl+End 다.
    */
   private wheels = false;
-  /** 아직 보내지 않은 휠 칸 수(양수 위로)와 끝에 닿은 뒤로 굴린 거리 중 한 칸이 못 된 나머지(px). */
+  /** 아직 보내지 않은 휠 칸 수(양수 위로), 마지막 휠 좌표(1-based "col;row"), 분할 화면의 어느 쪽인지, 나머지(px). */
   private rollPending = 0;
   private rollRest = 0;
+  private rollAt = "";
+  private rollSide: "l" | "r" | "" = "";
   private rolling = false;
   onError: ((message: string) => void) | undefined;
   /** 보고 있던 pane 이 herdr 에서 사라져 창을 닫을 때 알린다. */
@@ -2257,22 +2772,29 @@ export class TermOverlay {
     // 스크롤백이 없는 앱은 화면 끝에서 더 끌거나 굴리면 앱 화면을 넘긴다 — 위 끝에서 더 내리면 지난 출력으로,
     // 넘겨 둔 동안 아래 끝에서 더 올리면 다시 아래로.
     const el = this.screen.el;
-    const atTop = () => el.scrollTop <= 0;
+    const atTop = () => el.scrollTop < 2;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    const targetAt = (clientX: number, clientY: number): { at: string; side: "l" | "r" } => {
+      const pos = this.screen.cellAt(clientX, clientY, this.cols, this.rows);
+      const split = this.screen.splitCol;
+      return { at: `${pos.col};${pos.row}`, side: split > 0 && pos.col > split ? "r" : "l" };
+    };
     let pullY: number | undefined;
     el.addEventListener("touchstart", (e) => {
       pullY = e.touches.length === 1 ? e.touches[0]!.clientY : undefined;
     }, { passive: true });
     el.addEventListener("touchmove", (e) => {
       if (!this.pages || pullY === undefined) return;
-      const y = e.touches[0]!.clientY;
+      const touch = e.touches[0]!;
+      const y = touch.clientY;
       // 끝에 닿기 전에 끈 거리는 세지 않는다 — 끝에 닿은 뒤로 더 끈 만큼만.
       if (!(atTop() && y > pullY) && !(atBottom() && y < pullY)) pullY = y;
       else if (this.wheels) {
         const line = this.screen.linePx;
         const n = Math.trunc((y - pullY) / line);
         pullY += n * line;
-        this.roll(n);
+        const { at, side } = targetAt(touch.clientX, y);
+        this.roll(n, at, side);
       } else if (y - pullY > PAGE_PULL_PX) {
         this.page(1);
         pullY = y;
@@ -2284,6 +2806,11 @@ export class TermOverlay {
     el.addEventListener("wheel", (e) => {
       if (!this.pages || e.ctrlKey || !(e.deltaY < 0 ? atTop() : e.deltaY > 0 && atBottom())) return;
       if (!this.wheels) return this.page(e.deltaY < 0 ? 1 : -1);
+      const { at, side } = targetAt(e.clientX, e.clientY);
+      if (this.rollSide && this.rollSide !== side) {
+        this.rollPending = 0;
+        this.rollRest = 0;
+      }
       // 굴린 거리를 줄 수로 바꾼다. 방향을 바꾸면 반대쪽으로 모아 둔 나머지는 버린다.
       const line = this.screen.linePx;
       const px = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? e.deltaY : e.deltaY * line * (e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? Math.max(1, this.rows - 2) : 1);
@@ -2291,7 +2818,7 @@ export class TermOverlay {
       this.rollRest += px;
       const n = Math.trunc(this.rollRest / line);
       this.rollRest -= n * line;
-      this.roll(-n);
+      this.roll(-n, at, side);
     }, { passive: true });
 
     this.body.addEventListener("mouseup", () => {
@@ -2347,6 +2874,8 @@ export class TermOverlay {
     this.stuck = false;
     this.rollPending = 0;
     this.rollRest = 0;
+    this.rollAt = "";
+    this.rollSide = "";
     void get<{ page: boolean; wheel?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
       .then((r) => {
         if (this.screen.pane !== paneId) return;
@@ -2400,6 +2929,8 @@ export class TermOverlay {
     this.paged = 0;
     this.rollPending = 0;
     this.rollRest = 0;
+    this.rollAt = "";
+    this.rollSide = "";
     this.screen.toBottom();
     this.syncBack();
   }
@@ -2425,10 +2956,17 @@ export class TermOverlay {
   }
 
   /**
-   * 앱 화면을 n 줄 굴린다(양수 위로) — 그만큼의 마우스 휠 신호(SGR)를 앱에 보낸다. 앞서 보낸 것의 답을 기다리는 동안
-   * 들어온 것은 모았다가 한 번에 보낸다(type 과 같은 까닭). 방향을 바꾸면 반대쪽으로 모아 둔 것은 버린다.
+   * 앱 화면을 n 줄 굴린다(양수 위로) — 포인터가 가리키는 셀 좌표(at)로 마우스 휠 신호(SGR)를 보낸다.
+   * 앞서 보낸 것의 답을 기다리는 동안 들어온 것은 모았다가 한 번에 보낸다(type 과 같은 까닭). 방향이나 좌·우 패널이
+   * 바뀌면 반대쪽으로 모아 둔 것은 버린다.
    */
-  private roll(n: number): void {
+  private roll(n: number, at: string, side: "l" | "r"): void {
+    if (this.rollSide && this.rollSide !== side) {
+      this.rollPending = 0;
+      this.rollRest = 0;
+    }
+    this.rollSide = side;
+    this.rollAt = at;
     if (n === 0) return;
     if (n * this.rollPending < 0) this.rollPending = 0;
     this.rollPending = Math.max(-2 * ROLL_MAX, Math.min(2 * ROLL_MAX, this.rollPending + n));
@@ -2442,13 +2980,13 @@ export class TermOverlay {
         return;
       }
       this.rollPending -= up ? count : -count;
-      if (up && this.paged === 0) {
+      // 오른쪽 분할 패널(desk-look 등)은 자체 스크롤이라 왼쪽 대화의 "지난 출력 보기"(Ctrl+End 복귀) 상태를 건드리지 않는다.
+      if (up && this.rollSide !== "r" && this.paged === 0) {
         this.paged = 1;
         this.syncBack();
       }
-      // 화면 한가운데(본문 자리)에서 굴린 것으로 보낸다.
-      const at = `${Math.max(1, Math.floor(this.cols / 2))};${Math.max(1, Math.floor((this.rows || 10) / 2))}`;
-      void sendInput(pane, { text: `\x1b[<${up ? 64 : 65};${at}M`.repeat(count), raw: true })
+      const pos = this.rollAt || `${Math.max(1, Math.floor(this.cols / 2))};${Math.max(1, Math.floor((this.rows || 10) / 2))}`;
+      void sendInput(pane, { text: `\x1b[<${up ? 64 : 65};${pos}M`.repeat(count), raw: true })
         .catch((e: Error) => {
           this.rollPending = 0;
           this.onError?.(e.message);
@@ -2467,6 +3005,8 @@ export class TermOverlay {
   private unpage(): void {
     this.rollPending = 0;
     this.rollRest = 0;
+    this.rollAt = "";
+    this.rollSide = "";
     if (this.paged <= 0 && !this.stuck) return;
     if (this.wheels) this.keys.send({ text: CTRL_END, raw: true });
     else void sendToBottom(this.screen.pane, Math.max(0, this.paged)).catch((e: Error) => this.onError?.(e.message));
@@ -2511,6 +3051,7 @@ export class TermOverlay {
       const fill = height / this.rows / size;
       if (fill >= LINE_MIN - 0.002) line = Math.min(LINE_MAX, fill);
     }
+    this.screen.setLine(line);
     if (line === LINE_EM) style.removeProperty("--term-line");
     else style.setProperty("--term-line", String(Math.floor(line * 1e4) / 1e4));
     // 그러고도 남는 높이는 위아래에 나눠, 남는 폭을 양옆에 두는 것처럼 화면을 가운데 둔다.
