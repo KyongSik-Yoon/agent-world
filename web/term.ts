@@ -1616,15 +1616,18 @@ function matchRows(
  * 기존 자식 중 상대 순서가 유지되는 가장 긴 부분 수열(LIS)은 그대로 두고,
  * 빠진 것만 떼고 새 노드와 순서가 어긋난 최소한의 노드만 insertBefore 로 끼운다.
  */
-function syncChildren(parent: HTMLElement, nodes: readonly Node[]): void {
+function syncChildren(parent: HTMLElement, nodes: readonly Node[]): boolean {
   const target = new Map<Node, number>();
   for (let i = 0; i < nodes.length; i += 1) target.set(nodes[i]!, i);
   const kept: number[] = [];
+  let changed = false;
   for (let c = parent.firstChild; c; ) {
     const next = c.nextSibling;
     const idx = target.get(c);
-    if (idx === undefined) c.remove();
-    else kept.push(idx);
+    if (idx === undefined) {
+      c.remove();
+      changed = true;
+    } else kept.push(idx);
     c = next;
   }
   // 남은 기존 자식들이 이미 목표 순서 그대로고 개수도 같으면 DOM 을 건드리지 않는다.
@@ -1636,7 +1639,7 @@ function syncChildren(parent: HTMLElement, nodes: readonly Node[]): void {
       break;
     }
   }
-  if (sorted && k === nodes.length) return;
+  if (sorted && k === nodes.length) return changed;
   // 기존 자식 중 움직이지 않아도 되는 최장 증가 부분 수열(LIS)을 구한다.
   const stay = new Uint8Array(nodes.length);
   if (sorted) {
@@ -1664,9 +1667,13 @@ function syncChildren(parent: HTMLElement, nodes: readonly Node[]): void {
   let after: Node | null = null;
   for (let i = nodes.length - 1; i >= 0; i -= 1) {
     const node = nodes[i]!;
-    if (!stay[i]) parent.insertBefore(node, after);
+    if (!stay[i]) {
+      parent.insertBefore(node, after);
+      changed = true;
+    }
     after = node;
   }
+  return changed;
 }
 
 /** pane 하나의 화면을 받아 그리는 요소. start 하면 서버의 흐름에 붙고, stop 하면 끊는다. */
@@ -1710,6 +1717,8 @@ export class TermScreen {
   private cellPx = 0;
   private fontPx = 0;
   private lineEm = LINE_EM;
+  /** ResizeObserver 가 기록한 최신 폭(px) — draw 도중 clientWidth 로 강제 리플로우를 유발하지 않게. */
+  private lastWidth = 0;
   /** 칸 지킴 모드에서 감지된 좌우 분할 상태(desk-look·플랜 옆 창). 좌·우 DOM 풀을 따로 두어 한쪽 스크롤 시 반대쪽을 건드리지 않는다. */
   private splitHint = 0;
   private splitView:
@@ -1729,13 +1738,12 @@ export class TermScreen {
     this.el.className = "term";
     this.flow = options.tail !== undefined;
     // 폭이 바뀌면 상태줄을 줄여 넣을지 펴서 접을지 다시 정한다(상세창 폭을 끌어 바꿀 때).
-    let lastWidth = 0;
     new ResizeObserver(() => {
       // 높이만 바뀌어도(화면 자판) 붙어 있던 화면은 다시 맨 아래로.
       if (this.pinned && this.el.isConnected) this.el.scrollTop = this.el.scrollHeight;
       const w = this.el.clientWidth;
-      if (w === lastWidth) return;
-      lastWidth = w;
+      if (w === this.lastWidth) return;
+      this.lastWidth = w;
       if (this.flowing && this.fitFooter) this.redraw();
     }).observe(this.el);
     this.el.textContent = t("화면을 읽는 중…");
@@ -2008,7 +2016,7 @@ export class TermScreen {
    * 한 덩이로 묶어 로고 칸을 왼쪽에 그대로 세우고 글만 그 오른쪽에서 접는다.
    */
   private unfoldFooter(footer: Row[], pool: Map<string, Row[]>): Row[] | null {
-    const width = this.el.clientWidth - 24;
+    const width = (this.lastWidth || this.el.clientWidth) - 24;
     // 넘치는지는 이 pane·이 폭에서 본 가장 넓은 상태줄로 가린다. 그때그때의 폭으로 가리면 경계에 걸린 상태줄이 숫자 한 자리
     // (컨텍스트 3% ↔ 13%)에 한 줄로 줄였다 펴서 접었다를 오가며 높이가 바뀐다.
     if (this.footerSeen.pane !== this.paneId || this.footerSeen.width !== width) this.footerSeen = { pane: this.paneId, width, cols: 0, cut: 0 };
@@ -2212,14 +2220,14 @@ export class TermScreen {
       view.leftRows = leftRows;
       view.rightRows = rightRows;
       this.rows = [...topRows, ...bottomRows];
-      if (!leftSame) syncChildren(view.left, leftRows.map((r) => r.node));
-      if (!rightSame) syncChildren(view.right, rightRows.map((r) => r.node));
+      const leftChanged = !leftSame && syncChildren(view.left, leftRows.map((r) => r.node));
+      const rightChanged = !rightSame && syncChildren(view.right, rightRows.map((r) => r.node));
       const nodes: Node[] = [];
       for (const r of topRows) nodes.push(r.node);
       nodes.push(view.node);
       for (const r of bottomRows) nodes.push(r.node);
-      syncChildren(this.el, nodes);
-      if (this.pinned) this.el.scrollTop = this.el.scrollHeight;
+      const changed = syncChildren(this.el, nodes);
+      if (this.pinned && (changed || leftChanged || rightChanged)) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
     if (this.splitView) {
@@ -2229,8 +2237,8 @@ export class TermScreen {
     if (!reflow && !tail && this.back === 0) {
       const m = matchRows(this.rows, raw, {}, false);
       this.rows = m.rows;
-      if (!m.same) syncChildren(this.el, m.rows.map((r) => r.node));
-      if (this.pinned) this.el.scrollTop = this.el.scrollHeight;
+      const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
+      if (this.pinned && changed) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
     let style: Style = {};
@@ -2290,7 +2298,7 @@ export class TermScreen {
         const key = group.map((r) => r.key).join("\n");
         const form = this.boxForms.get(key) ?? boxForm(group);
         forms.set(key, form);
-        bodyCols ||= Math.max(1, (this.el.clientWidth - 24) / (parseFloat(getComputedStyle(this.el).fontSize) * 0.62));
+        bodyCols ||= Math.max(1, ((this.lastWidth || this.el.clientWidth) - 24) / ((this.fontPx || parseFloat(getComputedStyle(this.el).fontSize)) * 0.62));
         const fits = form.table || form.cols <= bodyCols;
         if (fits) kept.push([from, to]);
         const lines = fits ? form.lines : (form.panel ??= panelLines(group.map((r) => r.line), form.lines ?? undefined));
@@ -2324,9 +2332,9 @@ export class TermScreen {
     if (drop) rows = rows.filter((_, i) => !drop.has(i));
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
-    syncChildren(this.el, rows.map((r) => r.node));
-    // 지금 화면(크게 보기)도 창보다 길면 입력줄이 있는 아래에 붙인다 — 사용자가 위로 올려 둔 동안에는 그대로 둔다.
-    if (tail || this.back === 0 ? this.pinned : stick) this.el.scrollTop = this.el.scrollHeight;
+    const changed = syncChildren(this.el, rows.map((r) => r.node));
+    // 지금 화면(크게 보기)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없으면 scrollHeight 강제 리플로우를 생략한다.
+    if (changed && (tail || this.back === 0 ? this.pinned : stick)) this.el.scrollTop = this.el.scrollHeight;
   }
 }
 

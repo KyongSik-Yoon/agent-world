@@ -252,8 +252,12 @@ export class DetailPanel {
       this.stageBody.append(ime);
       this.stageKeys.onError = (message) => this.callbacks.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)");
       this.stageKeys.onLeave = () => ime.blur();
+      ime.addEventListener("input", () => this.noteTyping());
+      ime.addEventListener("compositionstart", () => this.noteTyping());
+      ime.addEventListener("compositionupdate", () => this.noteTyping());
       ime.addEventListener("focus", () => stage.classList.add("typing"));
       ime.addEventListener("blur", () => {
+        this.endTyping();
         stage.classList.remove("typing");
         this.stageKeys.release();
       });
@@ -396,7 +400,7 @@ export class DetailPanel {
 
   private flushHeld(): void {
     if (!this.held || !this.snapshot || this.interacting()) return;
-    this.render(this.snapshot, this.selectedId, true);
+    this.render(this.snapshot, this.selectedId);
   }
 
   /**

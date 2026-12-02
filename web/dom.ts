@@ -304,21 +304,49 @@ export function prose(text: string): DocumentFragment {
   return frag;
 }
 
+const composeState = new WeakMap<HTMLTextAreaElement, { len: number; border: number }>();
+
 /**
  * 입력줄(.compose)의 글 칸 높이를 글에 맞춘다. 한 줄 높이에서 시작해 글이 늘면 따라 커지고(최대 높이는 CSS 가 정한다),
  * 한 줄을 넘으면 상자에 .tall 을 달아 글이 상자 폭을 다 쓰고 단추가 아래 줄로 내려가게 한다.
  */
-export function fitCompose(input: HTMLTextAreaElement): void {
+export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   if (!input.isConnected) return;
   const box = input.parentElement;
-  if (input.value === "") {
+  const val = input.value;
+  if (val === "") {
+    composeState.delete(input);
     box?.classList.remove("tall");
     if (input.style.height !== "") input.style.height = "";
     return;
   }
+  const prev = composeState.get(input);
+  const tall = box?.classList.contains("tall") === true;
   // 한 줄 상태이고 줄바꿈이 없으며 아직 넘치지 않았으면 DOM 을 건드리지 않는다 — 매 키 입력마다 .tall 토글과
   // height: auto 로 강제 리플로우를 일으키지 않게.
-  if (!box?.classList.contains("tall") && !input.value.includes("\n") && input.scrollHeight <= input.clientHeight + 2) {
+  if (!tall && !val.includes("\n") && input.scrollHeight <= input.clientHeight + 2) {
+    composeState.set(input, { len: val.length, border: prev?.border ?? 0 });
+    return;
+  }
+  // 이미 여러 줄(.tall)이고 글이 줄지 않았으며 폭도 그대로면 .tall 을 떼었다 붙이지 않는다 —
+  // 넘칠 때만 높이를 키우고, 줄 수가 그대로면 리플로우를 일으키지 않는다.
+  if (tall && !force && prev && val.length >= prev.len) {
+    const sh = input.scrollHeight;
+    const ch = input.clientHeight;
+    if (sh > ch + 2) {
+      const next = `${sh + prev.border}px`;
+      if (input.style.height !== next) input.style.height = next;
+    }
+    prev.len = val.length;
+    return;
+  }
+  // 줄바꿈이 들어 있으면 1줄로 돌아갈 수 없으므로 .tall 을 유지한 채 높이만 다시 잰다.
+  if (tall && val.includes("\n")) {
+    input.style.height = "auto";
+    const border = input.offsetHeight - input.clientHeight;
+    const next = `${input.scrollHeight + border}px`;
+    if (input.style.height !== next) input.style.height = next;
+    composeState.set(input, { len: val.length, border });
     return;
   }
   // 한 줄 배치의 폭에서 재서 정한다 — 넓어진 폭에서 재면 줄 수가 줄어 두 배치 사이를 오간다.
@@ -330,8 +358,10 @@ export function fitCompose(input: HTMLTextAreaElement): void {
     box.classList.add("tall");
     input.style.height = "auto";
   }
-  const next = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+  const border = input.offsetHeight - input.clientHeight;
+  const next = `${input.scrollHeight + border}px`;
   if (input.style.height !== next) input.style.height = next;
+  composeState.set(input, { len: val.length, border });
 }
 
 /** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */
@@ -345,6 +375,6 @@ export function growCompose(input: HTMLTextAreaElement): void {
     if (width === seen) return;
     seen = width;
     // perf-ok: 글 칸 폭이 바뀐 때 한 번 — 도는 것이 아니다
-    requestAnimationFrame(() => fitCompose(input));
+    requestAnimationFrame(() => fitCompose(input, true));
   }).observe(input);
 }
