@@ -19,7 +19,7 @@ import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
-import { NameStore, SeenStore } from "./seen.ts";
+import { ClosedStore, NameStore, SeenStore, type CardKind } from "./seen.ts";
 import { splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, refOf, type LogSummary } from "./summary.ts";
@@ -110,6 +110,13 @@ function innerSize(rect: { width: number; height: number } | undefined, viewport
   return { cols: rect.width - frame, rows: rect.height - frame };
 }
 
+
+/** 카드가 가리키는 보고·문서의 표식 — 로그에서 그 호출이 적힌 시각(문서는 경로와 함께). 다시 띄운 서버도 같은 값을 읽는다. */
+function cardStamp(s: LogSummary, kind: CardKind): string | undefined {
+  if (kind === "review") return s.review?.at;
+  return s.doc ? `${s.doc.path}@${s.doc.at}` : undefined;
+}
+
 export class World {
   private readonly tracked = new Map<string, Tracked>();
   /** 에이전트 id → 그 에이전트의 로그(tracked 의 키). 활동의 원문을 찾을 때 쓴다. */
@@ -124,6 +131,8 @@ export class World {
   /** 이번 스냅샷에서 읽은 로그들 — 끝나면 나머지는 놓아준다. */
   private used = new Set<string>();
   private readonly seen = new SeenStore();
+  /** 상태 창에서 닫은 리뷰 보고·문서 카드. 닫은 그 보고·문서만 가린다. */
+  private readonly closed = new ClosedStore();
   /** 월드에서 지어 준 pane 이름. label 이 그대로인 동안 주민의 제목이 된다. */
   private readonly names = new NameStore();
   /** herdr 는 working 이라 하지만 카드를 띄워 답을 기다리는 pane 들. */
@@ -275,11 +284,15 @@ export class World {
     view.lastReply = s.lastReply;
     view.compaction = s.compaction;
     const reviewAt = s.review ? Date.parse(s.review.at) : NaN;
-    if (Number.isFinite(reviewAt)) {
+    const shut = (kind: CardKind): boolean => {
+      const stamp = view.paneId ? cardStamp(s, kind) : undefined;
+      return stamp !== undefined && this.closed.has(view.paneId!, kind, stamp);
+    };
+    if (Number.isFinite(reviewAt) && !shut("review")) {
       view.review = reviewAt;
       if (s.review?.sent) view.reviewSent = true;
     }
-    if (s.doc && (s.doc.shown || s.deskLook)) {
+    if (s.doc && (s.doc.shown || s.deskLook) && !shut("doc")) {
       if (entry.doc?.scan !== entry.tail.mtimeMs || entry.doc.path !== s.doc.path) entry.doc = { scan: entry.tail.mtimeMs, path: s.doc.path, at: await docMtime(s.doc.path) };
       if (entry.doc.at !== undefined) {
         view.doc = entry.doc.at;
@@ -572,7 +585,7 @@ export class World {
 
   private async build(): Promise<WorldSnapshot> {
     this.used = new Set();
-    await Promise.all([this.seen.load(), this.names.load()]);
+    await Promise.all([this.seen.load(), this.names.load(), this.closed.load()]);
     let snap: HerdrSnapshot | undefined;
     let herdrError: Text | undefined;
     try {
@@ -639,6 +652,7 @@ export class World {
       const alive = new Set(snap.panes.map((p) => p.pane_id));
       this.seen.prune(alive);
       this.names.prune(alive);
+      this.closed.prune(alive);
       this.dialogs.prune(alive);
       for (const id of this.doneSeq.keys()) if (!alive.has(id)) this.doneSeq.delete(id);
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
@@ -708,6 +722,23 @@ export class World {
     const seq = this.doneSeq.get(paneId);
     if (seq === undefined) return false;
     this.seen.set(paneId, seq);
+    return true;
+  }
+
+  /**
+   * 상태 창의 리뷰 보고·문서 카드를 닫는다(또는 되돌린다). 지금 떠 있는 그 보고·문서만 가리므로, 다음 리뷰·문서가 오면
+   * 카드는 다시 뜬다. 닫을 것이 없으면 false.
+   */
+  closeCard(paneId: string, kind: CardKind, undo: boolean): boolean {
+    if (undo) {
+      this.closed.close(paneId, kind, null);
+      return true;
+    }
+    const key = this.logOf.get(paneId);
+    const s = key ? this.tracked.get(key)?.tail.state : undefined;
+    const stamp = s ? cardStamp(s, kind) : undefined;
+    if (stamp === undefined) return false;
+    this.closed.close(paneId, kind, stamp);
     return true;
   }
 

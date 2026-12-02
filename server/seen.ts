@@ -1,4 +1,4 @@
-// 월드가 pane 마다 적어 두는 기록 두 가지.
+// 월드가 pane 마다 적어 두는 기록 세 가지.
 //
 // - 확인 기록(SeenStore): herdr 는 화면을 그 pane 으로 옮겼을 때만 "봤다"고 친다. 월드에서 응답을 다 읽어도 완료로
 //   남으므로, 월드가 따로 적어 둔다: pane 과 그때의 herdr 상태 변경 번호. 에이전트가 다시 일하면 번호가 바뀌어
@@ -6,6 +6,9 @@
 // - 이름 기록(NameStore): 월드에서 지어 준 pane 이름. herdr 의 pane label 은 이름을 짓지 않아도 다른 플러그인
 //   (auto-title 등)이 터미널 제목이나 폴더 이름으로 채우므로, label 만 보고는 사람이 지은 이름인지 알 수 없다.
 //   월드에서 지은 것은 월드가 알므로 적어 두고, label 이 그 이름 그대로인 동안만 주민의 제목으로 쓴다.
+// - 닫은 카드(ClosedStore): 상태 창의 리뷰 보고·문서 카드는 다음 것이 올 때까지 남는다. 한 세션을 컴팩션해 가며 여러 일에
+//   이어 쓰면 지난 일의 카드가 계속 떠 있으므로, 닫은 카드가 어느 보고·문서였는지 적어 두고 그것만 가린다. 새 보고·문서는
+//   표식이 달라 다시 뜬다.
 import { readFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -118,6 +121,32 @@ export class SeenStore extends PaneStore<number> {
     this.marks.delete(paneId);
     this.save();
     return false;
+  }
+}
+
+export type CardKind = "review" | "doc";
+
+type Closed = Partial<Record<CardKind, string>>;
+
+const isClosed = (v: unknown): v is Closed =>
+  typeof v === "object" && v !== null && Object.entries(v).every(([k, s]) => (k === "review" || k === "doc") && typeof s === "string");
+
+export class ClosedStore extends PaneStore<Closed> {
+  constructor() {
+    super("closed", isClosed, L("닫은 카드 기록 저장 실패:", "Could not save the closed cards:"));
+  }
+
+  /** 그 pane 에서 닫아 둔 카드가 바로 이 보고·문서인지. */
+  has(paneId: string, kind: CardKind, stamp: string): boolean {
+    return this.marks.get(paneId)?.[kind] === stamp;
+  }
+
+  /** 카드를 닫았다고 적는다. stamp 가 null 이면 되돌린다. */
+  close(paneId: string, kind: CardKind, stamp: string | null): void {
+    const next: Closed = { ...this.marks.get(paneId) };
+    if (stamp === null) delete next[kind];
+    else next[kind] = stamp;
+    this.set(paneId, Object.keys(next).length ? next : null);
   }
 }
 

@@ -136,6 +136,8 @@ Worth knowing:
   fetches the file and shows it in the same window as a plan. It is read-only and follows the file when the agent
   rewrites it. It stays until the next document, also through follow-up questions and across a restart of Agent
   World. A `.md` written in a session without desk-look, or under `.claude/` (memory, plans), gets no button.
+- **Old cards say how old they are, and close.** Both cards show when the report or document is from ("3h ago"), and
+  `×` closes a card left over from earlier work. A closed card comes back when the next review or document arrives.
 - **Another PWA on the same host's default port can take the notifications.** Seen on Android Chrome: with another
   app installed from the same tailnet address on port 443, notifications appeared under that app's name. Moving that
   app to another port, removing it from the phone and turning the bell on again fixed it.

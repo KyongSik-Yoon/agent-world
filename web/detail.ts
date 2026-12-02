@@ -9,7 +9,7 @@ import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
-import { STATUS_LABEL, activityParts, bubbleParts, clock, effortLevel, shortPath, statusAge, tokens } from "./format.ts";
+import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { TermKeys, TermScreen } from "./term.ts";
 
@@ -32,6 +32,7 @@ export type Action =
   | { type: "model"; agent: AgentView }
   | { type: "close"; kind: "workspace" | "tab" | "pane"; id: string }
   | { type: "seen"; paneId: string; undo: boolean }
+  | { type: "close-card"; agent: AgentView; card: "review" | "doc" }
   | { type: "roster" };
 
 export interface DetailCallbacks {
@@ -969,7 +970,7 @@ export class DetailPanel {
     const sent = a.reviewSent === true;
     const read = this.button(sent ? t("리뷰 다시 보기") : t("리뷰 읽기"), () => this.callbacks.act({ type: "review", agent: a }), { cls: "btn", icon: "search", title: t("리뷰 보고를 열어 고칠 항목을 고릅니다 (R)") });
     const note = sent ? t("고칠 항목을 보냈어요. 다음 리뷰가 오면 바뀝니다.") : this.snapshot?.control ? t("남은 결함을 읽고 고칠 것을 골라 보냅니다.") : t("남은 결함과 고친 것을 읽습니다.");
-    return h("section", { class: sent ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, sent ? t("리뷰 보고") : t("리뷰 보고가 있어요")), h("span", {}, note)), read);
+    return h("section", { class: sent ? "review-card sent" : "review-card" }, h("div", { class: "rv-card-text" }, h("b", {}, sent ? t("리뷰 보고") : t("리뷰 보고가 있어요")), h("span", {}, this.aged(a.review, note))), this.cardButtons(read, a, "review"));
   }
 
   /**
@@ -998,7 +999,27 @@ export class DetailPanel {
    */
   private docCard(a: AgentView): HTMLElement {
     const read = this.button(t("읽기"), () => this.callbacks.act({ type: "doc", agent: a }), { cls: "btn", icon: "file", title: t("에이전트가 쓴 문서를 읽습니다 (M)") });
-    return h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), h("span", {}, t("desk-look 미리보기에 뜬 문서"))), read);
+    return h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), h("span", {}, this.aged(a.doc, t("desk-look 미리보기에 뜬 문서")))), this.cardButtons(read, a, "doc"));
+  }
+
+  /** 카드의 안내 글 앞에 그 보고·문서가 언제 것인지 붙인다 — 다음 것이 올 때까지 남는 카드라, 지난 일의 것인지 알아보게. */
+  private aged(at: number | undefined, note: string): string {
+    return at ? `${ago(at)} · ${note}` : note;
+  }
+
+  /**
+   * 카드를 닫는 단추. 카드는 다음 보고·문서가 올 때까지 남는데, 한 세션을 여러 일에 이어 쓰면 지난 일의 카드가 계속 떠 있다.
+   * 닫은 것은 월드 서버가 기억해 다른 기기에서도 사라지고, 새 보고·문서가 오면 다시 뜬다. 보기 전용이면 두지 않는다.
+   */
+  private cardButtons(read: HTMLElement, a: AgentView, card: "review" | "doc"): HTMLElement {
+    // 한 묶음으로 둔다 — 좁은 화면에서 줄이 넘어갈 때 닫기 단추만 혼자 아랫줄로 떨어지지 않게.
+    const row = h("div", { class: "rv-card-btns" }, read);
+    if (!a.paneId || !this.snapshot?.control) return row;
+    const label = card === "review" ? t("리뷰 보고 카드 닫기") : t("문서 카드 닫기");
+    const btn = h("button", { class: "btn icon rv-close", type: "button", title: label, "aria-label": label }, icon("close"));
+    btn.addEventListener("click", () => this.callbacks.act({ type: "close-card", agent: a, card }));
+    row.append(btn);
+    return row;
   }
 
   /** 확인 필요: 무엇을 묻는지 — 로그에 남은 요청과, 화면에 떠 있는 대화상자를 함께 보여 준다. */

@@ -167,6 +167,16 @@ function markSeen(a: AgentView, undo: boolean): void {
     .catch((e: Error) => hud.toast(t("확인 처리 실패"), e.message, "var(--blocked)"));
 }
 
+/** 상태 창의 리뷰 보고·문서 카드를 닫는다(또는 되돌린다). 월드 서버가 기억하고, 다음 보고·문서가 오면 카드는 다시 뜬다. */
+function closeCard(a: AgentView, card: "review" | "doc", undo: boolean): void {
+  if (!a.paneId || !hud.latest?.control) return;
+  void post<{ closed?: boolean }>("/api/card/close", { paneId: a.paneId, card, undo })
+    .then((res) => {
+      if (!undo && res.closed) hud.undoToast(card === "review" ? t("리뷰 보고 카드를 닫았습니다") : t("문서 카드를 닫았습니다"), a.title, () => closeCard(a, card, true));
+    })
+    .catch((e: Error) => hud.toast(t("카드 닫기 실패"), e.message, "var(--blocked)"));
+}
+
 /** 승인을 보내는 중인 pane — 두 번 누른 것은 한 번만 보낸다. */
 const approving = new Set<string>();
 
@@ -244,6 +254,9 @@ function act(action: Action): void {
       break;
     case "close":
       builder.close(action.kind, action.id);
+      break;
+    case "close-card":
+      closeCard(action.agent, action.card, false);
       break;
     case "seen": {
       const a = hud.latest?.agents.find((x) => x.paneId === action.paneId);

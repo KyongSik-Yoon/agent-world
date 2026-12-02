@@ -617,6 +617,12 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
       const paneId = await need("pane", text(body, "paneId"));
       return { seen: world.markSeen(paneId, body.undo === true) };
     }),
+    "/api/card/close": mutate(async (body) => {
+      const paneId = await need("pane", text(body, "paneId"));
+      const card = text(body, "card");
+      if (card !== "review" && card !== "doc") throw new Reject(L("닫을 수 없는 카드입니다.", "That card cannot be closed."), 400);
+      return { closed: world.closeCard(paneId, card, body.undo === true) };
+    }),
 
     // ── 만들기 ───────────────────────────────────────────────────────────────────────────────────
     "/api/workspace": mutate(async (body) => herdrCreateWorkspace(await directory(text(body, "cwd", 4096)), text(body, "label").trim() || undefined)),
