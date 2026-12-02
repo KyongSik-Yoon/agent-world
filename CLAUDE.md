@@ -16,6 +16,7 @@
   `bun run perf:lint` 를 `.githooks/pre-push` 가 확인한다. 장면·이름표·CSS 처럼 비용에 닿는 변경이면 `--compare` 로 앞 판과도 비교한다.
 - 움직임은 장면 프레임에 얹는다(`web/beat.ts`, `web/world/labels.ts`). CSS 애니메이션·이름표 transition·따로 도는 rAF 를 더하지 않는다.
   린트 예외(`perf-ok: <이유>`)는 쉬지 않고 돌지 않는 까닭을 쓸 때만 단다. 읽는 법과 측정 함정은 `.claude/skills/ui-perf/SKILL.md`.
+- 화면 버벅임·프레임 저하·CPU 급증 보고를 받으면 코드 원인 추적에 앞서 **크롬 개발자 도구(DevTools)가 열려 있는지** 먼저 확인한다. DevTools 가 열린 탭은 DOM·네트워크·콘솔 추적 오버헤드로 체감 성능이 크게 떨어진다.
 
 ## 전체 보기
 
