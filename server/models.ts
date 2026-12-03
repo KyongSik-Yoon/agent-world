@@ -7,9 +7,9 @@
 //   - Codex: `/model <slug> --reasoning=<수준>` 은 그 세션에만 적용된다(인자 없이 여는 선택 창은 config.toml 에 저장한다).
 //   - agy: `/model`·`/effort`·선택 창 모두 settings.json 에 저장하고, 그 세션에만 바꾸는 길이 없다. 띄울 때만 고른다.
 // 띄울 때 넘기는 실행 인자(--model·--effort, -m·-c)는 셋 다 그 세션에만 적용된다.
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LIVE_MODEL_KINDS, type ModelCatalog, type ModelChoice } from "../shared/types.ts";
 import { claudeModelId } from "./adapters/claude.ts";
@@ -141,6 +141,155 @@ export function splitAgyModel(id: string): { model: string; effort?: string } {
     void agyModels();
   }
   return { model: id };
+}
+
+// ── 하네스 기본 모델·수준 ────────────────────────────────────────────────────────────────────
+//
+// 대화를 시작하기 전(첫 응답 전, `/clear` 직후)에는 로그에 모델과 수준이 없다. 월드에서 '기본값'으로 들였거나
+// 모델·수준 중 하나만 골라 들였을 때도 상세 창이 비지 않게 각 하네스의 설정 파일에서 기본값을 읽는다.
+// 파일이 바뀔 때만 다시 읽고, 없는 파일은 잠시 기억해 스냅샷마다 stat 을 반복하지 않는다.
+
+const CONFIG_MISS_MS = 10_000;
+const CONFIG_MAX_BYTES = 256 * 1024;
+const configCache = new Map<string, { at: number; mtimeMs?: number; size?: number; text?: string }>();
+
+async function cachedConfig(path: string): Promise<string | undefined> {
+  const now = Date.now();
+  const prev = configCache.get(path);
+  if (prev && prev.text === undefined && now - prev.at < CONFIG_MISS_MS) return undefined;
+  try {
+    const st = await stat(path);
+    if (!st.isFile() || st.size > CONFIG_MAX_BYTES) {
+      configCache.set(path, { at: now });
+      return undefined;
+    }
+    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev.text;
+    const text = await readFile(path, "utf8");
+    if (configCache.size > 200) configCache.clear();
+    configCache.set(path, { at: now, mtimeMs: st.mtimeMs, size: st.size, text });
+    return text;
+  } catch {
+    if (configCache.size > 200) configCache.clear();
+    configCache.set(path, { at: now });
+    return undefined;
+  }
+}
+
+function projectClaudeSettings(cwd: string | undefined): string[] {
+  if (!cwd) return [];
+  const home = homedir();
+  const dirs: string[] = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (dir !== home) dirs.push(join(dir, ".claude"));
+    if (dirname(dir) === dir) break;
+  }
+  return dirs.toReversed().flatMap((d) => [join(d, "settings.json"), join(d, "settings.local.json")]);
+}
+
+async function claudeDefault(cwd: string | undefined, chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {
+  const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const files = [join(root, "settings.json"), ...projectClaudeSettings(cwd)];
+  let model: string | undefined;
+  let effort: string | undefined;
+  const perModel = new Map<string, string>();
+  for (const file of files) {
+    const raw = await cachedConfig(file);
+    if (!raw) continue;
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!body || typeof body !== "object") continue;
+    const obj = body as Record<string, unknown>;
+    if (typeof obj.model === "string" && obj.model.trim()) model = obj.model.trim();
+    if (typeof obj.effortLevel === "string" && obj.effortLevel.trim()) effort = obj.effortLevel.trim().toLowerCase();
+    if (obj.modelSettings && typeof obj.modelSettings === "object") {
+      for (const [k, v] of Object.entries(obj.modelSettings as Record<string, unknown>)) {
+        const lvl = v && typeof v === "object" ? (v as Record<string, unknown>).effortLevel : undefined;
+        if (typeof lvl === "string" && lvl.trim()) perModel.set(k.toLowerCase(), lvl.trim().toLowerCase());
+      }
+    }
+  }
+  const active = (chosenModel || model)?.replace(/\[[^\]]*\]$/, "").toLowerCase();
+  let resolvedEffort = effort;
+  if (active) {
+    const exact = perModel.get(active);
+    if (exact) resolvedEffort = exact;
+    else {
+      const hits = [...perModel.entries()].filter(([k]) => k.includes(active));
+      if (hits.length === 1) resolvedEffort = hits[0]![1];
+    }
+  }
+  return model || resolvedEffort ? { model, effort: resolvedEffort } : undefined;
+}
+
+/** `Gemini 4 Neon (High)` 같은 AGY 설정의 모델 문자열을 모델 id 와 수준으로 가른다. */
+export function parseAgyDefault(raw: string, chosenModel?: string): { model?: string; effort?: string } | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const labelLevel = /^(.+?)\s*\((low|medium|high|xhigh|max)\)$/i.exec(trimmed);
+  if (labelLevel) {
+    const base = labelLevel[1]!.trim();
+    const effort = labelLevel[2]!.toLowerCase();
+    const hit = agyCache?.models.find((m) => m.label.toLowerCase() === base.toLowerCase());
+    if (!hit && Date.now() - agySplitAskedAt > AGY_TTL_MS) {
+      agySplitAskedAt = Date.now();
+      void agyModels();
+    }
+    const model =
+      hit?.id ??
+      base
+        .toLowerCase()
+        .replace(/[^a-z0-9.]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    return chosenModel && chosenModel !== model ? { model } : { model, effort };
+  }
+  const byLabel = agyCache?.models.find((m) => m.label.toLowerCase() === trimmed.toLowerCase() || m.id.toLowerCase() === trimmed.toLowerCase());
+  if (byLabel) return { model: byLabel.id };
+  const split = splitAgyModel(trimmed);
+  return chosenModel && chosenModel !== split.model ? { model: split.model } : split;
+}
+
+async function agyDefault(chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {
+  const root = process.env.AGY_HOME || join(homedir(), ".gemini", "antigravity-cli");
+  const raw = await cachedConfig(join(root, "settings.json"));
+  if (!raw) return undefined;
+  try {
+    const body = JSON.parse(raw) as { model?: unknown };
+    return typeof body?.model === "string" ? parseAgyDefault(body.model, chosenModel) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function codexDefault(chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {
+  const root = process.env.CODEX_HOME || join(homedir(), ".codex");
+  const raw = await cachedConfig(join(root, "config.toml"));
+  if (!raw) return undefined;
+  let model: string | undefined;
+  let effort: string | undefined;
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) break;
+    const m = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
+    if (m) model = m[1]!.trim();
+    const e = /^\s*model_reasoning_effort\s*=\s*"([^"]+)"/.exec(line);
+    if (e) effort = e[1]!.trim().toLowerCase();
+  }
+  if (chosenModel && chosenModel !== model) {
+    const choice = (await codexModels()).find((c) => c.id === chosenModel);
+    if (choice) effort = effort && choice.efforts.includes(effort) ? effort : choice.defaultEffort;
+  }
+  return model || effort ? { model, effort } : undefined;
+}
+
+/** 하네스 설정 파일의 기본 모델·수준. chosenModel 은 이미 정해진 모델이 있을 때 그 모델의 기본 수준을 고르는 데 쓴다. */
+export async function defaultModel(kind: string, cwd?: string, chosenModel?: string): Promise<{ model?: string; effort?: string } | undefined> {
+  if (kind === "claude") return claudeDefault(cwd, chosenModel);
+  if (kind === "agy") return agyDefault(chosenModel);
+  if (kind === "codex") return codexDefault(chosenModel);
+  return undefined;
 }
 
 /** 그 하네스에서 고를 수 있는 모델들. 모델을 고를 줄 모르는 하네스면 null. */

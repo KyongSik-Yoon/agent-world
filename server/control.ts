@@ -502,7 +502,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
       }
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
       world.markSeen(paneId, false);
-      world.promptSent(paneId);
+      world.promptSent(paneId, images.length > 0 ? undefined : prompt);
       poke(paneId);
     }),
     "/api/keys": mutate(
@@ -673,9 +673,14 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
       // Code Mode 는 체크한 주민에게만 실행 인자로 넘긴다 — 켜 두면 못 쓰는 도구가 있어 전역으로는 켜지 않는다.
       const codeMode = body.codeMode === true;
       if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
-      await herdrStartAgent(paneId, kind, name, [...flags, ...(args as string[])]);
       // 첫 응답 전에는 로그에 모델도 Code Mode 도 없다. 고른 값을 상세·차림에 바로 보이게 적어 둔다(world.started).
       world.agentStarted(paneId, { model, effort, codeMode });
+      try {
+        await herdrStartAgent(paneId, kind, name, [...flags, ...(args as string[])]);
+      } catch (e) {
+        world.agentStarted(paneId, {});
+        throw e;
+      }
     }),
     "/api/model": mutate(async (body) => {
       const paneId = await need("agent", text(body, "paneId"));

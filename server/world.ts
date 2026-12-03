@@ -20,7 +20,7 @@ import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, typ
 import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, type CardKind } from "./seen.ts";
-import { splitAgyModel } from "./models.ts";
+import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, refOf, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
@@ -42,6 +42,17 @@ const EXTERNAL_DONE_MS = 10 * 60_000;
  * 모든 코어를 바쁘게 한 시험에서 턴이 시작하기까지 23초 걸렸다.
  */
 const FIRST_PROMPT_HOLD_MS = 45_000;
+
+/**
+ * 모델 응답 턴을 열지 않는 입력(셸 명령 `!…`, 대화 비우기·조회용 내장 명령).
+ * 이런 입력에 firstPrompt 붙들기를 걸면 응답이 오지 않아 FIRST_PROMPT_HOLD_MS(45초) 동안 '일하는 중'으로 남는다.
+ * 특히 `/clear` 는 기존 세션에서도 응답 없는 새 빈 세션을 열어 그 함정에 바로 걸린다.
+ */
+const LOCAL_COMMAND =
+  /^(\s*!|\s*\/(clear|reset|new|context|cost|status|model|effort|help|memory|config|mcp|doctor|permissions|login|logout|rename|copy|export|exit|quit|theme|vim|ide|hooks|agents|skills|plugin|plugins|stats|usage|fast|plan|voice|rc|remote-control|resume|rewind|tasks|todos|add-dir|color|keybindings|statusline|output-style)(\s|$))/i;
+
+/** 에이전트 시작 직후 herdr 감지 전환 중 스냅샷에서 잠깐 빠져도 고른 모델·수준을 지우지 않는 여유. */
+const STARTED_GRACE_MS = 15_000;
 
 /**
  * 월드에서 멈춘 pane 이 이 안에 완료로 내려오면 확인한 것으로 적는다(stopRequested 참고). Esc 뒤 완료는 1초 안에 오고,
@@ -165,7 +176,7 @@ export class World {
    * 고른 것이 들어갔는지 알 수 없다. 로그가 모델을 말하기 시작하면 지운다. seen 은 그 pane 이 에이전트로 보인 적이 있는지.
    * Code Mode 도 같다 — 로그의 repl-mode 행은 첫 턴에야 적혀, 그 전에는 캐릭터가 기본 차림으로 선다.
    */
-  private readonly started = new Map<string, { model?: string; effort?: string; codeMode?: boolean; seen?: boolean }>();
+  private readonly started = new Map<string, { model?: string; effort?: string; codeMode?: boolean; seen?: boolean; at: number }>();
   /** pane → 그 pane 에서 읽고 있는 맨 위 세션, 그리고 하네스가 모르는 세션을 받기 시작한 시각. */
   private readonly mainOf = new Map<string, { id: string; unknownSince?: number }>();
   private readonly usage = new UsageWatch();
@@ -381,16 +392,28 @@ export class World {
     // 있으면 이미 답한 것이다 — 그 사이 카드가 여전히 답을 기다린다고 하면 같은 답을 또 보내게 된다.
     if (view.artifact !== undefined && typed?.queued?.length) view.artifactAnswered = true;
 
+    const loggedModel = view.model;
     const started = this.started.get(pane.pane_id);
     if (started) {
       started.seen = true;
-      if (view.model && (!started.codeMode || view.codeMode)) this.started.delete(pane.pane_id);
+      if (loggedModel && (!started.codeMode || view.codeMode)) this.started.delete(pane.pane_id);
       else {
-        if (!view.model) {
-          view.model = started.model;
+        if (!loggedModel) {
+          view.model ??= started.model;
           view.effort ??= started.effort;
         }
         if (started.codeMode) view.codeMode = true;
+      }
+    }
+    // 첫 응답 전(또는 `/clear` 직후)에는 로그에 모델·수준이 없다. 세션별 statusLine 기록과 하네스 기본 설정에서 채운다.
+    if (!loggedModel && harness) {
+      if (!view.model && view.sessionId && harness.sessionModel) view.model = await harness.sessionModel(view.sessionId);
+      if (!view.model || !view.effort) {
+        const def = await defaultModel(harness.vendor, view.cwd, view.model);
+        if (def) {
+          view.model ??= def.model;
+          view.effort ??= def.effort;
+        }
       }
     }
 
@@ -441,7 +464,10 @@ export class World {
     // 응답이 끝내 오지 않을 때를 위해 상한을 둔다. 로그가 이미 응답을 담고 있으면(이어 쓰는 세션) 처음부터 건드리지 않는다.
     const sentAt = this.firstPrompt.get(pane.pane_id);
     if (sentAt !== undefined) {
-      if (vendor !== "claude" || summary?.sawAssistant || Date.now() - sentAt > FIRST_PROMPT_HOLD_MS) this.firstPrompt.delete(pane.pane_id);
+      const cmdAt = summary?.lastCommand?.at ? Date.parse(summary.lastCommand.at) : NaN;
+      // 보낸 뒤 내장·셸 명령 행이 로그에 찍혔으면 모델 턴이 아니므로 곧바로 놓아준다.
+      const ranLocal = Number.isFinite(cmdAt) && cmdAt >= sentAt - 2_000;
+      if (vendor !== "claude" || summary?.sawAssistant || ranLocal || Date.now() - sentAt > FIRST_PROMPT_HOLD_MS) this.firstPrompt.delete(pane.pane_id);
       else if (status === "done" || status === "idle") {
         status = "working";
         view.statusSource = "prompt";
@@ -661,7 +687,8 @@ export class World {
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
       for (const id of this.firstPrompt.keys()) if (!alive.has(id)) this.firstPrompt.delete(id);
       // 에이전트가 나간 pane 에 남기지 않는다 — 그 셸에서 손으로 다시 띄운 세션에 앞 세션의 모델이 붙는다.
-      for (const [id, st] of this.started) if (!alive.has(id) || (st.seen && !hosts.has(id))) this.started.delete(id);
+      const pruneNow = Date.now();
+      for (const [id, st] of this.started) if (!alive.has(id) || (st.seen && !hosts.has(id) && pruneNow - st.at > STARTED_GRACE_MS)) this.started.delete(id);
       for (const id of this.stopped.keys()) if (!alive.has(id)) this.stopped.delete(id);
       for (const id of this.mainOf.keys()) if (!alive.has(id)) this.mainOf.delete(id);
     }
@@ -748,7 +775,7 @@ export class World {
   /** 월드에서 고른 모델·수준(과 Code Mode)으로 들였다고 적는다. 고르지 않은 칸(하네스의 기본값)은 비워 둔다. */
   agentStarted(paneId: string, chosen: { model?: string; effort?: string; codeMode?: boolean }): void {
     if (chosen.model || chosen.effort || chosen.codeMode)
-      this.started.set(paneId, { model: chosen.model || undefined, effort: chosen.effort || undefined, codeMode: chosen.codeMode || undefined });
+      this.started.set(paneId, { model: chosen.model || undefined, effort: chosen.effort || undefined, codeMode: chosen.codeMode || undefined, at: Date.now() });
     else this.started.delete(paneId);
   }
 
@@ -758,9 +785,20 @@ export class World {
   }
 
   /** 지시를 보냈다고 적는다. 그 세션의 첫 지시였으면 첫 응답까지 쉬는 것으로 보지 않는다(paneView 참고). */
-  promptSent(paneId: string): void {
-    this.firstPrompt.set(paneId, Date.now());
+  promptSent(paneId: string, prompt?: string): void {
     this.stopped.delete(paneId);
+    if (prompt && LOCAL_COMMAND.test(prompt)) {
+      this.firstPrompt.delete(paneId);
+      return;
+    }
+    // 이미 응답을 담은 세션(이어 쓰는 세션)은 첫 지시 붙들기가 필요 없다 — 기존 세션에서 로컬 명령을 보내
+    // 새 빈 세션으로 바뀐 경우까지 붙들지 않게 여기서 걸러 낸다.
+    const key = this.logOf.get(paneId);
+    if (key && this.tracked.get(key)?.tail.state.sawAssistant) {
+      this.firstPrompt.delete(paneId);
+      return;
+    }
+    this.firstPrompt.set(paneId, Date.now());
   }
 
   /** 첫 지시를 보낸 뒤 첫 응답을 기다리느라 일하는 것으로 붙들고 있는지 — herdr 는 쉰다고 해도 화면에는 작업 중이다. */

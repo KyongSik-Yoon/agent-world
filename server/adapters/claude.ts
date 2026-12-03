@@ -418,7 +418,7 @@ function claudeProfile(): string | null {
 /** `claude-opus-5-5[1m]` 와 `claude-opus-5-5` 를 같은 모델로 본다. */
 const baseModel = (model: string): string => model.replace(/\[[^\]]*\]$/, "");
 
-async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
+async function readStatusline(sessionId: string): Promise<{ model: string; window: number } | undefined> {
   const prefix = SESSION_ID.test(sessionId) ? claudeProfile() : null;
   if (!prefix) return undefined;
   const path = join(homedir(), ".herdr", "statusline-context", `${prefix}-${sessionId}.json`);
@@ -443,8 +443,17 @@ async function contextWindow(sessionId: string, model: string | undefined): Prom
     }
     windows.set(path, got);
   }
+  return got ?? undefined;
+}
+
+async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
+  const got = await readStatusline(sessionId);
   if (!got || (model && baseModel(model) !== baseModel(got.model))) return undefined;
   return got.window;
+}
+
+async function sessionModel(sessionId: string): Promise<string | undefined> {
+  return (await readStatusline(sessionId))?.model;
 }
 
 export const claude: Harness = {
@@ -456,6 +465,7 @@ export const claude: Harness = {
     return findSessionFile(sessionId);
   },
   contextWindow,
+  sessionModel,
   async subagents(path) {
     // `<session>/subagents/agent-<id>.jsonl` — 최근에 움직인 로그를 돌고 있는 서브에이전트로 센다.
     const dir = join(path.replace(/\.jsonl$/, ""), "subagents");
