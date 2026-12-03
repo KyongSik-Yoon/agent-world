@@ -6,11 +6,16 @@
 <title>Agent World: 코딩 에이전트들이 사는 3D 마을</title>
 <meta name="description" content="herdr 에 띄워 둔 코딩 에이전트를 3D 마을로 보여 주는 로컬 대시보드. 캐릭터가 서 있는 곳이 곧 상태이고, 창을 옮기지 않고 지시하고 답합니다. A 3D village for the coding agents running in herdr.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Agent World: 코딩 에이전트들이 사는 3D 마을">
-<meta property="og:description" content="A 3D village for the coding agents running in herdr. See who needs you, talk to them, and build new workspaces from the browser.">
+<meta property="og:title" content="Agent World — A 3D village for your AI coding agents">
+<meta property="og:description" content="3D village dashboard for AI coding agents (Claude Code, Codex, Antigravity) in herdr — spatial status, live terminal, plan & review cards, mobile PWA push reply, and multi-PC view.">
 <meta property="og:url" content="https://agent-world.ksyoon.com/">
-<meta property="og:image" content="https://agent-world.ksyoon.com/img/og.jpg">
+<meta property="og:image" content="https://agent-world.ksyoon.com/img/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Agent World — A 3D village for your AI coding agents">
+<meta name="twitter:description" content="Spatial status on a 3D island, live terminal, plan & review cards, mobile PWA push reply, and multi-PC /all view for herdr.">
+<meta name="twitter:image" content="https://agent-world.ksyoon.com/img/social-preview.png">
 <meta name="theme-color" content="#7cc4f1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 42'%3E%3Cpath d='M8 11H34V19H38V23H34V31H31.5V27H30V31H27.5V27H14.5V31H12V27H10.5V31H8V23H4V19H8Z' fill='%23D77757'/%3E%3Crect x='11.75' y='14.6' width='2.8' height='4.6' fill='%2309090B'/%3E%3Crect x='27.45' y='14.6' width='2.8' height='4.6' fill='%2309090B'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -618,8 +623,8 @@ AGENT_WORLD_ALL=https://desk.&lt;tailnet&gt;.ts.net:4780/all bun start</pre><but
       <div class="glass reveal"><h3><span lang="ko">보기 전용</span><span lang="en">Read-only mode</span></h3><p><span lang="ko"><code>AGENT_WORLD_READONLY=1</code> 이면 지시·키 입력·만들기·닫기를 모두 거절합니다.</span><span lang="en"><code>AGENT_WORLD_READONLY=1</code> refuses prompts, keystrokes, creating and closing.</span></p></div>
     </div>
     <p class="note reveal" style="margin-top:18px;text-align:left">
-      <span lang="ko">그 밖의 하네스는 herdr 가 알려 주는 제목과 상태만으로 캐릭터가 섭니다. <a href="https://github.com/KyongSik-Yoon/agent-world#동작-원리">README 의 동작 원리</a>에 로그 경로와 어댑터 추가 방법이 있습니다.</span>
-      <span lang="en">Other harnesses get a character from the title and status herdr reports. Log paths and how to add an adapter are in the <a href="https://github.com/KyongSik-Yoon/agent-world/blob/main/README.en.md#how-it-knows">README</a>.</span>
+      <span lang="ko">그 밖의 하네스는 herdr 가 알려 주는 제목과 상태만으로 캐릭터가 섭니다. <a href="https://github.com/KyongSik-Yoon/agent-world/blob/main/README.ko.md#동작-원리">README 의 동작 원리</a>에 로그 경로와 어댑터 추가 방법이 있습니다.</span>
+      <span lang="en">Other harnesses get a character from the title and status herdr reports. Log paths and how to add an adapter are in the <a href="https://github.com/KyongSik-Yoon/agent-world#how-it-knows">README</a>.</span>
     </p>
   </div>
 </section>
@@ -651,8 +656,8 @@ cd agent-world
 bun install
 bun start</pre><button class="copy" type="button" data-copy="#code-run"><span lang="ko">복사</span><span lang="en">Copy</span></button></div>
         <p>
-          <span lang="ko">출력된 주소에는 접속 열쇠가 붙어 있습니다. 브라우저마다 처음 한 번만 그 주소로 열면 됩니다. 환경 변수와 tailnet 설정은 <a href="https://github.com/KyongSik-Yoon/agent-world#readme">README</a> 에 있습니다.</span>
-          <span lang="en">The printed address carries the access key; open it once per browser. Environment variables and tailnet setup are in the <a href="https://github.com/KyongSik-Yoon/agent-world/blob/main/README.en.md">README</a>.</span>
+          <span lang="ko">출력된 주소에는 접속 열쇠가 붙어 있습니다. 브라우저마다 처음 한 번만 그 주소로 열면 됩니다. 환경 변수와 tailnet 설정은 <a href="https://github.com/KyongSik-Yoon/agent-world/blob/main/README.ko.md">README</a> 에 있습니다.</span>
+          <span lang="en">The printed address carries the access key; open it once per browser. Environment variables and tailnet setup are in the <a href="https://github.com/KyongSik-Yoon/agent-world#readme">README</a>.</span>
         </p>
       </div>
     </div>
