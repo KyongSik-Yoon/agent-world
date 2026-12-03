@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { LIVE_MODEL_KINDS, type ModelCatalog, type ModelChoice } from "../shared/types.ts";
 import { claudeModelId } from "./adapters/claude.ts";
 import { claudeComposer, squash } from "./composer.ts";
-import { herdrInput, herdrRaw, herdrScreen } from "./herdr.ts";
+import { herdrInput, herdrRaw, herdrScreen, herdrTerm } from "./herdr.ts";
 import { L, type Text } from "./text.ts";
 
 export class ModelError extends Error {
@@ -422,10 +422,11 @@ function readPicker(screen: string): Picker | undefined {
  */
 async function switchClaude(paneId: string, model: string, effort: string): Promise<Switched> {
   const screen = () => herdrScreen(paneId);
-  if (claudeComposer(await screen()) === undefined) throw new ModelError(NO_INPUT, 409, "no_input");
+  const composer = async () => claudeComposer(await herdrTerm(paneId, "visible", 200));
+  if ((await composer()) === undefined) throw new ModelError(NO_INPUT, 409, "no_input");
   await herdrInput(paneId, "/model", undefined);
   const box = await until(async () => {
-    const c = claudeComposer(await screen());
+    const c = await composer();
     return c !== undefined && squash(c).includes("/model") ? c : undefined;
   }, 3000);
   if (box === undefined) throw unconfirmed(L("입력창에 넣은 /model 이 보이지 않습니다. 터미널 화면을 확인해 주세요.", "The /model command did not show up in the input. Check the terminal."));
@@ -436,7 +437,7 @@ async function switchClaude(paneId: string, model: string, effort: string): Prom
   await herdrInput(paneId, undefined, ["enter"]);
   let picker = await until(async () => readPicker(await screen()), 4000);
   if (!picker) {
-    const left = claudeComposer(await screen());
+    const left = await composer();
     if (left !== undefined && squash(left) === "❯/model") await erase(paneId, "/model".length);
     throw unconfirmed(L("모델 선택 창이 열리지 않았습니다. 터미널 화면을 확인해 주세요.", "The model picker did not open. Check the terminal."));
   }

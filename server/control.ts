@@ -273,7 +273,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     if (status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
     const mark = squash(prompt.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
     const holds = (box: string | undefined): boolean => box !== undefined && ((mark !== "" && squash(box).includes(mark)) || PASTED_MARK.test(box));
-    const composer = async () => claudeComposer(await herdrScreen(paneId));
+    // ANSI 로 읽어 추천 답변 같은 흐린(SGR dim) 고스트 텍스트를 빼고 사용자가 친 글만 본다.
+    const composer = async () => claudeComposer(await herdrTerm(paneId, "visible", 200));
     const until = Date.now() + SUBMIT_CHECK_MS;
     await herdrInput(paneId, prompt, undefined);
     let box: string | undefined;
