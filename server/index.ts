@@ -146,6 +146,19 @@ function publish(snapshot: WorldSnapshot): void {
 
 let again = false;
 
+/** 가장 최근에 만든 스냅샷을 만들기 시작한 때. */
+let madeFrom = 0;
+
+/** 부른 뒤에 읽은 스냅샷. 이미 만들던 것은 부르기 전의 상태일 수 있어 다음 것을 기다린다. 만들지 못했으면 undefined. */
+async function freshSnapshot(): Promise<WorldSnapshot | undefined> {
+  const from = performance.now();
+  for (const until = from + 8000; performance.now() < until; await Bun.sleep(50)) {
+    await tick(true);
+    if (madeFrom >= from) return latest ?? undefined;
+  }
+  return undefined;
+}
+
 async function tick(force = false): Promise<void> {
   // 만드는 중에 조작이 끝났으면, 그 결과가 빠지지 않도록 끝난 뒤 한 번 더 만든다.
   if (ticking) {
@@ -155,9 +168,11 @@ async function tick(force = false): Promise<void> {
   // 보는 사람이 없으면 드문드문만 만든다 — 상태가 바뀐 시각을 크게 놓치지 않을 만큼만.
   if (!force && clients.size === 0 && !relay?.watching() && Date.now() - (latest?.at ?? 0) < IDLE_TICK_MS) return;
   ticking = true;
+  const from = performance.now();
   try {
     const snapshot = await world.snapshot();
     latest = snapshot;
+    madeFrom = from;
     // 달라진 것이 없으면 아무것도 보내지 않는다 — 조용한 동안에는 브라우저가 아무 일도 하지 않는다.
     publish(snapshot);
     relay?.update(snapshot);
@@ -681,7 +696,7 @@ const listen = (at: number) =>
         return json({ ok: true });
       }),
     },
-    ...controlRoutes({ world, readonly: READONLY, guarded, json, refresh: () => void tick(true) }),
+    ...controlRoutes({ world, readonly: READONLY, guarded, json, refresh: () => void tick(true), fresh: freshSnapshot, stillDone: (a, ticket) => pusher.stillDone(a, ticket) }),
   },
   fetch: () => new Response("not found", { status: 404 }),
 });

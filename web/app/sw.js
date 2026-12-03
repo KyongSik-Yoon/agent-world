@@ -4,6 +4,55 @@
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 
+// 답장에 쓸 접속 열쇠. 서비스 워커는 localStorage 를 못 읽어, 알림을 켠 화면이 여기에도 적어 둔다(web/replykey.ts).
+function accessKey() {
+  return new Promise((resolve) => {
+    const open = indexedDB.open("agent-world", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("kv");
+    open.onerror = () => resolve("");
+    open.onsuccess = () => {
+      const db = open.result;
+      const got = db.transaction("kv").objectStore("kv").get("key");
+      got.onsuccess = () => resolve(typeof got.result === "string" ? got.result : "");
+      got.onerror = () => resolve("");
+      db.close();
+    };
+  });
+}
+
+// 알림에 글 칸을 띄우는 것은 안드로이드의 크롬 계열이다(짝지은 워치에도 넘어간다). 삼성 인터넷은 글 칸 없이 단추만
+// 띄우고 글 없이 알려 오므로 달지 않는다.
+const ua = self.navigator.userAgent;
+const canReply = /Android/.test(ua) && /Chrome\//.test(ua) && !/SamsungBrowser/.test(ua);
+
+// 완료 알림에 쓴 답장을 그 에이전트의 다음 지시로 보낸다. 결과는 같은 알림을 갈아 끼워 알린다. 다시 보내지는 않는다 —
+// 답을 못 받았어도 들어갔을 수 있다.
+async function sendReply(id, r, given) {
+  const text = (given || "").trim();
+  const show = (title, body) => self.registration.showNotification(title, { body, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, data: { id } });
+  if (!text) return show(r.failed, r.empty);
+  const key = await accessKey();
+  if (!key) return show(r.failed, `${r.open}\n${text}`);
+  await show(r.sending, text);
+  let res;
+  let answer = {};
+  try {
+    res = await fetch("/api/reply", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-agent-world-key": key, "x-agent-world-lang": r.lang },
+      body: JSON.stringify({ paneId: id, ticket: r.ticket, text }),
+    });
+    answer = await res.json();
+  } catch {
+    // 닿지 못했거나 답이 끊겼다.
+  }
+  if (res && res.ok) return show(r.sent, text);
+  if (res && res.status === 401) return show(r.failed, `${r.open}\n${text}`);
+  // 앞단(tailscale serve)이 낸 오류에는 우리 글이 없다.
+  if (!res || !answer.error || res.status === 504) return show(r.unsure, `${answer.error || r.unreachable}\n${text}`);
+  return show(r.failed, `${answer.error}\n${text}`);
+}
+
 self.addEventListener("push", (e) => {
   let d = {};
   try {
@@ -28,15 +77,21 @@ self.addEventListener("push", (e) => {
         badge: "/badge.png",
         // 같은 에이전트의 알림은 한 장으로 갈아 끼우되, 바뀔 때마다 다시 울린다.
         ...(id ? { tag: id, renotify: true } : {}),
-        data: { id },
+        ...(canReply && d.reply && id ? { actions: [{ type: "text", action: "reply", title: d.reply.label, placeholder: d.reply.hint }] } : {}),
+        data: { id, reply: d.reply },
       });
     })(),
   );
 });
 
 self.addEventListener("notificationclick", (e) => {
-  e.notification.close();
   const id = (e.notification.data && e.notification.data.id) || "";
+  const reply = e.notification.data && e.notification.data.reply;
+  if (e.action === "reply" && reply) {
+    e.waitUntil(sendReply(id, reply, e.reply));
+    return;
+  }
+  e.notification.close();
   e.waitUntil(
     (async () => {
       const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });

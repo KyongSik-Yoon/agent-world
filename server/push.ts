@@ -5,7 +5,7 @@
 // 보내므로(RFC 8291), 중간의 푸시 서버는 내용을 읽지 못한다. 서명(VAPID, RFC 8292)과 잠그기는 node:crypto 로 직접 한다.
 //
 // 일은 상태가 바뀐 순간에만 한다. 구독한 브라우저가 없으면 스냅샷을 들여다보지도 않는다.
-import { createCipheriv, createECDH, createPrivateKey, hkdfSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { createCipheriv, createECDH, createHash, createPrivateKey, hkdfSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -194,6 +194,34 @@ function message(a: AgentView, lang: Lang): { id: string; title: string; body: s
   return { id: a.id, title: `${say(STATUS_TEXT[a.status] ?? "", lang)} · ${a.title}`, body: [where, what].filter(Boolean).join("\n") };
 }
 
+/**
+ * 완료 알림의 답장(휴대폰·워치)이 쓸 글과 표. 서비스 워커는 화면의 말을 모르므로 문장을 여기서 골라 싣는다.
+ * 답장 칸을 달지는 서비스 워커가 정한다 — 글 칸을 띄울 수 있는 브라우저인지는 거기서만 안다.
+ */
+function replyPart(ticket: string, lang: Lang): Record<string, string> {
+  const pick = (ko: string, en: string): string => say(L(ko, en), lang);
+  return {
+    ticket,
+    lang,
+    label: pick("답장", "Reply"),
+    hint: pick("다음 지시", "Next prompt"),
+    sending: pick("보내는 중", "Sending"),
+    sent: pick("보냈습니다", "Sent"),
+    failed: pick("못 보냈습니다", "Not sent"),
+    unsure: pick("보냈는지 확인하지 못했습니다", "Could not confirm it was sent"),
+    empty: pick("글이 비어 있습니다.", "The reply was empty."),
+    open: pick("Agent World 를 한 번 열어 주세요.", "Open Agent World once, then try again."),
+    unreachable: pick("서버의 답을 받지 못했습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "No answer from the server. Check the terminal before sending it again."),
+  };
+}
+
+/** 그 완료가 어느 지시에 대한 것인지의 지문. 로그를 읽지 못하면 빈 문자열. 하네스가 지시를 줄바꿈 없이 잘라 다시 적기도 해서 앞머리만 본다. */
+function promptMark(a: AgentView): string {
+  if (!a.sessionId || !a.lastPrompt) return "";
+  const head = a.lastPrompt.replace(/…$/, "").replace(/\s+/g, "").slice(0, 40);
+  return createHash("sha256").update(`${a.sessionId}\n${head}`).digest("base64url").slice(0, 16);
+}
+
 const COMPACTED = L("대화를 요약했습니다", "Conversation compacted");
 
 /** 사람이 친 `/compact` 가 끝났다는 알림. */
@@ -215,6 +243,10 @@ export class Pusher {
   /** 직전 스냅샷의 컴팩션 자리(AgentView.compaction). */
   private compactions = new Map<string, string | undefined>();
   private primed = false;
+  /** 턴 번호를 센 서버(와 구독이 이어진 동안)의 표시. 다르면 번호를 견줄 수 없다. */
+  private run = b64(randomBytes(6));
+  /** 에이전트마다 일하는 중·확인 필요로 바뀐 것을 본 횟수. */
+  private turns = new Map<string, number>();
 
   constructor(private readonly readonly: boolean) {}
 
@@ -287,7 +319,7 @@ export class Pusher {
     for (const [id, h] of this.held) {
       if (status.get(id) !== h.status || now - h.at > HOLD_MS) this.held.delete(id);
       else if (away) {
-        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) void this.send(target, message(h.agent, target.lang));
+        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) void this.send(target, this.notice(h.agent, target.lang));
         this.held.delete(id);
       }
     }
@@ -316,6 +348,8 @@ export class Pusher {
         this.last.clear();
         this.compactions.clear();
         this.held.clear();
+        this.turns.clear();
+        this.run = b64(randomBytes(6));
         this.primed = false;
       }
       return;
@@ -328,6 +362,7 @@ export class Pusher {
       now.set(a.id, a.status);
       compactions.set(a.id, a.compaction);
       const before = this.last.get(a.id);
+      if (before !== a.status && (a.status === "working" || a.status === "blocked")) this.turns.set(a.id, (this.turns.get(a.id) ?? 0) + 1);
       if (!this.primed || before === undefined) continue;
       // 사람이 친 `/compact` 가 끝났다 — 완료로는 알리지 않으니(compacted) 따로 알린다. 몇십 초에서 몇 분 걸려 자리를 뜨기도 한다.
       if (a.compaction !== undefined && a.compaction !== this.compactions.get(a.id)) {
@@ -336,7 +371,7 @@ export class Pusher {
       }
       if (before === a.status || (a.status !== "blocked" && a.status !== "done") || a.compacted) continue;
       to ??= this.recipients(at);
-      for (const target of to) void this.send(target, message(a, target.lang));
+      for (const target of to) void this.send(target, this.notice(a, target.lang));
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });
       else this.held.delete(a.id);
     }
@@ -344,6 +379,28 @@ export class Pusher {
     this.last = now;
     this.compactions = compactions;
     this.primed = true;
+  }
+
+  /** 완료 한 번을 가리키는 표. 확인했거나 herdr 에서 들여다본 것만으로는 바뀌지 않는다(herdr 의 상태 번호는 쓰지 않는다). */
+  private ticket(a: AgentView): string {
+    return `${this.run}.${this.turns.get(a.id) ?? 0}.${promptMark(a)}`;
+  }
+
+  /**
+   * 표를 받은 뒤로 그 에이전트가 쉬고 있었는지. 새 일을 시작했거나 질문에 막혔으면 false.
+   * 서버가 다시 떴으면 센 번호가 없으므로 지시의 지문만으로 가린다(지문이 없으면 받지 않는다).
+   */
+  stillDone(a: AgentView, ticket: string): boolean {
+    if (a.status !== "done" && a.status !== "idle") return false;
+    const [run, turn, mark = ""] = ticket.split(".");
+    if (mark !== promptMark(a)) return false;
+    return run === this.run ? Number(turn) === (this.turns.get(a.id) ?? 0) : mark !== "";
+  }
+
+  /** 알림 한 장. 조작할 수 있는 서버의 완료 알림에만 답장을 싣는다. */
+  private notice(a: AgentView, lang: Lang): unknown {
+    const base = message(a, lang);
+    return a.status === "done" && a.paneId && !this.readonly ? { ...base, reply: replyPart(this.ticket(a), lang) } : base;
   }
 
   private async send(target: PushTarget, payload: unknown): Promise<void> {

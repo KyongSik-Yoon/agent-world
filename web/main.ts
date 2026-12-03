@@ -10,6 +10,7 @@ import { STATUS_LABEL, bubbleText, needsAttention } from "./format.ts";
 import { Hud } from "./hud.ts";
 import { lang, localizeStatic, t, setLang } from "./i18n.ts";
 import { acceptKey, key, withKey } from "./key.ts";
+import { keepReplyKey } from "./replykey.ts";
 import { setSolo } from "./beat.ts";
 import { setRosterVisible } from "./logos.ts";
 import { swipeToClose } from "./sheet.ts";
@@ -357,18 +358,21 @@ async function subscribePush(): Promise<boolean> {
   try {
     const reg = await navigator.serviceWorker.register("/sw.js");
     await navigator.serviceWorker.ready;
-    const { key } = await get<{ key: string }>("/api/push/key");
+    const { key: serverKey } = await get<{ key: string }>("/api/push/key");
     let sub = await reg.pushManager.getSubscription();
     // 구독은 서버의 열쇠에 묶인다. 열쇠가 바뀌었으면 옛 구독으로는 받지 못하니 새로 맺는다.
     const boundTo = sub?.options.applicationServerKey;
-    if (sub && (!boundTo || toBase64Url(new Uint8Array(boundTo)) !== key)) {
+    if (sub && (!boundTo || toBase64Url(new Uint8Array(boundTo)) !== serverKey)) {
       await sub.unsubscribe();
       sub = null;
     }
-    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(key) });
+    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(serverKey) });
     await post("/api/push", { subscription: sub.toJSON() as Record<string, unknown> });
     // 그사이 알림을 껐으면(열자마자 다시 맞추는 중에 🔔 을 누름) 자리는 알리지 않는다.
-    if (notify) reportPresence(sub.endpoint);
+    if (notify) {
+      reportPresence(sub.endpoint);
+      await keepReplyKey(key).catch(() => {});
+    }
     return true;
   } catch {
     // 구독하지 못하면 화면이 열려 있는 동안의 알림만 남는다.
@@ -380,6 +384,7 @@ async function subscribePush(): Promise<boolean> {
 async function unsubscribePush(): Promise<void> {
   if (!pushable) return;
   reportPresence(null);
+  await keepReplyKey(null).catch(() => {});
   try {
     const reg = await navigator.serviceWorker.getRegistration("/");
     const sub = await reg?.pushManager.getSubscription();

@@ -27,6 +27,7 @@ import {
   herdrTerm,
   type Kind,
 } from "./herdr.ts";
+import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
 import { AnswerError } from "./asking.ts";
@@ -60,6 +61,8 @@ const WATCH_FRESH_MS = 1500;
 const KEYS_REFRESH_MS = 300;
 const MAX_BACK_LINES = 2000;
 const MAX_TEXT = 200_000;
+/** 완료 알림에 쓴 답장의 길이. */
+const MAX_REPLY = 4000;
 const AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 const KINDS = new Set<Kind>(["workspace", "tab", "pane", "agent"]);
 /** 붙여넣은 경로를 하네스가 이미지로 바꿔 달 때까지 기다려 주는 시간. */
@@ -105,6 +108,10 @@ export interface ControlDeps {
   json(body: unknown, status?: number): Response;
   /** 바꾼 결과가 곧바로 화면에 보이도록 스냅샷을 새로 만들어 내보낸다. */
   refresh(): void;
+  /** 지금 다시 읽은 스냅샷. 읽지 못했으면 undefined. */
+  fresh(): Promise<WorldSnapshot | undefined>;
+  /** 완료 알림의 표(push.ts)를 받은 뒤로 그 에이전트가 쉬고 있었는지. */
+  stillDone(agent: AgentView, ticket: string): boolean;
 }
 
 class Reject extends Error {
@@ -175,10 +182,12 @@ interface Watcher {
   okAt: number;
 }
 
-export function controlRoutes({ world, readonly, guarded, json, refresh }: ControlDeps): Record<string, Record<string, Handler>> {
+export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const poke = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.poke());
   const watched = (paneId: string): boolean => [...(watchers.get(paneId) ?? [])].some((w) => Date.now() - w.okAt < WATCH_FRESH_MS);
+  /** pane 마다 마지막으로 답장에 쓴 알림의 표 — 같은 알림의 답이 두 번 들어가지 않게. */
+  const replied = new Map<string, string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
 
   const need = async (kind: Kind, id: string): Promise<string> => {
@@ -503,6 +512,30 @@ export function controlRoutes({ world, readonly, guarded, json, refresh }: Contr
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
       world.markSeen(paneId, false);
       world.promptSent(paneId, images.length > 0 ? undefined : prompt);
+      poke(paneId);
+    }),
+    // 완료 알림에 쓴 답장. 알림은 한참 뒤에 답할 수 있으므로, 그 완료 뒤로 새 일을 시작했거나 질문에 막혔으면 보내지 않는다.
+    "/api/reply": mutate(async (body) => {
+      const paneId = text(body, "paneId");
+      const ticket = text(body, "ticket");
+      const prompt = text(body, "text", MAX_REPLY).trim();
+      if (!prompt) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400, "empty");
+      const snapshot = await fresh();
+      if (!snapshot) throw new Reject(L("에이전트의 상태를 읽지 못해 보내지 않았습니다.", "Could not read the agent's status, so this was not sent."), 502);
+      const agent = snapshot.agents.find((a) => a.paneId === paneId);
+      if (!agent) throw new Reject(NO_PANE, 404);
+      if (!ticket || replied.get(paneId) === ticket || !stillDone(agent, ticket))
+        throw new Reject(L("그사이 새 일을 시작했거나 확인을 기다리고 있어 보내지 않았습니다.", "It has started something new or is waiting for you, so this was not sent."), 409, "stale");
+      replied.set(paneId, ticket);
+      try {
+        await deliver(paneId, prompt);
+      } catch (e) {
+        // 들어가지 않은 것이 분명할 때만 같은 알림에서 다시 보낼 수 있게 둔다.
+        if (e instanceof Reject && e.status !== 504) replied.delete(paneId);
+        throw e;
+      }
+      world.markSeen(paneId, false);
+      world.promptSent(paneId, prompt);
       poke(paneId);
     }),
     "/api/keys": mutate(
