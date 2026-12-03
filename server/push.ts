@@ -174,13 +174,43 @@ const STATUS_TEXT: Partial<Record<AgentStatus, Text>> = {
   done: L("완료", "Done"),
 };
 
+/** 마크다운·태그 표시를 걷어 낸 한 줄. */
+function plain(line: string): string {
+  return line.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/<\/?(?:a|b|strong|i|em|code|kbd|s|del|sub|sup|br)(?:\s[^<>]*)?\/?>/g, "").replace(/[*`]|^#+\s*|^>\s*/g, "").replace(/\s+/g, " ").trim();
+}
+
 function firstLine(text: string | undefined, max: number): string {
-  const line = (text ?? "")
-    .split("\n")
-    .map((l) => l.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/<\/?(?:a|b|strong|i|em|code|kbd|s|del|sub|sup|br)(?:\s[^<>]*)?\/?>/g, "").replace(/[*`]|^#+\s*|^>\s*/g, "").replace(/\s+/g, " ").trim())
-    .find((l) => l);
+  const line = (text ?? "").split("\n").map(plain).find((l) => l);
   if (!line) return "";
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/** 푸시 한 통의 본문은 4096바이트까지고, 잠그는 데 100바이트 남짓이 더 든다. */
+const MAX_PAYLOAD = 3800;
+const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+
+/** 알림에서 읽을 플랜: 표시를 걷어 낸 줄들을 max 바이트까지. 워치에는 이것이 플랜을 읽는 유일한 자리다. */
+export function planBody(text: string, max: number): string {
+  let out = "";
+  for (const whole of text.split("\n")) {
+    // 한 줄이 아주 길어도 실을 수 있는 만큼만 본다.
+    const raw = whole.slice(0, MAX_PAYLOAD);
+    // 코드 울타리와 표의 가로줄은 읽을 것이 없다.
+    if (/^\s*(```|~~~)/.test(raw) || /^\s*\|?[\s:|-]*-{2,}[\s:|-]*$/.test(raw)) continue;
+    const item = /^\s*(?:[-*+]|\d+[.)])\s/.test(raw) && !/^\s*\d/.test(raw);
+    const line = plain(raw.replace(/^\s*[-*+]\s+(?:\[[ xX]\]\s+)?/, "").replace(/^\s*\|/, "").replace(/\|\s*$/, "").replace(/\s*\|\s*/g, " · "));
+    if (!line) continue;
+    const next = `${out}${out ? (/^#+\s/.test(raw) ? "\n\n" : "\n") : ""}${item ? "· " : ""}${line}`;
+    if (bytesOf(next) <= max) {
+      out = next;
+      continue;
+    }
+    // 글자 중간에서 자르지 않게 글자 단위로 줄인다.
+    const chars = [...next];
+    while (chars.length > 0 && bytesOf(`${chars.join("")}…`) > max) chars.pop();
+    return `${chars.join("").trimEnd()}…`;
+  }
+  return out;
 }
 
 /** 알림 한 장에 적을 글. 확인 필요면 무엇을 기다리는지, 완료면 마지막 응답의 첫 줄을 함께 싣는다. */
@@ -218,7 +248,7 @@ function replyPart(ticket: string, lang: Lang): Record<string, string> {
 /** 플랜 승인을 기다리는 알림의 승인 단추와 고칠 점 칸. 어느 카드의 어느 글인지를 함께 실어, 바뀌었으면 서버가 거절한다. */
 function planPart(card: number, mtime: number, lang: Lang): Record<string, unknown> {
   const pick = (ko: string, en: string): string => say(L(ko, en), lang);
-  return { ...replyPart("", lang), card, mtime, approve: pick("승인", "Approve"), approved: pick("승인했습니다", "Approved"), label: pick("고칠 점", "Changes"), hint: pick("고칠 점", "What to change") };
+  return { ...replyPart("", lang), card, mtime, approve: pick("승인", "Approve"), approved: pick("승인했습니다", "Approved"), label: pick("승인 또는 고칠 점", "Approve or change"), hint: pick("\"승인\" 또는 고칠 점", "\"approve\" or what to change") };
 }
 
 /** 그 완료가 어느 지시에 대한 것인지의 지문. 로그를 읽지 못하면 빈 문자열. 하네스가 지시를 줄바꿈 없이 잘라 다시 적기도 해서 앞머리만 본다. */
@@ -413,8 +443,9 @@ export class Pusher {
     if (a.status === "blocked" && a.plan !== undefined && a.paneId && !this.readonly) {
       const plan = await this.planText(a.id).catch(() => undefined);
       if (plan?.card === undefined) return base;
-      const first = firstLine(plan.text, 120);
-      return { ...base, body: [base.body, first].filter(Boolean).join("\n"), plan: planPart(plan.card, plan.at, lang) };
+      const part = { ...base, plan: planPart(plan.card, plan.at, lang) };
+      const body = planBody(plan.text, MAX_PAYLOAD - bytesOf(part));
+      return { ...part, body: [base.body, body].filter(Boolean).join("\n") };
     }
     return a.status === "done" && a.paneId && !this.readonly ? { ...base, reply: replyPart(this.ticket(a), lang) } : base;
   }

@@ -55,7 +55,9 @@ async function answerFrom(id, r, path, extra, text, done) {
 function answered(e) {
   const { id = "", reply, plan } = e.notification.data || {};
   const text = (e.reply || "").trim();
-  if (plan && e.action === "approve") return answerFrom(id, plan, "/api/plan/approve", { card: plan.card, mtime: plan.mtime }, plan.approve, plan.approved);
+  // 워치는 글 칸을 먼저 보이고 승인 단추를 맨 아래에 둔다. 글 전체가 이 말일 때만 승인이다 — 다른 말이 붙으면 고칠 점이다.
+  const saysApprove = e.action === "revise" && /^(승인|approve)[.!。]?$/i.test(text);
+  if (plan && (e.action === "approve" || saysApprove)) return answerFrom(id, plan, "/api/plan/approve", { card: plan.card, mtime: plan.mtime }, plan.approve, plan.approved);
   const r = e.action === "revise" ? plan : e.action === "reply" ? reply : undefined;
   if (!r) return undefined;
   if (!text) return self.registration.showNotification(r.failed, { body: r.empty, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, data: { id } });
