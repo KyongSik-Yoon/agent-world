@@ -606,6 +606,24 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     // 보낸다 — 터미널에서 먼저 답해 카드가 내려간 뒤라면 1 이 입력창에 그대로 찍힌다. 보낸 뒤 카드가 내려가는 것까지 본다.
     "/api/plan/approve": mutate(async (body) => {
       const paneId = await need("pane", text(body, "paneId"));
+      // 알림의 승인은 한참 뒤에 올 수 있다 — 알림이 가리킨 카드와 그때의 플랜에만 보낸다.
+      if (body.card !== undefined) {
+        const card = body.card;
+        const mtime = body.mtime;
+        if (typeof card !== "number" || typeof mtime !== "number") throw new Reject(L("card 와 mtime 은 숫자여야 합니다.", "card and mtime must be numbers."), 400);
+        const gone = L("그 플랜 카드는 이미 내려갔거나 플랜이 바뀌었습니다. Agent World 에서 확인해 주세요.", "That plan card is gone or the plan has changed. Check it in Agent World.");
+        try {
+          if (!(await world.approvePlan(paneId, card, mtime))) throw new Reject(gone, 409, "no_plan");
+        } catch (e) {
+          if (!(e instanceof AnswerError)) throw e;
+          throw new Reject(gone, 409, "no_plan");
+        }
+        poke(paneId);
+        for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
+          if (Date.now() > until) throw new Reject(L("승인을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The approval was sent but the card is still up. Check the terminal."), 504, "plan_unconfirmed");
+        }
+        return;
+      }
       if (!(await world.waitingOnPlan(paneId))) throw new Reject(L("승인을 기다리는 플랜이 없습니다. 이미 답했을 수 있습니다.", "No plan is waiting for approval. It may already have been answered."), 409, "no_plan");
       await herdrRaw(paneId, "1");
       poke(paneId);

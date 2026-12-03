@@ -81,7 +81,8 @@ Chrome asks for on your first click in the page.
 On iOS it is available only in the installed home-screen app (16.4 or later). The text is encrypted so that only your
 browser can read it; the push service in between (Google, Apple, Mozilla) cannot. "Done" notifications on Android Chrome
 (including the installed app) carry a `Reply`: what you write there becomes that agent's next prompt, also from a paired Wear OS
-watch. If the agent has started something new or is waiting for you by then, nothing is sent and the notification says so.
+watch. If the agent has started something new or is waiting for you by then, nothing is sent and the notification says so. A notification for a plan awaiting approval (desk-plan) shows the plan's first line
+with `Approve` and `Changes`; they only go to that card while it is still up, and an approval is refused if the plan has changed since.
 Samsung Internet cannot show the text box, so it has no reply. While nobody has the page open the
 server looks at the agents only every 15 seconds, so a notification can be that late.
 

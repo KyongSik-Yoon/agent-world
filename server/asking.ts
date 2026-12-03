@@ -217,8 +217,8 @@ export class AskingPanes {
   }
 }
 
-/** 플랜 카드의 답(desk-plan hooks/plan.ts 의 PlanReply). 글을 빼면 승인·닫기도 같은 길로 갈 수 있지만, 지금은 고칠 점만 보낸다. */
-export type PlanAnswer = { kind: "revise"; text: string };
+/** 플랜 카드의 답(desk-plan hooks/plan.ts 의 PlanReply). 알림에서 온 승인과 고칠 점을 보낸다. */
+export type PlanAnswer = { kind: "approve" } | { kind: "revise"; text: string };
 
 /** 파이프 한 번에 다 들어가는 크기(리눅스 기본 64KB)보다 넉넉히 작게 — 나눠 쓰면 읽는 쪽이 앞 조각만 받고 끝날 수 있다. */
 export const MAX_ANSWER_BYTES = 48 * 1024;

@@ -215,6 +215,12 @@ function replyPart(ticket: string, lang: Lang): Record<string, string> {
   };
 }
 
+/** 플랜 승인을 기다리는 알림의 승인 단추와 고칠 점 칸. 어느 카드의 어느 글인지를 함께 실어, 바뀌었으면 서버가 거절한다. */
+function planPart(card: number, mtime: number, lang: Lang): Record<string, unknown> {
+  const pick = (ko: string, en: string): string => say(L(ko, en), lang);
+  return { ...replyPart("", lang), card, mtime, approve: pick("승인", "Approve"), approved: pick("승인했습니다", "Approved"), label: pick("고칠 점", "Changes"), hint: pick("고칠 점", "What to change") };
+}
+
 /** 그 완료가 어느 지시에 대한 것인지의 지문. 로그를 읽지 못하면 빈 문자열. 하네스가 지시를 줄바꿈 없이 잘라 다시 적기도 해서 앞머리만 본다. */
 function promptMark(a: AgentView): string {
   if (!a.sessionId || !a.lastPrompt) return "";
@@ -248,7 +254,11 @@ export class Pusher {
   /** 에이전트마다 일하는 중·확인 필요로 바뀐 것을 본 횟수. */
   private turns = new Map<string, number>();
 
-  constructor(private readonly readonly: boolean) {}
+  /** planText 는 승인을 기다리는 플랜의 글과 그 카드(world.planText). */
+  constructor(
+    private readonly readonly: boolean,
+    private readonly planText: (agentId: string) => Promise<{ text: string; at: number; card?: number } | undefined> = async () => undefined,
+  ) {}
 
   /** 적어 둔 구독을 읽는다(서버를 다시 띄워도 알림이 이어지게). 처음 한 번만 읽는다. */
   load(): Promise<void> {
@@ -319,7 +329,7 @@ export class Pusher {
     for (const [id, h] of this.held) {
       if (status.get(id) !== h.status || now - h.at > HOLD_MS) this.held.delete(id);
       else if (away) {
-        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) void this.send(target, this.notice(h.agent, target.lang));
+        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) void this.notice(h.agent, target.lang).then((m) => this.send(target, m));
         this.held.delete(id);
       }
     }
@@ -371,7 +381,7 @@ export class Pusher {
       }
       if (before === a.status || (a.status !== "blocked" && a.status !== "done") || a.compacted) continue;
       to ??= this.recipients(at);
-      for (const target of to) void this.send(target, this.notice(a, target.lang));
+      for (const target of to) void this.notice(a, target.lang).then((m) => this.send(target, m));
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });
       else this.held.delete(a.id);
     }
@@ -398,8 +408,14 @@ export class Pusher {
   }
 
   /** 알림 한 장. 조작할 수 있는 서버의 완료 알림에만 답장을 싣는다. */
-  private notice(a: AgentView, lang: Lang): unknown {
+  private async notice(a: AgentView, lang: Lang): Promise<unknown> {
     const base = message(a, lang);
+    if (a.status === "blocked" && a.plan !== undefined && a.paneId && !this.readonly) {
+      const plan = await this.planText(a.id).catch(() => undefined);
+      if (plan?.card === undefined) return base;
+      const first = firstLine(plan.text, 120);
+      return { ...base, body: [base.body, first].filter(Boolean).join("\n"), plan: planPart(plan.card, plan.at, lang) };
+    }
     return a.status === "done" && a.paneId && !this.readonly ? { ...base, reply: replyPart(this.ticket(a), lang) } : base;
   }
 

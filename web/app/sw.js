@@ -25,32 +25,50 @@ function accessKey() {
 const ua = self.navigator.userAgent;
 const canReply = /Android/.test(ua) && /Chrome\//.test(ua) && !/SamsungBrowser/.test(ua);
 
-// 완료 알림에 쓴 답장을 그 에이전트의 다음 지시로 보낸다. 결과는 같은 알림을 갈아 끼워 알린다. 다시 보내지는 않는다 —
+// 알림에서 한 답(다음 지시, 플랜 승인·고칠 점)을 서버로 보낸다. text 는 결과 알림에 남길 글이다. 결과는 같은 알림을 갈아 끼워 알린다. 다시 보내지는 않는다 —
 // 답을 못 받았어도 들어갔을 수 있다.
-async function sendReply(id, r, given) {
-  const text = (given || "").trim();
+async function answerFrom(id, r, path, extra, text, done) {
   const show = (title, body) => self.registration.showNotification(title, { body, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, data: { id } });
-  if (!text) return show(r.failed, r.empty);
   const key = await accessKey();
   if (!key) return show(r.failed, `${r.open}\n${text}`);
   await show(r.sending, text);
   let res;
   let answer = {};
   try {
-    res = await fetch("/api/reply", {
+    res = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json", "x-agent-world-key": key, "x-agent-world-lang": r.lang },
-      body: JSON.stringify({ paneId: id, ticket: r.ticket, text }),
+      body: JSON.stringify({ paneId: id, ...extra }),
     });
     answer = await res.json();
   } catch {
     // 닿지 못했거나 답이 끊겼다.
   }
-  if (res && res.ok) return show(r.sent, text);
+  if (res && res.ok) return show(done, text);
   if (res && res.status === 401) return show(r.failed, `${r.open}\n${text}`);
   // 앞단(tailscale serve)이 낸 오류에는 우리 글이 없다.
-  if (!res || !answer.error || res.status === 504) return show(r.unsure, `${answer.error || r.unreachable}\n${text}`);
+  if (!res || !answer.error || res.status === 504 || answer.code === "plan_unconfirmed") return show(r.unsure, `${answer.error || r.unreachable}\n${text}`);
   return show(r.failed, `${answer.error}\n${text}`);
+}
+
+/** 알림의 단추 하나를 처리한다. 그 단추가 아니면 undefined. */
+function answered(e) {
+  const { id = "", reply, plan } = e.notification.data || {};
+  const text = (e.reply || "").trim();
+  if (plan && e.action === "approve") return answerFrom(id, plan, "/api/plan/approve", { card: plan.card, mtime: plan.mtime }, plan.approve, plan.approved);
+  const r = e.action === "revise" ? plan : e.action === "reply" ? reply : undefined;
+  if (!r) return undefined;
+  if (!text) return self.registration.showNotification(r.failed, { body: r.empty, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, data: { id } });
+  return plan
+    ? answerFrom(id, r, "/api/plan/revise", { card: plan.card, text }, text, r.sent)
+    : answerFrom(id, r, "/api/reply", { ticket: r.ticket, text }, text, r.sent);
+}
+
+/** 알림에 달 단추. 크롬은 둘까지 받는다. */
+function actionsOf(d) {
+  if (!canReply || !d.id) return [];
+  if (d.plan) return [{ action: "approve", title: d.plan.approve }, { type: "text", action: "revise", title: d.plan.label, placeholder: d.plan.hint }];
+  return d.reply ? [{ type: "text", action: "reply", title: d.reply.label, placeholder: d.reply.hint }] : [];
 }
 
 self.addEventListener("push", (e) => {
@@ -77,8 +95,8 @@ self.addEventListener("push", (e) => {
         badge: "/badge.png",
         // 같은 에이전트의 알림은 한 장으로 갈아 끼우되, 바뀔 때마다 다시 울린다.
         ...(id ? { tag: id, renotify: true } : {}),
-        ...(canReply && d.reply && id ? { actions: [{ type: "text", action: "reply", title: d.reply.label, placeholder: d.reply.hint }] } : {}),
-        data: { id, reply: d.reply },
+        actions: actionsOf(d),
+        data: { id, reply: d.reply, plan: d.plan },
       });
     })(),
   );
@@ -86,9 +104,9 @@ self.addEventListener("push", (e) => {
 
 self.addEventListener("notificationclick", (e) => {
   const id = (e.notification.data && e.notification.data.id) || "";
-  const reply = e.notification.data && e.notification.data.reply;
-  if (e.action === "reply" && reply) {
-    e.waitUntil(sendReply(id, reply, e.reply));
+  const answer = answered(e);
+  if (answer) {
+    e.waitUntil(answer);
     return;
   }
   e.notification.close();

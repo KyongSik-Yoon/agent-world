@@ -868,6 +868,17 @@ export class World {
     return { log, from };
   }
 
+  /**
+   * 알림이 가리킨 그 플랜 카드를 승인한다. 키(1)와 달리 카드의 파이프에 쓰므로, 그 사이 카드가 내려가도 다른 곳에 입력되지 않는다.
+   * 카드가 바뀌었거나 알림 뒤로 플랜 파일이 고쳐졌으면 보내지 않는다(false).
+   */
+  async approvePlan(paneId: string, card: number, mtime: number): Promise<boolean> {
+    const now = (await this.asking.check()).get(paneId);
+    if (!now?.plan || now.since !== card || (await this.planOf(paneId, now, undefined)) !== mtime) return false;
+    await answerPlan(now, { kind: "approve" });
+    return true;
+  }
+
   /** 보낸 고칠 점이 Claude 에 닿았는지(server/plan.ts reviseLanded). */
   reviseLanded(log: string, from: number, text: string): Promise<"yes" | "no" | undefined> {
     return reviseLanded(log, from, text);
