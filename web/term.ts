@@ -1719,6 +1719,9 @@ export class TermScreen {
   private lineEm = LINE_EM;
   /** ResizeObserver 가 기록한 최신 폭(px) — draw 도중 clientWidth 로 강제 리플로우를 유발하지 않게. */
   private lastWidth = 0;
+  /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
+  private lastHeight = 0;
+  private lastTail: number | undefined;
   /** 칸 지킴 모드에서 감지된 좌우 분할 상태(desk-look·플랜 옆 창). 좌·우 DOM 풀을 따로 두어 한쪽 스크롤 시 반대쪽을 건드리지 않는다. */
   private splitHint = 0;
   private splitView:
@@ -1736,15 +1739,20 @@ export class TermScreen {
 
   constructor(private readonly options: ScreenOptions = {}) {
     this.el.className = "term";
+    this.lastTail = options.tail;
     this.flow = options.tail !== undefined;
     // 폭이 바뀌면 상태줄을 줄여 넣을지 펴서 접을지 다시 정한다(상세창 폭을 끌어 바꿀 때).
-    new ResizeObserver(() => {
-      // 높이만 바뀌어도(화면 자판) 붙어 있던 화면은 다시 맨 아래로.
+    // 높이가 크게 늘어나면(무대 높이 조절) 아랫줄 수(tailLimit)도 계단식으로 넓혀 위쪽이 비지 않게 한다.
+    new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height ?? 0;
+      if (h > 0) this.lastHeight = h;
+      // 높이만 바뀌어도(화면 자판·무대 높이 조절) 붙어 있던 화면은 다시 맨 아래로.
       if (this.pinned && this.el.isConnected) this.el.scrollTop = this.el.scrollHeight;
       const w = this.el.clientWidth;
-      if (w === this.lastWidth) return;
-      this.lastWidth = w;
-      if (this.flowing && this.fitFooter) this.redraw();
+      const widthChanged = w !== this.lastWidth;
+      if (widthChanged) this.lastWidth = w;
+      const tailChanged = this.options.tail !== undefined && this.tailLimit() !== this.lastTail;
+      if ((widthChanged && this.flowing && this.fitFooter) || (tailChanged && this.raw !== undefined)) this.redraw();
     }).observe(this.el);
     this.el.textContent = t("화면을 읽는 중…");
     cellChanged.addEventListener("change", () => this.tune());
@@ -2116,8 +2124,19 @@ export class TermScreen {
     return next;
   }
 
+  /** 미리보기 상자 높이에 맞춘 아랫줄 수. 기본 높이(≤400px)에서는 options.tail 그대로, 크게 키울 때만 16줄 단위로 늘린다. */
+  private tailLimit(): number | undefined {
+    const base = this.options.tail;
+    if (!base) return undefined;
+    if (!(this.lastHeight > 0)) return base;
+    const line = Math.max(10, (this.fontPx || 12) * this.lineEm * 0.85);
+    const want = Math.ceil(this.lastHeight / line) + 2;
+    return want <= base ? base : base + Math.ceil((want - base) / 16) * 16;
+  }
+
   private draw(raw: readonly string[]): void {
-    const { tail } = this.options;
+    const tail = this.tailLimit();
+    this.lastTail = tail;
     const reflow = this.flowing;
     if (this.untuned) this.tune();
     // 앞서 그린 줄 가운데 글과 스타일이 같은 것은 요소를 그대로 쓴다. 글자를 치면 그 한 줄만 다시 만든다(큰 화면에서

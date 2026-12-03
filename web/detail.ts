@@ -70,6 +70,8 @@ const PREVIEW_LINES = 32;
 /** 받아 둔 스킬 목록을 다시 쓰는 시간. 세션이 플러그인을 다시 읽으면 목록이 바뀐다. */
 const SKILLS_TTL_MS = 30_000;
 const STAGE_OFF_KEY = "agent-world.stage-off";
+/** 끌어서 맞춘 무대 높이를 적어 두는 자리. */
+const STAGE_HEIGHT_KEY = "agent-world.stage-height";
 /** 미리보기가 이만큼(px) 넘게 보이면 다시 그릴 때 그것을 제자리에 붙든다(pinPoint). 상자 높이의 절반쯤이다. */
 const PIN_SCREEN_PX = 160;
 /** 원문을 펼쳐 볼 수 있는 활동 — 생각은 원문이 로그에 남지 않는다. */
@@ -246,7 +248,7 @@ export class DetailPanel {
       });
       const big = this.button(t("크게 보기"), () => this.preview.pane && this.callbacks.act({ type: "terminal", paneId: this.preview.pane }), { cls: "btn", icon: "expand" });
       const hint = h("span", { class: "hint" }, t("입력은 그대로 터미널로 갑니다 · Shift+Esc 놓기"));
-      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, big, fold), this.stageBody);
+      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, big, fold), this.stageBody, this.stageGrip(stage));
       // 입력란은 무대에 붙박아 둔다 — 미리보기는 상태 창과 무대를 오가며 옮겨 붙는다.
       const ime = this.stageKeys.ime;
       this.stageBody.append(ime);
@@ -449,9 +451,68 @@ export class DetailPanel {
     };
     grip.addEventListener("pointerup", end);
     grip.addEventListener("pointercancel", end);
+    grip.addEventListener("lostpointercapture", end);
     grip.addEventListener("dblclick", () => {
       this.root.style.removeProperty("--detail-w");
       store(WIDTH_KEY, null);
+    });
+    return grip;
+  }
+
+  /**
+   * 무대 위쪽 가장자리의 손잡이 — 끌어서 높이를 바꾸고, 두 번 누르면 처음 높이로 돌린다.
+   * 높이는 CSS 변수로만 건네고 위아래 한계는 스타일이 정한다(창이 낮아져도 위 막대를 덮지 않게).
+   */
+  private stageGrip(stage: HTMLElement): HTMLElement {
+    const grip = h("div", { class: "s-grip", title: t("끌어서 높이 조절 · 두 번 눌러 처음 높이로") });
+    const saved = Number(stored(STAGE_HEIGHT_KEY));
+    if (saved > 0) stage.style.setProperty("--stage-h", `${saved}px`);
+    let drag: { y: number; height: number; moved: boolean } | null = null;
+    let next = 0;
+    let frame = 0;
+    grip.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      drag = { y: e.clientY, height: stage.getBoundingClientRect().height, moved: false };
+      stage.classList.add("resizing");
+    });
+    grip.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      drag.moved = true;
+      // 무대는 아래에 붙어 있으니 위로 끈 만큼 높아진다.
+      next = Math.round(drag.height + drag.y - e.clientY);
+      // perf-ok: 무대 높이를 끄는 동안만, 포인터 움직임을 한 장으로 모은다
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        stage.style.setProperty("--stage-h", `${next}px`);
+      });
+    });
+    const end = (): void => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+        stage.style.setProperty("--stage-h", `${next}px`);
+      }
+      stage.classList.remove("resizing");
+      if (!moved) return;
+      // 한계에 걸려 실제로 그려진 높이를 적어 둔다 — 끈 거리가 아니라.
+      // perf-ok: 끌기를 놓은 뒤 한 번 잰다
+      requestAnimationFrame(() => {
+        const height = Math.round(stage.getBoundingClientRect().height);
+        stage.style.setProperty("--stage-h", `${height}px`);
+        store(STAGE_HEIGHT_KEY, String(height));
+      });
+    };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+    grip.addEventListener("lostpointercapture", end);
+    grip.addEventListener("dblclick", () => {
+      stage.style.removeProperty("--stage-h");
+      store(STAGE_HEIGHT_KEY, null);
     });
     return grip;
   }
@@ -503,7 +564,7 @@ export class DetailPanel {
   }
 
   /** 미리보기를 무대에 올리거나 내린다. 글자 크기가 자리마다 달라 칸 눈금을 다시 맞춘다. */
-  private syncStage(on: boolean): void {
+  private syncStage(on: boolean, attention = false): void {
     if (!this.stage) return;
     const was = this.preview.el.parentElement === this.stageBody;
     if (on && !was) this.stageBody.append(this.preview.el);
@@ -511,6 +572,7 @@ export class DetailPanel {
     if (this.stage.hidden === on) this.stage.hidden = !on;
     // 보기 전용이면 무대에서도 눌러서 크게 보기다 — 커서 모양도 그대로 둔다.
     this.stage.classList.toggle("typable", Boolean(this.snapshot?.control));
+    this.stage.classList.toggle("blocked", on && attention);
     if (on !== this.onStage) {
       this.onStage = on;
       this.preview.el.title = on && this.snapshot?.control ? t("눌러서 입력") : t("눌러서 크게 보기");
@@ -680,7 +742,10 @@ export class DetailPanel {
 
     // 확인 필요일 때 무대가 없으면 질문 카드가 미리보기를 제 안에 품는다 — 답하는 단추 곁에 있어야 한다. 무대가 있으면
     // 화면은 무대에 남는다: 거기서 바로 답을 칠 수 있고, 치던 중에 질문이 떠도 화면과 초점이 옮겨 가지 않는다.
-    this.syncStage(this.staged && wantPreview !== null && !this.body.contains(this.preview.el));
+    const stageAttention = Boolean(
+      agent && (agent.status === "blocked" || agent.plan !== undefined || (agent.artifact !== undefined && !agent.artifactReport && !agent.artifactAnswered)),
+    );
+    this.syncStage(this.staged && wantPreview !== null && !this.body.contains(this.preview.el), stageAttention);
     if (this.root.hidden) this.root.hidden = false;
 
     const scroll = this.pendingScroll;

@@ -322,6 +322,7 @@ export const en: Record<string, string> = {
   "터미널 크게 보기 (`)": "Open terminal (`)",
   "눌러서 크게 보기": "Click to expand",
   "끌어서 폭 조절 · 두 번 눌러 처음 폭으로": "Drag to resize · double-click to reset",
+  "끌어서 높이 조절 · 두 번 눌러 처음 높이로": "Drag to resize · double-click to reset",
   "Enter 전송 · Shift+Enter 줄바꿈": "Enter to send · Shift+Enter for a new line",
   "Enter 실행": "Enter to run",
   "Enter 줄바꿈 · 보내기 단추로 전송": "Enter for a new line · tap Send to send",

@@ -840,6 +840,8 @@ if (onGuard()) history.replaceState(null, "");
   const phone = matchMedia("(max-width: 760px)");
   const stageEl = document.getElementById("stage")!;
   let phoneBar = 0;
+  let lastStageLeft = -1;
+  let lastStageRight = -1;
   const syncInsets = (): void => {
     if (phone.matches) {
       hud.setStageRoom(false);
@@ -851,8 +853,14 @@ if (onGuard()) history.replaceState(null, "");
     const left = rosterEl.getBoundingClientRect().right;
     const right = Math.max(0, detailEl.hidden ? 0 : window.innerWidth - detailEl.getBoundingClientRect().left);
     // 무대는 두 창 사이에 선다. 사이가 좁거나 창이 낮으면 세우지 않는다 — 장면을 다 가리고 화면도 읽기 어렵다.
-    stageEl.style.setProperty("--stage-left", `${left}px`);
-    stageEl.style.setProperty("--stage-right", `${right}px`);
+    if (left !== lastStageLeft) {
+      lastStageLeft = left;
+      stageEl.style.setProperty("--stage-left", `${left}px`);
+    }
+    if (right !== lastStageRight) {
+      lastStageRight = right;
+      stageEl.style.setProperty("--stage-right", `${right}px`);
+    }
     hud.setStageRoom(window.innerWidth - left - right >= STAGE_MIN_WIDTH && window.innerHeight >= STAGE_MIN_HEIGHT);
     const bottom = stageEl.hidden ? 0 : Math.max(0, window.innerHeight - stageEl.getBoundingClientRect().top);
     scene.setInsets(left, right, bottom);

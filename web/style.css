@@ -2213,7 +2213,9 @@ kbd {
   left: calc(var(--stage-left, 316px) + 12px);
   right: calc(var(--stage-right, 424px) + 12px);
   bottom: 44px;
-  height: clamp(210px, 34vh, 400px);
+  /* 높이는 위쪽 손잡이로 바꾼다. 아무리 끌어도 위쪽 막대(66px) 아래에 머문다. */
+  --stage-default: clamp(210px, 34vh, 400px);
+  height: clamp(min(160px, 100vh - 110px), var(--stage-h, var(--stage-default)), 100vh - 110px);
   z-index: 14;
   display: flex;
   flex-direction: column;
@@ -2226,6 +2228,35 @@ kbd {
   contain: strict;
 }
 
+/* 위쪽 가장자리의 손잡이 — 끌어서 무대 높이를 바꾼다. hover transition 을 두지 않아 스칠 때 여분 프레임을 내지 않는다. */
+.s-grip {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 6px;
+  z-index: 2;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.s-grip::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  background: var(--accent);
+  opacity: 0;
+}
+
+.s-grip:hover::after,
+#stage.resizing .s-grip::after {
+  opacity: 0.7;
+}
+
+/* 끄는 동안 터미널 글이 긁히지 않게. */
+#stage.resizing {
+  user-select: none;
+}
+
 #stage[hidden] {
   display: none;
 }
@@ -2234,7 +2265,7 @@ kbd {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 6px 5px 12px;
+  padding: 6px 6px 5px 12px;
   background: var(--panel-solid);
   border-bottom: 1px solid var(--line);
   color: var(--ink);
@@ -2337,6 +2368,18 @@ kbd {
 #stage.typing {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+/* 선택지·플랜 승인을 기다리는 동안은 테두리를 빨갛게 띄워 바로 눈에 들어오게 한다(transition·애니메이션 없음). */
+#stage.blocked {
+  border-color: var(--blocked);
+  outline: 2px solid var(--blocked);
+  outline-offset: -1px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blocked) 24%, transparent), var(--shadow);
+}
+
+#stage.blocked .s-grip::after {
+  background: var(--blocked);
 }
 
 #stage header .hint {

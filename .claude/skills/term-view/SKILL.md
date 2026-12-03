@@ -43,6 +43,7 @@ pane 의 화면(`pane.read` 의 ANSI 줄들)을 브라우저에 다시 그린다
 - 모아 둔 글자는 **친 때의 pane** 으로 간다(`pendingPane`). 무대는 고른 주민에 따라 pane 이 바뀌어, 보낼 때의 pane 으로 보내면 방금 고른 다른 주민에게 간다.
 - 따라오는 속도는 미리보기 흐름 그대로다 — 서버가 입력 직후에는 읽기를 서두른다(`TERM_ECHO_MS`). 무대를 `live` 로 바꾸지 않는다(종일 떠 있는 화면이다).
 - 지난 출력 넘기기(휠·PageUp)와 키 줄은 크게 보기에만 있다.
+- 무대 높이는 위쪽 가장자리 손잡이(`.s-grip`, `--stage-h`, `agent-world.stage-height`)로 끌어서 조절하고 두 번 누르면 기본값으로 돌아간다. 손잡이 hover transition 을 두지 않아 스칠 때 여분 프레임을 내지 않으며, `TermScreen.tailLimit()` 은 기본 높이(≤400px)에서는 32줄을 유지하고 크게 늘렸을 때만 16줄 단위로 계단식 확장해 평소 비용과 드래그 중 재그리기를 억제한다.
 - 확인할 때: claude-in-chrome 의 Esc 누르기는 입력란에 닿지 않고 초점만 뺀다(페이지에 keydown 이 안 온다). Esc 는 `dispatchEvent` 로 본다.
   타일 창이 좁아 무대가 안 뜨면(좌우 창 사이 520px) `document.documentElement.style.zoom` 을 줄이고 `resize` 를 쏜다.
 
