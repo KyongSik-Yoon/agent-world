@@ -3,7 +3,7 @@
 // desk-look(AskUserQuestion)·desk-plan(ExitPlanMode) 은 엔진의 대화상자 대신 입력창 위에 카드를 띄우고, 도구 호출
 // 안에서 답을 기다린다. 엔진에게는 도구가 도는 중이라 터미널 제목의 스피너가 멈추지 않고, herdr 는 그 제목 규칙
 // (우선순위 1100)으로 working 이라 판정한다. `pane.report_agent` 로 blocked 를 보고해도 herdr 는 Claude pane 에서
-// 그것을 쓰지 않는다(0.9.5 실측). 로그에도 도구 호출은 답한 뒤에야 적힌다.
+// 그것을 쓰지 않는다(0.9.5 실측). 로그의 도구 호출만으로는 카드인지 엔진의 대화상자인지, 아직 떠 있는지 모른다.
 //
 // 그래서 desk-look(0.81.5~)이 카드가 떠 있는 동안 두는 표식 파일을 읽는다: `<런타임 폴더>/desk-look/waiting/<세션 id>.json`
 // 에 pane·소켓·fifo·pid 를 적고, 답·닫기·중단 때 지운다. 창을 닫거나 강제로 죽은 세션, 또는 카드가 뜬 채 턴이 중간에
@@ -11,12 +11,13 @@
 // 남는다. 그래서 에이전트가 살아 있고 fifo 가 남아 있을 뿐 아니라, Linux(/proc)에서는 그 에이전트 아래에 실제로 fifo 를
 // 읽으며 기다리는 `cat` 프로세스가 살아 있을 때만 믿는다(9분마다 다시 여는 틈과 카드가 막 뜬 직후는 짧게 유예한다).
 //
-// 플랜 카드에는 답도 그 파이프로 보낸다(answerPlan). 카드의 글 칸은 터미널 안의 그림이라 키를 흉내 내 채우면 붙여넣기
+// 카드에는 답도 그 파이프로 보낸다(answerCard). 카드의 글 칸은 터미널 안의 그림이라 키를 흉내 내 채우면 붙여넣기
 // 타이밍에 글을 잃는다 — 카드 단추가 하는 것처럼 답(JSON 한 덩어리)을 파이프에 써 넣는다.
 import { constants, existsSync } from "node:fs";
 import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
+import { askedQuestions, type AskedQuestion } from "./ask.ts";
 import { herdrSocketPath } from "./herdr.ts";
 
 const HAS_PROC = existsSync("/proc/self/environ");
@@ -35,6 +36,7 @@ interface Marker {
   socket?: unknown;
   fifo?: unknown;
   pid?: unknown;
+  questions?: unknown;
 }
 
 async function isFifo(path: string): Promise<boolean> {
@@ -147,6 +149,8 @@ export interface Card {
   fifo: string;
   /** 표식 형식 판. 답의 모양이 이 판에 매여 있다. */
   v?: number;
+  /** 질문 카드가 묻는 것(desk-look 0.83.1~). 이것이 있으면 다른 도구가 파이프로 답해도 된다는 약속이다. */
+  questions?: AskedQuestion[];
 }
 
 /** 지금 카드를 띄워 답을 기다리는 pane 들. 이 서버가 붙은 herdr 세션의 pane 만 — pane id 는 세션마다 따로 매긴다. */
@@ -183,6 +187,7 @@ async function scan(socket: string, readers: Map<string, number>, graceMs = READ
                 since,
                 fifo,
                 v: typeof m.v === "number" ? m.v : undefined,
+                questions: m.kind === "ask" && m.v === 1 ? askedQuestions(m.questions) : undefined,
               });
             }
           } catch {
@@ -217,8 +222,8 @@ export class AskingPanes {
   }
 }
 
-/** 플랜 카드의 답(desk-plan hooks/plan.ts 의 PlanReply). 알림에서 온 승인과 고칠 점을 보낸다. */
-export type PlanAnswer = { kind: "approve" } | { kind: "revise"; text: string };
+/** 플랜 카드의 답(desk-plan 의 PlanReply)과 질문 카드의 답(desk-look 의 AskReply) 가운데 여기서 보내는 것. */
+export type CardAnswer = { kind: "answer"; answers: Record<string, string> } | { kind: "approve" } | { kind: "revise"; text: string };
 
 /** 파이프 한 번에 다 들어가는 크기(리눅스 기본 64KB)보다 넉넉히 작게 — 나눠 쓰면 읽는 쪽이 앞 조각만 받고 끝날 수 있다. */
 export const MAX_ANSWER_BYTES = 48 * 1024;
@@ -232,12 +237,13 @@ export class AnswerError extends Error {
 }
 
 /**
- * 플랜 카드의 파이프에 답을 써 넣는다. 카드를 띄운 훅이 파이프를 cat 으로 읽으며 기다리고, 받은 JSON 으로 도구 호출에 답한다.
+ * 카드의 파이프에 답을 써 넣는다. 카드를 띄운 훅이 파이프를 cat 으로 읽으며 기다리고, 받은 JSON 으로 도구 호출에 답한다.
  * 읽는 쪽이 없는 파이프(강제로 죽은 세션이 남긴 것)를 그냥 열면 영영 멈추므로 기다리지 않고 열고, 못 열면 카드가 없는 것으로 본다.
  */
-export async function answerPlan(card: Card, answer: PlanAnswer): Promise<void> {
-  // 표식 1판의 답 모양만 안다. 파이프는 desk-plan 이 mktemp 폴더에 만드는 answer 하나뿐이고, 이 사용자의 것이어야 한다.
-  if (!card.plan || card.v !== 1 || basename(card.fifo) !== "answer") throw new AnswerError("gone");
+export async function answerCard(card: Card, answer: CardAnswer): Promise<void> {
+  // 표식 1판의 답 모양만 안다. 파이프는 카드를 띄운 쪽이 mktemp 폴더에 만드는 answer 하나뿐이고, 이 사용자의 것이어야 한다.
+  const fits = answer.kind === "answer" ? !card.plan && card.questions !== undefined : card.plan;
+  if (!fits || card.v !== 1 || basename(card.fifo) !== "answer") throw new AnswerError("gone");
   const info = await lstat(card.fifo).catch(() => undefined);
   if (!info?.isFIFO() || info.uid !== process.getuid?.()) throw new AnswerError("gone");
   const bytes = Buffer.from(JSON.stringify(answer));

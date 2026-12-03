@@ -62,7 +62,7 @@ const DEV = process.env.AGENT_WORLD_DEV === "1";
 
 const world = new World(!READONLY, process.env.AGENT_WORLD_OUTSIDE === "1");
 /** 화면을 닫아 둔 브라우저에 보내는 알림. 구독이 없으면 아무 일도 하지 않는다. */
-const pusher = new Pusher(READONLY, (id) => world.planText(id));
+const pusher = new Pusher(READONLY, (id) => world.planText(id), (paneId) => world.askCard(paneId));
 void pusher.load();
 /** 다른 PC 의 월드까지 모아 보여 주는 전체 보기의 중계(AGENT_WORLD_WORLDS 를 줬을 때만). */
 const relay = createRelay();

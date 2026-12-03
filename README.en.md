@@ -83,7 +83,7 @@ browser can read it; the push service in between (Google, Apple, Mozilla) cannot
 (including the installed app) carry a `Reply`: what you write there becomes that agent's next prompt, also from a paired Wear OS
 watch. If the agent has started something new or is waiting for you by then, nothing is sent and the notification says so. A notification for a plan awaiting approval (desk-plan) shows the start of the plan
 with `Approve` and `Approve or change`. Writing just "approve" (or "승인") approves, anything else is sent as changes; on a watch the
-button sits at the very bottom, so this is quicker. They only go to that card while it is still up, and an approval is refused if the plan has changed since.
+button sits at the very bottom, so this is quicker. They only go to that card while it is still up, and an approval is refused if the plan has changed since. Question cards (desk-look 0.83.1 or later) come with numbered options and an `Answer` field. A number ("2", or "1, 3" when several are allowed) or an option's name picks it, and anything else goes as your own answer. With several questions, each answer brings up the next one, and they all go to the card together at the end.
 Samsung Internet cannot show the text box, so it has no reply. While nobody has the page open the
 server looks at the agents only every 15 seconds, so a notification can be that late.
 

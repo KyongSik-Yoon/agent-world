@@ -10,6 +10,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
+import { askBody, askHint, type AskedQuestion } from "./ask.ts";
 import { herdrSessionTag } from "./herdr.ts";
 import { ensureStateDir, stateDir, writePrivate } from "./key.ts";
 import { L, say, type Lang, type Text } from "./text.ts";
@@ -213,6 +214,11 @@ export function planBody(text: string, max: number): string {
   return out;
 }
 
+/** 알림 본문의 첫 줄: 어느 공간인지. */
+function whereLine(a: AgentView): string {
+  return firstLine(a.workspaceNumber ? `${a.workspaceNumber} · ${a.workspaceLabel}` : a.workspaceLabel, 80);
+}
+
 /** 알림 한 장에 적을 글. 확인 필요면 무엇을 기다리는지, 완료면 마지막 응답의 첫 줄을 함께 싣는다. */
 function message(a: AgentView, lang: Lang): { id: string; title: string; body: string } {
   const where = a.workspaceNumber ? `${a.workspaceNumber} · ${a.workspaceLabel}` : a.workspaceLabel;
@@ -251,6 +257,20 @@ function planPart(card: number, mtime: number, lang: Lang): Record<string, unkno
   return { ...replyPart("", lang), card, mtime, approve: pick("승인", "Approve"), approved: pick("승인했습니다", "Approved"), label: pick("승인 또는 고칠 점", "Approve or change"), hint: pick("\"승인\" 또는 고칠 점", "\"approve\" or what to change") };
 }
 
+/**
+ * 질문 카드의 at 번째 질문에 답하는 알림의 글 칸과 본문. answers 는 앞 질문들에 쓴 글 — 알림이 들고 있다가 다음 답과 함께 보낸다.
+ * note 는 다시 묻는 까닭.
+ */
+export function askNotice(asked: { card: number; questions: readonly AskedQuestion[] }, answers: string[], lang: Lang, where: string, note = ""): { body: string; ask: Record<string, unknown> } {
+  const pick = (ko: string, en: string): string => say(L(ko, en), lang);
+  const at = answers.length;
+  const ask = { ...replyPart("", lang), card: asked.card, answers, where, label: pick("답하기", "Answer"), hint: askHint(asked.questions[at]!, lang) };
+  const head = [note, where].filter(Boolean).join("\n");
+  // 앞 질문들의 답은 알림 안에만 있다 — 푸시에는 실리지 않으니 크기를 셈하지 않는다.
+  const body = askBody(asked.questions, at, Math.max(400, MAX_PAYLOAD - bytesOf({ ...ask, answers: [] }) - bytesOf(head) - 300));
+  return { body: [head, body].filter(Boolean).join("\n"), ask };
+}
+
 /** 그 완료가 어느 지시에 대한 것인지의 지문. 로그를 읽지 못하면 빈 문자열. 하네스가 지시를 줄바꿈 없이 잘라 다시 적기도 해서 앞머리만 본다. */
 function promptMark(a: AgentView): string {
   if (!a.sessionId || !a.lastPrompt) return "";
@@ -284,10 +304,11 @@ export class Pusher {
   /** 에이전트마다 일하는 중·확인 필요로 바뀐 것을 본 횟수. */
   private turns = new Map<string, number>();
 
-  /** planText 는 승인을 기다리는 플랜의 글과 그 카드(world.planText). */
+  /** planText 는 승인을 기다리는 플랜의 글과 그 카드(world.planText), askCard 는 떠 있는 질문 카드(world.askCard). */
   constructor(
     private readonly readonly: boolean,
     private readonly planText: (agentId: string) => Promise<{ text: string; at: number; card?: number } | undefined> = async () => undefined,
+    private readonly askCard: (paneId: string) => Promise<{ card: number; questions: AskedQuestion[] } | undefined> = async () => undefined,
   ) {}
 
   /** 적어 둔 구독을 읽는다(서버를 다시 띄워도 알림이 이어지게). 처음 한 번만 읽는다. */
@@ -446,6 +467,10 @@ export class Pusher {
       const part = { ...base, plan: planPart(plan.card, plan.at, lang) };
       const body = planBody(plan.text, MAX_PAYLOAD - bytesOf(part));
       return { ...part, body: [base.body, body].filter(Boolean).join("\n") };
+    }
+    if (a.status === "blocked" && a.paneId && !this.readonly) {
+      const asked = await this.askCard(a.paneId).catch(() => undefined);
+      if (asked) return { ...base, ...askNotice(asked, [], lang, whereLine(a)) };
     }
     return a.status === "done" && a.paneId && !this.readonly ? { ...base, reply: replyPart(this.ticket(a), lang) } : base;
   }

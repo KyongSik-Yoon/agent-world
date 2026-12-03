@@ -30,11 +30,13 @@ import {
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
+import { readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, imagePath, saveImage } from "./images.ts";
 import { ModelError, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
 import { termTheme } from "./termtheme.ts";
+import { askNotice } from "./push.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
 import type { World } from "./world.ts";
 
@@ -662,6 +664,51 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         if (landed === "yes") return;
         if (landed === "no") throw new Reject(L("카드는 내려갔지만 고칠 점이 Claude 에 전해지지 않았습니다. desk-plan 이 답을 알아보지 못했을 수 있습니다.", "The card closed, but Claude did not get the changes. desk-plan may not have understood the answer."), 502, "plan_lost");
         if (Date.now() > until) throw new Reject(unknown, 502, "plan_unconfirmed");
+      }
+    }),
+    // 알림에서 질문 카드에 답한다. replies 는 앞 질문부터 차례로 쓴 글 — 아직 남은 질문이 있거나 알 수 없는 답이면 다음에 물을 것을
+    // 돌려주고(카드에는 아무것도 보내지 않는다), 모두 찼으면 카드의 파이프에 한꺼번에 답한다.
+    "/api/ask": mutate(async (body) => {
+      const paneId = await need("pane", text(body, "paneId"));
+      const card = body.card;
+      const replies = body.replies;
+      const lang = body.lang === "en" ? "en" : "ko";
+      const where = text(body, "where", 200);
+      if (typeof card !== "number") throw new Reject(L("card 는 숫자여야 합니다.", "card must be a number."), 400);
+      if (!Array.isArray(replies) || replies.length === 0 || !replies.every((r): r is string => typeof r === "string" && r.length <= MAX_REPLY)) throw new Reject(L("답이 없거나 너무 깁니다.", "The answer is missing or too long."), 400);
+      const gone = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
+      const asked = await world.askCard(paneId);
+      if (!asked || asked.card !== card || replies.length > asked.questions.length) throw new Reject(gone, 409, "no_ask");
+      const answers: Record<string, string> = {};
+      for (const [i, reply] of replies.entries()) {
+        const q = asked.questions[i]!;
+        const read = readAnswer(q, reply);
+        if ("problem" in read) return { next: askNotice(asked, replies.slice(0, i), lang, where, say(read.problem, lang)) };
+        answers[q.question] = read.answer;
+      }
+      if (replies.length < asked.questions.length) return { next: askNotice(asked, replies, lang, where) };
+      let sent: { log?: string; from: number } | false;
+      try {
+        sent = await world.answerAsk(paneId, card, answers);
+      } catch (e) {
+        if (!(e instanceof AnswerError)) throw e;
+        if (e.reason === "too_long") throw new Reject(L("답이 너무 깁니다.", "That is too long."), 400, "too_long");
+        if (e.reason === "short") throw new Reject(L("답을 다 보내지 못했습니다. 터미널 화면을 확인해 주세요.", "Could not send all of it. Check the terminal."), 504, "ask_unconfirmed");
+        throw new Reject(gone, 409, "no_ask");
+      }
+      if (!sent) throw new Reject(gone, 409, "no_ask");
+      poke(paneId);
+      for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
+        if (Date.now() > until) throw new Reject(L("답을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The answer was sent but the card is still up. Check the terminal."), 504, "ask_unconfirmed");
+      }
+      // desk-look 이 답을 알아보지 못하면 카드를 내리고 엔진의 질문 창을 띄운다 — 카드가 내려간 것만으로는 모른다.
+      const unknown = L("카드는 내려갔지만 Claude 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.", "The card closed, but it could not be confirmed that Claude got the answer. Check the terminal.");
+      if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
+      for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
+        const landed = await world.reviseLanded(sent.log, sent.from, asked.questions[0]!.question);
+        if (landed === "yes") return { said: Object.values(answers).join(" · ") };
+        if (landed === "no") throw new Reject(L("카드는 내려갔지만 답이 Claude 에 전해지지 않았습니다.", "The card closed, but Claude did not get the answer."), 502, "ask_lost");
+        if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");
       }
     }),
     "/api/seen": mutate(async (body) => {

@@ -11,7 +11,8 @@ import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
-import { AskingPanes, answerPlan, type Card } from "./asking.ts";
+import type { AskedQuestion } from "./ask.ts";
+import { AskingPanes, answerCard, type Card } from "./asking.ts";
 import { AgyDialogs } from "./dialog.ts";
 import { herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
 import { asText, type Lang, type Text } from "./text.ts";
@@ -864,7 +865,7 @@ export class World {
     if (!now?.plan || now.since !== card) return false;
     const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
     const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
-    await answerPlan(now, { kind: "revise", text });
+    await answerCard(now, { kind: "revise", text });
     return { log, from };
   }
 
@@ -875,11 +876,27 @@ export class World {
   async approvePlan(paneId: string, card: number, mtime: number): Promise<boolean> {
     const now = (await this.asking.check()).get(paneId);
     if (!now?.plan || now.since !== card || (await this.planOf(paneId, now, undefined)) !== mtime) return false;
-    await answerPlan(now, { kind: "approve" });
+    await answerCard(now, { kind: "approve" });
     return true;
   }
 
-  /** 보낸 고칠 점이 Claude 에 닿았는지(server/plan.ts reviseLanded). */
+  /** 알림에서 답할 수 있는 질문 카드. 카드가 없거나 무엇을 묻는지 표식에 없으면 undefined. */
+  async askCard(paneId: string): Promise<{ card: number; questions: AskedQuestion[] } | undefined> {
+    const now = (await this.asking.check()).get(paneId);
+    return now?.questions && now.since !== undefined ? { card: now.since, questions: now.questions } : undefined;
+  }
+
+  /** 질문 카드에 답한다. 그 카드(표식 시각)가 떠 있지 않으면 보내지 않는다(false). */
+  async answerAsk(paneId: string, card: number, answers: Record<string, string>): Promise<{ log?: string; from: number } | false> {
+    const now = (await this.asking.check()).get(paneId);
+    if (!now?.questions || now.since !== card) return false;
+    const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
+    const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
+    await answerCard(now, { kind: "answer", answers });
+    return { log, from };
+  }
+
+  /** 보낸 고칠 점이나 답이 Claude 에 닿았는지(server/plan.ts reviseLanded). */
   reviseLanded(log: string, from: number, text: string): Promise<"yes" | "no" | undefined> {
     return reviseLanded(log, from, text);
   }
