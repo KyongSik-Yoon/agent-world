@@ -24,6 +24,7 @@ function accessKey() {
 // 띄우고 글 없이 알려 오므로 달지 않는다.
 const ua = self.navigator.userAgent;
 const canReply = /Android/.test(ua) && /Chrome\//.test(ua) && !/SamsungBrowser/.test(ua);
+const handheld = /Android|iPhone|iPad/.test(ua);
 
 // 알림에서 한 답(다음 지시, 플랜 승인·고칠 점, 질문의 답)을 서버로 보낸다. text 는 결과 알림에 남길 글이다. 결과는 같은 알림을 갈아 끼워 알린다. 다시 보내지는 않는다 —
 // 답을 못 받았어도 들어갔을 수 있다.
@@ -102,7 +103,8 @@ self.addEventListener("push", (e) => {
         if (windows.some((w) => w.focused && w.visibilityState === "visible")) return;
       }
       await self.registration.showNotification(d.title || "Agent World", {
-        body: d.body || "",
+        // 긴 응답은 펼쳐 읽을 수 있는 휴대폰(과 워치)에만 다 띄운다.
+        body: (handheld ? d.body : d.brief || d.body) || "",
         icon: "/icon-192.png",
         // 휴대폰 상태 표시줄에 뜨는 작은 그림. 없으면 브라우저가 종 모양을 쓴다.
         badge: "/badge.png",

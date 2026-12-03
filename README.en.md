@@ -79,7 +79,8 @@ phone and watch stay quiet while you sit at the PC. When you then walk away, wha
 is still unchanged is sent to the phone as well. To have it notice you in other apps, allow the idle detection permission
 Chrome asks for on your first click in the page.
 On iOS it is available only in the installed home-screen app (16.4 or later). The text is encrypted so that only your
-browser can read it; the push service in between (Google, Apple, Mozilla) cannot. "Done" notifications on Android Chrome
+browser can read it; the push service in between (Google, Apple, Mozilla) cannot. On phones a "Done" notification carries as much of
+the last reply as fits (roughly a thousand Korean characters, more in English); on desktop only its first line. "Done" notifications on Android Chrome
 (including the installed app) carry a `Reply`: what you write there becomes that agent's next prompt, also from a paired Wear OS
 watch. If the agent has started something new or is waiting for you by then, nothing is sent and the notification says so. A notification for a plan awaiting approval (desk-plan) shows the start of the plan
 with `Approve` and `Approve or change`. Writing just "approve" (or "승인") approves, anything else is sent as changes; on a watch the

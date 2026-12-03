@@ -190,7 +190,7 @@ function firstLine(text: string | undefined, max: number): string {
 const MAX_PAYLOAD = 3800;
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 
-/** 알림에서 읽을 플랜: 표시를 걷어 낸 줄들을 max 바이트까지. 워치에는 이것이 플랜을 읽는 유일한 자리다. */
+/** 알림에서 읽을 플랜이나 응답: 표시를 걷어 낸 줄들을 max 바이트까지. 워치에는 이것이 글을 읽는 유일한 자리다. */
 export function planBody(text: string, max: number): string {
   let out = "";
   for (const whole of text.split("\n")) {
@@ -472,7 +472,11 @@ export class Pusher {
       const asked = await this.askCard(a.paneId).catch(() => undefined);
       if (asked) return { ...base, ...askNotice(asked, [], lang, whereLine(a)) };
     }
-    return a.status === "done" && a.paneId && !this.readonly ? { ...base, reply: replyPart(this.ticket(a), lang) } : base;
+    if (a.status !== "done") return base;
+    const part = { ...base, ...(a.paneId && !this.readonly ? { reply: replyPart(this.ticket(a), lang) } : {}) };
+    // 휴대폰·워치에는 응답을 실을 수 있는 만큼 싣는다. 잠깐 떴다 사라지는 데스크톱 알림은 한 줄(brief)만 띄운다(sw.js).
+    const body = planBody(a.lastReply ?? "", MAX_PAYLOAD - bytesOf({ ...part, brief: base.body }));
+    return body ? { ...part, body: [whereLine(a), body].filter(Boolean).join("\n"), brief: base.body } : part;
   }
 
   private async send(target: PushTarget, payload: unknown): Promise<void> {
