@@ -1972,6 +1972,9 @@ export class TermScreen {
   private lastWidth = 0;
   /** 지금 그림에 표 묶음(.grid)이 있다 — 폭이 바뀌면 그 글자 크기와 칸 눈금을 다시 맞춘다. */
   private gridded = false;
+  /** 최근 그린 원문 줄 수·최대 칸 수 — cols/rows 메타데이터가 비어 있거나 지연돼도 클릭 좌표 경계를 놓치지 않게 한다. */
+  private rawRows = 0;
+  private rawCols = 0;
   /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
   private lastHeight = 0;
   private lastTail: number | undefined;
@@ -2158,8 +2161,8 @@ export class TermScreen {
 
   /** 화면 좌표(clientX, clientY)가 실제 터미널 칸 안쪽일 때만 1-based 셀 좌표를 돌려준다(클릭용 — 바깥 여백은 null). */
   hitCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
-    const maxCols = Math.max(1, cols);
-    const maxRows = Math.max(1, rows || 10);
+    const maxCols = Math.max(1, cols, this.rawCols);
+    const maxRows = Math.max(1, rows || this.rawRows || 10);
     const hit = this.rawCellAt(clientX, clientY, maxCols);
     if (!hit || hit.col < 1 || hit.col > maxCols || hit.row < 1 || hit.row > maxRows) return null;
     return hit;
@@ -2321,8 +2324,8 @@ export class TermScreen {
   }
 
   /** 입력창에 커서 표식을 넣고, 외부(PC 터미널) 변경이 감지되면 오프셋을 끝으로 되돌린다. */
-  private decorateInput(lines: readonly string[]): readonly string[] {
-    const box = inputBox(lines);
+  private decorateInput(lines: readonly string[], prefound?: InputBox | null): readonly string[] {
+    const box = prefound === undefined ? inputBox(lines) : prefound;
     if (!box) {
       this.caretBack = 0;
       this.caretHidden = false;
@@ -2357,6 +2360,8 @@ export class TermScreen {
 
   private clear(message: string): void {
     this.rows = [];
+    this.rawRows = 0;
+    this.rawCols = 0;
     this.splitView = undefined;
     this.splitHint = 0;
     this.el.textContent = message;
@@ -2516,6 +2521,7 @@ export class TermScreen {
 
   private draw(screen: readonly string[]): void {
     let raw = screen;
+    this.rawRows = raw.length;
     const tail = this.tailLimit();
     this.lastTail = tail;
     const reflow = this.flowing;
@@ -2556,7 +2562,17 @@ export class TermScreen {
         rightLines[i] = r;
         if (allIsolated && (!startsWithReset(r) || !(r.endsWith("\x1b[0m") || r.endsWith("\x1b[m")))) allIsolated = false;
       }
-      leftLines = this.decorateInput(leftLines);
+      let bottomLines: readonly string[] = raw.slice(split.end);
+      // Claude Code 의 desk-look 분할 화면은 입력창(❯)이 분할 구간 아래(bottomLines)에 있고,
+      // Codex 분할 화면은 왼쪽 창(leftLines) 안에 있다. 있는 쪽만 decorateInput 을 불러 caretBack 이 지워지지 않게 한다.
+      const bottomBox = bottomLines.length > 0 ? inputBox(bottomLines) : null;
+      if (bottomBox) {
+        bottomLines = this.decorateInput(bottomLines, bottomBox);
+        this.rawCols = Math.max(this.rawCols, bottomBox.cols);
+      } else {
+        leftLines = this.decorateInput(leftLines);
+        this.rawCols = Math.max(this.rawCols, split.col + 1);
+      }
       let leftRows: Row[];
       let rightRows: Row[];
       let leftSame = false;
@@ -2599,8 +2615,8 @@ export class TermScreen {
         }
       }
       const bottomRows: Row[] = [];
-      for (let i = split.end; i < raw.length; i += 1) {
-        const row = take(pool, raw[i]!, style);
+      for (let i = 0; i < bottomLines.length; i += 1) {
+        const row = take(pool, bottomLines[i]!, style);
         style = row.end;
         bottomRows.push(row);
       }
@@ -3489,7 +3505,7 @@ export class TermOverlay {
     });
     this.body.addEventListener("mouseup", () => {
       // 글을 긁어 복사하는 중이면 초점을 빼앗지 않는다.
-      if (!window.getSelection()?.toString()) this.ime.focus();
+      if (!window.getSelection()?.toString()) this.ime.focus({ preventScroll: true });
     });
     // 크게 보기가 열린 동안 초점이 ime 밖(문서 본문·머리줄 등)으로 흘러도 키와 단축키가 증발하지 않게 되받아 준다.
     window.addEventListener("keydown", (e) => {

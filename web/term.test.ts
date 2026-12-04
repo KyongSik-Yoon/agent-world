@@ -25,7 +25,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { classifyInput, codeToKey, keyToInput } = await import("./term.ts");
+const { classifyInput, codeToKey, keyToInput, markInput } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -95,5 +95,16 @@ describe("classifyInput", () => {
   test("ctrl+x 프리픽스와 SGR 마우스 클릭은 입력창 커서를 건드리지 않는다", () => {
     expect(classifyInput({ keys: ["ctrl+x"] })).toBeNull();
     expect(classifyInput({ text: "\x1b[<0;80;10M\x1b[<0;80;10m", raw: true })).toBeNull();
+  });
+});
+
+describe("markInput", () => {
+  test("분할 화면 아래(bottomLines)의 입력창에도 커서 표식을 넣고 좌우 이동 오프셋을 반영한다", () => {
+    const rule = "─".repeat(80);
+    const bottomLines = [rule, "❯ hello", rule, "   opus-5-5 high"];
+    const atEnd = markInput(bottomLines, 0);
+    expect(atEnd[1]).toBe("❯ hello\uFDD0");
+    const moved = markInput(bottomLines, 2);
+    expect(moved[1]).toBe("❯ hel\uFDD0lo");
   });
 });
