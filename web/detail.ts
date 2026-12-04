@@ -254,6 +254,7 @@ export class DetailPanel {
       this.stageBody.append(ime);
       this.stageKeys.onError = (message) => this.callbacks.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)");
       this.stageKeys.onLeave = () => ime.blur();
+      this.stageKeys.onCaret = (action) => this.preview.applyCaret(action);
       ime.addEventListener("input", () => this.noteTyping());
       ime.addEventListener("compositionstart", () => this.noteTyping());
       ime.addEventListener("compositionupdate", () => this.noteTyping());
@@ -278,7 +279,9 @@ export class DetailPanel {
       tapOnPress(btn);
       btn.addEventListener("click", () => {
         if (!this.docked) return;
-        void sendInput(this.docked.paneId, { text: key.text, keys: key.keys, raw: key.raw }).catch((e: Error) => this.setNote(e.message, "err"));
+        const input = { text: key.text, keys: key.keys, raw: key.raw };
+        if (this.preview.pane === this.docked.paneId) this.preview.applyInput(input);
+        void sendInput(this.docked.paneId, input).catch((e: Error) => this.setNote(e.message, "err"));
       });
       keys.append(btn);
     }

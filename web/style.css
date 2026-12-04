@@ -2151,6 +2151,27 @@ kbd {
   margin: 0;
 }
 
+/* 입력창 커서 표식(term.ts 의 CARET_MARK): 폭 0 인라인 요소라 글 가운데로 옮겨도 글자 칸이 밀리지 않고, 복사에도 섞이지 않는다. */
+.term .caret {
+  display: inline-block;
+  position: relative;
+  width: 0;
+  height: calc(var(--term-line) * 1em);
+  vertical-align: top;
+  pointer-events: none;
+}
+
+.term .caret::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  width: max(1.5px, calc(var(--cell, 1ch) * 0.25));
+  height: 100%;
+  background: var(--term-fg);
+}
+
 /* 한글·한자는 대개 1em 폭이라 두 칸(영문 0.6em×2)에 못 미쳐, 칸 가운데 떠서 글자 사이가 벌어진다. 이 기기에서 잰 배율로
    글자만 키워 두 칸을 채운다 — transform 이라 칸 자리와 줄 배치는 그대로다. 배율(가로·세로)은 term.ts 의 fitWide 가 정한다. */
 .term .w2.cjk {

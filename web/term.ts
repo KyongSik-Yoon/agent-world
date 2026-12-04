@@ -272,6 +272,9 @@ const IMAGE_CELL = "\u{10EEEE}";
 /** 그림의 맨 윗줄 첫 칸 — 여기에 "이미지" 라고 적는다. */
 const IMAGE_ORIGIN = "\u0305\u0305";
 
+/** 터미널 입력창의 커서 자리 표식(유니코드 비문자). cells() 가 폭 0 의 막대 요소(.caret)로 바꾼다. */
+const CARET_MARK = "\uFDD0";
+
 /** 한 줄 안의 글을 칸에 맞춰 노드로 만든다. */
 function cells(text: string, into: HTMLElement): void {
   let plain = "";
@@ -282,6 +285,15 @@ function cells(text: string, into: HTMLElement): void {
   const chars = [...text];
   for (let i = 0; i < chars.length; ) {
     let cell = chars[i]!;
+    if (cell === CARET_MARK) {
+      flush();
+      const caret = document.createElement("span");
+      caret.className = "caret";
+      caret.setAttribute("aria-hidden", "true");
+      into.append(caret);
+      i += 1;
+      continue;
+    }
     let joined = "";
     for (i += 1; i < chars.length && JOINS.test(chars[i]!); i += 1) joined += chars[i];
     if (cell === IMAGE_CELL) {
@@ -473,7 +485,14 @@ export interface ScreenOptions {
 const RULE_LINE = /^\s*[\u2500-\u257F]+(?: [^\u2500-\u257F]{1,40} [\u2500-\u257F]+)?(?:\s+\S{1,8})?\s*$/;
 /** 입력창 테두리로 볼 가로줄: ─ 가 스무 개 넘는 줄(이름표는 낄 수 있다). 표의 테두리(┼ ┬ 가 섞인 줄)는 아니다. */
 const INPUT_RULE = /^\u2500+(?: [^\u2500-\u257F]{1,40} \u2500+)?$/;
-const isInputRule = (line: string): boolean => INPUT_RULE.test(line) && line.split("\u2500").length > 20;
+function isInputRule(line: string): boolean {
+  if (!INPUT_RULE.test(line)) return false;
+  let count = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    if (line.charCodeAt(i) === 0x2500 && ++count > 20) return true;
+  }
+  return false;
+}
 /** 입력창과 그 아래 꾸밈(상태줄·안내줄)이 차지할 수 있는 줄 수. */
 const FOOTER_REACH = 24;
 /** 입력창이 없는 대화상자 화면 맨 아래에 붙는 상태줄을 찾을 최대 줄 수. */
@@ -535,17 +554,22 @@ export function footerStart(lines: readonly string[]): number {
   return statusFooterStart(lines);
 }
 
-/** 문자열의 터미널 표시 칸 수(전각 2칸, 결합 문자 0칸). 우측 정렬용 긴 공백 뒤는 제외할 수 있다. */
-/** 입력 자리 표시: 왼쪽 1/4 칸 막대. 블록 문자라 글꼴 대신 칸에 직접 긋는다(cells.ts). */
-const CARET = "\u258E";
 /** Codex 의 입력줄. 가로줄 없이 `› ` 로 시작한다. 선택지(`› 1. …`)도 같은 기호라 번호로 시작하면 뺀다. */
 const CODEX_PROMPT = /^\u203a (?!\d+\. )/;
 /** 슬래시 명령의 인자 안내: `[model]`, `<path> [--flag]`. */
 const ARG_HINT = /^[[<][^\]>]*[\]>](?: [[<][^\]>]*[\]>])*$/;
 const isGap = (ch: string): boolean => ch === " " || ch === "\u00a0";
 
-/** 입력창에서 글이 끝나는 줄. 확실히 알아본 입력창만 — Claude·agy 는 두 가로줄 사이, Codex 는 맨 아래의 `› ` 줄. */
-function inputLine(lines: readonly string[]): { at: number; first: boolean; cols: number } | null {
+/** 입력창의 범위와 각 줄의 plain 텍스트(아래쪽 구간). */
+interface InputBox {
+  head: number;
+  last: number;
+  cols: number;
+  sig: string;
+}
+
+/** 확실히 알아본 입력창의 글 줄 범위 — Claude·agy 는 두 가로줄 사이, Codex 는 맨 아래의 `› ` 줄. */
+function inputBox(lines: readonly string[]): InputBox | null {
   const from = Math.max(0, lines.length - FOOTER_REACH);
   const text: string[] = [];
   for (let i = from; i < lines.length; i += 1) text[i] = plain(lines[i]!).trimEnd();
@@ -563,7 +587,9 @@ function inputLine(lines: readonly string[]): { at: number; first: boolean; cols
       if (head < 0) head = i;
       last = i;
     }
-    if (head >= 0 && PROMPT_LINE.test(text[head]!)) return { at: last, first: last === head, cols: displayCols(text[top]!) };
+    if (head >= 0 && PROMPT_LINE.test(text[head]!)) {
+      return { head, last, cols: displayCols(text[top]!), sig: text.slice(head, last + 1).join("\n") };
+    }
   }
   if (rules.length) return null;
   for (let i = lines.length - 1; i >= from; i -= 1) {
@@ -573,25 +599,29 @@ function inputLine(lines: readonly string[]): { at: number; first: boolean; cols
     // 입력창 아래에는 빈 줄 하나와 상태줄 몇 줄뿐이다. 더 있으면 지난 지시(대화 속의 `› `)다.
     let below = 0;
     for (let j = last + 1; j < lines.length; j += 1) if (text[j] !== "") below += 1;
-    return below <= 3 ? { at: last, first: last === i, cols: 0 } : null;
+    return below <= 3 ? { head: i, last, cols: 0, sig: text.slice(i, last + 1).join("\n") } : null;
   }
   return null;
 }
 
-/**
- * 입력창의 글 끝에 막대 한 칸을 넣는다. 에이전트(Claude·agy·Codex)는 터미널의 커서를 그대로 써서 화면 글에 커서가 없고,
- * herdr 도 커서 자리를 주지 않는다 — 그래서 "입력이 들어가는 자리"만 알린다. 화살표로 커서를 글 가운데로 옮겨도 따라가지 않는다.
- * 흐린 글(빈 입력창의 안내 글, 인자 안내)에서는 그 앞에 선다. 넣을 자리의 빈칸 하나를 막대로 바꿔 칸 수를 지킨다.
- */
-export function markInput(lines: readonly string[]): readonly string[] {
-  const found = inputLine(lines);
-  if (!found) return lines;
-  const raw = lines[found.at]!;
+interface ScannedInputLine {
+  gapEnd: number;
+  lastEnd: number;
+  hintAt: number;
+  argHint: boolean;
+  /** 첫 줄 프롬프트 기호와 뒤 공백이 차지하는 표시 칸 수(둘째 줄 이후 들여쓰기 건너뛰기에 쓴다). */
+  promptCols: number;
+  /** 이 줄의 친 글자(그래핌) 시작 위치들(원문 raw 인덱스). collectStops 일 때만 채운다. */
+  stops: number[];
+}
+
+/** 입력창 한 줄을 훑어 프롬프트 끝·글 끝·흐린 안내 시작·그래핌 경계를 구한다. */
+function scanInputLine(raw: string, isFirst: boolean, indentCols: number, collectStops: boolean): ScannedInputLine {
   let style: Style = {};
-  /** 프롬프트 기호와 그 뒤 빈칸 하나가 끝나는 자리(첫 줄만). */
-  let gapEnd = found.first ? -1 : 0;
+  /** 프롬프트 기호와 그 뒤 빈칸 하나(둘째 줄 이후는 들여쓰기 여백)가 끝나는 자리. */
+  let gapEnd = isFirst ? -1 : 0;
   /** 0 기호 앞, 1 기호 바로 뒤(빈칸 하나를 기호에 붙인다), 2 그 뒤. */
-  let phase = found.first ? 0 : 2;
+  let phase = isFirst ? 0 : 2;
   let lastEnd = 0;
   /** 친 글 뒤에 오는 흐린 글이 시작하는 자리(그 앞의 색상 코드부터). 없으면 -1. */
   let hintAt = -1;
@@ -600,9 +630,26 @@ export function markInput(lines: readonly string[]): readonly string[] {
   let last = 0;
   /** 친 글 뒤 두 칸 띄고 다른 색으로 붙는 인자 안내(`/model  [model]`)를 만났다. 흐리지 않고 테마의 옅은 색이라 모양으로 알아본다. */
   let argHint = false;
+  let promptCols = 0;
+  let skippedIndent = 0;
+  let indentDone = isFirst || indentCols <= 0;
+  const rawStops: Array<{ at: number; end: number }> = [];
+  let prevWasZwj = false;
+
+  const pushStop = (at: number, end: number, ch: string): void => {
+    if (!collectStops || hintAt >= 0) return;
+    if ((ch === VS16 || JOINS.test(ch) || prevWasZwj) && rawStops.length > 0) {
+      rawStops[rawStops.length - 1]!.end = end;
+      prevWasZwj = ch === "\u200D";
+      return;
+    }
+    rawStops.push({ at, end });
+    prevWasZwj = false;
+  };
+
   const walk = (chunk: string, base: number): void => {
     if (!chunk || argHint) return;
-    if (phase === 2 && base > textEnd && lastEnd > gapEnd && ARG_HINT.test(chunk.trimEnd()) && isGap(raw[textEnd - 1] ?? "") && isGap(raw[textEnd - 2] ?? "")) {
+    if (isFirst && phase === 2 && base > textEnd && lastEnd > gapEnd && ARG_HINT.test(chunk.trimEnd()) && isGap(raw[textEnd - 1] ?? "") && isGap(raw[textEnd - 2] ?? "")) {
       argHint = true;
       hintAt = textEnd - 1;
       return;
@@ -616,17 +663,36 @@ export function markInput(lines: readonly string[]): readonly string[] {
           phase = 1;
           gapEnd = end;
           lastEnd = end;
+          promptCols += charCols(ch, 0);
+        } else {
+          promptCols += 1;
         }
       } else if (phase === 1 && gap) {
         phase = 2;
         gapEnd = end;
+        promptCols += 1;
       } else {
         phase = 2;
+        if (!indentDone) {
+          if (gap && skippedIndent < indentCols) {
+            skippedIndent += 1;
+            gapEnd = end;
+            lastEnd = end;
+            at = end;
+            continue;
+          }
+          indentDone = true;
+        }
         if (!gap) {
           if (!style.dim) {
             lastEnd = end;
             hintAt = -1;
-          } else if (hintAt < 0) hintAt = at === base ? textEnd : at;
+            pushStop(at, end, ch);
+          } else if (hintAt < 0) {
+            hintAt = at === base ? textEnd : at;
+          }
+        } else if (hintAt < 0) {
+          pushStop(at, end, ch);
         }
       }
       at = end;
@@ -639,19 +705,82 @@ export function markInput(lines: readonly string[]): readonly string[] {
     if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
   }
   walk(raw.slice(last), last);
-  if (gapEnd < 0) return lines;
-  // 흐린 글은 친 글이 아니다 — 빈 입력창의 안내 글, 친 글 뒤에 붙는 인자 안내. 커서는 그 첫 글자 위에 있으니 막대는 그 앞에 선다.
-  const at = Math.max(hintAt, lastEnd, gapEnd);
-  // 글이 입력창 폭을 다 채웠으면 넣지 않는다 — 한 칸이 늘어 칸 지킴 화면이 옆으로 밀린다(커서는 어차피 다음 줄에 있다).
-  if (found.cols > 0 && displayCols(plain(raw)) >= found.cols) return lines;
+  const stops = collectStops ? rawStops.filter((s) => s.end <= lastEnd).map((s) => s.at) : [];
+  return { gapEnd, lastEnd, hintAt, argHint, promptCols, stops };
+}
+
+interface CaretResult {
+  lines: readonly string[];
+  found: boolean;
+  hasText: boolean;
+  maxBack: number;
+  clampedBack: number;
+  multiLine: boolean;
+  sig: string;
+}
+
+/**
+ * 입력창의 글 끝(또는 끝에서 back 글자 왼쪽)에 폭 0 커서 표식(CARET_MARK)을 넣는다.
+ * 에이전트(Claude·agy·Codex)는 터미널의 커서를 그대로 써서 화면 글에 커서가 없고 herdr 도 커서 자리를 주지 않으므로,
+ * 기본은 글 끝에 세우고 웹에서 보낸 좌우 방향키·Home·End 입력을 따라 글 가운데로 옮긴다.
+ */
+function applyInputCaret(lines: readonly string[], back: number, hidden: boolean, prefound?: InputBox | null): CaretResult {
+  const box = prefound === undefined ? inputBox(lines) : prefound;
+  if (!box) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
+  const multiLine = box.last > box.head;
+  const firstScan = scanInputLine(lines[box.head]!, true, 0, back > 0 && !hidden);
+  if (firstScan.gapEnd < 0) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
+  const indentCols = firstScan.promptCols;
+  const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, indentCols, back > 0 && !hidden) : firstScan;
+  const hasText = multiLine || lastScan.lastEnd > lastScan.gapEnd;
+  if (hidden) return { lines, found: true, hasText, maxBack: 0, clampedBack: back, multiLine, sig: box.sig };
+
+  // 끝에서 왼쪽으로 옮긴 상태면 입력창의 모든 줄에서 그래핌 자리를 모아 목표 줄·위치를 찾는다.
+  if (back > 0 && hasText) {
+    const positions: Array<{ line: number; at: number }> = [];
+    for (let i = box.head; i <= box.last; i += 1) {
+      const scan = i === box.head ? firstScan : i === box.last ? lastScan : scanInputLine(lines[i]!, false, indentCols, true);
+      for (const at of scan.stops) positions.push({ line: i, at });
+      if (i < box.last) {
+        const lineCols = displayCols(plain(lines[i]!));
+        // 개행으로 끊긴 윗줄(폭을 채우지 않은 줄이나 빈 줄)은 줄 끝도 커서가 머무는 자리 1칸이다.
+        if (scan.stops.length === 0 || box.cols === 0 || lineCols < box.cols - 3) {
+          positions.push({ line: i, at: Math.max(scan.lastEnd, scan.gapEnd) });
+        }
+      }
+    }
+    const maxBack = positions.length;
+    const clampedBack = Math.min(back, maxBack);
+    if (clampedBack > 0) {
+      const target = positions[maxBack - clampedBack]!;
+      const raw = lines[target.line]!;
+      const out = lines.slice();
+      out[target.line] = raw.slice(0, target.at) + CARET_MARK + raw.slice(target.at);
+      return { lines: out, found: true, hasText, maxBack, clampedBack, multiLine, sig: box.sig };
+    }
+  }
+
+  // 글 끝(또는 빈 입력창의 안내 글 앞): 폭 0 막대라 칸 수를 늘리지 않는다.
+  const raw = lines[box.last]!;
+  const at = Math.max(lastScan.hintAt, lastScan.lastEnd, lastScan.gapEnd);
+  // 글이 입력창 폭을 다 채웠으면 끝 막대는 넣지 않는다(오른쪽 끝 밖으로 2px 넘침 방지).
+  if (box.cols > 0 && displayCols(plain(raw)) >= box.cols) {
+    return { lines, found: true, hasText, maxBack: 0, clampedBack: 0, multiLine, sig: box.sig };
+  }
   // 기호 뒤에 빈칸이 없으면(agy 의 빈 입력창) 하나 둔다 — 커서는 기호에서 한 칸 떨어져 선다.
-  const pad = found.first && at === gapEnd && !isGap(raw[gapEnd - 1] ?? "") ? " " : "";
-  // 글 끝에서는 뒤따르는 색상 코드(대개 초기화)를 지나서 서고(기호나 글의 색을 입지 않게) 빈칸 하나를 막대로 바꾼다.
-  const codes = hintAt >= 0 ? "" : /^(?:\x1b\[[0-9;:]*m)*/.exec(raw.slice(at))![0];
-  const rest = raw.slice(at + codes.length);
+  const pad = !multiLine && at === lastScan.gapEnd && !isGap(raw[lastScan.gapEnd - 1] ?? "") ? " " : "";
+  // 글 끝에서는 뒤따르는 색상 코드(대개 초기화)를 지나서 서고(기호나 글의 색을 입지 않게) 표식을 넣는다.
+  const codes = lastScan.hintAt >= 0 ? "" : /^(?:\x1b\[[0-9;:]*m)*/.exec(raw.slice(at))![0];
   const out = lines.slice();
-  out[found.at] = raw.slice(0, at) + codes + pad + CARET + (hintAt >= 0 && !argHint ? rest : rest.replace(/^ /, ""));
-  return out;
+  out[box.last] = raw.slice(0, at) + codes + pad + CARET_MARK + raw.slice(at + codes.length);
+  return { lines: out, found: true, hasText, maxBack: 0, clampedBack: 0, multiLine, sig: box.sig };
+}
+
+/**
+ * 입력창의 글 끝(또는 끝에서 back 글자 왼쪽)에 커서 표식을 넣는다.
+ */
+export function markInput(lines: readonly string[], back = 0): readonly string[] {
+  return applyInputCaret(lines, back, false).lines;
 }
 
 export function displayCols(text: string, trimRightGap = false): number {
@@ -1860,6 +1989,14 @@ export class TermScreen {
     | undefined;
   /** 칸 눈금을 아직 맞추지 않았다 — 문서에 붙은 뒤 첫 그리기에서 맞춘다. */
   private untuned = true;
+  /** 입력창 글 끝에서 왼쪽으로 물러난 커서 칸 수(0 이면 끝, Infinity 면 맨 앞). */
+  private caretBack = 0;
+  /** 단어 이동·여러 줄 상하 이동처럼 정확한 자리를 알 수 없을 때 막대를 숨긴다. */
+  private caretHidden = false;
+  /** 직전 그리기에서 알아본 입력창 상태 — 없는 화면에서는 방향키 재그리기를 건너뛴다. */
+  private inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+  /** 웹 키 입력을 마지막으로 보낸 시각 — 이 창 안에서 난 변경과 외부(PC 터미널) 변경을 구분한다. */
+  private localEditAt = 0;
 
   constructor(private readonly options: ScreenOptions = {}) {
     this.el.className = "term";
@@ -2035,6 +2172,7 @@ export class TermScreen {
     this.stop();
     this.paneId = paneId;
     this.back = back;
+    if (!same) this.resetCaret();
     // 같은 화면에 다시 붙는 것이면, 새 화면이 올 때까지 보던 것을 그대로 둔다.
     if (!same || !this.raw) {
       this.raw = undefined;
@@ -2097,6 +2235,102 @@ export class TermScreen {
     this.frame = 0;
     clearTimeout(this.restTimer);
     this.restTimer = undefined;
+    this.resetCaret();
+  }
+
+  private resetCaret(): void {
+    this.caretBack = 0;
+    this.caretHidden = false;
+    this.localEditAt = 0;
+    this.inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+  }
+
+  /** 웹에서 보낸 키 입력에 맞춰 입력창 커서 오프셋을 옮기고, 바뀐 경우에만 다시 그린다. */
+  applyCaret(action: CaretAction): void {
+    if (this.back > 0 || !this.inputState.found) return;
+    const prevBack = this.caretBack;
+    const prevHidden = this.caretHidden;
+    const recentLocal = performance.now() - this.localEditAt < LOCAL_EDIT_WINDOW_MS;
+    const hasText = this.inputState.hasText || recentLocal;
+    switch (action.kind) {
+      case "left":
+        if (this.caretHidden || !hasText) return;
+        this.caretBack = this.inputState.maxBack > 0 ? Math.min(this.inputState.maxBack, this.caretBack + 1) : this.caretBack + 1;
+        break;
+      case "right":
+        if (this.caretHidden) return;
+        this.caretBack = Math.max(0, this.caretBack - 1);
+        break;
+      case "home":
+        this.caretHidden = false;
+        this.caretBack = hasText ? Infinity : 0;
+        break;
+      case "end":
+        this.caretHidden = false;
+        this.caretBack = 0;
+        break;
+      case "delete":
+        this.localEditAt = performance.now();
+        if (!this.caretHidden && this.caretBack > 0) this.caretBack -= 1;
+        break;
+      case "edit":
+        this.localEditAt = performance.now();
+        break;
+      case "vertical":
+        this.localEditAt = performance.now();
+        if (this.inputState.multiLine) this.caretHidden = true;
+        else {
+          this.caretHidden = false;
+          this.caretBack = 0;
+        }
+        break;
+      case "reset":
+        this.localEditAt = performance.now();
+        this.caretHidden = false;
+        this.caretBack = 0;
+        break;
+      case "hide":
+        this.caretHidden = true;
+        break;
+    }
+    if (this.caretBack !== prevBack || this.caretHidden !== prevHidden) this.redraw();
+  }
+
+  /** pane 으로 보낸 원시 입력을 해석해 커서 추적에 반영한다. */
+  applyInput(input: Input): void {
+    const action = classifyInput(input);
+    if (action) this.applyCaret(action);
+  }
+
+  /** 입력창에 커서 표식을 넣고, 외부(PC 터미널) 변경이 감지되면 오프셋을 끝으로 되돌린다. */
+  private decorateInput(lines: readonly string[]): readonly string[] {
+    const box = inputBox(lines);
+    if (!box) {
+      this.caretBack = 0;
+      this.caretHidden = false;
+      this.inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+      return lines;
+    }
+    if (this.inputState.found && box.sig !== this.inputState.sig && performance.now() - this.localEditAt > LOCAL_EDIT_WINDOW_MS) {
+      // 웹에서 편집 키를 보내지 않았는데 입력글이 바뀌었다(PC 터미널 편집·상태 전환) — 오프셋을 끝으로 초기화한다.
+      this.caretBack = 0;
+      this.caretHidden = false;
+    }
+    const res = applyInputCaret(lines, this.caretBack, this.caretHidden, box);
+    if (!res.found || !res.hasText) {
+      this.caretBack = 0;
+      this.caretHidden = false;
+    } else if (!this.caretHidden) {
+      this.caretBack = res.clampedBack;
+    }
+    this.inputState = {
+      found: res.found,
+      hasText: res.hasText,
+      maxBack: res.maxBack,
+      multiLine: res.multiLine,
+      sig: res.sig,
+    };
+    return res.lines;
   }
 
   get running(): boolean {
@@ -2280,10 +2514,9 @@ export class TermScreen {
 
     // 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)은 좌·우를 독립 풀·컨테이너로 그린다.
     // 합쳐진 1줄을 통째로 키로 삼으면 한쪽만 굴려도 모든 줄의 키가 달라져 85줄(2,400+ span)을 매 프레임 갈아엎는다.
-    // 입력 자리 표시는 지금 화면에만 넣는다. 접는 화면은 나뉜 창을 쌓은 뒤에 찾는다(쌓기 전에는 입력창 가로줄에 옆 창이 붙어 있다).
+    // 입력 자리 표시는 지금 화면에만 넣는다. 분할 화면은 나눈 뒤 왼쪽 창에만, 접는 화면은 나뉜 창을 쌓은 뒤에 넣는다.
     const live = this.back === 0;
-    if (live && !reflow) raw = markInput(raw);
-    const split = !reflow && !tail && this.back === 0 ? findSplitRegion(raw, this.splitHint) : null;
+    const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint) : null;
     if (split) {
       this.splitHint = split.col;
       const prev = this.splitView;
@@ -2305,7 +2538,7 @@ export class TermScreen {
         rightLines[i] = r;
         if (allIsolated && (!startsWithReset(r) || !(r.endsWith("\x1b[0m") || r.endsWith("\x1b[m")))) allIsolated = false;
       }
-      if (raw === screen) leftLines = markInput(leftLines);
+      leftLines = this.decorateInput(leftLines);
       let leftRows: Row[];
       let rightRows: Row[];
       let leftSame = false;
@@ -2386,7 +2619,8 @@ export class TermScreen {
       this.splitView = undefined;
       this.splitHint = 0;
     }
-    if (!reflow && !tail && this.back === 0) {
+    if (!reflow && !tail && live) {
+      raw = this.decorateInput(raw);
       const m = matchRows(this.rows, raw, {}, false);
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
@@ -2395,7 +2629,7 @@ export class TermScreen {
     }
     let style: Style = {};
     const flowed = reflow ? liftSideBoxes(stackPanes(raw) ?? raw) : raw;
-    let rows = (reflow && live ? markInput(flowed) : flowed).map((full) => {
+    let rows = (live ? this.decorateInput(flowed) : flowed).map((full) => {
       const line = reflow ? trimTrailing(full) : full;
       const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
       // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
@@ -2582,6 +2816,46 @@ interface Mods {
 
 type Input = { text?: string; keys?: string[]; raw?: boolean };
 
+/** 웹에서 보낸 편집 키의 에코로 인정하는 시간 창(ms). 이보다 늦은 입력창 변화는 외부(PC 터미널) 편집으로 본다. */
+const LOCAL_EDIT_WINDOW_MS = 2000;
+
+export type CaretAction =
+  | { kind: "left" }
+  | { kind: "right" }
+  | { kind: "home" }
+  | { kind: "end" }
+  | { kind: "delete" }
+  | { kind: "edit" }
+  | { kind: "vertical" }
+  | { kind: "reset" }
+  | { kind: "hide" };
+
+/** pane 으로 보낸 입력이 입력창 커서 위치에 어떤 영향을 주는지 분류한다. 스크롤 등 무관한 입력은 null. */
+export function classifyInput(input: Input): CaretAction | null {
+  if (input.keys?.length) {
+    const key = input.keys[input.keys.length - 1]!.toLowerCase();
+    if (key === "left") return { kind: "left" };
+    if (key === "right") return { kind: "right" };
+    if (key === "up" || key === "down") return { kind: "vertical" };
+    if (key === "backspace") return { kind: "edit" };
+    if (key === "enter" || key === "esc" || key === "tab") return { kind: "reset" };
+    if (key === "shift+enter" || key === "alt+enter") return { kind: "edit" };
+    if (/(?:^|\+)(?:left|right|up|down)$/.test(key)) return { kind: "hide" };
+    return null;
+  }
+  const text = input.text;
+  if (!text) return null;
+  if (text === "\x1b[H" || text === "\x1b[1~" || text === "\x01" || text === "\x15") return { kind: "home" };
+  if (text === "\x1b[F" || text === "\x1b[4~" || text === "\x05" || text === "\x0b") return { kind: "end" };
+  if (text === "\x1b[3~") return { kind: "delete" };
+  if (text === "\x17") return { kind: "edit" };
+  if (text === "\x03" || text === "\x04" || text === "\x12") return { kind: "reset" };
+  if (text === "\x1bb" || text === "\x1bf" || text === "\x1bB" || text === "\x1bF") return { kind: "hide" };
+  // 페이지 넘기기·휠 신호·알 수 없는 제어 시퀀스는 입력 커서를 건드리지 않는다.
+  if (text.startsWith("\x1b") || (text.length === 1 && text.charCodeAt(0) < 0x20)) return null;
+  return { kind: "edit" };
+}
+
 /** 키 하나(KeyboardEvent.key 의 값)와 조합 키를 pane 으로 보낼 입력으로 바꾼다. 보낼 것이 없으면 null. */
 function chord(key: string, mods: Mods): Input | null {
   const logical = LOGICAL[key];
@@ -2670,6 +2944,8 @@ export class TermKeys {
   onLeave: (() => void) | undefined;
   /** 걸어 둔 조합 키가 바뀌었다. */
   onHeld: ((which: "ctrl" | "alt", on: boolean) => void) | undefined;
+  /** 입력창 커서 위치에 영향을 주는 키를 보냈다. */
+  onCaret: ((action: CaretAction) => void) | undefined;
 
   constructor(private readonly paneOf: () => string) {
     this.ime.className = "ime";
@@ -2793,6 +3069,10 @@ export class TermKeys {
 
   send(input: { text?: string; keys?: string[]; raw?: boolean }, pane = this.paneOf()): void {
     if (!pane) return;
+    if (pane === this.paneOf()) {
+      const action = classifyInput(input);
+      if (action) this.onCaret?.(action);
+    }
     this.sending += 1;
     void sendInput(pane, input)
       .catch((e: Error) => this.onError?.(e.message))
@@ -2976,6 +3256,7 @@ export class TermOverlay {
     this.keys.onError = (message) => this.onError?.(message);
     this.keys.onLeave = () => this.close();
     this.keys.onHeld = (which, on) => this.latchBtns[which]?.setAttribute("aria-pressed", String(on));
+    this.keys.onCaret = (action) => this.screen.applyCaret(action);
     this.body.className = "body";
     this.body.append(this.screen.el, this.ime);
     this.root.append(head, soft, this.body);
