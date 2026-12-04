@@ -25,7 +25,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { classifyInput, codeToKey, keyToInput, markInput } = await import("./term.ts");
+const { blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -106,5 +106,78 @@ describe("markInput", () => {
     expect(atEnd[1]).toBe("❯ hello\uFDD0");
     const moved = markInput(bottomLines, 2);
     expect(moved[1]).toBe("❯ hel\uFDD0lo");
+  });
+});
+
+describe("flow 클릭 좌표 역매핑", () => {
+  test("blankColumns 로 생략한 빈 열을 undropCol 이 원본 열로 되돌린다", () => {
+    const box = [
+      `╭${"─".repeat(60)}╮ [-]`,
+      `│ [ Submit ]  Clear  9: Default dialog  Close${" ".repeat(16)}│`,
+      `╰${"─".repeat(60)}╯`,
+    ];
+    const drop = blankColumns(box)!;
+    expect(drop).not.toBeNull();
+    // 앞쪽 "[ Submit ]" 구간(col 2..11)은 그대로 유지된다.
+    expect(undropCol(4, drop)).toBe(4);
+    // 오른쪽 꼬리 "[-]" 는 drop 으로 생략된 구간을 건너뛰어 원본 열(63)로 복원된다.
+    const shownTop = dropColumns(box[0]!, drop);
+    const trailStart = shownTop.indexOf("[-]");
+    expect(undropCol(trailStart, drop)).toBe(box[0]!.indexOf("[-]"));
+    expect(mapFlowCell({ row: 5, col: 0, drop, trailCol: trailStart }, 1, true)).toEqual({
+      col: box[0]!.indexOf("[-]") + 2,
+      row: 5,
+    });
+  });
+
+  test("panelLinesMapped 가 이어 붙인 다음 줄의 좌표도 각 원본 행·열로 역매핑한다", () => {
+    const box = [
+      `╭${"─".repeat(22)}╮`,
+      "│ alpha beta gamma del │",
+      "│ epsilon zeta         │",
+      `╰${"─".repeat(22)}╯`,
+    ];
+    const res = panelLinesMapped(box);
+    expect(res.lines[2]).toBeNull();
+    const joined = res.joins.get(1);
+    expect(joined).toBeDefined();
+    expect(joined!.length).toBe(1);
+    const j = joined![0]!;
+    const segs = [
+      { startCol: 0, row: 10, col: 0, srcCol: 0 },
+      { startCol: j.startCol, row: 11, col: 0, srcCol: j.srcCol },
+    ];
+    // 첫 줄의 'a' (col 2 -> 1-based 3)
+    expect(mapFlowCell({ row: 10, col: 0, segs }, 2)).toEqual({ col: 3, row: 10 });
+    // 이어 붙인 둘째 줄의 'e' (원본 row 11, col 2 -> 1-based 3)
+    expect(mapFlowCell({ row: 10, col: 0, segs }, j.startCol)).toEqual({ col: 3, row: 11 });
+    // 이어 붙인 둘째 줄의 'z' (원본 row 11, col 10 -> 1-based 11)
+    expect(mapFlowCell({ row: 10, col: 0, segs }, j.startCol + 8)).toEqual({ col: 11, row: 11 });
+  });
+
+  test("stackPanes 와 liftSideBoxes 가 재정렬한 오른쪽 창의 열 오프셋과 행 번호를 보존한다", () => {
+    const screen = Array.from({ length: 12 }, (_, i) => `${`left ${i}`.padEnd(25)}│${` right ${i}`.padEnd(25)}`);
+    const origins: Array<{ row: number; col: number }> = [];
+    const stacked = stackPanes(screen, origins);
+    expect(stacked).not.toBeNull();
+    // 오른쪽 창 첫 줄(원본 row 1, 구분선 col 25 다음인 col 26 시작)이 맨 위에 놓인다.
+    expect(origins[0]).toEqual({ row: 1, col: 26 });
+    expect(mapFlowCell(origins[0]!, 1)).toEqual({ col: 28, row: 1 });
+    // 합성 구분선은 row 0 이므로 클릭 불가(null)
+    expect(origins[12]).toEqual({ row: 0, col: 0 });
+    expect(mapFlowCell(origins[12]!, 0)).toBeNull();
+    // 왼쪽 창 첫 줄(원본 row 1, col 0)
+    expect(origins[13]).toEqual({ row: 1, col: 0 });
+
+    const sideScreen = [
+      `${"item 1".padEnd(25)}╭──────────╮`,
+      `${"item 2".padEnd(25)}│ preview  │`,
+      `${"item 3".padEnd(25)}╰──────────╯`,
+    ];
+    const sideOrigins = sideScreen.map((_, i) => ({ row: i + 1, col: 0 }));
+    liftSideBoxes(sideScreen, sideOrigins);
+    expect(sideOrigins[1]).toEqual({ row: 2, col: 25 });
+    expect(mapFlowCell(sideOrigins[1]!, 2)).toEqual({ col: 28, row: 2 });
+    expect(sideOrigins[3]).toEqual({ row: 1, col: 0 });
   });
 });

@@ -400,16 +400,53 @@ function rowCols(row: Row, trimRightGap: boolean): number {
   return trimRightGap ? (row.gapCols ??= displayCols(row.text, true)) : (row.cols ??= displayCols(row.text));
 }
 
+/** 상자 묶음에서 panelLines 가 다음 줄을 앞줄에 이어 붙인 위치. */
+interface PanelJoin {
+  startCol: number;
+  lineIdx: number;
+  srcCol: number;
+}
+
+interface PanelLinesResult {
+  lines: Array<string | null>;
+  joins: Map<number, PanelJoin[]>;
+}
+
+/** 줄 접기(flow) 화면의 한 줄이 원본 터미널의 어느 행·열에서 왔는지. */
+export interface FlowSegment {
+  /** 이 그려진 줄 안에서 조각이 시작하는 0-based 표시 칸. */
+  startCol: number;
+  /** 원본 터미널의 1-based 행 번호. 합성 줄이면 0. */
+  row: number;
+  /** 원본 터미널에서 이 줄의 0번 칸이 놓인 0-based 열 오프셋(분할 오른쪽 창·옆 상자). */
+  col: number;
+  /** 원본(또는 blankColumns 적용 후) 줄에서 이 조각이 시작하는 0-based 표시 칸. */
+  srcCol: number;
+  /** blankColumns 가 뗀 원본 열 표시. */
+  drop?: readonly boolean[];
+}
+
+export interface FlowOrigin {
+  row: number;
+  col: number;
+  drop?: readonly boolean[];
+  segs?: readonly FlowSegment[];
+  /** FRAME_TRAILED(`╭───╮ [-]`)에서 위로 올린 꼬리 텍스트의 shownLine 기준 0-based 시작 칸. */
+  trailCol?: number;
+}
+
 /** 상자 묶음을 고쳐 쓴 결과. 묶음의 줄이 그대로면 다시 계산하지 않는다 — 화면은 대개 한두 줄만 바뀐다. */
 interface BoxForm {
   /** 빈 칸 구간을 뗀 줄들. 뗄 것이 없으면 null. */
   lines: string[] | null;
+  /** blankColumns 가 뗀 원본 열 표시. */
+  drop: boolean[] | null;
   cols: number;
   table: boolean;
-  /** 오른쪽 테두리까지 떼고 넘긴 줄을 이어 붙인 줄들(본문 크기로 넘칠 때). 앞줄에 붙은 줄은 null. 처음 쓸 때 만든다. */
-  panel?: Array<string | null>;
+  /** 오른쪽 테두리까지 떼고 넘긴 줄을 이어 붙인 줄들과 이어 붙인 위치 맵(본문 크기로 넘칠 때). 앞줄에 붙은 줄은 null. 처음 쓸 때 만든다. */
+  panel?: PanelLinesResult;
   /** 위쪽이 잘린 채 접을 때의 줄들과 그때 잘린 줄 수. 잘린 자리가 같은 동안 다시 쓴다. */
-  cutPanel?: { cut: number; lines: Array<string | null> };
+  cutPanel?: { cut: number; lines: Array<string | null>; joins: Map<number, PanelJoin[]> };
 }
 
 function boxForm(group: readonly Row[]): BoxForm {
@@ -418,6 +455,7 @@ function boxForm(group: readonly Row[]): BoxForm {
   const shown = drop ? texts.map((t) => dropColumns(t, drop)) : texts;
   return {
     lines: drop ? group.map((r) => dropColumns(r.line, drop)) : null,
+    drop,
     cols: Math.max(0, ...shown.map((t) => displayCols(t))),
     table: isTable(shown),
   };
@@ -789,6 +827,48 @@ export function displayCols(text: string, trimRightGap = false): number {
   let prev = 0;
   for (const ch of s) cols += prev = charCols(ch, prev);
   return cols;
+}
+
+/** 끝 공백을 유지한 채 표시 칸 수를 센다(클릭 칸 위치 역산용). 빈 줄 표식(\u200b)은 0칸. */
+function rawDisplayCols(text: string): number {
+  let cols = 0;
+  let prev = 0;
+  for (const ch of text) {
+    if (ch === "\u200b") continue;
+    cols += prev = charCols(ch, prev);
+  }
+  return cols;
+}
+
+/** blankColumns 로 뗀 열(drop)을 되돌려, 표시 칸(shownCol)의 원본 0-based 열을 구한다. */
+export function undropCol(shownCol: number, drop?: readonly boolean[]): number {
+  if (!drop) return shownCol;
+  let shown = 0;
+  for (let c = 0; c < drop.length; c += 1) {
+    if (drop[c]) continue;
+    if (shown === shownCol) return c;
+    shown += 1;
+  }
+  return drop.length + (shownCol - shown);
+}
+
+/** 줄 접기 화면의 표시 칸(shownCol)을 원본 터미널의 1-based 셀 좌표(col, row)로 역매핑한다. */
+export function mapFlowCell(origin: FlowOrigin, shownCol: number, trailed = false): { col: number; row: number } | null {
+  if (origin.row <= 0 || shownCol < 0) return null;
+  if (trailed && origin.trailCol !== undefined) {
+    return { col: origin.col + undropCol(origin.trailCol + shownCol, origin.drop) + 1, row: origin.row };
+  }
+  if (origin.segs && origin.segs.length > 0) {
+    let seg = origin.segs[0]!;
+    for (let i = 1; i < origin.segs.length; i += 1) {
+      if (origin.segs[i]!.startCol <= shownCol) seg = origin.segs[i]!;
+      else break;
+    }
+    if (seg.row <= 0) return null;
+    const lineShownCol = seg.srcCol + (shownCol - seg.startCol);
+    return { col: seg.col + undropCol(lineShownCol, seg.drop) + 1, row: seg.row };
+  }
+  return { col: origin.col + undropCol(shownCol, origin.drop) + 1, row: origin.row };
 }
 
 /** 상자 줄: 세로선·모서리로 시작하고 상자 글자로 끝나는 줄(Claude Code 가 그리는 표, 상자에 든 대화상자). */
@@ -1332,9 +1412,10 @@ export function splitColumns(line: string, n: number): [string, string] {
  * 한두 낱말짜리 줄이 생긴다. 넘겼는지는 빈 칸을 떼기 전의 줄(lines)에서 잰다 — 뗀 줄에서는 상자 폭이 가장 긴 줄에 맞춰
  * 줄어, 짧은 줄도 끝에 닿은 것처럼 보인다.
  */
-export function panelLines(lines: readonly string[], shownLines: readonly string[] = lines): Array<string | null> {
+export function panelLinesMapped(lines: readonly string[], shownLines: readonly string[] = lines): PanelLinesResult {
   const out: Array<string | null> = [];
   const borders: string[] = [];
+  const joins = new Map<number, PanelJoin[]>();
   let open = -1;
   let indent = 0;
   let end = 0;
@@ -1360,7 +1441,12 @@ export function panelLines(lines: readonly string[], shownLines: readonly string
     // 색·흐림이 바뀌면 다른 글이다 — 미리보기를 끊은 자리의 "Show all · N more lines", 꽉 찬 제목 밑의 부제.
     const [first, last] = edgeLooks(line, hang);
     if (open >= 0 && body && !mark && hang === indent && end + 1 + word > edge && first === tail) {
-      const [lead, rest] = splitColumns(shown, PANEL_HEAD.exec(plain(shown))?.[0].length ?? 0);
+      const srcCol = PANEL_HEAD.exec(plain(shown))?.[0].length ?? 0;
+      const [lead, rest] = splitColumns(shown, srcCol);
+      const startCol = rawDisplayCols(plain(out[open]!)) + 1;
+      let list = joins.get(open);
+      if (!list) joins.set(open, (list = []));
+      list.push({ startCol, lineIdx: i, srcCol });
       out[open] += ` ${lead.match(/\x1b[^a-zA-Z]*[a-zA-Z]/g)?.join("") ?? ""}${rest}`;
       out.push(null);
     } else {
@@ -1373,7 +1459,11 @@ export function panelLines(lines: readonly string[], shownLines: readonly string
     edge = border - 1;
     tail = last;
   });
-  return out.map((line, i) => (line === null ? null : line + borders[i]!));
+  return { lines: out.map((line, i) => (line === null ? null : line + borders[i]!)), joins };
+}
+
+export function panelLines(lines: readonly string[], shownLines: readonly string[] = lines): Array<string | null> {
+  return panelLinesMapped(lines, shownLines).lines;
 }
 
 /** 세로로 나뉜 창의 구분선 글자. */
@@ -1487,7 +1577,7 @@ function cutPane(line: string, info: PaneLine, col: number, width: number): Pane
  * 그리기마다 불린다. 줄마다 재는 것(색상 코드를 뺀 글, 구분선 칸, 가른 양쪽)은 줄에 적어 두고 다시 쓴다 — 스피너 한 줄만
  * 바뀐 화면에서 모든 줄을 다시 재면 넓은 pane(302칸 × 85줄)에 6ms 가 들었다.
  */
-export function stackPanes(lines: readonly string[]): string[] | null {
+export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]): string[] | null {
   if (lines.filter((l) => l.includes("│") || l.includes("┃") || l.includes("║")).length < SPLIT_MIN_ROWS) return null;
   const seen = new Map<string, PaneLine>();
   const infos = lines.map((line) => {
@@ -1539,6 +1629,13 @@ export function stackPanes(lines: readonly string[]): string[] | null {
     if (cut.bare?.surface !== surface || !cut.bare) cut.bare = { surface, line: surface ? cut.right.split(surface).join("\x1b[49m") : cut.right };
     return cut.bare.line;
   });
+  if (outOrigins) {
+    for (let i = 0; i < start; i += 1) outOrigins.push({ row: i + 1, col: 0 });
+    for (let k = from; k < to; k += 1) outOrigins.push({ row: start + k + 1, col: col + 1 });
+    outOrigins.push({ row: 0, col: 0 });
+    for (let k = 0; k < cuts.length; k += 1) outOrigins.push({ row: start + k + 1, col: 0 });
+    for (let i = end; i < lines.length; i += 1) outOrigins.push({ row: i + 1, col: 0 });
+  }
   return [...lines.slice(0, start), ...right, `\x1b[0m\x1b[2m${"─".repeat(24)}\x1b[0m`, ...cuts.map((cut) => cut.left), ...lines.slice(end)];
 }
 
@@ -1555,8 +1652,9 @@ const BOX_LEAD = /^\s*[\u2500-\u257F]/;
  * 줄 수가 적고, 세로선의 위아래가 모서리라 표로 본다. 떼어 낸 상자는 줄 맨 앞에서 시작하므로 여느 글 상자처럼 접힌다.
  * 그런 상자가 없으면 받은 줄들을 그대로 돌려준다(상자 윗모서리가 든 줄만 잰다).
  */
-export function liftSideBoxes(lines: readonly string[]): readonly string[] {
+export function liftSideBoxes(lines: readonly string[], origins?: FlowOrigin[]): readonly string[] {
   let out: string[] | undefined;
+  let outOrig: FlowOrigin[] | undefined;
   let done = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -1569,7 +1667,9 @@ export function liftSideBoxes(lines: readonly string[]): readonly string[] {
     if (col < SPLIT_MIN_SIDE) continue;
     const end = displayCols(text);
     const box: string[] = [];
+    const boxOrig: FlowOrigin[] = [];
     const left: string[] = [];
+    const leftOrig: FlowOrigin[] = [];
     let j = i;
     let closed = false;
     for (; j < lines.length && !closed; j += 1) {
@@ -1582,15 +1682,29 @@ export function liftSideBoxes(lines: readonly string[]): readonly string[] {
       else if (j > i && !SIDE_BODY.test(side)) break;
       // 상자의 글은 줄 앞에서 이어지던 스타일로 시작해야 한다(stackPanes 의 cutPane 과 같다).
       box.push(`\x1b[0m${head.match(SGR_ONLY)?.join("") ?? ""}${rest}`);
-      if (plain(head).trim() !== "") left.push(head);
+      const base = origins?.[j];
+      if (base) boxOrig.push({ row: base.row, col: base.col + col });
+      if (plain(head).trim() !== "") {
+        left.push(head);
+        if (base) leftOrig.push(base);
+      }
     }
     if (!closed || box.length < 3 || left.length === 0) continue;
     out ??= [];
     out.push(...lines.slice(done, i), ...box, ...left);
+    if (origins) {
+      outOrig ??= [];
+      outOrig.push(...origins.slice(done, i), ...boxOrig, ...leftOrig);
+    }
     done = j;
     i = j - 1;
   }
-  return out ? [...out, ...lines.slice(done)] : lines;
+  if (!out) return lines;
+  if (origins && outOrig) {
+    outOrig.push(...origins.slice(done));
+    origins.splice(0, origins.length, ...outOrig);
+  }
+  return [...out, ...lines.slice(done)];
 }
 
 /** 글 상자의 위·아래 테두리와 가름줄(╭───╮ ╰───╯ ├───┤): 양 끝 모서리 사이의 가로줄만 화면 폭에 맞춰 자른다. */
@@ -1927,6 +2041,135 @@ function syncChildren(parent: HTMLElement, nodes: readonly Node[]): boolean {
   return changed;
 }
 
+function firstTextNode(root: Node): Text | null {
+  if (root.nodeType === Node.TEXT_NODE) return root as Text;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  return walker.nextNode() as Text | null;
+}
+
+function lastTextNode(root: Node): Text | null {
+  if (root.nodeType === Node.TEXT_NODE) return root as Text;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let last: Text | null = null;
+  let n: Node | null;
+  while ((n = walker.nextNode())) last = n as Text;
+  return last;
+}
+
+function charRect(node: Text, idx: number): { rect: DOMRect; len: number } | null {
+  const data = node.data;
+  if (idx < 0 || idx >= data.length) return null;
+  const code = data.charCodeAt(idx);
+  const len = code >= 0xd800 && code <= 0xdbff && idx + 1 < data.length ? 2 : 1;
+  const range = document.createRange();
+  range.setStart(node, idx);
+  range.setEnd(node, idx + len);
+  const rect = range.getBoundingClientRect();
+  return rect.width > 0 || rect.height > 0 ? { rect, len } : null;
+}
+
+function prevCharIndex(data: string, offset: number): number {
+  if (offset <= 0) return -1;
+  let i = offset - 1;
+  const code = data.charCodeAt(i);
+  if (i > 0 && code >= 0xdc00 && code <= 0xdfff) i -= 1;
+  return i;
+}
+
+/** 줄 접기 화면에서 (clientX, clientY)에 놓인 텍스트 노드와 글자 위치를 구한다. */
+function resolveTextHit(
+  scopeEl: HTMLElement,
+  hitEl: Element,
+  clientX: number,
+  clientY: number,
+  approxCell: number,
+): { node: Text; offset: number; extraCols: number } | null {
+  const doc = document as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  };
+  let node: Node | null = null;
+  let offset = 0;
+  if (typeof doc.caretPositionFromPoint === "function") {
+    const pos = doc.caretPositionFromPoint(clientX, clientY);
+    if (pos) {
+      node = pos.offsetNode;
+      offset = pos.offset;
+    }
+  } else if (typeof doc.caretRangeFromPoint === "function") {
+    const range = doc.caretRangeFromPoint(clientX, clientY);
+    if (range) {
+      node = range.startContainer;
+      offset = range.startOffset;
+    }
+  }
+  if (node && node.nodeType === Node.ELEMENT_NODE && scopeEl.contains(node)) {
+    const child = node.childNodes[offset] ?? node.childNodes[offset - 1];
+    if (child) {
+      const fromEnd = offset >= node.childNodes.length;
+      const tn = fromEnd ? lastTextNode(child) : firstTextNode(child);
+      if (tn) {
+        node = tn;
+        offset = fromEnd ? tn.data.length : 0;
+      }
+    }
+  }
+  if (!node || !scopeEl.contains(node) || node.nodeType !== Node.TEXT_NODE) {
+    const fallback = firstTextNode(hitEl);
+    if (!fallback || !scopeEl.contains(fallback)) return null;
+    node = fallback;
+    offset = 0;
+  }
+  const text = node as Text;
+  if (!text.data || text.data === "\u200b") return null;
+
+  // caretPositionFromPoint 는 경계(글자 왼쪽·오른쪽)를 돌려주므로 offset 과 offset-1 의 실제 사각형을 비교해 눌린 글자를 고른다.
+  const candIndices: number[] = [];
+  if (offset < text.data.length) candIndices.push(offset);
+  const prevIdx = prevCharIndex(text.data, offset);
+  if (prevIdx >= 0) candIndices.push(prevIdx);
+
+  let best: { idx: number; rect: DOMRect; len: number } | null = null;
+  let bestDist = Infinity;
+  for (const idx of candIndices) {
+    const info = charRect(text, idx);
+    if (!info) continue;
+    const { rect, len } = info;
+    const dx = clientX < rect.left ? rect.left - clientX : clientX > rect.right ? clientX - rect.right : 0;
+    const dy = clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+    const dist = dy * 10 + dx;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { idx, rect, len };
+    }
+  }
+  if (!best) return null;
+  const cell = Math.max(4, approxCell);
+  if (clientY < best.rect.top - 6 || clientY > best.rect.bottom + 6) return null;
+  if (clientX < best.rect.left - cell) return null;
+  if (clientX > best.rect.right + cell) {
+    const extraCols = Math.max(1, Math.floor((clientX - best.rect.right) / cell));
+    return { node: text, offset: best.idx + best.len, extraCols };
+  }
+  return { node: text, offset: best.idx, extraCols: 0 };
+}
+
+/** scopeEl 안에서 targetText 의 charOffset 앞까지 차지하는 0-based 표시 칸 수(.edge 테두리 장식 제외). */
+function colBeforeNode(scopeEl: HTMLElement, targetText: Text, charOffset: number): number {
+  const walker = document.createTreeWalker(scopeEl, NodeFilter.SHOW_TEXT);
+  let cols = 0;
+  let n: Node | null;
+  while ((n = walker.nextNode())) {
+    if (n.parentElement?.closest(".edge")) continue;
+    if (n === targetText) {
+      cols += rawDisplayCols((n as Text).data.slice(0, charOffset));
+      return cols;
+    }
+    cols += rawDisplayCols((n as Text).data);
+  }
+  return -1;
+}
+
 /** pane 하나의 화면을 받아 그리는 요소. start 하면 서버의 흐름에 붙고, stop 하면 끊는다. */
 export class TermScreen {
   readonly el = document.createElement("div");
@@ -1975,6 +2218,8 @@ export class TermScreen {
   /** 최근 그린 원문 줄 수·최대 칸 수 — cols/rows 메타데이터가 비어 있거나 지연돼도 클릭 좌표 경계를 놓치지 않게 한다. */
   private rawRows = 0;
   private rawCols = 0;
+  /** 크게 보기 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
+  private flowOrigins: FlowOrigin[] | undefined;
   /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
   private lastHeight = 0;
   private lastTail: number | undefined;
@@ -2066,6 +2311,7 @@ export class TermScreen {
     this.flowing = on;
     this.el.classList.toggle("flow", on);
     this.rows = [];
+    this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
     this.redraw();
@@ -2161,11 +2407,55 @@ export class TermScreen {
 
   /** 화면 좌표(clientX, clientY)가 실제 터미널 칸 안쪽일 때만 1-based 셀 좌표를 돌려준다(클릭용 — 바깥 여백은 null). */
   hitCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
+    if (this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows);
     const maxCols = Math.max(1, cols, this.rawCols);
     const maxRows = Math.max(1, rows || this.rawRows || 10);
     const hit = this.rawCellAt(clientX, clientY, maxCols);
     if (!hit || hit.col < 1 || hit.col > maxCols || hit.row < 1 || hit.row > maxRows) return null;
     return hit;
+  }
+
+  /** 줄 접기(flow) 화면(휴대폰 세로 크게 보기)에서 탭한 글자의 원본 터미널 1-based 셀 좌표를 구한다. */
+  private hitFlowCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
+    const origins = this.flowOrigins;
+    if (!origins || origins.length === 0) return null;
+    const hitEl = document.elementFromPoint(clientX, clientY);
+    if (!hitEl || !this.el.contains(hitEl) || hitEl.closest(".edge") || hitEl.closest(".mascot")) return null;
+    let rowEl: Element | null = hitEl;
+    while (rowEl && rowEl.parentElement !== this.el) rowEl = rowEl.parentElement;
+    if (!rowEl) return null;
+    const rowIdx = Array.prototype.indexOf.call(this.el.children, rowEl);
+    const origin = origins[rowIdx];
+    if (!origin || origin.row <= 0) return null;
+
+    let scopeEl = rowEl as HTMLElement;
+    let trailed = false;
+    if (rowEl.classList.contains("trailed")) {
+      if (rowEl.firstElementChild?.contains(hitEl)) {
+        scopeEl = rowEl.firstElementChild as HTMLElement;
+        trailed = true;
+      } else if (rowEl.lastElementChild?.contains(hitEl)) {
+        scopeEl = rowEl.lastElementChild as HTMLElement;
+      } else {
+        return null;
+      }
+    }
+
+    const hit = resolveTextHit(scopeEl, hitEl, clientX, clientY, this.cellPx || (this.fontPx || FLOW_FONT_PX) * 0.6);
+    if (!hit) return null;
+    if (trailed && hit.extraCols > 0) return null;
+    const baseCol = colBeforeNode(scopeEl, hit.node, hit.offset);
+    if (baseCol < 0) return null;
+    const mapped = mapFlowCell(origin, baseCol + hit.extraCols, trailed);
+    if (!mapped) return null;
+    let rawMaxCols = this.rawCols;
+    if (this.raw) {
+      for (const l of this.raw) rawMaxCols = Math.max(rawMaxCols, displayCols(plain(l)));
+    }
+    const maxCols = Math.max(1, cols, rawMaxCols);
+    const maxRows = Math.max(1, rows || this.rawRows || 10);
+    if (mapped.col < 1 || mapped.col > maxCols || mapped.row < 1 || mapped.row > maxRows) return null;
+    return mapped;
   }
 
   private rawCellAt(clientX: number, clientY: number, maxCols: number): { col: number; row: number } | null {
@@ -2362,6 +2652,7 @@ export class TermScreen {
     this.rows = [];
     this.rawRows = 0;
     this.rawCols = 0;
+    this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
     this.el.textContent = message;
@@ -2542,6 +2833,7 @@ export class TermScreen {
     const live = this.back === 0;
     const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint) : null;
     if (split) {
+      this.flowOrigins = undefined;
       this.splitHint = split.col;
       const prev = this.splitView;
       const take = (p: Map<string, Row[]>, line: string, start: Style): Row => p.get(styleKey(start) + line)?.pop() ?? renderLine(line, start, false);
@@ -2654,6 +2946,7 @@ export class TermScreen {
       this.splitHint = 0;
     }
     if (!reflow && !tail && live) {
+      this.flowOrigins = undefined;
       raw = this.decorateInput(raw);
       const m = matchRows(this.rows, raw, {}, false);
       this.rows = m.rows;
@@ -2662,7 +2955,17 @@ export class TermScreen {
       return;
     }
     let style: Style = {};
-    const flowed = reflow ? liftSideBoxes(stackPanes(raw) ?? raw) : raw;
+    const trackFlow = reflow && !tail && live;
+    let origins: FlowOrigin[] | undefined;
+    let flowed: readonly string[];
+    if (reflow) {
+      const stackedOrig: FlowOrigin[] | undefined = trackFlow ? [] : undefined;
+      const stacked = stackPanes(raw, stackedOrig);
+      if (trackFlow) origins = stacked ? stackedOrig! : raw.map((_, i) => ({ row: i + 1, col: 0 }));
+      flowed = liftSideBoxes(stacked ?? raw, origins);
+    } else {
+      flowed = raw;
+    }
     let rows = (live ? this.decorateInput(flowed) : flowed).map((full) => {
       const line = reflow ? trimTrailing(full) : full;
       const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
@@ -2671,7 +2974,14 @@ export class TermScreen {
       return row;
     });
     this.rows = rows;
-    if (tail || reflow || this.back > 0) while (rows.length > 1 && rows[rows.length - 1]!.text.trim() === "") rows = rows.slice(0, -1);
+    if (tail || reflow || this.back > 0) {
+      let end = rows.length;
+      while (end > 1 && rows[end - 1]!.text.trim() === "") end -= 1;
+      if (end < rows.length) {
+        rows = rows.slice(0, end);
+        if (origins) origins = origins.slice(0, end);
+      }
+    }
     let footerAt = reflow && this.fitFooter ? footerStart(rows.map((r) => r.text)) : -1;
     // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
     // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
@@ -2691,6 +3001,7 @@ export class TermScreen {
       const open = this.unfoldFooter(rows.slice(footerAt), pool);
       if (open) {
         rows = [...rows.slice(0, footerAt), ...open];
+        if (origins) origins = [...origins.slice(0, footerAt), ...open.map(() => ({ row: 0, col: 0 }))];
         unfolded = true;
       }
     }
@@ -2731,22 +3042,58 @@ export class TermScreen {
         if (fits) kept.push([from, to]);
         // 접는 글 상자는 남은 줄만으로 잇는다 — 잘린 윗줄에 이어 붙으면 그 글이 사라진다.
         const cut = Math.max(0, offset - top);
-        const lines = fits
-          ? form.lines
-          : cut
-            ? (form.cutPanel?.cut === cut
-                ? form.cutPanel
-                : (form.cutPanel = { cut, lines: [...new Array<null>(cut).fill(null), ...panelLines(group.slice(cut).map((r) => r.line), form.lines?.slice(cut))] })
-              ).lines
-            : (form.panel ??= panelLines(group.map((r) => r.line), form.lines ?? undefined));
+        let panelData: PanelLinesResult | undefined;
+        if (!fits) {
+          if (cut) {
+            if (form.cutPanel?.cut !== cut) {
+              const res = panelLinesMapped(group.slice(cut).map((r) => r.line), form.lines?.slice(cut));
+              const shifted = new Map<number, PanelJoin[]>();
+              for (const [k, list] of res.joins) shifted.set(k + cut, list.map((j) => ({ ...j, lineIdx: j.lineIdx + cut })));
+              form.cutPanel = { cut, lines: [...new Array<null>(cut).fill(null), ...res.lines], joins: shifted };
+            }
+            panelData = form.cutPanel;
+          } else {
+            panelData = form.panel ??= panelLinesMapped(group.map((r) => r.line), form.lines ?? undefined);
+          }
+        }
+        const lines = fits ? form.lines : panelData!.lines;
         if (!lines) continue;
         if (rows === this.rows) rows = rows.slice();
+        const dropCols = form.drop ?? undefined;
         group.forEach((row, i) => {
           const at = top + i - offset;
           if (at < 0) return;
           const line = lines[i];
-          if (line === null) (gone ??= new Set()).add(at);
-          else rows[at] = this.reline(row, line!, pool, !fits);
+          if (line === null) {
+            (gone ??= new Set()).add(at);
+          } else {
+            rows[at] = this.reline(row, line!, pool, !fits);
+            if (origins) {
+              const base = origins[at]!;
+              let segs: FlowSegment[] | undefined;
+              const joined = panelData?.joins.get(i);
+              if (joined && joined.length > 0) {
+                segs = [{ startCol: 0, row: base.row, col: base.col, srcCol: 0, drop: dropCols }];
+                for (const j of joined) {
+                  const jBase = origins[top + j.lineIdx - offset];
+                  if (jBase) segs.push({ startCol: j.startCol, row: jBase.row, col: jBase.col, srcCol: j.srcCol, drop: dropCols });
+                }
+              }
+              let trailCol: number | undefined;
+              if (!fits) {
+                const tPlain = plain(line!).trimEnd();
+                if (!FRAME_ROW.test(tPlain)) {
+                  const tr = FRAME_TRAILED.exec(tPlain);
+                  if (tr) {
+                    const boxCols = displayCols(tr[1]!);
+                    const restPlain = tPlain.slice(tr[1]!.length);
+                    trailCol = boxCols + (restPlain.length - restPlain.trimStart().length);
+                  }
+                }
+              }
+              origins[at] = { row: base.row, col: base.col, drop: dropCols, segs, trailCol };
+            }
+          }
         });
       }
       this.boxForms = forms;
@@ -2800,7 +3147,11 @@ export class TermScreen {
       this.gridded = gridded;
     }
     const drop = gone;
-    if (drop) rows = rows.filter((_, i) => !drop.has(i));
+    if (drop) {
+      rows = rows.filter((_, i) => !drop.has(i));
+      if (origins) origins = origins.filter((_, i) => !drop.has(i));
+    }
+    this.flowOrigins = origins;
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
     const changed = syncChildren(this.el, rows.map((r) => r.node));
@@ -3485,25 +3836,53 @@ export class TermOverlay {
       e.preventDefault();
       this.ime.focus();
     });
-    // 전체 화면 Claude Code(desk-look 등)의 버튼·오른쪽 패널 포커스를 위해, 드래그·선택이 아닌 좌클릭을 SGR 마우스 클릭으로 보낸다.
-    let clickDown: { x: number; y: number; hadSel: boolean } | null = null;
+    // 전체 화면 Claude Code(desk-look 등)의 버튼·오른쪽 패널 포커스를 위해, 드래그·선택이 아닌 좌클릭·모바일 탭을 SGR 마우스 클릭으로 보낸다.
+    let clickDown: { id: number; x: number; y: number; hadSel: boolean; touch: boolean } | null = null;
+    let lastMouseClick: { x: number; y: number; at: number } | null = null;
+    let touchClickSent = false;
     el.addEventListener("pointerdown", (e) => {
-      if (e.button === 0) clickDown = { x: e.clientX, y: e.clientY, hadSel: Boolean(window.getSelection()?.toString()) };
-      else clickDown = null;
+      touchClickSent = false;
+      if (e.isPrimary && e.button === 0) {
+        clickDown = {
+          id: e.pointerId,
+          x: e.clientX,
+          y: e.clientY,
+          hadSel: Boolean(window.getSelection()?.toString()),
+          touch: e.pointerType === "touch",
+        };
+      } else {
+        clickDown = null;
+      }
     });
-    el.addEventListener("mouseup", (e) => {
+    el.addEventListener("pointercancel", () => {
+      clickDown = null;
+    });
+    el.addEventListener("pointerup", (e) => {
       const down = clickDown;
       clickDown = null;
-      if (!down || e.button !== 0 || e.detail > 1 || down.hadSel) return;
-      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return;
+      if (!down || !e.isPrimary || e.pointerId !== down.id || e.button !== 0 || down.hadSel) return;
+      const slop = down.touch ? 10 : 5;
+      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= slop) return;
       if (window.getSelection()?.toString()) return;
-      if (!this.wheels || this.flowMedia.matches || this.screen.scrollback > 0) return;
+      if (!down.touch) {
+        const now = performance.now();
+        const isDbl = lastMouseClick !== null && now - lastMouseClick.at < 350 && Math.hypot(e.clientX - lastMouseClick.x, e.clientY - lastMouseClick.y) < 5;
+        lastMouseClick = { x: e.clientX, y: e.clientY, at: now };
+        if (isDbl) return;
+      }
+      if (!this.wheels || this.screen.scrollback > 0) return;
       const pos = this.screen.hitCell(e.clientX, e.clientY, this.cols, this.rows);
       if (!pos) return;
+      if (down.touch) touchClickSent = true;
       this.keys.flush();
       this.keys.send({ text: `\x1b[<0;${pos.col};${pos.row}M\x1b[<0;${pos.col};${pos.row}m`, raw: true }, this.screen.pane, false);
     });
     this.body.addEventListener("mouseup", () => {
+      // 모바일 탭으로 터미널 버튼을 눌렀으면 가상 자판을 강제로 띄우지 않는다.
+      if (touchClickSent) {
+        touchClickSent = false;
+        return;
+      }
       // 글을 긁어 복사하는 중이면 초점을 빼앗지 않는다.
       if (!window.getSelection()?.toString()) this.ime.focus({ preventScroll: true });
     });
