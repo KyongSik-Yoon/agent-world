@@ -654,6 +654,8 @@ export function gridRanges(lines: readonly string[], limit: number): Array<[numb
 
 /** 상태줄을 폭에 맞춰 줄일 때의 하한(px). 스타일시트의 .tl.fit 과 같은 값이다. */
 const FIT_MIN_PX = 8;
+/** 표 묶음의 글자 크기를 정할 때 창 폭에서 뺄 여백(px): 화면 상자의 좌우 여백과 스타일시트의 .tl.fit 이 남기는 24px. */
+const GRID_PAD = 48;
 /** 손가락·휠로 굴린 뒤 이만큼(ms)은 스크롤을 사용자가 한 것으로 본다(관성으로 구르는 동안). */
 const USER_SCROLL_MS = 1000;
 /** 오른쪽 정렬용으로 보고 줄일 공백의 길이. */
@@ -1721,6 +1723,8 @@ export class TermScreen {
   private lineEm = LINE_EM;
   /** ResizeObserver 가 기록한 최신 폭(px) — draw 도중 clientWidth 로 강제 리플로우를 유발하지 않게. */
   private lastWidth = 0;
+  /** 지금 그림에 표 묶음(.grid)이 있다 — 폭이 바뀌면 그 글자 크기와 칸 눈금을 다시 맞춘다. */
+  private gridded = false;
   /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
   private lastHeight = 0;
   private lastTail: number | undefined;
@@ -1754,10 +1758,14 @@ export class TermScreen {
       const widthChanged = w !== this.lastWidth;
       if (widthChanged) this.lastWidth = w;
       const tailChanged = this.options.tail !== undefined && this.tailLimit() !== this.lastTail;
-      if ((widthChanged && this.flowing && this.fitFooter) || (tailChanged && this.raw !== undefined)) this.redraw();
+      if ((widthChanged && this.flowing && (this.fitFooter || this.gridded)) || (tailChanged && this.raw !== undefined)) this.redraw();
     }).observe(this.el);
     this.el.textContent = t("화면을 읽는 중…");
-    cellChanged.addEventListener("change", () => this.tune());
+    cellChanged.addEventListener("change", () => {
+      this.tune();
+      // 표 줄은 제 눈금을 따로 걸고 있다 — 다시 그려 새 눈금으로 바꾼다(남은 줄과 새 줄의 눈금이 섞이지 않게).
+      if (this.gridded && this.raw !== undefined) this.redraw();
+    });
     // 아래에 붙이기를 멈추는 것은 사용자가 직접 올렸을 때뿐이다. 브라우저도 스스로 스크롤 이벤트를 낸다(화면 자판이
     // 열리고 닫힐 때, 위쪽 줄 높이가 바뀌어 보던 자리를 지킬 때) — 그것까지 "올려 읽는 중"으로 알면 휴대폰에서 상태줄이
     // 입력칸 밑에 숨은 채 남았다.
@@ -2354,11 +2362,42 @@ export class TermScreen {
       if (!unfolded && footerAt >= 0 && footerAt < rows.length) applyGroup(footerAt, rows.length, true);
       for (const [from, to] of banners) applyGroup(from, to, false);
 
+      // 표 묶음의 글자 크기는 여기서 정해 그 크기의 칸 눈금(cellFit)까지 건다. 크기를 CSS 에 맡기면 눈금을 잴 수 없어 글꼴의 폭으로
+      // 흘렀고, 조각마다 쌓인 오차로 세로선이 줄마다 다른 픽셀에 그어졌다(넓은 표일수록 오른쪽 칸에서 자글거린다).
+      const tuned = new Map<number, CellFit | undefined>();
+      const gridFit = (cols: number): CellFit | undefined => {
+        if (tuned.has(cols)) return tuned.get(cols);
+        const base = this.fontPx || parseFloat(getComputedStyle(this.el).fontSize);
+        const room = (this.lastWidth || this.el.clientWidth) - GRID_PAD;
+        // 크기는 1/4px 계단으로 — 폭을 끌어 바꾸는 동안 크기마다 눈금을 새로 재지 않게.
+        const size = Math.min(base, Math.max(FIT_MIN_PX, Math.floor((room / (cols * 0.62)) * 4) / 4));
+        const fit = size > 0 ? cellFit(size, false) : undefined;
+        tuned.set(cols, fit);
+        return fit;
+      };
+      let gridded = false;
       rows.forEach((row, i) => {
         const cols = fitCols[i]!;
         const fit = cols > 0;
         row.node.classList.toggle("fit", fit && !grid[i]);
         row.node.classList.toggle("grid", fit && grid[i]!);
+        const cell = fit && grid[i] ? gridFit(cols) : undefined;
+        const style = row.node.style;
+        if (cell) {
+          gridded = true;
+          const size = `${cell.size}px`;
+          const width = `${cell.cell}px`;
+          // 같은 크기라도 눈금은 달라진다(글꼴이 늦게 옴, 배율이 다른 모니터로 옮김) — 칸 폭까지 견준다.
+          if (style.fontSize !== size || style.getPropertyValue("--cell") !== width) {
+            style.fontSize = size;
+            style.setProperty("--cell", width);
+            style.letterSpacing = `${cell.spacing}px`;
+          }
+        } else if (style.fontSize) {
+          style.removeProperty("font-size");
+          style.removeProperty("--cell");
+          style.removeProperty("letter-spacing");
+        }
         if (fit) {
           const next = String(cols);
           if (row.node.style.getPropertyValue("--fit-cols") !== next) row.node.style.setProperty("--fit-cols", next);
@@ -2366,6 +2405,7 @@ export class TermScreen {
           row.node.style.removeProperty("--fit-cols");
         }
       });
+      this.gridded = gridded;
     }
     const drop = gone;
     if (drop) rows = rows.filter((_, i) => !drop.has(i));
