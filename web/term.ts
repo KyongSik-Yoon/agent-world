@@ -396,6 +396,8 @@ interface BoxForm {
   table: boolean;
   /** 오른쪽 테두리까지 떼고 넘긴 줄을 이어 붙인 줄들(본문 크기로 넘칠 때). 앞줄에 붙은 줄은 null. 처음 쓸 때 만든다. */
   panel?: Array<string | null>;
+  /** 위쪽이 잘린 채 접을 때의 줄들과 그때 잘린 줄 수. 잘린 자리가 같은 동안 다시 쓴다. */
+  cutPanel?: { cut: number; lines: Array<string | null> };
 }
 
 function boxForm(group: readonly Row[]): BoxForm {
@@ -598,55 +600,55 @@ function isBorderlessTableRow(text: string, jointCols: readonly number[]): boole
  */
 export function gridRanges(lines: readonly string[], limit: number): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
+  // 외곽선 없는 표(agy·Markdown 스타일: `시나리오 | 장면/s` + `───┼───`)를 먼저 찾는다. 칸이 넓어 글이 여러 줄로 넘어간 표는
+  // 마지막 칸이 빈 줄이 세로선으로 시작해 세로선으로 끝나 상자 줄로도 읽힌다 — 상자를 먼저 떼면 표 하나가 여러 묶음으로 쪼개져
+  // 묶음마다 다른 크기로 그려졌다.
+  let floor = 0;
+  for (let k = 0; k < limit; k += 1) {
+    if (!TABLE_SEP.test(lines[k]!)) continue;
+    const joints = sepJointCols(lines[k]!);
+    if (joints.length === 0) continue;
+    let start = k;
+    while (start > floor && isBorderlessTableRow(lines[start - 1]!, joints)) start -= 1;
+    let end = k + 1;
+    while (end < limit && isBorderlessTableRow(lines[end]!, joints)) end += 1;
+    let text = false;
+    for (let r = start; r < end; r += 1) {
+      if (!TABLE_SEP.test(lines[r]!) && HAS_TEXT.test(lines[r]!)) {
+        text = true;
+        break;
+      }
+    }
+    if (text && end - start >= 2) {
+      ranges.push([start, end]);
+      floor = end;
+      k = end - 1;
+    }
+  }
+  // 표 밖에서 상자 줄이 둘 넘게 이어진 묶음.
+  const tables = ranges.length;
+  let t = 0;
   let i = 0;
   while (i < limit) {
+    while (t < tables && ranges[t]![1] <= i) t += 1;
+    if (t < tables && ranges[t]![0] <= i) {
+      i = ranges[t]![1];
+      continue;
+    }
     if (!BOX_ROW.test(lines[i]!)) {
       i += 1;
       continue;
     }
+    const stop = t < tables ? ranges[t]![0] : limit;
     const start = i;
     let text = false;
-    while (i < limit && BOX_ROW.test(lines[i]!)) {
+    while (i < stop && BOX_ROW.test(lines[i]!)) {
       if (HAS_TEXT.test(lines[i]!)) text = true;
       i += 1;
     }
     if (text && i - start >= 2) ranges.push([start, i]);
   }
-  // 상자 묶음 밖에서 외곽선 없는 표(agy·Markdown 스타일: `시나리오 | 장면/s` + `───┼───`)를 찾는다.
-  const gaps: Array<[number, number]> = [];
-  let cursor = 0;
-  for (const [from, to] of ranges) {
-    if (cursor < from) gaps.push([cursor, from]);
-    cursor = to;
-  }
-  if (cursor < limit) gaps.push([cursor, limit]);
-  let added = false;
-  for (const [gapStart, gapEnd] of gaps) {
-    let floor = gapStart;
-    for (let k = gapStart; k < gapEnd; k += 1) {
-      if (!TABLE_SEP.test(lines[k]!)) continue;
-      const joints = sepJointCols(lines[k]!);
-      if (joints.length === 0) continue;
-      let start = k;
-      while (start > floor && isBorderlessTableRow(lines[start - 1]!, joints)) start -= 1;
-      let end = k + 1;
-      while (end < gapEnd && isBorderlessTableRow(lines[end]!, joints)) end += 1;
-      let text = false;
-      for (let r = start; r < end; r += 1) {
-        if (!TABLE_SEP.test(lines[r]!) && HAS_TEXT.test(lines[r]!)) {
-          text = true;
-          break;
-        }
-      }
-      if (text && end - start >= 2) {
-        ranges.push([start, end]);
-        added = true;
-        floor = end;
-        k = end - 1;
-      }
-    }
-  }
-  if (added) ranges.sort((a, b) => a[0] - b[0]);
+  if (tables && ranges.length > tables) ranges.sort((a, b) => a[0] - b[0]);
   return ranges;
 }
 
@@ -2271,8 +2273,13 @@ export class TermScreen {
     this.rows = rows;
     if (tail || reflow || this.back > 0) while (rows.length > 1 && rows[rows.length - 1]!.text.trim() === "") rows = rows.slice(0, -1);
     let footerAt = reflow && this.fitFooter ? footerStart(rows.map((r) => r.text)) : -1;
+    // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
+    // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
+    const whole = rows;
+    const grids = reflow ? gridRanges(whole.map((r) => r.text), footerAt >= 0 ? footerAt : whole.length) : [];
+    let offset = 0;
     if (tail) {
-      const offset = Math.max(0, rows.length - tail);
+      offset = Math.max(0, rows.length - tail);
       rows = rows.slice(-tail);
       if (footerAt >= 0) footerAt = Math.max(0, footerAt - offset);
     }
@@ -2301,32 +2308,45 @@ export class TermScreen {
           grid[i] = isGrid;
         }
       };
-      const body = footerAt >= 0 ? footerAt : rows.length;
-      const grids = gridRanges(rows.map((r) => r.text), body);
       // 표의 모든 줄에서 비어 있는 긴 칸 구간은 떼어 낸다. 배너 상자는 로고 자리가 흐트러지지 않게 두고 따로 맞춘다.
       // 표가 아닌 상자(선택지 대화상자 같은 글 상자)가 본문 크기로도 넘치면, 칸을 지키지 않고 오른쪽 테두리를 떼어 글을 접는다.
       const kept: Array<[number, number]> = [];
       const forms = new Map<string, BoxForm>();
       let bodyCols = 0;
-      for (const [from, to] of grids) {
+      for (const [top, bottom] of grids) {
+        // 묶음의 모양(뗄 칸, 표인지)은 잘린 위쪽까지 넣어 정하고, 그리는 것은 남은 줄만.
+        const to = bottom - offset;
+        if (to <= 0) continue;
+        const from = Math.max(0, top - offset);
         if (banners.some(([b, e]) => from < e && b < to)) {
           kept.push([from, to]);
           continue;
         }
-        const group = rows.slice(from, to);
+        const group = whole.slice(top, bottom);
         const key = group.map((r) => r.key).join("\n");
         const form = this.boxForms.get(key) ?? boxForm(group);
         forms.set(key, form);
         bodyCols ||= Math.max(1, ((this.lastWidth || this.el.clientWidth) - 24) / ((this.fontPx || parseFloat(getComputedStyle(this.el).fontSize)) * 0.62));
         const fits = form.table || form.cols <= bodyCols;
         if (fits) kept.push([from, to]);
-        const lines = fits ? form.lines : (form.panel ??= panelLines(group.map((r) => r.line), form.lines ?? undefined));
+        // 접는 글 상자는 남은 줄만으로 잇는다 — 잘린 윗줄에 이어 붙으면 그 글이 사라진다.
+        const cut = Math.max(0, offset - top);
+        const lines = fits
+          ? form.lines
+          : cut
+            ? (form.cutPanel?.cut === cut
+                ? form.cutPanel
+                : (form.cutPanel = { cut, lines: [...new Array<null>(cut).fill(null), ...panelLines(group.slice(cut).map((r) => r.line), form.lines?.slice(cut))] })
+              ).lines
+            : (form.panel ??= panelLines(group.map((r) => r.line), form.lines ?? undefined));
         if (!lines) continue;
         if (rows === this.rows) rows = rows.slice();
         group.forEach((row, i) => {
+          const at = top + i - offset;
+          if (at < 0) return;
           const line = lines[i];
-          if (line === null) (gone ??= new Set()).add(from + i);
-          else rows[from + i] = this.reline(row, line!, pool, !fits);
+          if (line === null) (gone ??= new Set()).add(at);
+          else rows[at] = this.reline(row, line!, pool, !fits);
         });
       }
       this.boxForms = forms;
