@@ -2143,21 +2143,39 @@ export class TermScreen {
     return this.splitView?.col ?? 0;
   }
 
-  /** 화면 좌표(clientX, clientY)를 SGR 마우스 1-based 셀 좌표(col, row)로 바꾼다. */
+  /** 화면 좌표(clientX, clientY)를 SGR 마우스 1-based 셀 좌표(col, row)로 바꾼다(휠용 — 여백은 끝 셀로 붙임). */
   cellAt(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } {
     const maxCols = Math.max(1, cols);
     const maxRows = Math.max(1, rows || 10);
     const fallback = { col: Math.max(1, Math.floor(maxCols / 2)), row: Math.max(1, Math.floor(maxRows / 2)) };
-    if (this.flowing) return fallback;
+    const hit = this.rawCellAt(clientX, clientY, maxCols);
+    if (!hit) return fallback;
+    return {
+      col: Math.max(1, Math.min(maxCols, hit.col)),
+      row: Math.max(1, Math.min(maxRows, hit.row)),
+    };
+  }
+
+  /** 화면 좌표(clientX, clientY)가 실제 터미널 칸 안쪽일 때만 1-based 셀 좌표를 돌려준다(클릭용 — 바깥 여백은 null). */
+  hitCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
+    const maxCols = Math.max(1, cols);
+    const maxRows = Math.max(1, rows || 10);
+    const hit = this.rawCellAt(clientX, clientY, maxCols);
+    if (!hit || hit.col < 1 || hit.col > maxCols || hit.row < 1 || hit.row > maxRows) return null;
+    return hit;
+  }
+
+  private rawCellAt(clientX: number, clientY: number, maxCols: number): { col: number; row: number } | null {
+    if (this.flowing) return null;
     const first = this.el.firstElementChild;
-    if (!first) return fallback;
+    if (!first) return null;
     const rect = first.getBoundingClientRect();
     const cell = this.cellPx > 0 ? this.cellPx : rect.width / maxCols;
     const line = this.linePx;
-    if (!(cell > 0 && line > 0)) return fallback;
+    if (!(cell > 0 && line > 0)) return null;
     return {
-      col: Math.max(1, Math.min(maxCols, Math.floor((clientX - rect.left) / cell) + 1)),
-      row: Math.max(1, Math.min(maxRows, Math.floor((clientY - rect.top) / line) + 1)),
+      col: Math.floor((clientX - rect.left) / cell) + 1,
+      row: Math.floor((clientY - rect.top) / line) + 1,
     };
   }
 
@@ -2789,15 +2807,34 @@ const LOGICAL: Record<string, string> = {
   ArrowRight: "right",
 };
 
-/** herdr 에 논리 키가 없어 바이트로 직접 넣는 키. */
-const RAW: Record<string, string> = {
-  Home: "\x1b[H",
-  End: "\x1b[F",
-  PageUp: "\x1b[5~",
-  PageDown: "\x1b[6~",
-  Delete: "\x1b[3~",
-  Insert: "\x1b[2~",
+/** herdr 에 논리 키가 없어 바이트로 직접 넣는 키(수정자 있으면 CSI 파라미터로 인코딩). */
+const RAW: Record<string, { plain: string; mod: (m: number) => string }> = {
+  Home: { plain: "\x1b[H", mod: (m) => `\x1b[1;${m}H` },
+  End: { plain: "\x1b[F", mod: (m) => `\x1b[1;${m}F` },
+  PageUp: { plain: "\x1b[5~", mod: (m) => `\x1b[5;${m}~` },
+  PageDown: { plain: "\x1b[6~", mod: (m) => `\x1b[6;${m}~` },
+  Delete: { plain: "\x1b[3~", mod: (m) => `\x1b[3;${m}~` },
+  Insert: { plain: "\x1b[2~", mod: (m) => `\x1b[2;${m}~` },
 };
+
+/**
+ * 한글 IME 활성화 중 e.key 가 "Process" 로 올 때 물리 키 코드(KeyboardEvent.code)에서 영문·논리 키를 복원한다.
+ * Ctrl/Alt 조합이나 ctrl+x 직후 연속 키(ctrl+x x, ctrl+x b 등)가 한글 조합에 삼켜지지 않게 하는 용도다.
+ */
+export function codeToKey(code: string, shift = false): string | null {
+  if (/^Key([A-Z])$/.test(code)) {
+    const ch = code.slice(3);
+    return shift ? ch : ch.toLowerCase();
+  }
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  if (code === "Space") return " ";
+  if (code === "Minus") return shift ? "_" : "-";
+  if (code === "BracketLeft") return shift ? "{" : "[";
+  if (code === "BracketRight") return shift ? "}" : "]";
+  if (code === "Backslash") return shift ? "|" : "\\";
+  if (code in LOGICAL || code in RAW || /^F([1-9]|1[0-2])$/.test(code)) return code;
+  return null;
+}
 
 /**
  * 한글 자판으로 친 자모를 두벌식에서 같은 자리의 영문 글자로. Ctrl·Alt 조합은 PC 에서도 IME 를 거치지 않고 영문 자리로
@@ -2815,6 +2852,11 @@ interface Mods {
 }
 
 type Input = { text?: string; keys?: string[]; raw?: boolean };
+
+/** Ctrl+X 프리픽스 뒤 후속 키(ctrl+x x, ctrl+x tab 등)를 연속 코드로 인정하는 시간 창(ms). */
+const CHORD_WINDOW_MS = 1500;
+/** 한글 IME 환경에서 코드 후속 키를 keydown 에서 가로챈 직후 IME 가 뒤늦게 흘릴 수 있는 단일 자모를 버리는 창(ms). */
+const CHORD_ECHO_DROP_MS = 150;
 
 /** 웹에서 보낸 편집 키의 에코로 인정하는 시간 창(ms). 이보다 늦은 입력창 변화는 외부(PC 터미널) 편집으로 본다. */
 const LOCAL_EDIT_WINDOW_MS = 2000;
@@ -2837,9 +2879,12 @@ export function classifyInput(input: Input): CaretAction | null {
     if (key === "left") return { kind: "left" };
     if (key === "right") return { kind: "right" };
     if (key === "up" || key === "down") return { kind: "vertical" };
-    if (key === "backspace") return { kind: "edit" };
-    if (key === "enter" || key === "esc" || key === "tab") return { kind: "reset" };
+    if (key === "backspace" || key === "ctrl+w") return { kind: "edit" };
+    if (key === "ctrl+a" || key === "ctrl+u") return { kind: "home" };
+    if (key === "ctrl+e" || key === "ctrl+k") return { kind: "end" };
+    if (key === "enter" || key === "esc" || key === "tab" || key === "ctrl+c" || key === "ctrl+d" || key === "ctrl+r") return { kind: "reset" };
     if (key === "shift+enter" || key === "alt+enter") return { kind: "edit" };
+    if (key === "alt+b" || key === "alt+f" || key === "alt+shift+b" || key === "alt+shift+f") return { kind: "hide" };
     if (/(?:^|\+)(?:left|right|up|down)$/.test(key)) return { kind: "hide" };
     return null;
   }
@@ -2851,7 +2896,7 @@ export function classifyInput(input: Input): CaretAction | null {
   if (text === "\x17") return { kind: "edit" };
   if (text === "\x03" || text === "\x04" || text === "\x12") return { kind: "reset" };
   if (text === "\x1bb" || text === "\x1bf" || text === "\x1bB" || text === "\x1bF") return { kind: "hide" };
-  // 페이지 넘기기·휠 신호·알 수 없는 제어 시퀀스는 입력 커서를 건드리지 않는다.
+  // 페이지 넘기기·휠 신호·마우스 클릭·알 수 없는 제어 시퀀스는 입력 커서를 건드리지 않는다.
   if (text.startsWith("\x1b") || (text.length === 1 && text.charCodeAt(0) < 0x20)) return null;
   return { kind: "edit" };
 }
@@ -2862,7 +2907,11 @@ function chord(key: string, mods: Mods): Input | null {
   if (logical) {
     return { keys: [`${mods.ctrl ? "ctrl+" : ""}${mods.alt ? "alt+" : ""}${mods.shift ? "shift+" : ""}${logical}`] };
   }
-  if (RAW[key]) return { text: RAW[key], raw: true };
+  const raw = RAW[key];
+  if (raw) {
+    const mod = 1 + (mods.shift ? 1 : 0) + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
+    return { text: mod === 1 ? raw.plain : raw.mod(mod), raw: true };
+  }
   if (/^F([1-9]|1[0-2])$/.test(key)) return { keys: [key.toLowerCase()] };
   if ([...key].length !== 1) return null;
   if (!mods.ctrl && !mods.alt) return { text: key };
@@ -2870,19 +2919,45 @@ function chord(key: string, mods: Mods): Input | null {
   // Alt 는 ESC 를 앞에 붙인다 — herdr 의 alt+글자 와 같은 바이트이고, Claude Code 도 맨 Esc 가 아닌 Alt 로 읽는다.
   const esc = mods.alt ? "\x1b" : "";
   if (mods.ctrl) {
-    // Ctrl+글자는 제어 문자 그대로 — 셸이든 TUI 든 가장 널리 통한다.
+    // 영문자와 herdr 가 지원하는 제어 기호는 논리 키로 보낸다 — Kitty 키보드 프로토콜(Claude Code)과 일반 셸 모두에
+    // herdr 가 pane 모드에 맞춰 인코딩해 주며, ctrl+shift+b 와 ctrl+b 도 정확히 갈린다.
+    if (/^[a-zA-Z]$/.test(ch)) {
+      return { keys: [`ctrl+${mods.alt ? "alt+" : ""}${mods.shift ? "shift+" : ""}${ch.toLowerCase()}`] };
+    }
+    if (!mods.alt && !mods.shift && (ch === "]" || ch === "_" || ch === "-")) {
+      return { keys: [`ctrl+${ch}`] };
+    }
+    if (ch === " ") {
+      return !mods.alt && !mods.shift ? { keys: ["ctrl+space"] } : { text: `${esc}\x00`, raw: true };
+    }
     const code = ch.toUpperCase().charCodeAt(0);
     if (code >= 64 && code <= 95) return { text: esc + String.fromCharCode(code - 64), raw: true };
-    if (ch === " ") return { text: `${esc}\x00`, raw: true };
     return null;
   }
   return { text: esc + ch, raw: true };
 }
 
+function isCtrlX(input: Input): boolean {
+  return (input.keys?.length === 1 && input.keys[0]?.toLowerCase() === "ctrl+x") || input.text === "\x18";
+}
+
+function isModifierOnly(key: string): boolean {
+  return key === "Control" || key === "Shift" || key === "Alt" || key === "Meta" || key === "AltGraph";
+}
+
 /** 키 입력 하나를 pane 으로 보낼 입력으로 바꾼다. 보낼 것이 없으면(조합 키만 눌림 등) null. */
 export function keyToInput(e: KeyboardEvent, held: { ctrl: boolean; alt: boolean } = { ctrl: false, alt: false }): Input | null {
   if (e.metaKey) return null;
-  return chord(e.key, { ctrl: e.ctrlKey || held.ctrl, alt: e.altKey || held.alt, shift: e.shiftKey });
+  const ctrl = e.ctrlKey || held.ctrl;
+  const alt = e.altKey || held.alt;
+  let key = e.key;
+  // 한글 IME 가 Process 로 삼킨 Ctrl/Alt 조합은 물리 키 코드에서 영문 키를 복원한다.
+  if ((ctrl || alt) && (key === "Process" || key === "Unidentified")) {
+    const recovered = codeToKey(e.code, e.shiftKey);
+    if (!recovered) return null;
+    key = recovered;
+  }
+  return chord(key, { ctrl, alt, shift: e.shiftKey });
 }
 
 const BACK_LINES = 1200;
@@ -2933,8 +3008,13 @@ export class TermKeys {
   /** 모아 둔 글자가 갈 pane — 친 때의 pane 이다. 보내기 전에 보는 pane 이 바뀌어도 엉뚱한 곳으로 가지 않는다. */
   private pendingPane = "";
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
-  /** 보내고 아직 답을 받지 못한 입력의 수. */
-  private sending = 0;
+  /** 보내기 순서를 지키는 직렬 FIFO 큐 — ctrl+x 뒤 x·tab·화살표가 HTTP 경쟁으로 뒤바뀌지 않게 한다. */
+  private readonly queue: Array<{ pane: string; input: Input }> = [];
+  private inFlight = false;
+  /** ctrl+x 프리픽스 직후 후속 키(ctrl+x x, ctrl+x tab 등)를 기다리는 마감 시각. */
+  private chordUntil = 0;
+  /** 한글 IME 중 코드 후속 키를 keydown 에서 가로챈 뒤 뒤따라 올 수 있는 자모 에코를 버리는 마감 시각. */
+  private dropEchoUntil = 0;
   /** 화면 자판이 조합 중인지(한글, 또는 단어 추천을 켠 영문). */
   private composing = false;
   /** 조합이 끝나기 전에 이미 보낸 앞부분. 뒤늦게 오는 compositionend 에서 떼어 낸다. */
@@ -2953,13 +3033,23 @@ export class TermKeys {
     this.ime.rows = 1;
     this.ime.autocapitalize = "off";
     this.ime.spellcheck = false;
-    this.ime.addEventListener("keydown", (e) => this.onKey(e));
+    this.ime.addEventListener("keydown", (e) => this.handleKey(e));
     this.ime.addEventListener("compositionstart", () => {
       // 새 조합이다 — 앞서 끊은 조합의 확정이 뒤늦게 올 일은 없다.
       this.composing = true;
       this.sentEarly = "";
     });
     this.ime.addEventListener("input", (e) => {
+      if (this.dropEchoUntil > 0) {
+        const dropping = performance.now() <= this.dropEchoUntil;
+        this.dropEchoUntil = 0;
+        if (dropping) {
+          this.ime.value = "";
+          this.composing = false;
+          this.sentEarly = "";
+          return;
+        }
+      }
       const data = (e as InputEvent).data;
       if ((e as InputEvent).isComposing) {
         this.composing = true;
@@ -2993,6 +3083,12 @@ export class TermKeys {
     });
     this.ime.addEventListener("compositionend", (e) => {
       this.composing = false;
+      if (this.dropEchoUntil > 0 && performance.now() <= this.dropEchoUntil) {
+        this.dropEchoUntil = 0;
+        this.ime.value = "";
+        this.sentEarly = "";
+        return;
+      }
       this.type(this.takeEarly(e.data ?? ""));
       this.ime.value = "";
     });
@@ -3005,8 +3101,10 @@ export class TermKeys {
     });
   }
 
-  /** 입력에서 손을 뗀다 — 조합 중이던 글자와 모아 둔 글자를 보내고, 걸어 둔 조합 키를 푼다. */
+  /** 입력에서 손을 뗀다 — 조합 중이던 글자와 모아 둔 글자를 보내고, 걸어 둔 조합 키와 코드 대기를 푼다. */
   release(): void {
+    this.chordUntil = 0;
+    this.dropEchoUntil = 0;
     this.commitComposition();
     this.flush();
     this.setHeld("ctrl", false);
@@ -3027,9 +3125,10 @@ export class TermKeys {
   }
 
   /** 조합 키를 붙인 입력을 보내고 걸어 둔 조합 키를 푼다. */
-  sendHeld(input: Input | null): void {
+  sendHeld(input: Input | null, caret = true): void {
     if (!input) return;
-    this.send(input);
+    this.chordUntil = isCtrlX(input) ? performance.now() + CHORD_WINDOW_MS : 0;
+    this.send(input, this.paneOf(), caret);
     this.setHeld("ctrl", false);
     this.setHeld("alt", false);
   }
@@ -3067,18 +3166,29 @@ export class TermKeys {
     return early && text.startsWith(early) ? text.slice(early.length) : text;
   }
 
-  send(input: { text?: string; keys?: string[]; raw?: boolean }, pane = this.paneOf()): void {
+  send(input: { text?: string; keys?: string[]; raw?: boolean }, pane = this.paneOf(), caret = true): void {
     if (!pane) return;
-    if (pane === this.paneOf()) {
+    if (caret && pane === this.paneOf()) {
       const action = classifyInput(input);
       if (action) this.onCaret?.(action);
     }
-    this.sending += 1;
-    void sendInput(pane, input)
+    this.queue.push({ pane, input });
+    this.pump();
+  }
+
+  private pump(): void {
+    if (this.inFlight) return;
+    if (this.queue.length === 0) {
+      if (this.pending) this.flush();
+      return;
+    }
+    const next = this.queue.shift()!;
+    this.inFlight = true;
+    void sendInput(next.pane, next.input)
       .catch((e: Error) => this.onError?.(e.message))
       .finally(() => {
-        this.sending -= 1;
-        if (this.sending === 0) this.flush();
+        this.inFlight = false;
+        this.pump();
       });
   }
 
@@ -3095,7 +3205,7 @@ export class TermKeys {
     if (this.pending && pane !== this.pendingPane) this.flush();
     this.pendingPane = pane;
     this.pending += text;
-    if (this.sending > 0) return;
+    if (this.inFlight || this.queue.length > 0) return;
     // 조합이 끝나며 한꺼번에 들어오는 글자들을 한 번에 싣도록 이번 차례가 끝난 뒤에 보낸다.
     clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => this.flush(), 0);
@@ -3109,7 +3219,11 @@ export class TermKeys {
     this.send({ text, raw: true }, this.pendingPane);
   }
 
-  private onKey(e: KeyboardEvent): void {
+  /**
+   * 키 이벤트 하나를 처리한다. `direct` 가 true 면(크게 보기에서 초점이 ime 밖에 있을 때 복구 전달)
+   * 일반 1글자도 input 이벤트를 기다리지 않고 여기서 바로 보낸다.
+   */
+  handleKey(e: KeyboardEvent, direct = false): void {
     // 이 안에서 누른 키는 월드의 단축키가 아니다.
     e.stopPropagation();
     if (e.key === "Escape" && e.shiftKey) {
@@ -3117,17 +3231,52 @@ export class TermKeys {
       this.onLeave?.();
       return;
     }
-    if (e.isComposing || e.key === "Process") return;
-    // 복사·붙여넣기·새로고침 같은 브라우저 조합은 그대로 둔다.
-    if (e.ctrlKey && e.shiftKey && /^[cv]$/i.test(e.key)) return;
-    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "v") return;
+    if (isModifierOnly(e.key)) return;
+    // 복사·붙여넣기 같은 브라우저 조합은 한글 IME 상태에서도 그대로 둔다.
+    if (e.ctrlKey && e.shiftKey && (/^[cv]$/i.test(e.key) || e.code === "KeyC" || e.code === "KeyV")) return;
+    if (e.ctrlKey && !e.shiftKey && (e.key.toLowerCase() === "v" || e.code === "KeyV")) return;
+
+    const hasMod = e.ctrlKey || e.altKey || this.held.ctrl || this.held.alt;
+    const inChord = this.chordUntil > 0 && performance.now() <= this.chordUntil;
+
+    // 한글 조합 중 일반 글자는 IME 에 맡긴다. 단 Ctrl/Alt 조합이나 ctrl+x 직후 코드 후속 키는 가로챈다.
+    if (!hasMod && !inChord && (e.isComposing || e.key === "Process")) return;
+
+    // ctrl+x 직후 1키(ctrl+x x, ctrl+x b 등): 한글 IME 가 켜져 있어도 물리 키에서 ASCII 문자를 뽑아 바로 보낸다.
+    if (inChord && !hasMod) {
+      this.chordUntil = 0;
+      const key =
+        e.key === "Process" || e.key === "Unidentified" || e.key in DUBEOLSIK
+          ? (codeToKey(e.code, e.shiftKey) ?? DUBEOLSIK[e.key] ?? e.key)
+          : e.key;
+      const input = chord(key, { ctrl: false, alt: false, shift: e.shiftKey });
+      if (!input) return;
+      e.preventDefault();
+      if (e.isComposing || e.key === "Process") {
+        this.ime.value = "";
+        this.composing = false;
+        this.sentEarly = "";
+        this.dropEchoUntil = performance.now() + CHORD_ECHO_DROP_MS;
+      }
+      this.flush();
+      this.sendHeld(input.text !== undefined && !input.raw ? { text: input.text, raw: true } : input, false);
+      return;
+    }
+
+    if (hasMod && this.composing && this.ime.value) this.commitComposition();
     const input = keyToInput(e, this.held);
     if (!input) return;
-    // 그냥 글자는 input 이벤트로 받는다(한글 조합과 같은 길).
-    if (input.text !== undefined && !input.raw) return;
+    // 그냥 글자는 평소엔 input 이벤트로 받는다(한글 조합과 같은 길). 초점 복구 직후(direct)에만 바로 보낸다.
+    if (input.text !== undefined && !input.raw) {
+      if (!direct) return;
+      e.preventDefault();
+      this.flush();
+      this.send({ text: input.text, raw: true });
+      return;
+    }
     e.preventDefault();
     this.flush();
-    this.sendHeld(input);
+    this.sendHeld(input, !inChord);
   }
 }
 
@@ -3314,9 +3463,50 @@ export class TermOverlay {
       this.roll(-n, at, side);
     }, { passive: true });
 
+    // 머리줄의 빈 공간을 눌러도 터미널 입력 초점을 잃지 않게 한다.
+    head.addEventListener("pointerdown", (e) => {
+      if (e.target instanceof Element && e.target.closest("button")) return;
+      e.preventDefault();
+      this.ime.focus();
+    });
+    // 전체 화면 Claude Code(desk-look 등)의 버튼·오른쪽 패널 포커스를 위해, 드래그·선택이 아닌 좌클릭을 SGR 마우스 클릭으로 보낸다.
+    let clickDown: { x: number; y: number; hadSel: boolean } | null = null;
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) clickDown = { x: e.clientX, y: e.clientY, hadSel: Boolean(window.getSelection()?.toString()) };
+      else clickDown = null;
+    });
+    el.addEventListener("mouseup", (e) => {
+      const down = clickDown;
+      clickDown = null;
+      if (!down || e.button !== 0 || e.detail > 1 || down.hadSel) return;
+      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return;
+      if (window.getSelection()?.toString()) return;
+      if (!this.wheels || this.flowMedia.matches || this.screen.scrollback > 0) return;
+      const pos = this.screen.hitCell(e.clientX, e.clientY, this.cols, this.rows);
+      if (!pos) return;
+      this.keys.flush();
+      this.keys.send({ text: `\x1b[<0;${pos.col};${pos.row}M\x1b[<0;${pos.col};${pos.row}m`, raw: true }, this.screen.pane, false);
+    });
     this.body.addEventListener("mouseup", () => {
       // 글을 긁어 복사하는 중이면 초점을 빼앗지 않는다.
       if (!window.getSelection()?.toString()) this.ime.focus();
+    });
+    // 크게 보기가 열린 동안 초점이 ime 밖(문서 본문·머리줄 등)으로 흘러도 키와 단축키가 증발하지 않게 되받아 준다.
+    window.addEventListener("keydown", (e) => {
+      if (this.root.hidden || document.querySelector("dialog[open]")) return;
+      if (e.target === this.ime) return;
+      if (e.target instanceof HTMLElement && e.target.matches("input, textarea, select, [contenteditable]")) return;
+      if (e.key === "Escape" && e.shiftKey) {
+        e.preventDefault();
+        this.close();
+        return;
+      }
+      if (e.target instanceof HTMLElement && e.target.closest("#term-overlay header button") && (e.key === "Enter" || e.key === " ")) return;
+      this.ime.focus();
+      this.keys.handleKey(e, true);
+    });
+    window.addEventListener("focus", () => {
+      if (!this.root.hidden && !document.querySelector("dialog[open]")) this.ime.focus();
     });
     this.screen.onGone = () => {
       // 치고 있던 창이 말없이 사라지면 고장으로 보인다 — 왜 닫혔는지 알린다.
@@ -3396,9 +3586,7 @@ export class TermOverlay {
 
   close(): void {
     if (this.root.hidden) return;
-    this.keys.flush();
-    this.keys.setHeld("ctrl", false);
-    this.keys.setHeld("alt", false);
+    this.keys.release();
     this.leave();
     this.root.hidden = true;
     this.screen.stop();
