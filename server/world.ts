@@ -273,10 +273,32 @@ export class World {
     return at;
   }
 
-  private async fromLog(view: AgentView, harness: Harness, sessionId: string, knownPath?: string, eager = false): Promise<LogSummary | undefined> {
-    const entry = await this.track(harness, sessionId, knownPath, eager);
+  private async fromLog(
+    view: AgentView,
+    harness: Harness,
+    sessionId: string,
+    knownPath?: string,
+    eager = false,
+    followContinued = true,
+  ): Promise<LogSummary | undefined> {
+    let activeId = sessionId;
+    let entry = await this.track(harness, activeId, knownPath, eager);
     if (!entry) return undefined;
-    this.logOf.set(view.id, `${harness.vendor}:${sessionId}`);
+    // 세션이 백그라운드 전환 등으로 새 세션 id 로 이어졌으면(Claude 의 continued-in) 체인을 끝까지 따라가 최신 로그를 읽는다.
+    if (followContinued) {
+      const visited = new Set([activeId]);
+      while (entry.tail.state.continuedIn && visited.size < 16) {
+        const nextId = entry.tail.state.continuedIn;
+        if (visited.has(nextId)) break;
+        visited.add(nextId);
+        const next = await this.track(harness, nextId, undefined, true);
+        if (!next) break;
+        entry = next;
+        activeId = nextId;
+      }
+    }
+    if (view.sessionId !== undefined || activeId !== sessionId) view.sessionId = activeId;
+    this.logOf.set(view.id, `${harness.vendor}:${activeId}`);
     const s = entry.tail.state;
     view.hasLog = true;
     view.model = s.model;
@@ -287,7 +309,7 @@ export class World {
     view.harnessVersion = s.harnessVersion;
     view.branch = s.branch;
     view.contextTokens = s.contextTokens;
-    view.contextWindow = s.contextWindow ?? (s.contextTokens && harness.contextWindow ? await harness.contextWindow(sessionId, s.model) : undefined);
+    view.contextWindow = s.contextWindow ?? (s.contextTokens && harness.contextWindow ? await harness.contextWindow(activeId, s.model) : undefined);
     view.recent = s.recent;
     view.activity = currentActivity(s);
     view.lastPrompt = s.lastPrompt;
@@ -314,7 +336,7 @@ export class World {
         view.docName = basename(s.doc.path);
       }
     }
-    const dir = harness.artifactDir?.(sessionId);
+    const dir = harness.artifactDir?.(activeId);
     if (dir) {
       if (entry.artifact?.scan !== entry.tail.mtimeMs) entry.artifact = { scan: entry.tail.mtimeMs, dir, found: await findArtifacts(dir) };
       const { latest, ask } = entry.artifact.found;
@@ -370,7 +392,7 @@ export class World {
       const sessionId = await this.mainSession(pane.pane_id, harness, session.value);
       view.sessionId = sessionId;
       summary = await this.fromLog(view, harness, sessionId, undefined, this.firstPrompt.has(pane.pane_id));
-      harnessTitle = await harness.title?.(sessionId);
+      harnessTitle = await harness.title?.(view.sessionId ?? sessionId);
     }
     // 로그에 남지 않는 명령과, 줄에 서서 아직 지시로 적히지 않은 글(AGY). 세션이 아직 없는 pane 도 폴더로 찾는다.
     const typed = await harness?.typed?.(view.sessionId, view.cwd, { prompt: summary?.lastPrompt, at: summary?.lastPromptAt });
@@ -546,8 +568,10 @@ export class World {
       statusSince: 0,
       subagents: 0,
     };
-    const summary = await this.fromLog(view, file.harness, file.sessionId, file.path);
+    const summary = await this.fromLog(view, file.harness, file.sessionId, file.path, false, false);
     if (!summary || !summary.sawAssistant) return undefined;
+    // 이미 다른 새 세션으로 이어진(continued-in) 옛 로그는 새 로그가 따로 잡히므로 중복 표시하지 않는다.
+    if (summary.continuedIn && this.external.some((e) => e.harness.vendor === file.harness.vendor && e.sessionId === summary.continuedIn)) return undefined;
     const quiet = Date.now() - (view.logUpdatedAt ?? 0);
     if (quiet > EXTERNAL_KEEP_MS) return undefined;
     if (summary.turnOpen && quiet < EXTERNAL_WORKING_MS) view.status = "working";
@@ -657,10 +681,15 @@ export class World {
 
       const asking = snap.agents.some((p) => p.agent_status === "working") ? await this.asking.check() : new Map<string, Card>();
       for (const paneId of this.plans.keys()) if (!asking.get(paneId)?.plan) this.plans.delete(paneId);
-      const views = await Promise.all(snap.agents.filter((p) => p.agent).map((p) => this.paneView(p, snap, asking)));
-      for (const view of views) {
+      const panesWithAgent = snap.agents.filter((p) => p.agent);
+      const views = await Promise.all(panesWithAgent.map((p) => this.paneView(p, snap, asking)));
+      for (let i = 0; i < views.length; i += 1) {
+        const view = views[i]!;
+        const pane = panesWithAgent[i]!;
+        const vKey = harnessFor(view.vendor)?.vendor ?? view.vendor;
         agents.push(view);
-        if (view.sessionId) inHerdr.add(`${harnessFor(view.vendor)?.vendor ?? view.vendor}:${view.sessionId}`);
+        if (view.sessionId) inHerdr.add(`${vKey}:${view.sessionId}`);
+        if (pane.agent_session?.kind === "id" && pane.agent_session.value) inHerdr.add(`${vKey}:${pane.agent_session.value}`);
       }
 
       const sizes = new Map<string, { width: number; height: number }>();

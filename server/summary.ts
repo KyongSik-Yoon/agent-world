@@ -73,6 +73,8 @@ export interface LogSummary {
   compactAsked?: boolean;
   /** 사람이 친 `/compact` 가 마지막으로 끝난 로그 행의 자리(agy 의 CHECKPOINT, Claude 의 manual compact_boundary). AgentView.compaction 으로 간다. */
   compaction?: string;
+  /** 세션이 백그라운드 전환 등으로 새 세션 id 로 이어졌다(Claude Code 의 continued-in 행). */
+  continuedIn?: string;
   /** 지금 읽고 있는 행의 자리와, 그 행에서 지금까지 나온 활동 수. 활동의 ref 를 짓는다. */
   row?: { pos: number; nth: number };
   /** 원문을 다시 읽을 때만: 이 행의 nth 번째 활동의 원문을 여기에 받는다. */

@@ -37,7 +37,7 @@ function root(): string {
 // `{"type":"…"` 로 시작하는 행은 대화가 아니라 부기 행이다. 그중 쓸 것만 파싱한다 —
 // api-request-blob 같은 행은 수십~수백 KB 라서 JSON 으로 푸는 것 자체가 낭비다.
 const BOOKKEEPING = '{"type":"';
-const WANTED_BOOKKEEPING = ['{"type":"ai-title"', '{"type":"last-prompt"', '{"type":"permission-mode"', '{"type":"repl-mode"', '{"type":"queue-operation"'];
+const WANTED_BOOKKEEPING = ['{"type":"ai-title"', '{"type":"last-prompt"', '{"type":"permission-mode"', '{"type":"repl-mode"', '{"type":"queue-operation"', '{"type":"continued-in"'];
 
 /** 사용자 행의 텍스트에서 하네스가 끼워 넣은 꼬리표를 걷어낸다. 사람이 친 말이 아니면 빈 문자열. */
 function userText(raw: string): string {
@@ -339,6 +339,12 @@ export const claudeReader: LogReader<LogSummary> = {
         pushActivity(s, "user", "", text, at);
         break;
       }
+      case "continued-in": {
+        // 세션이 백그라운드로 옮겨지며 새 세션 id 로 이어졌다 — 이후 진행은 그 로그에 적힌다.
+        const next = str(row.continuedInSessionId);
+        if (next && SESSION_ID.test(next)) s.continuedIn = next;
+        break;
+      }
       case "last-prompt": {
         // Claude Code 가 직접 적어 두는 마지막 프롬프트(줄바꿈을 지운 한 줄로 잘린 형태). 사용자 행에서 읽은 원문이
         // 같은 프롬프트면 원문을 두고, 다르면(꼬리 창 밖이었다면) 이 값을 쓴다. 공백은 아예 빼고 견준다 — 한 줄로 접을 때
@@ -355,7 +361,8 @@ export const claudeReader: LogReader<LogSummary> = {
   },
   // last-prompt 는 줄바꿈을 지우고 잘라 둔 한 줄이라, 지시 원문이 담긴 사용자 행까지 닿아야 준비된 것으로 본다. 로그가
   // 길면 몇 MB 를 더 읽지만 세션마다 처음 한 번뿐이다(그 뒤로는 덧붙은 바이트만 읽는다).
-  ready: (s) => s.sawAssistant && s.sawPromptRow === true,
+  // 이미 다른 세션으로 이어진(continued-in) 옛 로그는 꼬리 창을 더 키우지 않고 곧장 새 로그로 넘어간다.
+  ready: (s) => (s.sawAssistant && s.sawPromptRow === true) || s.continuedIn !== undefined,
 };
 
 const pathCache = new Map<string, string>();
