@@ -536,6 +536,124 @@ export function footerStart(lines: readonly string[]): number {
 }
 
 /** 문자열의 터미널 표시 칸 수(전각 2칸, 결합 문자 0칸). 우측 정렬용 긴 공백 뒤는 제외할 수 있다. */
+/** 입력 자리 표시: 왼쪽 1/4 칸 막대. 블록 문자라 글꼴 대신 칸에 직접 긋는다(cells.ts). */
+const CARET = "\u258E";
+/** Codex 의 입력줄. 가로줄 없이 `› ` 로 시작한다. 선택지(`› 1. …`)도 같은 기호라 번호로 시작하면 뺀다. */
+const CODEX_PROMPT = /^\u203a (?!\d+\. )/;
+/** 슬래시 명령의 인자 안내: `[model]`, `<path> [--flag]`. */
+const ARG_HINT = /^[[<][^\]>]*[\]>](?: [[<][^\]>]*[\]>])*$/;
+const isGap = (ch: string): boolean => ch === " " || ch === "\u00a0";
+
+/** 입력창에서 글이 끝나는 줄. 확실히 알아본 입력창만 — Claude·agy 는 두 가로줄 사이, Codex 는 맨 아래의 `› ` 줄. */
+function inputLine(lines: readonly string[]): { at: number; first: boolean; cols: number } | null {
+  const from = Math.max(0, lines.length - FOOTER_REACH);
+  const text: string[] = [];
+  for (let i = from; i < lines.length; i += 1) text[i] = plain(lines[i]!).trimEnd();
+  const rules: number[] = [];
+  for (let i = lines.length - 1; i >= from && rules.length < 4; i -= 1) if (isInputRule(text[i]!.trim())) rules.push(i);
+  // 맨 아래 두 가로줄이 입력창이 아닐 수 있다 — agy 는 입력창 아래에 돌고 있는 명령 줄을 가로줄로 한 번 더 가른다. 아래에서부터 짝을 본다.
+  for (let r = 0; r + 1 < rules.length; r += 1) {
+    const bottom = rules[r]!;
+    const top = rules[r + 1]!;
+    if (bottom - top > INPUT_ROWS + 1) continue;
+    let head = -1;
+    let last = -1;
+    for (let i = top + 1; i < bottom; i += 1) {
+      if (text[i] === "") continue;
+      if (head < 0) head = i;
+      last = i;
+    }
+    if (head >= 0 && PROMPT_LINE.test(text[head]!)) return { at: last, first: last === head, cols: displayCols(text[top]!) };
+  }
+  if (rules.length) return null;
+  for (let i = lines.length - 1; i >= from; i -= 1) {
+    if (!CODEX_PROMPT.test(text[i]!) && text[i] !== "\u203a") continue;
+    let last = i;
+    while (last + 1 < lines.length && text[last + 1] !== "") last += 1;
+    // 입력창 아래에는 빈 줄 하나와 상태줄 몇 줄뿐이다. 더 있으면 지난 지시(대화 속의 `› `)다.
+    let below = 0;
+    for (let j = last + 1; j < lines.length; j += 1) if (text[j] !== "") below += 1;
+    return below <= 3 ? { at: last, first: last === i, cols: 0 } : null;
+  }
+  return null;
+}
+
+/**
+ * 입력창의 글 끝에 막대 한 칸을 넣는다. 에이전트(Claude·agy·Codex)는 터미널의 커서를 그대로 써서 화면 글에 커서가 없고,
+ * herdr 도 커서 자리를 주지 않는다 — 그래서 "입력이 들어가는 자리"만 알린다. 화살표로 커서를 글 가운데로 옮겨도 따라가지 않는다.
+ * 흐린 글(빈 입력창의 안내 글, 인자 안내)에서는 그 앞에 선다. 넣을 자리의 빈칸 하나를 막대로 바꿔 칸 수를 지킨다.
+ */
+export function markInput(lines: readonly string[]): readonly string[] {
+  const found = inputLine(lines);
+  if (!found) return lines;
+  const raw = lines[found.at]!;
+  let style: Style = {};
+  /** 프롬프트 기호와 그 뒤 빈칸 하나가 끝나는 자리(첫 줄만). */
+  let gapEnd = found.first ? -1 : 0;
+  /** 0 기호 앞, 1 기호 바로 뒤(빈칸 하나를 기호에 붙인다), 2 그 뒤. */
+  let phase = found.first ? 0 : 2;
+  let lastEnd = 0;
+  /** 친 글 뒤에 오는 흐린 글이 시작하는 자리(그 앞의 색상 코드부터). 없으면 -1. */
+  let hintAt = -1;
+  /** 앞 글 조각이 끝난 자리 — 그 뒤의 색상 코드들이 여기서 시작한다. */
+  let textEnd = 0;
+  let last = 0;
+  /** 친 글 뒤 두 칸 띄고 다른 색으로 붙는 인자 안내(`/model  [model]`)를 만났다. 흐리지 않고 테마의 옅은 색이라 모양으로 알아본다. */
+  let argHint = false;
+  const walk = (chunk: string, base: number): void => {
+    if (!chunk || argHint) return;
+    if (phase === 2 && base > textEnd && lastEnd > gapEnd && ARG_HINT.test(chunk.trimEnd()) && isGap(raw[textEnd - 1] ?? "") && isGap(raw[textEnd - 2] ?? "")) {
+      argHint = true;
+      hintAt = textEnd - 1;
+      return;
+    }
+    let at = base;
+    for (const ch of chunk) {
+      const end = at + ch.length;
+      const gap = isGap(ch);
+      if (phase === 0) {
+        if (!gap) {
+          phase = 1;
+          gapEnd = end;
+          lastEnd = end;
+        }
+      } else if (phase === 1 && gap) {
+        phase = 2;
+        gapEnd = end;
+      } else {
+        phase = 2;
+        if (!gap) {
+          if (!style.dim) {
+            lastEnd = end;
+            hintAt = -1;
+          } else if (hintAt < 0) hintAt = at === base ? textEnd : at;
+        }
+      }
+      at = end;
+    }
+    textEnd = at;
+  };
+  for (const m of raw.matchAll(ESCAPE)) {
+    walk(raw.slice(last, m.index), last);
+    last = m.index + m[0].length;
+    if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+  }
+  walk(raw.slice(last), last);
+  if (gapEnd < 0) return lines;
+  // 흐린 글은 친 글이 아니다 — 빈 입력창의 안내 글, 친 글 뒤에 붙는 인자 안내. 커서는 그 첫 글자 위에 있으니 막대는 그 앞에 선다.
+  const at = Math.max(hintAt, lastEnd, gapEnd);
+  // 글이 입력창 폭을 다 채웠으면 넣지 않는다 — 한 칸이 늘어 칸 지킴 화면이 옆으로 밀린다(커서는 어차피 다음 줄에 있다).
+  if (found.cols > 0 && displayCols(plain(raw)) >= found.cols) return lines;
+  // 기호 뒤에 빈칸이 없으면(agy 의 빈 입력창) 하나 둔다 — 커서는 기호에서 한 칸 떨어져 선다.
+  const pad = found.first && at === gapEnd && !isGap(raw[gapEnd - 1] ?? "") ? " " : "";
+  // 글 끝에서는 뒤따르는 색상 코드(대개 초기화)를 지나서 서고(기호나 글의 색을 입지 않게) 빈칸 하나를 막대로 바꾼다.
+  const codes = hintAt >= 0 ? "" : /^(?:\x1b\[[0-9;:]*m)*/.exec(raw.slice(at))![0];
+  const rest = raw.slice(at + codes.length);
+  const out = lines.slice();
+  out[found.at] = raw.slice(0, at) + codes + pad + CARET + (hintAt >= 0 && !argHint ? rest : rest.replace(/^ /, ""));
+  return out;
+}
+
 export function displayCols(text: string, trimRightGap = false): number {
   const s = (trimRightGap ? text.replace(/ {20,}\S.*$/, "") : text).trimEnd();
   let cols = 0;
@@ -2144,7 +2262,8 @@ export class TermScreen {
     return want <= base ? base : base + Math.ceil((want - base) / 16) * 16;
   }
 
-  private draw(raw: readonly string[]): void {
+  private draw(screen: readonly string[]): void {
+    let raw = screen;
     const tail = this.tailLimit();
     this.lastTail = tail;
     const reflow = this.flowing;
@@ -2161,6 +2280,9 @@ export class TermScreen {
 
     // 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)은 좌·우를 독립 풀·컨테이너로 그린다.
     // 합쳐진 1줄을 통째로 키로 삼으면 한쪽만 굴려도 모든 줄의 키가 달라져 85줄(2,400+ span)을 매 프레임 갈아엎는다.
+    // 입력 자리 표시는 지금 화면에만 넣는다. 접는 화면은 나뉜 창을 쌓은 뒤에 찾는다(쌓기 전에는 입력창 가로줄에 옆 창이 붙어 있다).
+    const live = this.back === 0;
+    if (live && !reflow) raw = markInput(raw);
     const split = !reflow && !tail && this.back === 0 ? findSplitRegion(raw, this.splitHint) : null;
     if (split) {
       this.splitHint = split.col;
@@ -2174,15 +2296,16 @@ export class TermScreen {
         topRows.push(row);
       }
       const pairCount = split.pairs.length;
-      const leftLines: string[] = new Array(pairCount);
+      let leftLines: readonly string[] = new Array<string>(pairCount);
       const rightLines: string[] = new Array(pairCount);
       let allIsolated = true;
       for (let i = 0; i < pairCount; i += 1) {
         const [l, r] = split.pairs[i]!;
-        leftLines[i] = l;
+        (leftLines as string[])[i] = l;
         rightLines[i] = r;
         if (allIsolated && (!startsWithReset(r) || !(r.endsWith("\x1b[0m") || r.endsWith("\x1b[m")))) allIsolated = false;
       }
+      if (raw === screen) leftLines = markInput(leftLines);
       let leftRows: Row[];
       let rightRows: Row[];
       let leftSame = false;
@@ -2271,7 +2394,8 @@ export class TermScreen {
       return;
     }
     let style: Style = {};
-    let rows = (reflow ? liftSideBoxes(stackPanes(raw) ?? raw) : raw).map((full) => {
+    const flowed = reflow ? liftSideBoxes(stackPanes(raw) ?? raw) : raw;
+    let rows = (reflow && live ? markInput(flowed) : flowed).map((full) => {
       const line = reflow ? trimTrailing(full) : full;
       const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
       // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
