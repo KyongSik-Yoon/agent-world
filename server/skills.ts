@@ -325,8 +325,8 @@ export async function claudeSkills(logPath: string | undefined, cwd: string | un
 //
 // AGY 는 입력창에 `/` 를 치면 내장 명령, 프롬프트로 풀리는 명령(`/plan` 등), 스킬을 한 목록에 보인다(1.5.13 에서 확인).
 // 그 목록을 터미널을 건드리지 않고 얻을 길은 없어서(CLI 에 스킬을 나열하는 명령이 없다) 명령은 손으로 적고 스킬은 디스크에서 모은다:
-// 프로젝트(`.agents/skills`, cwd 에서 위로), 개인(`~/.gemini/config/skills`), 켜진 플러그인(`~/.gemini/config/plugins/<이름>/skills`,
-// `<이름>:` 이 붙는다). 머리말에 `disable-slash-command: true` 가 있으면 뺀다.
+// 프로젝트(`.agents/skills`, cwd 에서 위로), 개인(`~/.gemini/config/skills`), 전역 공용(`~/.agents/skills`), 켜진 플러그인
+// (`~/.gemini/config/plugins/<이름>/skills`, `<이름>:` 이 붙는다). 머리말에 `disable-slash-command: true` 가 있으면 뺀다.
 // AGY 에 딸려 오는 스킬(`antigravity-cli/builtin/skills`)은 싣지 않는다 — 어느 것이 목록에 뜨는지가 머리말에 없다(`automation`·
 // `plugin` 은 표시 없이도 안 뜬다). 목록에 없어도 쳐서 보낼 수는 있다.
 
@@ -350,14 +350,18 @@ const AGY_BUILTINS: Array<{ name: string; description: Text; hint?: Text }> = [
   { name: "learn", description: L("최근의 성공과 교정을 돌아보고 다시 쓸 스킬·규칙으로 남깁니다.", "Reflect on recent successes or corrections to capture reusable skills or rules.") },
 ];
 
+function userHome(): string {
+  return process.env.HOME || homedir();
+}
+
 /** AGY 의 개인 설정 폴더. 로그 폴더(`AGY_HOME`)의 곁에 있다 — 로그 폴더를 임시 폴더로 돌리면 이쪽도 따라 비어, 그림에 실제 스킬이 실리지 않는다. */
 function agyConfigDir(): string {
-  return join(process.env.AGY_HOME || join(homedir(), ".gemini", "antigravity-cli"), "..", "config");
+  return join(process.env.AGY_HOME || join(userHome(), ".gemini", "antigravity-cli"), "..", "config");
 }
 
 const AGY_PROJECT_DIRS = [".agents", ".agent", "_agents", "_agent"];
 
-/** `<root>/skills/<폴더>/SKILL.md` 들을 into 에 보탠다. 먼저 들어온 이름이 이긴다(프로젝트 → 개인 → 플러그인). */
+/** `<root>/skills/<폴더>/SKILL.md` 들을 into 에 보탠다. 먼저 들어온 이름이 이긴다(프로젝트 → 개인 → 전역 공용 → 플러그인). */
 async function scanAgyRoot(root: string, prefix: string, into: Map<string, Skill>): Promise<void> {
   const dirs = (await readdir(join(root, "skills")).catch(() => [] as string[])).sort();
   const fronts = await Promise.all(dirs.map(async (dir) => ({ dir, front: frontMatter(await readFile(join(root, "skills", dir, "SKILL.md"), "utf8").catch(() => "")) })));
@@ -371,17 +375,19 @@ async function scanAgyRoot(root: string, prefix: string, into: Map<string, Skill
 const agyDisks = new Map<string, { at: number; skills: Skill[] }>();
 
 async function agyDiskOf(cwd: string | undefined): Promise<Skill[]> {
-  const key = cwd ?? "";
+  const home = userHome();
+  const key = `${process.env.AGY_HOME ?? ""}\0${home}\0${cwd ?? ""}`;
   const cached = agyDisks.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
   const found = new Map<string, Skill>();
-  const home = homedir();
   for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
     for (const name of AGY_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
     if (dirname(dir) === dir) break;
   }
   const config = agyConfigDir();
   await scanAgyRoot(config, "", found);
+  // AGY 가 읽는 전역 공용 스킬(`~/.agents/skills`). AGY_HOME 을 임시 폴더로 돌린 시험·그림 찍기에서는 실제 홈 스킬을 섞지 않는다.
+  if (!process.env.AGY_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
   const set = ((await readJson(join(config, "config.json"))) as { plugins?: Record<string, { enabled?: unknown }> } | undefined)?.plugins ?? {};
   for (const plugin of (await readdir(join(config, "plugins")).catch(() => [] as string[])).sort()) {
     if (set[plugin]?.enabled !== false) await scanAgyRoot(join(config, "plugins", plugin), `${plugin}:`, found);
