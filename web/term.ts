@@ -3294,6 +3294,9 @@ const DUBEOLSIK: Record<string, string> = Object.fromEntries(
   [..."ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡㅃㅉㄸㄲㅆㅒㅖ"].map((jamo, i) => [jamo, "qwertyuiopasdfghjklzxcvbnmQWERTOP"[i]!]),
 );
 
+/** Shift 를 누른 채 치는 기호(미국 자판)와 그 자리의 본래 글자. 조합 키 이름을 자리 기준으로 적는 데 쓴다. */
+const UNSHIFTED: Record<string, string> = Object.fromEntries([...'!@#$%^&*()+{}|:"<>?~'].map((sym, i) => [sym, "1234567890=[]\\;',./`"[i]!]));
+
 /** 조합 키. 실제 키보드에서 눌린 것이든, 화면 단추로 걸어 둔 것이든. */
 interface Mods {
   ctrl: boolean;
@@ -3366,25 +3369,26 @@ function chord(key: string, mods: Mods): Input | null {
   if ([...key].length !== 1) return null;
   if (!mods.ctrl && !mods.alt) return { text: key };
   const ch = DUBEOLSIK[key] ?? key;
-  // Alt 는 ESC 를 앞에 붙인다 — herdr 의 alt+글자 와 같은 바이트이고, Claude Code 도 맨 Esc 가 아닌 Alt 로 읽는다.
-  const esc = mods.alt ? "\x1b" : "";
-  if (mods.ctrl) {
-    // 영문자와 herdr 가 지원하는 제어 기호는 논리 키로 보낸다 — Kitty 키보드 프로토콜(Claude Code)과 일반 셸 모두에
-    // herdr 가 pane 모드에 맞춰 인코딩해 주며, ctrl+shift+b 와 ctrl+b 도 정확히 갈린다.
-    if (/^[a-zA-Z]$/.test(ch)) {
-      return { keys: [`ctrl+${mods.alt ? "alt+" : ""}${mods.shift ? "shift+" : ""}${ch.toLowerCase()}`] };
-    }
-    if (!mods.alt && !mods.shift && (ch === "]" || ch === "_" || ch === "-")) {
-      return { keys: [`ctrl+${ch}`] };
-    }
-    if (ch === " ") {
-      return !mods.alt && !mods.shift ? { keys: ["ctrl+space"] } : { text: `${esc}\x00`, raw: true };
-    }
-    const code = ch.toUpperCase().charCodeAt(0);
-    if (code >= 64 && code <= 95) return { text: esc + String.fromCharCode(code - 64), raw: true };
-    return null;
+  // Ctrl·Alt 조합은 모두 herdr 논리 키로 보낸다 — herdr 가 pane 모드에 맞춰 인코딩한다(Kitty 키보드 프로토콜의 Claude Code 에는
+  // CSI u, 일반 셸에는 제어 문자·ESC 접두). 바이트를 직접 만들던 판에는 Ctrl+숫자·기호가 버려졌고(ctrl+1, ctrl+/, ctrl+.),
+  // Alt+Shift+P 의 `ESC P`·Alt+[ 의 `ESC [` 가 Kitty 모드의 앱에서 DCS·CSI 의 머리로 읽혔다.
+  // 키 이름은 실제 자판처럼 shift 를 뗀 자리의 글자로 적는다(Ctrl+? → ctrl+shift+/): Kitty 모드의 앱은 그 자리로 단축키를 맞춘다.
+  let base = ch;
+  let shift = mods.shift;
+  if (/^[a-zA-Z]$/.test(ch)) {
+    // 화면 자판에서 조합 키를 걸고 친 대문자는 Shift 를 누른 것이다.
+    if (!mods.ctrl && ch !== ch.toLowerCase()) shift = true;
+    base = ch.toLowerCase();
+  } else if (ch === " ") {
+    base = "space";
+  } else if (ch === "_" && mods.ctrl) {
+    // Ctrl+_ 는 그대로 둔다 — 셸의 되돌리기(\x1f)이고 Claude Code 도 ctrl+_ 로 묶어 둔다.
+    shift = false;
+  } else if (ch in UNSHIFTED) {
+    base = UNSHIFTED[ch]!;
+    shift = true;
   }
-  return { text: esc + ch, raw: true };
+  return { keys: [`${mods.ctrl ? "ctrl+" : ""}${mods.alt ? "alt+" : ""}${shift ? "shift+" : ""}${base}`] };
 }
 
 function isCtrlX(input: Input): boolean {

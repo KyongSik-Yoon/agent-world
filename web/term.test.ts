@@ -70,12 +70,38 @@ describe("keyToInput", () => {
     expect(keyToInput(fakeKey({ key: " ", code: "Space", ctrlKey: true }))).toEqual({ keys: ["ctrl+space"] });
   });
 
+  test("Ctrl+숫자·기호는 버리지 않고 herdr 논리 키로 보낸다", () => {
+    expect(keyToInput(fakeKey({ key: "1", code: "Digit1", ctrlKey: true }))).toEqual({ keys: ["ctrl+1"] });
+    expect(keyToInput(fakeKey({ key: "/", code: "Slash", ctrlKey: true }))).toEqual({ keys: ["ctrl+/"] });
+    expect(keyToInput(fakeKey({ key: ".", code: "Period", ctrlKey: true }))).toEqual({ keys: ["ctrl+."] });
+    expect(keyToInput(fakeKey({ key: "\\", code: "Backslash", ctrlKey: true }))).toEqual({ keys: ["ctrl+\\"] });
+    expect(keyToInput(fakeKey({ key: " ", code: "Space", ctrlKey: true }))).toEqual({ keys: ["ctrl+space"] });
+  });
+
+  test("Shift 로 친 기호는 그 자리의 글자와 shift 로 적는다(Ctrl+_ 만 그대로)", () => {
+    expect(keyToInput(fakeKey({ key: "?", code: "Slash", ctrlKey: true, shiftKey: true }))).toEqual({ keys: ["ctrl+shift+/"] });
+    expect(keyToInput(fakeKey({ key: "@", code: "Digit2", ctrlKey: true, shiftKey: true }))).toEqual({ keys: ["ctrl+shift+2"] });
+    expect(keyToInput(fakeKey({ key: "{", code: "BracketLeft", altKey: true, shiftKey: true }))).toEqual({ keys: ["alt+shift+["] });
+    expect(keyToInput(fakeKey({ key: "_", code: "Minus", ctrlKey: true, shiftKey: true }))).toEqual({ keys: ["ctrl+_"] });
+    expect(keyToInput(fakeKey({ key: "-", code: "Minus", ctrlKey: true }))).toEqual({ keys: ["ctrl+-"] });
+  });
+
+  test("Alt 조합도 논리 키로 보낸다 — ESC 를 붙인 바이트는 Kitty 모드에서 DCS·CSI 의 머리가 된다", () => {
+    expect(keyToInput(fakeKey({ key: "p", code: "KeyP", altKey: true }))).toEqual({ keys: ["alt+p"] });
+    expect(keyToInput(fakeKey({ key: "P", code: "KeyP", altKey: true, shiftKey: true }))).toEqual({ keys: ["alt+shift+p"] });
+    expect(keyToInput(fakeKey({ key: "[", code: "BracketLeft", altKey: true }))).toEqual({ keys: ["alt+["] });
+    expect(keyToInput(fakeKey({ key: "x", code: "KeyX", ctrlKey: true, altKey: true }))).toEqual({ keys: ["ctrl+alt+x"] });
+    // 화면 자판에서 Alt 를 걸고 친 대문자·한글 자모.
+    expect(keyToInput(fakeKey({ key: "P", code: "" }), { ctrl: false, alt: true })).toEqual({ keys: ["alt+shift+p"] });
+    expect(keyToInput(fakeKey({ key: "ㅡ", code: "" }), { ctrl: false, alt: true })).toEqual({ keys: ["alt+m"] });
+  });
+
   test("한글 IME 의 Process 나 두벌식 자모 상태에서도 Ctrl/Alt 조합을 복원한다", () => {
     expect(keyToInput(fakeKey({ key: "Process", code: "KeyX", ctrlKey: true }))).toEqual({ keys: ["ctrl+x"] });
     expect(keyToInput(fakeKey({ key: "ㅌ", code: "KeyX", ctrlKey: true }))).toEqual({ keys: ["ctrl+x"] });
     expect(keyToInput(fakeKey({ key: "Process", code: "KeyB", ctrlKey: true, shiftKey: true }))).toEqual({ keys: ["ctrl+shift+b"] });
-    expect(keyToInput(fakeKey({ key: "Process", code: "KeyP", altKey: true }))).toEqual({ text: "\x1bp", raw: true });
-    expect(keyToInput(fakeKey({ key: "ㅡ", code: "KeyM", altKey: true }))).toEqual({ text: "\x1bm", raw: true });
+    expect(keyToInput(fakeKey({ key: "Process", code: "KeyP", altKey: true }))).toEqual({ keys: ["alt+p"] });
+    expect(keyToInput(fakeKey({ key: "ㅡ", code: "KeyM", altKey: true }))).toEqual({ keys: ["alt+m"] });
   });
 
   test("Home·End·PageUp·PageDown 등에 수정자(Ctrl·Shift)가 붙으면 CSI 파라미터로 인코딩한다", () => {

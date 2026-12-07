@@ -54,7 +54,8 @@ pane 의 화면(`pane.read` 의 ANSI 줄들)을 브라우저에 다시 그린다
   무대에서 크게 보기는 머리줄 단추로만 연다 — 상태 창 안의 미리보기는 예전처럼 누르면 크게 보기다.
 - **연속 코드·논리 키·한글 IME 우회**(`TermKeys`):
   - 모든 키 전송은 FIFO 직렬 큐로 보내 `ctrl+x` 뒤 `x`·`tab`·`←/→`·`ctrl+a` 등이 HTTP 병렬 요청으로 뒤바뀌지 않게 한다(일반 타이핑은 기존처럼 전송 중일 때 한 덩어리로 묶음).
-  - `Ctrl+영문자`(및 `ctrl+shift+b` 등 복합 수정자, `ctrl+]`, `ctrl+_`, `ctrl+-`, `ctrl+space`)는 raw 바이트 대신 herdr 논리 키(`pane.send_input`)로 보내 Kitty 키보드 프로토콜(Claude Code)과 일반 셸 모두에 pane 모드대로 인코딩되게 한다. `Home`·`End`·`PageUp`·`PageDown`·`Delete`·`Insert` 는 수정자가 붙으면 CSI 파라미터(`\x1b[1;5F` 등)로 인코딩한다.
+  - `Ctrl`·`Alt` 가 붙은 글자·숫자·기호는 모두 raw 바이트 대신 herdr 논리 키(`pane.send_input`)로 보낸다 — herdr 가 pane 모드대로 인코딩한다(Kitty 키보드 프로토콜의 Claude Code 에는 CSI u, 일반 셸에는 제어 문자·ESC 접두. 0.9.5 에서 두 모드의 표를 실측했다). 바이트를 직접 만들던 판에는 `Ctrl+숫자·기호`(`ctrl+1`, `ctrl+/`, `ctrl+.`)가 버려졌고, `Alt+Shift+P` 의 `ESC P`·`Alt+[` 의 `ESC [` 가 Kitty 모드의 앱에 DCS·CSI 의 머리로 갔다. 키 이름은 shift 를 뗀 자리의 글자로 적는다(`Ctrl+?` → `ctrl+shift+/`, `UNSHIFTED`) — 실제 터미널이 Kitty 모드에서 보내는 꼴이다. `Ctrl+_` 만 그대로 둔다(셸의 되돌리기 `\x1f`). `Home`·`End`·`PageUp`·`PageDown`·`Delete`·`Insert` 는 herdr 에 논리 이름이 없어 raw 로 보내고(실제 터미널도 같은 레거시 바이트를 보낸다), 수정자가 붙으면 CSI 파라미터(`\x1b[1;5F` 등)로 인코딩한다.
+  - 브라우저가 먼저 먹는 키(`ctrl+t`·`ctrl+n`·`ctrl+w`, `ctrl+tab`)는 페이지로 못 보낸다. 키 줄의 `Ctrl` 걸기로 대신한다.
   - 한글 IME 가 켜져 `e.key === "Process"` 가 들어와도 `Ctrl`/`Alt` 조합과 `ctrl+x` 직후 1.5초(`CHORD_WINDOW_MS`) 안의 후속 키(`ctrl+x x`, `ctrl+x b` 등)는 `e.code` 에서 ASCII 키를 복원해 즉시 보내고 뒤따르는 단일 자모 에코를 버린다.
 - **크게 보기 마우스 클릭·모바일 탭·초점 복구**(`TermOverlay`):
   - 전체 화면 Claude Code(`this.wheels`)에서는 드래그·텍스트 선택이 아닌 좌클릭·모바일 탭을 `hitCell` 좌표로 SGR 좌클릭(`\x1b[<0;col;rowM\x1b[<0;col;rowm`)으로 보낸다 — 오른쪽 `desk-look` 패널 포커스, `✕` 닫기, `[ Submit ]`·선택지·`[-]`·버튼·줄 번호 클릭이 동작한다. 칸 지킴 모드(`!flow`)는 격자 좌표로, 휴대폰 세로 줄 접기 모드(`flow`)는 `flowOrigins`·`blankColumns`·`panelLinesMapped`·`caretPositionFromPoint`로 원본 터미널 1-based `(col, row)`를 역산해 보낸다. 데스크톱에서는 선택을 해제하는 첫 클릭(`hadSel`)과 더블클릭을 보내지 않으며, 모바일 터치 탭으로 버튼을 눌렀을 때는 가상 자판을 강제로 띄우지 않는다.
