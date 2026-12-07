@@ -780,12 +780,25 @@ interface CaretResult {
   sig: string;
 }
 
+/** 입력창의 실제 친 글(흐린 안내 글·인자 안내 제외)만으로 비교 키를 만든다. */
+function inputTypedSig(lines: readonly string[], box: InputBox, firstScan: ScannedInputLine, lastScan: ScannedInputLine): string {
+  if (box.head === box.last) {
+    const end = Math.max(firstScan.lastEnd, firstScan.gapEnd);
+    return plain(lines[box.head]!.slice(firstScan.gapEnd, end)).trimEnd();
+  }
+  const parts: string[] = [];
+  for (let i = box.head; i < box.last; i += 1) parts.push(plain(lines[i]!).trimEnd());
+  const lastEnd = Math.max(lastScan.lastEnd, lastScan.gapEnd);
+  parts.push(plain(lines[box.last]!.slice(0, lastEnd)).trimEnd());
+  return parts.join("\n");
+}
+
 /**
  * 입력창의 글 끝(또는 끝에서 back 글자 왼쪽)에 폭 0 커서 표식(CARET_MARK)을 넣는다.
  * 에이전트(Claude·agy·Codex)는 터미널의 커서를 그대로 써서 화면 글에 커서가 없고 herdr 도 커서 자리를 주지 않으므로,
- * 기본은 글 끝에 세우고 웹에서 보낸 좌우 방향키·Home·End 입력을 따라 글 가운데로 옮긴다.
+ * 기본은 글 끝에 세우고 웹에서 보낸 좌우 방향키·Home·End·스페이스 입력을 따라 위치를 옮긴다.
  */
-function applyInputCaret(lines: readonly string[], back: number, hidden: boolean, prefound?: InputBox | null): CaretResult {
+function applyInputCaret(lines: readonly string[], back: number, hidden: boolean, prefound?: InputBox | null, trail = 0): CaretResult {
   const box = prefound === undefined ? inputBox(lines) : prefound;
   if (!box) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
   const multiLine = box.last > box.head;
@@ -793,8 +806,14 @@ function applyInputCaret(lines: readonly string[], back: number, hidden: boolean
   if (firstScan.gapEnd < 0) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
   const indentCols = firstScan.promptCols;
   const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, indentCols, back > 0 && !hidden) : firstScan;
-  const hasText = multiLine || lastScan.lastEnd > lastScan.gapEnd;
-  if (hidden) return { lines, found: true, hasText, maxBack: 0, clampedBack: back, multiLine, sig: box.sig };
+  const trailSpaces = Math.max(0, Math.floor(trail));
+  const hasText = multiLine || lastScan.lastEnd > lastScan.gapEnd || trailSpaces > 0;
+  const sig = inputTypedSig(lines, box, firstScan, lastScan);
+  if (hidden) return { lines, found: true, hasText, maxBack: 0, clampedBack: back, multiLine, sig };
+
+  let maxBack = 0;
+  let clampedBack = 0;
+  let leadSpaces = trailSpaces;
 
   // 끝에서 왼쪽으로 옮긴 상태면 입력창의 모든 줄에서 그래핌 자리를 모아 목표 줄·위치를 찾는다.
   if (back > 0 && hasText) {
@@ -810,38 +829,241 @@ function applyInputCaret(lines: readonly string[], back: number, hidden: boolean
         }
       }
     }
-    const maxBack = positions.length;
-    const clampedBack = Math.min(back, maxBack);
-    if (clampedBack > 0) {
+    maxBack = positions.length + trailSpaces;
+    clampedBack = Math.min(back, maxBack);
+    if (clampedBack > trailSpaces) {
       const target = positions[maxBack - clampedBack]!;
       const raw = lines[target.line]!;
       const out = lines.slice();
       out[target.line] = raw.slice(0, target.at) + CARET_MARK + raw.slice(target.at);
-      return { lines: out, found: true, hasText, maxBack, clampedBack, multiLine, sig: box.sig };
+      return { lines: out, found: true, hasText, maxBack, clampedBack, multiLine, sig };
     }
+    leadSpaces = trailSpaces - clampedBack;
   }
 
-  // 글 끝(또는 빈 입력창의 안내 글 앞): 폭 0 막대라 칸 수를 늘리지 않는다.
+  // 글 끝(또는 끝 공백 영역·빈 입력창의 안내 글 앞): 폭 0 막대라 칸 수를 늘리지 않는다.
   const raw = lines[box.last]!;
   const at = Math.max(lastScan.hintAt, lastScan.lastEnd, lastScan.gapEnd);
-  // 글이 입력창 폭을 다 채웠으면 끝 막대는 넣지 않는다(오른쪽 끝 밖으로 2px 넘침 방지).
-  if (box.cols > 0 && displayCols(plain(raw)) >= box.cols) {
-    return { lines, found: true, hasText, maxBack: 0, clampedBack: 0, multiLine, sig: box.sig };
-  }
   // 기호 뒤에 빈칸이 없으면(agy 의 빈 입력창) 하나 둔다 — 커서는 기호에서 한 칸 떨어져 선다.
   const pad = !multiLine && at === lastScan.gapEnd && !isGap(raw[lastScan.gapEnd - 1] ?? "") ? " " : "";
+  const atCols = rawDisplayCols(plain(raw.slice(0, at))) + pad.length;
+  // 글이 입력창 폭을 다 채웠으면 끝 막대는 넣지 않는다(오른쪽 끝 밖으로 2px 넘침 방지).
+  if (box.cols > 0 && (atCols >= box.cols || (leadSpaces === 0 && displayCols(plain(raw)) >= box.cols))) {
+    return { lines, found: true, hasText, maxBack, clampedBack, multiLine, sig };
+  }
+  if (box.cols > 0 && atCols + leadSpaces >= box.cols) {
+    leadSpaces = Math.max(0, box.cols - 1 - atCols);
+  }
   // 글 끝에서는 뒤따르는 색상 코드(대개 초기화)를 지나서 서고(기호나 글의 색을 입지 않게) 표식을 넣는다.
+  // 분할 화면 왼쪽 창처럼 이미 공백으로 채워진 줄은 기존 공백을 지나쳐 삽입해 총 칸 수를 유지한다.
   const codes = lastScan.hintAt >= 0 ? "" : /^(?:\x1b\[[0-9;:]*m)*/.exec(raw.slice(at))![0];
+  const after = at + codes.length;
+  let existing = 0;
+  if (lastScan.hintAt < 0 && !pad) {
+    while (existing < leadSpaces && isGap(raw[after + existing] ?? "")) existing += 1;
+  }
+  const extra = leadSpaces - existing;
   const out = lines.slice();
-  out[box.last] = raw.slice(0, at) + codes + pad + CARET_MARK + raw.slice(at + codes.length);
-  return { lines: out, found: true, hasText, maxBack: 0, clampedBack: 0, multiLine, sig: box.sig };
+  out[box.last] =
+    raw.slice(0, at) +
+    codes +
+    pad +
+    raw.slice(after, after + existing) +
+    (extra > 0 ? " ".repeat(extra) : "") +
+    CARET_MARK +
+    raw.slice(after + existing);
+  return { lines: out, found: true, hasText, maxBack, clampedBack, multiLine, sig };
 }
 
 /**
  * 입력창의 글 끝(또는 끝에서 back 글자 왼쪽)에 커서 표식을 넣는다.
  */
-export function markInput(lines: readonly string[], back = 0): readonly string[] {
-  return applyInputCaret(lines, back, false).lines;
+export function markInput(lines: readonly string[], back = 0, trail = 0): readonly string[] {
+  return applyInputCaret(lines, back, false, undefined, trail).lines;
+}
+
+/**
+ * 웹 키 입력에 맞춰 입력창 커서의 좌우 오프셋(back)과 화면에 안 보이는 끝 공백(trail)을 추적한다.
+ * herdr pane.read 는 줄 끝 공백을 제거해 돌려주므로, 웹에서 친 스페이스는 다음 비공백 글자 에코가 올 때까지
+ * 여기서 기억해 커서를 오른쪽으로 옮긴다.
+ */
+export class InputCaret {
+  private back = 0;
+  private hidden = false;
+  private trail = 0;
+  /** 아직 화면(sig)에 반영되지 않은 비공백 입력 뒤에 붙은 끝 공백 수. null 이면 보류 없음. */
+  private pendingTrail: number | null = null;
+  private state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+  private localEditAt = 0;
+
+  reset(): void {
+    this.back = 0;
+    this.hidden = false;
+    this.trail = 0;
+    this.pendingTrail = null;
+    this.localEditAt = 0;
+    this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+  }
+
+  /** 키 입력을 커서 상태에 반영하고, 즉시 다시 그려야 하면 true 를 돌려준다. */
+  apply(action: CaretAction, now = performance.now()): boolean {
+    if (!this.state.found) return false;
+    const prevBack = this.back;
+    const prevHidden = this.hidden;
+    const prevTrail = this.trail;
+    const recentLocal = now - this.localEditAt < LOCAL_EDIT_WINDOW_MS;
+    const hasText = this.state.hasText || recentLocal;
+    switch (action.kind) {
+      case "left":
+        if (this.hidden || !hasText) return false;
+        this.back = this.state.maxBack > 0 ? Math.min(this.state.maxBack, this.back + 1) : this.back + 1;
+        break;
+      case "right":
+        if (this.hidden) return false;
+        this.back = Math.max(0, this.back - 1);
+        break;
+      case "home":
+        this.hidden = false;
+        this.back = hasText ? Infinity : 0;
+        break;
+      case "end":
+        this.hidden = false;
+        this.back = 0;
+        break;
+      case "killBefore":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.trail = Math.min(this.trail, this.back);
+        this.hidden = false;
+        this.back = hasText ? Infinity : 0;
+        break;
+      case "killAfter":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.trail = Math.max(0, this.trail - this.back);
+        this.hidden = false;
+        this.back = 0;
+        break;
+      case "killWord":
+      case "newline":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.trail = Math.min(this.trail, this.back);
+        break;
+      case "delete":
+        this.localEditAt = now;
+        if (!this.hidden && this.back > 0) {
+          if (this.back <= this.trail) this.trail -= 1;
+          this.back -= 1;
+        }
+        break;
+      case "backspace":
+        this.localEditAt = now;
+        if (this.hidden) break;
+        if (this.pendingTrail !== null) {
+          if (this.pendingTrail > 0) this.pendingTrail -= 1;
+          else this.pendingTrail = null;
+        } else if (this.back < this.trail) {
+          this.trail -= 1;
+        }
+        break;
+      case "space":
+        this.localEditAt = now;
+        if (this.hidden) break;
+        if (this.pendingTrail !== null) this.pendingTrail += action.count;
+        else if (this.back <= this.trail) this.trail += action.count;
+        break;
+      case "edit":
+        this.localEditAt = now;
+        if (this.hidden) break;
+        if (action.newline) {
+          this.pendingTrail = action.trail + Math.min(this.trail, this.back);
+        } else if (this.back <= this.trail) {
+          this.pendingTrail = this.back + action.trail;
+        }
+        break;
+      case "vertical":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.trail = 0;
+        if (this.state.multiLine) this.hidden = true;
+        else {
+          this.hidden = false;
+          this.back = 0;
+        }
+        break;
+      case "reset":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.trail = 0;
+        this.hidden = false;
+        this.back = 0;
+        break;
+      case "hide":
+        this.pendingTrail = null;
+        this.trail = 0;
+        this.hidden = true;
+        break;
+    }
+    return this.back !== prevBack || this.hidden !== prevHidden || this.trail !== prevTrail;
+  }
+
+  /** 입력창에 커서 표식을 넣고, 화면의 실제 친 글 변화에 맞춰 오프셋·끝 공백을 동기화한다. */
+  decorate(lines: readonly string[], prefound?: InputBox | null, now = performance.now()): readonly string[] {
+    const box = prefound === undefined ? inputBox(lines) : prefound;
+    if (!box) {
+      this.back = 0;
+      this.hidden = false;
+      this.trail = 0;
+      this.pendingTrail = null;
+      this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+      return lines;
+    }
+    const multiLine = box.last > box.head;
+    const firstScan = scanInputLine(lines[box.head]!, true, 0, false);
+    if (firstScan.gapEnd < 0) {
+      this.back = 0;
+      this.hidden = false;
+      this.trail = 0;
+      this.pendingTrail = null;
+      this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+      return lines;
+    }
+    const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, firstScan.promptCols, false) : firstScan;
+    const sig = inputTypedSig(lines, box, firstScan, lastScan);
+    const expired = now - this.localEditAt > LOCAL_EDIT_WINDOW_MS;
+    if (expired) this.pendingTrail = null;
+    if (this.state.found && sig !== this.state.sig) {
+      if (expired) {
+        // 웹에서 편집 키를 보내지 않았는데 입력글이 바뀌었다(PC 터미널 편집·상태 전환) — 오프셋·끝 공백을 초기화한다.
+        this.back = 0;
+        this.hidden = false;
+        this.trail = 0;
+        this.pendingTrail = null;
+      } else if (this.pendingTrail !== null) {
+        this.trail = this.pendingTrail;
+        this.pendingTrail = null;
+      } else {
+        this.trail = Math.min(this.trail, this.back);
+      }
+    }
+    const res = applyInputCaret(lines, this.back, this.hidden, box, this.trail);
+    if (!res.found || !res.hasText) {
+      this.back = 0;
+      this.hidden = false;
+      this.trail = 0;
+    } else if (!this.hidden) {
+      this.back = res.clampedBack;
+    }
+    this.state = {
+      found: res.found,
+      hasText: res.hasText,
+      maxBack: res.maxBack,
+      multiLine: res.multiLine,
+      sig: res.sig,
+    };
+    return res.lines;
+  }
 }
 
 export function displayCols(text: string, trimRightGap = false): number {
@@ -2316,14 +2538,8 @@ export class TermScreen {
     | undefined;
   /** 칸 눈금을 아직 맞추지 않았다 — 문서에 붙은 뒤 첫 그리기에서 맞춘다. */
   private untuned = true;
-  /** 입력창 글 끝에서 왼쪽으로 물러난 커서 칸 수(0 이면 끝, Infinity 면 맨 앞). */
-  private caretBack = 0;
-  /** 단어 이동·여러 줄 상하 이동처럼 정확한 자리를 알 수 없을 때 막대를 숨긴다. */
-  private caretHidden = false;
-  /** 직전 그리기에서 알아본 입력창 상태 — 없는 화면에서는 방향키 재그리기를 건너뛴다. */
-  private inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
-  /** 웹 키 입력을 마지막으로 보낸 시각 — 이 창 안에서 난 변경과 외부(PC 터미널) 변경을 구분한다. */
-  private localEditAt = 0;
+  /** 입력창 커서 위치(좌우 오프셋·화면에 안 보이는 끝 공백) 추적기. */
+  private readonly caret = new InputCaret();
 
   constructor(private readonly options: ScreenOptions = {}) {
     this.el.className = "term";
@@ -2629,61 +2845,13 @@ export class TermScreen {
   }
 
   private resetCaret(): void {
-    this.caretBack = 0;
-    this.caretHidden = false;
-    this.localEditAt = 0;
-    this.inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
+    this.caret.reset();
   }
 
-  /** 웹에서 보낸 키 입력에 맞춰 입력창 커서 오프셋을 옮기고, 바뀐 경우에만 다시 그린다. */
+  /** 웹에서 보낸 키 입력에 맞춰 입력창 커서 오프셋·끝 공백을 옮기고, 바뀐 경우에만 다시 그린다. */
   applyCaret(action: CaretAction): void {
-    if (this.back > 0 || !this.inputState.found) return;
-    const prevBack = this.caretBack;
-    const prevHidden = this.caretHidden;
-    const recentLocal = performance.now() - this.localEditAt < LOCAL_EDIT_WINDOW_MS;
-    const hasText = this.inputState.hasText || recentLocal;
-    switch (action.kind) {
-      case "left":
-        if (this.caretHidden || !hasText) return;
-        this.caretBack = this.inputState.maxBack > 0 ? Math.min(this.inputState.maxBack, this.caretBack + 1) : this.caretBack + 1;
-        break;
-      case "right":
-        if (this.caretHidden) return;
-        this.caretBack = Math.max(0, this.caretBack - 1);
-        break;
-      case "home":
-        this.caretHidden = false;
-        this.caretBack = hasText ? Infinity : 0;
-        break;
-      case "end":
-        this.caretHidden = false;
-        this.caretBack = 0;
-        break;
-      case "delete":
-        this.localEditAt = performance.now();
-        if (!this.caretHidden && this.caretBack > 0) this.caretBack -= 1;
-        break;
-      case "edit":
-        this.localEditAt = performance.now();
-        break;
-      case "vertical":
-        this.localEditAt = performance.now();
-        if (this.inputState.multiLine) this.caretHidden = true;
-        else {
-          this.caretHidden = false;
-          this.caretBack = 0;
-        }
-        break;
-      case "reset":
-        this.localEditAt = performance.now();
-        this.caretHidden = false;
-        this.caretBack = 0;
-        break;
-      case "hide":
-        this.caretHidden = true;
-        break;
-    }
-    if (this.caretBack !== prevBack || this.caretHidden !== prevHidden) this.redraw();
+    if (this.back > 0) return;
+    if (this.caret.apply(action)) this.redraw();
   }
 
   /** pane 으로 보낸 원시 입력을 해석해 커서 추적에 반영한다. */
@@ -2694,33 +2862,7 @@ export class TermScreen {
 
   /** 입력창에 커서 표식을 넣고, 외부(PC 터미널) 변경이 감지되면 오프셋을 끝으로 되돌린다. */
   private decorateInput(lines: readonly string[], prefound?: InputBox | null): readonly string[] {
-    const box = prefound === undefined ? inputBox(lines) : prefound;
-    if (!box) {
-      this.caretBack = 0;
-      this.caretHidden = false;
-      this.inputState = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
-      return lines;
-    }
-    if (this.inputState.found && box.sig !== this.inputState.sig && performance.now() - this.localEditAt > LOCAL_EDIT_WINDOW_MS) {
-      // 웹에서 편집 키를 보내지 않았는데 입력글이 바뀌었다(PC 터미널 편집·상태 전환) — 오프셋을 끝으로 초기화한다.
-      this.caretBack = 0;
-      this.caretHidden = false;
-    }
-    const res = applyInputCaret(lines, this.caretBack, this.caretHidden, box);
-    if (!res.found || !res.hasText) {
-      this.caretBack = 0;
-      this.caretHidden = false;
-    } else if (!this.caretHidden) {
-      this.caretBack = res.clampedBack;
-    }
-    this.inputState = {
-      found: res.found,
-      hasText: res.hasText,
-      maxBack: res.maxBack,
-      multiLine: res.multiLine,
-      sig: res.sig,
-    };
-    return res.lines;
+    return this.caret.decorate(lines, prefound);
   }
 
   get running(): boolean {
@@ -3381,8 +3523,14 @@ export type CaretAction =
   | { kind: "right" }
   | { kind: "home" }
   | { kind: "end" }
+  | { kind: "killBefore" }
+  | { kind: "killAfter" }
+  | { kind: "killWord" }
+  | { kind: "newline" }
   | { kind: "delete" }
-  | { kind: "edit" }
+  | { kind: "backspace" }
+  | { kind: "space"; count: number }
+  | { kind: "edit"; trail: number; newline?: boolean }
   | { kind: "vertical" }
   | { kind: "reset" }
   | { kind: "hide" };
@@ -3394,26 +3542,36 @@ export function classifyInput(input: Input): CaretAction | null {
     if (key === "left") return { kind: "left" };
     if (key === "right") return { kind: "right" };
     if (key === "up" || key === "down") return { kind: "vertical" };
-    if (key === "backspace" || key === "ctrl+w") return { kind: "edit" };
-    if (key === "ctrl+a" || key === "ctrl+u") return { kind: "home" };
-    if (key === "ctrl+e" || key === "ctrl+k") return { kind: "end" };
+    if (key === "backspace") return { kind: "backspace" };
+    if (key === "ctrl+w") return { kind: "killWord" };
+    if (key === "ctrl+a") return { kind: "home" };
+    if (key === "ctrl+u") return { kind: "killBefore" };
+    if (key === "ctrl+e") return { kind: "end" };
+    if (key === "ctrl+k") return { kind: "killAfter" };
     if (key === "enter" || key === "esc" || key === "tab" || key === "ctrl+c" || key === "ctrl+d" || key === "ctrl+r") return { kind: "reset" };
-    if (key === "shift+enter" || key === "alt+enter") return { kind: "edit" };
+    if (key === "shift+enter" || key === "alt+enter") return { kind: "newline" };
     if (key === "alt+b" || key === "alt+f" || key === "alt+shift+b" || key === "alt+shift+f") return { kind: "hide" };
     if (/(?:^|\+)(?:left|right|up|down)$/.test(key)) return { kind: "hide" };
     return null;
   }
   const text = input.text;
   if (!text) return null;
-  if (text === "\x1b[H" || text === "\x1b[1~" || text === "\x01" || text === "\x15") return { kind: "home" };
-  if (text === "\x1b[F" || text === "\x1b[4~" || text === "\x05" || text === "\x0b") return { kind: "end" };
+  if (text === "\x1b[H" || text === "\x1b[1~" || text === "\x01") return { kind: "home" };
+  if (text === "\x15") return { kind: "killBefore" };
+  if (text === "\x1b[F" || text === "\x1b[4~" || text === "\x05") return { kind: "end" };
+  if (text === "\x0b") return { kind: "killAfter" };
   if (text === "\x1b[3~") return { kind: "delete" };
-  if (text === "\x17") return { kind: "edit" };
+  if (text === "\x7f" || text === "\x08") return { kind: "backspace" };
+  if (text === "\x17") return { kind: "killWord" };
   if (text === "\x03" || text === "\x04" || text === "\x12") return { kind: "reset" };
   if (text === "\x1bb" || text === "\x1bf" || text === "\x1bB" || text === "\x1bF") return { kind: "hide" };
   // 페이지 넘기기·휠 신호·마우스 클릭·알 수 없는 제어 시퀀스는 입력 커서를 건드리지 않는다.
   if (text.startsWith("\x1b") || (text.length === 1 && text.charCodeAt(0) < 0x20)) return null;
-  return { kind: "edit" };
+  if (/^ +$/.test(text)) return { kind: "space", count: text.length };
+  const nl = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
+  const lastLine = nl >= 0 ? text.slice(nl + 1) : text;
+  const trail = lastLine.length - lastLine.replace(/ +$/, "").length;
+  return nl >= 0 ? { kind: "edit", trail, newline: true } : { kind: "edit", trail };
 }
 
 /** 키 하나(KeyboardEvent.key 의 값)와 조합 키를 pane 으로 보낼 입력으로 바꾼다. 보낼 것이 없으면 null. */

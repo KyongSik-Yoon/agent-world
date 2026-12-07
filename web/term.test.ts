@@ -47,7 +47,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { ClickGate, HoverSender, TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -131,13 +131,22 @@ describe("codeToKey", () => {
 describe("classifyInput", () => {
   test("논리 키로 보낸 줄 편집 단축키도 기존처럼 커서 동작으로 분류한다", () => {
     expect(classifyInput({ keys: ["ctrl+a"] })).toEqual({ kind: "home" });
-    expect(classifyInput({ keys: ["ctrl+u"] })).toEqual({ kind: "home" });
+    expect(classifyInput({ keys: ["ctrl+u"] })).toEqual({ kind: "killBefore" });
     expect(classifyInput({ keys: ["ctrl+e"] })).toEqual({ kind: "end" });
-    expect(classifyInput({ keys: ["ctrl+k"] })).toEqual({ kind: "end" });
-    expect(classifyInput({ keys: ["ctrl+w"] })).toEqual({ kind: "edit" });
+    expect(classifyInput({ keys: ["ctrl+k"] })).toEqual({ kind: "killAfter" });
+    expect(classifyInput({ keys: ["ctrl+w"] })).toEqual({ kind: "killWord" });
+    expect(classifyInput({ keys: ["backspace"] })).toEqual({ kind: "backspace" });
     expect(classifyInput({ keys: ["ctrl+c"] })).toEqual({ kind: "reset" });
     expect(classifyInput({ keys: ["ctrl+r"] })).toEqual({ kind: "reset" });
     expect(classifyInput({ keys: ["alt+b"] })).toEqual({ kind: "hide" });
+  });
+
+  test("스페이스와 끝 공백이 붙은 문자열을 구분해 분류한다", () => {
+    expect(classifyInput({ text: " ", raw: true })).toEqual({ kind: "space", count: 1 });
+    expect(classifyInput({ text: "   ", raw: true })).toEqual({ kind: "space", count: 3 });
+    expect(classifyInput({ text: "hello", raw: true })).toEqual({ kind: "edit", trail: 0 });
+    expect(classifyInput({ text: "안녕  ", raw: true })).toEqual({ kind: "edit", trail: 2 });
+    expect(classifyInput({ text: "a\nb ", raw: false })).toEqual({ kind: "edit", trail: 1, newline: true });
   });
 
   test("ctrl+x 프리픽스와 SGR 마우스 클릭은 입력창 커서를 건드리지 않는다", () => {
@@ -154,6 +163,136 @@ describe("markInput", () => {
     expect(atEnd[1]).toBe("❯ hello\uFDD0");
     const moved = markInput(bottomLines, 2);
     expect(moved[1]).toBe("❯ hel\uFDD0lo");
+  });
+
+  test("끝 공백(trail)만큼 커서를 오른쪽으로 밀고, 이미 공백으로 채워진 줄은 기존 공백을 지나쳐 총 칸 수를 유지한다", () => {
+    const rule = "─".repeat(40);
+    const lines = [rule, "❯\u00a0kjkld df\x1b[0m", rule];
+    expect(markInput(lines, 0, 1)[1]).toBe("❯\u00a0kjkld df\x1b[0m \uFDD0");
+    expect(markInput(lines, 0, 3)[1]).toBe("❯\u00a0kjkld df\x1b[0m   \uFDD0");
+    // 끝 공백 3칸 중 1칸 왼쪽 → 공백 2칸 뒤에 커서.
+    expect(markInput(lines, 1, 3)[1]).toBe("❯\u00a0kjkld df\x1b[0m  \uFDD0");
+    // 끝 공백 3칸을 넘어 본문 글자 안쪽(4칸 왼쪽) → 'f' 앞.
+    expect(markInput(lines, 4, 3)[1]).toBe("❯\u00a0kjkld d\uFDD0f\x1b[0m");
+
+    // 좌우 분할 왼쪽 창처럼 공백으로 채워진 줄은 기존 공백을 활용해 칸 수가 늘어나지 않는다.
+    const padded = [rule, `❯ hello${" ".repeat(33)}`, rule];
+    const marked = markInput(padded, 0, 2)[1]!;
+    expect(marked).toBe(`❯ hello  \uFDD0${" ".repeat(31)}`);
+    expect(plainText(marked).length).toBe(40);
+  });
+});
+
+describe("InputCaret 끝 공백 추적", () => {
+  const rule = "─".repeat(60);
+  const frame = (line: string) => [rule, line, rule];
+
+  test("스페이스 입력 시 즉시 커서가 오른쪽으로 이동하고, Backspace·좌우 이동·후속 글자 입력에 맞춰 동기화된다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+    const send = (input: { text?: string; keys?: string[]; raw?: boolean }) => {
+      const action = classifyInput(input);
+      return action ? caret.apply(action, now) : false;
+    };
+
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m\uFDD0");
+
+    // 스페이스 2번 → 화면 텍스트가 그대로여도 커서가 2칸 이동한다.
+    expect(send({ text: " ", raw: true })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m \uFDD0");
+    expect(send({ text: " ", raw: true })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m  \uFDD0");
+
+    // Backspace 1번 → 끝 공백 1칸만 줄어든다.
+    expect(send({ keys: ["backspace"] })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m \uFDD0");
+
+    // 스페이스 1번 더 쳐서 2칸 상태에서 ← 2번 이동 후 → 2번 복귀.
+    expect(send({ text: " ", raw: true })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m  \uFDD0");
+    expect(send({ keys: ["left"] })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m \uFDD0");
+    expect(send({ keys: ["left"] })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m\uFDD0");
+    expect(send({ keys: ["right"] })).toBe(true);
+    expect(send({ keys: ["right"] })).toBe(true);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m  \uFDD0");
+
+    // 비공백 글자 입력: 에코 도착 전에는 뒤로 튀지 않고, 에코가 오면 새 글자 끝으로 흡수된다.
+    expect(send({ text: "a", raw: true })).toBe(false);
+    expect(draw("❯\u00a0kjkld df\x1b[0m")).toBe("❯\u00a0kjkld df\x1b[0m  \uFDD0");
+    now += 30;
+    expect(draw("❯\u00a0kjkld df  a\x1b[0m")).toBe("❯\u00a0kjkld df  a\x1b[0m\uFDD0");
+  });
+
+  test("빈 입력창에서 스페이스를 치면 흐린 안내 글이 사라진 뒤에도 커서 이동이 유지된다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+    const send = (input: { text?: string; keys?: string[]; raw?: boolean }) => caret.apply(classifyInput(input)!, now);
+
+    const placeholder = '❯\u00a0\x1b[0m\x1b[2mTry "hello"\x1b[0m';
+    expect(draw(placeholder)).toBe('❯\u00a0\uFDD0\x1b[0m\x1b[2mTry "hello"\x1b[0m');
+
+    expect(send({ text: " ", raw: true })).toBe(true);
+    expect(draw(placeholder)).toBe('❯\u00a0 \uFDD0\x1b[0m\x1b[2mTry "hello"\x1b[0m');
+
+    // 25ms 뒤 Claude Code 가 안내 글을 지워도 실제 친 글 변화는 없으므로 끝 공백 1칸이 유지된다.
+    now += 25;
+    expect(draw("❯\u00a0\x1b[0m")).toBe("❯\u00a0\x1b[0m \uFDD0");
+
+    // Backspace 로 지우면 제자리로 돌아온다.
+    expect(send({ keys: ["backspace"] })).toBe(true);
+    expect(draw("❯\u00a0\x1b[0m")).toBe("❯\u00a0\x1b[0m\uFDD0");
+  });
+
+  test("한글 조합 확정 뒤 공백이 한 덩어리로 들어와도 에코 도착 후 끝 공백 1칸이 반영된다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+
+    expect(draw("❯\u00a0")).toBe("❯\u00a0\uFDD0");
+    caret.apply(classifyInput({ text: "안녕 ", raw: true })!, now);
+    now += 30;
+    expect(draw("❯\u00a0안녕\x1b[0m")).toBe("❯\u00a0안녕\x1b[0m \uFDD0");
+  });
+
+  test("글 가운데에서 스페이스를 치면 끝 공백을 늘리지 않고, 끝 공백 안에서 Delete·Ctrl+K·외부 변경이 정확히 동작한다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+    const send = (input: { text?: string; keys?: string[]; raw?: boolean }) => caret.apply(classifyInput(input)!, now);
+
+    expect(draw("❯ df")).toBe("❯ df\uFDD0");
+    // d|f 자리로 이동해 스페이스 입력 → 끝 공백이 늘어나지 않는다.
+    send({ keys: ["left"] });
+    expect(draw("❯ df")).toBe("❯ d\uFDD0f");
+    expect(send({ text: " ", raw: true })).toBe(false);
+    now += 25;
+    expect(draw("❯ d f")).toBe("❯ d \uFDD0f");
+
+    // 끝으로 가서 스페이스 2칸 → ← 1칸 → Delete(뒤 공백 1칸 삭제) → 공백 1칸 끝.
+    send({ text: "\x1b[F", raw: true });
+    expect(draw("❯ d f")).toBe("❯ d f\uFDD0");
+    send({ text: "  ", raw: true });
+    expect(draw("❯ d f")).toBe("❯ d f  \uFDD0");
+    send({ keys: ["left"] });
+    expect(draw("❯ d f")).toBe("❯ d f \uFDD0");
+    expect(send({ text: "\x1b[3~", raw: true })).toBe(true);
+    expect(draw("❯ d f")).toBe("❯ d f \uFDD0");
+
+    // 끝 공백 2칸 중 ← 1칸에서 Ctrl+K → 뒤 공백만 삭제돼 공백 1칸 끝으로 이동.
+    send({ text: " ", raw: true });
+    expect(draw("❯ d f")).toBe("❯ d f  \uFDD0");
+    send({ keys: ["left"] });
+    expect(draw("❯ d f")).toBe("❯ d f \uFDD0");
+    send({ keys: ["ctrl+k"] });
+    expect(draw("❯ d f")).toBe("❯ d f \uFDD0");
+
+    // 외부(PC 터미널) 편집이 2초 넘게 지난 뒤 오면 끝 공백도 초기화된다.
+    now += 3000;
+    expect(draw("❯ d fx")).toBe("❯ d fx\uFDD0");
   });
 });
 
