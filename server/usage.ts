@@ -43,23 +43,39 @@ function window(usedPct: number | undefined, resetsAt: number | undefined, minut
 }
 
 type SmallJson = { body: Record<string, unknown>; mtimeMs: number; size: number };
+type SmallJsonResult = { kind: "ok"; value: SmallJson } | { kind: "transient" } | { kind: "missing" };
 const smallRead = new Map<string, SmallJson>();
+
+/** 작은 JSON 파일 읽기. 파일이 없거나 범위를 넘기면 missing, 존재하지만 빈 파일·파싱 실패(비원자적 쓰기 경합)면 transient 로 구분한다. */
+async function readSmallJson(path: string): Promise<SmallJsonResult> {
+  let st;
+  try {
+    st = await stat(path);
+  } catch {
+    return { kind: "missing" };
+  }
+  if (!st.isFile() || st.size > SMALL_FILE_MAX) return { kind: "missing" };
+  if (st.size === 0) return { kind: "transient" };
+  const kept = smallRead.get(path);
+  if (kept && kept.mtimeMs === st.mtimeMs && kept.size === st.size) return { kind: "ok", value: kept };
+  try {
+    const text = await readFile(path, "utf8");
+    if (!text) return { kind: "transient" };
+    const body: unknown = JSON.parse(text);
+    if (!isRecord(body)) return { kind: "missing" };
+    const got = { body, mtimeMs: st.mtimeMs, size: st.size };
+    smallRead.set(path, got);
+    return { kind: "ok", value: got };
+  } catch (err) {
+    const code = isRecord(err) ? str(err.code) : undefined;
+    return err instanceof SyntaxError ? { kind: "transient" } : code === "ENOENT" ? { kind: "missing" } : { kind: "transient" };
+  }
+}
 
 /** 작은 JSON 파일. 일반 파일이 아니거나 크거나 깨졌으면 없는 것으로 본다. 시각과 크기가 그대로면 다시 읽지 않는다. */
 async function smallJson(path: string): Promise<SmallJson | undefined> {
-  try {
-    const st = await stat(path);
-    if (!st.isFile() || st.size > SMALL_FILE_MAX) return undefined;
-    const kept = smallRead.get(path);
-    if (kept && kept.mtimeMs === st.mtimeMs && kept.size === st.size) return kept;
-    const body: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!isRecord(body)) return undefined;
-    const got = { body, mtimeMs: st.mtimeMs, size: st.size };
-    smallRead.set(path, got);
-    return got;
-  } catch {
-    return undefined;
-  }
+  const res = await readSmallJson(path);
+  return res.kind === "ok" ? res.value : undefined;
 }
 
 // ── Claude Code ─────────────────────────────────────────────────────────────────────────────
@@ -404,35 +420,48 @@ function agyWindowName(key: string): { group?: string; minutes?: number } {
   return { group: m[1] || undefined, minutes };
 }
 
-/** 동일 틱·짧은 구간 안의 중복 lstat·stat·readFile 을 막는 캐시 수명(파일 미존재·오류 포함). */
+/** 동일 틱·짧은 구간 안의 중복 lstat·stat·readFile 을 막는 캐시 수명(파일 미존재·신뢰 불가 포함). */
 const AGY_PAYLOAD_TTL_MS = 1000;
-let agyPayloadCache: { path: string; at: number; value: SmallJson | undefined } | undefined;
-let agyPayloadInflight: { path: string; promise: Promise<SmallJson | undefined> } | undefined;
+/** 비원자적 덮어쓰기 경합(0바이트·잘린 JSON)을 만났을 때 재시도 전 대기 시간. */
+const AGY_RETRY_MS = 15;
 
-/** statusLine 스크립트가 받은 마지막 입력. 사용량과 함께 문맥 창 크기(`context_window`)도 여기서 읽는다(adapters/agy.ts). */
-export async function agyStatusPayload(): Promise<SmallJson | undefined> {
-  const path = agyPayloadPath();
-  if (!path) return undefined;
+type AgyPayloadResult = SmallJsonResult | { kind: "untrusted" };
+
+let agyPayloadCache: { path: string; at: number; result: AgyPayloadResult } | undefined;
+let agyPayloadInflight: { path: string; promise: Promise<AgyPayloadResult> } | undefined;
+/** 마지막으로 읽은 정상 Antigravity 한도. 쓰기 경합이나 quota 가 비어 있는 페이로드가 덮어썼을 때 직전 값을 유지한다. */
+let agyLast: { path: string; reading: Reading } | undefined;
+
+async function loadAgyPayload(path: string): Promise<AgyPayloadResult> {
   const now = Date.now();
-  if (agyPayloadCache && agyPayloadCache.path === path && now - agyPayloadCache.at < AGY_PAYLOAD_TTL_MS) return agyPayloadCache.value;
+  if (agyPayloadCache && agyPayloadCache.path === path && now - agyPayloadCache.at < AGY_PAYLOAD_TTL_MS) return agyPayloadCache.result;
   if (agyPayloadInflight && agyPayloadInflight.path === path) return agyPayloadInflight.promise;
   const skipDirCheck = Boolean(process.env.AGENT_WORLD_AGY_PAYLOAD);
-  const promise = (async () => {
-    let value: SmallJson | undefined;
+  const promise = (async (): Promise<AgyPayloadResult> => {
+    let result: AgyPayloadResult;
     try {
       if (!skipDirCheck) {
         // /tmp 아래다. 폴더가 내 것이고 링크가 아닐 때만 믿는다.
         const dir = await lstat(join(path, "..")).catch(() => undefined);
-        if (!dir?.isDirectory() || dir.uid !== process.getuid?.()) value = undefined;
-        else value = await smallJson(path);
+        if (!dir?.isDirectory() || dir.uid !== process.getuid?.()) {
+          result = { kind: "untrusted" };
+        } else {
+          result = await readSmallJson(path);
+        }
       } else {
-        value = await smallJson(path);
+        result = await readSmallJson(path);
+      }
+      if (result.kind === "transient") {
+        await Bun.sleep(AGY_RETRY_MS);
+        result = await readSmallJson(path);
       }
     } catch {
-      value = undefined;
+      result = { kind: "transient" };
     }
-    agyPayloadCache = { path, at: Date.now(), value };
-    return value;
+    // 쓰기 경합(transient)은 부정 캐시하지 않는다 — 직후 호출(readAgy 등)이 즉시 다시 읽어 정상 값을 받을 수 있게 한다.
+    if (result.kind !== "transient") agyPayloadCache = { path, at: Date.now(), result };
+    else if (agyPayloadCache?.path === path) agyPayloadCache = undefined;
+    return result;
   })();
   const entry = { path, promise };
   agyPayloadInflight = entry;
@@ -443,11 +472,23 @@ export async function agyStatusPayload(): Promise<SmallJson | undefined> {
   }
 }
 
+/** statusLine 스크립트가 받은 마지막 입력. 사용량과 함께 문맥 창 크기(`context_window`)도 여기서 읽는다(adapters/agy.ts). */
+export async function agyStatusPayload(): Promise<SmallJson | undefined> {
+  const path = agyPayloadPath();
+  if (!path) return undefined;
+  const res = await loadAgyPayload(path);
+  return res.kind === "ok" ? res.value : undefined;
+}
+
 async function readAgy(): Promise<Reading | undefined> {
-  const got = await agyStatusPayload();
-  if (!got || !isRecord(got.body.quota)) return undefined;
+  const path = agyPayloadPath();
+  if (!path) return undefined;
+  const res = await loadAgyPayload(path);
+  if (res.kind === "untrusted") return undefined;
+  const fallback = agyLast?.path === path ? agyLast.reading : undefined;
+  if (res.kind !== "ok" || !isRecord(res.value.body.quota)) return fallback;
   const windows: UsageWindow[] = [];
-  for (const [key, value] of Object.entries(got.body.quota)) {
+  for (const [key, value] of Object.entries(res.value.body.quota)) {
     const remaining = isRecord(value) ? num(value.remaining_fraction) : undefined;
     if (remaining === undefined) continue;
     const resets = Date.parse(str(isRecord(value) ? value.reset_time : undefined) ?? "");
@@ -458,7 +499,10 @@ async function readAgy(): Promise<Reading | undefined> {
   // 묶음끼리 모으고(외부 모델 묶음은 뒤로), 그 안에서는 짧은 창부터.
   const rank = (w: UsageWindow): string => `${/^3p/i.test(w.group ?? "") ? 1 : 0}${w.group ?? ""}`;
   windows.sort((a, b) => rank(a).localeCompare(rank(b)) || (a.minutes ?? Infinity) - (b.minutes ?? Infinity));
-  return windows.length > 0 ? { plan: str(got.body.plan_tier)?.trim() || undefined, windows, at: got.mtimeMs } : undefined;
+  if (windows.length === 0) return fallback;
+  const reading: Reading = { plan: str(res.value.body.plan_tier)?.trim() || undefined, windows, at: res.value.mtimeMs };
+  agyLast = { path, reading };
+  return reading;
 }
 
 // ── 합치기 ──────────────────────────────────────────────────────────────────────────────────

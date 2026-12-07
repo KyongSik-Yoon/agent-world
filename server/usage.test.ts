@@ -146,4 +146,66 @@ describe("agyStatusPayload", () => {
     await writeFile(missing, JSON.stringify({ plan_tier: "Created", quota: {} }));
     expect(await agyStatusPayload()).toBeUndefined();
   });
+
+  test("빈 파일이나 깨진 JSON 같은 일시적 쓰기 경합은 부정 캐시하지 않고 복구 직후 즉시 읽는다", async () => {
+    const racy = join(tempDir, "racy-payload.json");
+    await writeFile(racy, "");
+    process.env.AGENT_WORLD_AGY_PAYLOAD = racy;
+
+    // 0바이트 쓰기 경합 실패는 1초 부정 캐시에 남지 않는다.
+    expect(await agyStatusPayload()).toBeUndefined();
+
+    // 직후 정상 JSON 으로 복구되면 TTL 을 기다리지 않고 바로 읽는다.
+    await writeFile(racy, JSON.stringify({ plan_tier: "Ultra", quota: {} }));
+    const recovered = await agyStatusPayload();
+    expect(recovered?.body.plan_tier).toBe("Ultra");
+  });
+
+  test("Antigravity 페이로드가 일시적으로 비거나 quota 가 빠져도 직전 성공 사용량을 유지한다", async () => {
+    const payloadPath = join(tempDir, "agy-fallback.json");
+    const resets = new Date(Date.now() + 3_600_000).toISOString();
+    await writeFile(
+      payloadPath,
+      JSON.stringify({
+        plan_tier: "Ultra",
+        quota: { "gemini-5h": { remaining_fraction: 0.7, reset_time: resets } },
+      }),
+    );
+    process.env.AGENT_WORLD_AGY_PAYLOAD = payloadPath;
+
+    const watch = new UsageWatch();
+    const codexLogs = () => [];
+    watch.current(codexLogs, true);
+    await Bun.sleep(60);
+    expect(watch.current(codexLogs, false).find((v) => v.vendor === "agy")?.windows[0]?.usedPct).toBe(30);
+
+    // TTL(1초) 만료 후 0바이트 쓰기 경합이 발생해도 직전 값을 유지한다.
+    await Bun.sleep(1050);
+    await writeFile(payloadPath, "");
+    watch.wake();
+    watch.current(codexLogs, true);
+    await Bun.sleep(60);
+    expect(watch.current(codexLogs, false).find((v) => v.vendor === "agy")?.windows[0]?.usedPct).toBe(30);
+
+    // quota 가 비어 있는 페이로드로 덮어써져도 직전 값을 유지한다.
+    await writeFile(payloadPath, JSON.stringify({ plan_tier: "Ultra", quota: {} }));
+    watch.wake();
+    watch.current(codexLogs, true);
+    await Bun.sleep(60);
+    expect(watch.current(codexLogs, false).find((v) => v.vendor === "agy")?.windows[0]?.usedPct).toBe(30);
+
+    // TTL 만료 후 정상 새 값이 들어오면 갱신한다.
+    await Bun.sleep(1050);
+    await writeFile(
+      payloadPath,
+      JSON.stringify({
+        plan_tier: "Ultra",
+        quota: { "gemini-5h": { remaining_fraction: 0.5, reset_time: resets } },
+      }),
+    );
+    watch.wake();
+    watch.current(codexLogs, true);
+    await Bun.sleep(60);
+    expect(watch.current(codexLogs, false).find((v) => v.vendor === "agy")?.windows[0]?.usedPct).toBe(50);
+  });
 });
