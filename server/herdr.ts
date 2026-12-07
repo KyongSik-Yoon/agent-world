@@ -24,10 +24,22 @@ export function herdrSessionName(socket = herdrSocketPath()): string | undefined
   return /\/sessions\/([^/]+)\/herdr\.sock$/.exec(resolve(socket))?.[1];
 }
 
+const sessionTagCache = new Map<string, string>();
+
 /** 소켓 경로에서 나오는 짧은 표시. 세션마다 따로 둬야 하는 것(파일 이름, 포트)을 가르는 데 쓴다. 기본 세션은 "". */
 export function herdrSessionTag(): string {
   const socket = resolve(herdrSocketPath());
-  return socket === resolve(herdrDefaultSocket()) ? "" : createHash("sha1").update(socket).digest("hex").slice(0, 10);
+  if (socket === resolve(herdrDefaultSocket())) return "";
+  let tag = sessionTagCache.get(socket);
+  if (tag === undefined) {
+    if (sessionTagCache.size >= 64) {
+      const oldest = sessionTagCache.keys().next().value;
+      if (oldest !== undefined) sessionTagCache.delete(oldest);
+    }
+    tag = createHash("sha1").update(socket).digest("hex").slice(0, 10);
+    sessionTagCache.set(socket, tag);
+  }
+  return tag;
 }
 
 export class HerdrError extends Error {

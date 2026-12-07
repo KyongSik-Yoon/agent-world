@@ -29,6 +29,34 @@ import type { Harness, LogFile } from "./types.ts";
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_LIVE_MS = 20_000;
+const SUBAGENT_MISS_MS = 2_000;
+const SUBAGENT_CACHE_MAX = 300;
+const PATH_CACHE_MAX = 500;
+const WINDOW_CACHE_MAX = 500;
+const WINDOW_MISS_MS = 5_000;
+const WINDOW_RECHECK_MS = 30_000;
+const DISCOVER_CONCURRENCY = 16;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+async function mapLimited<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 function root(): string {
   return join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
@@ -384,19 +412,18 @@ async function findSessionFile(sessionId: string): Promise<string | null> {
   } catch {
     return null;
   }
-  const hits = await Promise.all(
-    dirs.map(async (dir) => {
-      const path = join(root(), dir, `${sessionId}.jsonl`);
-      try {
-        await stat(path);
-        return path;
-      } catch {
-        return null;
-      }
-    }),
-  );
-  const found = hits.find((h) => h !== null) ?? null;
-  if (found) pathCache.set(sessionId, found);
+  let found: string | null = null;
+  await mapLimited(dirs, DISCOVER_CONCURRENCY, async (dir) => {
+    if (found) return;
+    const path = join(root(), dir, `${sessionId}.jsonl`);
+    try {
+      await stat(path);
+      found ??= path;
+    } catch {
+      // 이 프로젝트 폴더에는 없다.
+    }
+  });
+  if (found) setBounded(pathCache, sessionId, found, PATH_CACHE_MAX);
   return found;
 }
 
@@ -405,10 +432,15 @@ async function findSessionFile(sessionId: string): Promise<string | null> {
  * Claude Code 가 statusLine 에 넘기는 창 크기를 세션마다 `~/.herdr/statusline-context/<프로필>-<세션>.json` 에 남긴다
  * (프로필은 Claude 설정 폴더 실경로의 sha256 앞 16자리). 없으면 모르는 채로 둔다 — 토큰 수만 보인다.
  * 이 파일은 세션의 첫 statusLine 때 한 번 쓰이고 덮어쓰이지 않는다. 세션 중에 /model 로 바꾸면 낡으므로, 적힌 모델이
- * 지금 모델과 다르면 믿지 않는다. 파일은 바뀌었을 때만(mtime) 다시 읽는다.
+ * 지금 모델과 다르면 믿지 않는다. 파일 부재는 짧게(5초), 성공한 값은 30초 간격으로만 다시 확인한다.
  */
 const WINDOW_FILE_MAX = 4096;
-const windows = new Map<string, { mtimeMs: number; model: string; window: number } | null>();
+interface WindowCacheEntry {
+  checkedAt: number;
+  mtimeMs?: number;
+  value: { model: string; window: number } | null;
+}
+const windows = new Map<string, WindowCacheEntry>();
 let profile: string | null | undefined;
 
 function claudeProfile(): string | null {
@@ -429,29 +461,50 @@ async function readStatusline(sessionId: string): Promise<{ model: string; windo
   const prefix = SESSION_ID.test(sessionId) ? claudeProfile() : null;
   if (!prefix) return undefined;
   const path = join(homedir(), ".herdr", "statusline-context", `${prefix}-${sessionId}.json`);
+  const now = Date.now();
+  const cached = windows.get(path);
+  if (cached) {
+    if (cached.value === null) {
+      if (now - cached.checkedAt < WINDOW_MISS_MS) return undefined;
+    } else if (now - cached.checkedAt < WINDOW_RECHECK_MS) {
+      return cached.value;
+    }
+  }
   let mtimeMs: number;
   try {
     const st = await stat(path);
-    if (!st.isFile() || st.size > WINDOW_FILE_MAX) return undefined;
+    if (!st.isFile() || st.size > WINDOW_FILE_MAX) {
+      setBounded(windows, path, { checkedAt: now, value: null }, WINDOW_CACHE_MAX);
+      return undefined;
+    }
     mtimeMs = st.mtimeMs;
   } catch {
+    setBounded(windows, path, { checkedAt: now, value: null }, WINDOW_CACHE_MAX);
     return undefined;
   }
-  let got = windows.get(path);
-  if (got === undefined || (got && got.mtimeMs !== mtimeMs)) {
-    got = null;
-    try {
-      const body: unknown = JSON.parse(await readFile(path, "utf8"));
-      const w = isRecord(body) ? num(body.window) : undefined;
-      const m = isRecord(body) ? str(body.model) : undefined;
-      if (w && Number.isSafeInteger(w) && w > 0 && m) got = { mtimeMs, model: m, window: w };
-    } catch {
-      // 쓰는 중이거나 깨진 파일이면 모르는 것으로 둔다.
-    }
-    windows.set(path, got);
+  if (cached?.value && cached.mtimeMs === mtimeMs) {
+    cached.checkedAt = now;
+    return cached.value;
   }
-  return got ?? undefined;
+  let value: { model: string; window: number } | null = null;
+  try {
+    const body: unknown = JSON.parse(await readFile(path, "utf8"));
+    const w = isRecord(body) ? num(body.window) : undefined;
+    const m = isRecord(body) ? str(body.model) : undefined;
+    if (w && Number.isSafeInteger(w) && w > 0 && m) value = { model: m, window: w };
+  } catch {
+    // 쓰는 중이거나 깨진 파일이면 모르는 것으로 둔다.
+  }
+  setBounded(windows, path, { checkedAt: now, mtimeMs, value }, WINDOW_CACHE_MAX);
+  return value ?? undefined;
 }
+
+interface SubagentDirCache {
+  missingAt?: number;
+  dirMtimeMs?: number;
+  files: Map<string, { mtimeMs: number; dead: boolean }>;
+}
+const subagentCache = new Map<string, SubagentDirCache>();
 
 async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
   const got = await readStatusline(sessionId);
@@ -475,26 +528,59 @@ export const claude: Harness = {
   sessionModel,
   async subagents(path) {
     // `<session>/subagents/agent-<id>.jsonl` — 최근에 움직인 로그를 돌고 있는 서브에이전트로 센다.
+    // 디렉터리 mtimeMs 와 파일별 비활성 확정 상태를 캐시해, 과거 파일 재-stat 을 생략하면서도 새 서브에이전트는 즉시 감지한다.
     const dir = join(path.replace(/\.jsonl$/, ""), "subagents");
-    let names: string[];
+    const now = Date.now();
+    const cached = subagentCache.get(dir);
+    if (cached?.missingAt !== undefined && now - cached.missingAt < SUBAGENT_MISS_MS) return 0;
+
+    let dirMtimeMs: number;
     try {
-      names = await readdir(dir);
+      dirMtimeMs = (await stat(dir)).mtimeMs;
     } catch {
+      setBounded(subagentCache, dir, { missingAt: now, files: new Map() }, SUBAGENT_CACHE_MAX);
       return 0;
     }
-    const now = Date.now();
-    const live = await Promise.all(
-      names
-        .filter((n) => n.endsWith(".jsonl"))
-        .map(async (n) => {
-          try {
-            return now - (await stat(join(dir, n))).mtimeMs < SUBAGENT_LIVE_MS;
-          } catch {
-            return false;
-          }
-        }),
-    );
-    return live.filter(Boolean).length;
+
+    let entry: SubagentDirCache;
+    if (!cached || cached.dirMtimeMs !== dirMtimeMs) {
+      let names: string[];
+      try {
+        names = (await readdir(dir)).filter((n) => n.endsWith(".jsonl"));
+      } catch {
+        setBounded(subagentCache, dir, { missingAt: now, files: new Map() }, SUBAGENT_CACHE_MAX);
+        return 0;
+      }
+      const files = new Map<string, { mtimeMs: number; dead: boolean }>();
+      await mapLimited(names, DISCOVER_CONCURRENCY, async (n) => {
+        try {
+          const mtimeMs = (await stat(join(dir, n))).mtimeMs;
+          files.set(n, { mtimeMs, dead: now - mtimeMs >= SUBAGENT_LIVE_MS });
+        } catch {
+          // 사이에 지워진 파일.
+        }
+      });
+      entry = { dirMtimeMs, files };
+      setBounded(subagentCache, dir, entry, SUBAGENT_CACHE_MAX);
+    } else {
+      entry = cached;
+      // 디렉터리가 바뀌지 않았으면 아직 활성 상태였던 파일만 다시 stat 한다.
+      const liveNames = [...entry.files.entries()].filter(([, info]) => !info.dead).map(([name]) => name);
+      await mapLimited(liveNames, DISCOVER_CONCURRENCY, async (n) => {
+        try {
+          const mtimeMs = (await stat(join(dir, n))).mtimeMs;
+          entry.files.set(n, { mtimeMs, dead: now - mtimeMs >= SUBAGENT_LIVE_MS });
+        } catch {
+          entry.files.delete(n);
+        }
+      });
+    }
+
+    let count = 0;
+    for (const info of entry.files.values()) {
+      if (!info.dead && now - info.mtimeMs < SUBAGENT_LIVE_MS) count += 1;
+    }
+    return count;
   },
   async discover(sinceMs) {
     let dirs: string[];
@@ -504,30 +590,26 @@ export const claude: Harness = {
       return [];
     }
     const found: LogFile[] = [];
-    await Promise.all(
-      dirs.map(async (dir) => {
-        let names: string[];
+    const base = root();
+    await mapLimited(dirs, DISCOVER_CONCURRENCY, async (dir) => {
+      let names: string[];
+      try {
+        names = await readdir(join(base, dir));
+      } catch {
+        return;
+      }
+      const candidates = names.filter((name) => name.endsWith(".jsonl") && SESSION_ID.test(name.slice(0, -6)));
+      await mapLimited(candidates, DISCOVER_CONCURRENCY, async (name) => {
+        const sessionId = name.slice(0, -6);
+        const path = join(base, dir, name);
         try {
-          names = await readdir(join(root(), dir));
+          const info = await stat(path);
+          if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
         } catch {
-          return;
+          // 사이에 지워진 파일.
         }
-        await Promise.all(
-          names.map(async (name) => {
-            if (!name.endsWith(".jsonl")) return;
-            const sessionId = name.slice(0, -6);
-            if (!SESSION_ID.test(sessionId)) return;
-            const path = join(root(), dir, name);
-            try {
-              const info = await stat(path);
-              if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
-            } catch {
-              // 사이에 지워진 파일.
-            }
-          }),
-        );
-      }),
-    );
+      });
+    });
     return found;
   },
 };

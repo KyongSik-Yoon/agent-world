@@ -101,8 +101,14 @@ export function askBody(questions: readonly AskedQuestion[], at: number, max: nu
     [`${step}${clip(q.question, ask)}${unit}`, ...q.options.map((o, i) => `${i + 1}. ${clip(o.label, label)}${about && o.description ? ` — ${clip(o.description, about)}` : ""}`)].join("\n");
   for (const text of [draw(1200, 200, 200), draw(600, 100, 80), draw(400, 100, 0), draw(200, 40, 0)]) if (bytes(text) <= max) return text;
   const chars = [...draw(120, 24, 0)];
-  while (chars.length > 0 && bytes(`${chars.join("")}…`) > max) chars.pop();
-  return `${chars.join("")}…`;
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (bytes(`${chars.slice(0, mid).join("")}…`) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  return `${chars.slice(0, lo).join("")}…`;
 }
 
 /** 글 칸 안의 안내. */

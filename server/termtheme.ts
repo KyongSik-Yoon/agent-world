@@ -1,7 +1,7 @@
 // 터미널 미러에 입힐 색. 에이전트 화면의 색은 사용자의 터미널 테마(밝은 배경인지 어두운 배경인지)를
 // 전제로 골라진 것이라, 다른 배경 위에 그리면 글자가 묻힌다. ghostty 설정(직접 적은 색과 `theme` 이 가리키는
 // 테마 파일)에서 배경·글자색·팔레트를 읽고, 설정이 없으면 흔한 어두운 팔레트를 쓴다.
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -35,7 +35,31 @@ interface Found {
 
 const unquote = (value: string): string => value.replace(/^"(.*)"$/, "$1");
 
-async function readGhostty(path: string, into: Found, depth: number): Promise<void> {
+const THEME_CACHE_TTL_MS = 5_000;
+
+interface ThemeCacheEntry {
+  theme: TermTheme;
+  checkedAt: number;
+  /** 계산에 관여한 설정·테마 파일 경로와 그때의 mtimeMs(없었으면 -1). */
+  files: Array<[path: string, mtimeMs: number]>;
+}
+
+const themeCache = new Map<string, ThemeCacheEntry>();
+
+async function mtimeOf(path: string): Promise<number> {
+  try {
+    return (await stat(path)).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+async function readGhostty(path: string, into: Found, depth: number, touched?: Map<string, number>): Promise<void> {
+  if (touched) {
+    const mtime = await mtimeOf(path);
+    touched.set(path, mtime);
+    if (mtime < 0) return;
+  }
   let body: string;
   try {
     body = await readFile(path, "utf8");
@@ -53,7 +77,7 @@ async function readGhostty(path: string, into: Found, depth: number): Promise<vo
     if (key === "config-file" && depth >= 0 && depth < 4) {
       const file = unquote(value.replace(/^\?/, ""));
       const full = file.startsWith("~/") ? join(homedir(), file.slice(2)) : resolve(dirname(path), file);
-      await readGhostty(full, into, depth + 1);
+      await readGhostty(full, into, depth + 1, touched);
     } else if (key === "background" || key === "foreground") {
       const m = COLOR.exec(value);
       if (m) into[key] = `#${m[1]}`;
@@ -123,12 +147,12 @@ function themeName(value: string, scheme: "light" | "dark"): string {
   return byMode.get(scheme) ?? byMode.get("dark") ?? byMode.get("light") ?? value.trim();
 }
 
-async function readTheme(name: string): Promise<Found> {
+async function readTheme(name: string, touched?: Map<string, number>): Promise<Found> {
   const found: Found = { palette: [], read: false };
   // 테마 파일 안의 theme·config-file 은 따라가지 않는다(depth 를 끝에 맞춘다).
   const candidates = name.startsWith("/") ? [name] : name.includes("/") ? [] : themeDirs().map((d) => join(d, name));
   for (const path of candidates) {
-    await readGhostty(path, found, -1);
+    await readGhostty(path, found, -1, touched);
     if (found.read) break;
   }
   return found;
@@ -139,13 +163,31 @@ async function readTheme(name: string): Promise<Found> {
  * ghostty 는 테마를 먼저 깔고 설정에 직접 적은 색으로 덮으므로 여기서도 그 순서를 따른다.
  */
 export async function termTheme(scheme: "light" | "dark" = "dark"): Promise<TermTheme> {
+  const key = `${scheme}\0${process.env.XDG_CONFIG_HOME ?? ""}\0${process.env.GHOSTTY_RESOURCES_DIR ?? ""}`;
+  const now = Date.now();
+  const cached = themeCache.get(key);
+  if (cached) {
+    if (now - cached.checkedAt < THEME_CACHE_TTL_MS) return cached.theme;
+    const current = await Promise.all(cached.files.map(([path]) => mtimeOf(path)));
+    if (current.every((mtime, i) => mtime === cached.files[i]![1])) {
+      cached.checkedAt = now;
+      return cached.theme;
+    }
+  }
+
+  const touched = new Map<string, number>();
   const own: Found = { palette: [], read: false };
-  for (const dir of configDirs()) for (const file of ["config", "config.ghostty"]) await readGhostty(join(dir, file), own, 0);
-  if (!own.read) return FALLBACK;
-  const theme = own.theme ? await readTheme(themeName(own.theme, scheme)) : undefined;
-  return {
-    background: own.background ?? theme?.background ?? GHOSTTY_DEFAULT.background,
-    foreground: own.foreground ?? theme?.foreground ?? GHOSTTY_DEFAULT.foreground,
-    palette: FALLBACK.palette.map((c, i) => own.palette[i] ?? theme?.palette[i] ?? c),
-  };
+  for (const dir of configDirs()) for (const file of ["config", "config.ghostty"]) await readGhostty(join(dir, file), own, 0, touched);
+  let result: TermTheme;
+  if (!own.read) result = FALLBACK;
+  else {
+    const theme = own.theme ? await readTheme(themeName(own.theme, scheme), touched) : undefined;
+    result = {
+      background: own.background ?? theme?.background ?? GHOSTTY_DEFAULT.background,
+      foreground: own.foreground ?? theme?.foreground ?? GHOSTTY_DEFAULT.foreground,
+      palette: FALLBACK.palette.map((c, i) => own.palette[i] ?? theme?.palette[i] ?? c),
+    };
+  }
+  themeCache.set(key, { theme: result, checkedAt: now, files: [...touched.entries()] });
+  return result;
 }

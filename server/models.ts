@@ -46,17 +46,46 @@ const CLAUDE: ModelChoice[] = [
   { id: "haiku", label: "Haiku", efforts: CLAUDE_EFFORTS },
 ];
 
-/** Codex 가 서버에서 받아 둔 모델 목록. 선택 창에 보이는 것(visibility: list)만 쓴다. */
+/** Codex 가 서버에서 받아 둔 모델 목록. 선택 창에 보이는 것(visibility: list)만 쓴다. 파일 mtimeMs·size 로 캐싱한다. */
+let codexModelsCache: { path: string; mtimeMs: number; size: number; models: ModelChoice[] } | undefined;
+let codexModelsMiss: { path: string; at: number } | undefined;
+
 async function codexModels(): Promise<ModelChoice[]> {
   const path = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
+  const now = Date.now();
+  if (codexModelsMiss && codexModelsMiss.path === path && now - codexModelsMiss.at < CONFIG_MISS_MS) return [];
+  let mtimeMs: number;
+  let size: number;
+  try {
+    const st = await stat(path);
+    if (!st.isFile()) {
+      codexModelsMiss = { path, at: now };
+      codexModelsCache = undefined;
+      return [];
+    }
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+  } catch {
+    codexModelsMiss = { path, at: now };
+    codexModelsCache = undefined;
+    return [];
+  }
+  if (codexModelsCache && codexModelsCache.path === path && codexModelsCache.mtimeMs === mtimeMs && codexModelsCache.size === size) {
+    return codexModelsCache.models;
+  }
   let body: unknown;
   try {
     body = JSON.parse(await readFile(path, "utf8"));
   } catch {
+    codexModelsMiss = { path, at: now };
     return [];
   }
   const models = (body as { models?: unknown }).models;
-  if (!Array.isArray(models)) return [];
+  if (!Array.isArray(models)) {
+    codexModelsCache = { path, mtimeMs, size, models: [] };
+    codexModelsMiss = undefined;
+    return [];
+  }
   const out: ModelChoice[] = [];
   for (const m of models as Array<Record<string, unknown>>) {
     if (m.visibility !== "list" || typeof m.slug !== "string") continue;
@@ -69,6 +98,8 @@ async function codexModels(): Promise<ModelChoice[]> {
       defaultEffort: typeof m.default_reasoning_level === "string" ? m.default_reasoning_level : undefined,
     });
   }
+  codexModelsCache = { path, mtimeMs, size, models: out };
+  codexModelsMiss = undefined;
   return out;
 }
 
@@ -151,28 +182,65 @@ export function splitAgyModel(id: string): { model: string; effort?: string } {
 
 const CONFIG_MISS_MS = 10_000;
 const CONFIG_MAX_BYTES = 256 * 1024;
-const configCache = new Map<string, { at: number; mtimeMs?: number; size?: number; text?: string }>();
+const CONFIG_CACHE_MAX = 200;
 
-async function cachedConfig(path: string): Promise<string | undefined> {
+interface ConfigEntry {
+  at: number;
+  mtimeMs?: number;
+  size?: number;
+  text?: string;
+  jsonParsed?: boolean;
+  json?: unknown;
+}
+const configCache = new Map<string, ConfigEntry>();
+
+function putConfigCache(path: string, entry: ConfigEntry): void {
+  if (configCache.has(path)) configCache.delete(path);
+  else if (configCache.size >= CONFIG_CACHE_MAX) {
+    const oldest = configCache.keys().next().value;
+    if (oldest !== undefined) configCache.delete(oldest);
+  }
+  configCache.set(path, entry);
+}
+
+async function cachedConfigEntry(path: string): Promise<ConfigEntry | undefined> {
   const now = Date.now();
   const prev = configCache.get(path);
   if (prev && prev.text === undefined && now - prev.at < CONFIG_MISS_MS) return undefined;
   try {
     const st = await stat(path);
     if (!st.isFile() || st.size > CONFIG_MAX_BYTES) {
-      configCache.set(path, { at: now });
+      putConfigCache(path, { at: now });
       return undefined;
     }
-    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev.text;
+    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev;
     const text = await readFile(path, "utf8");
-    if (configCache.size > 200) configCache.clear();
-    configCache.set(path, { at: now, mtimeMs: st.mtimeMs, size: st.size, text });
-    return text;
+    const entry: ConfigEntry = { at: now, mtimeMs: st.mtimeMs, size: st.size, text };
+    putConfigCache(path, entry);
+    return entry;
   } catch {
-    if (configCache.size > 200) configCache.clear();
-    configCache.set(path, { at: now });
+    putConfigCache(path, { at: now });
     return undefined;
   }
+}
+
+async function cachedConfig(path: string): Promise<string | undefined> {
+  return (await cachedConfigEntry(path))?.text;
+}
+
+/** 설정 파일의 JSON 파싱 결과를 원문과 함께 캐싱해 매 스냅샷 JSON.parse 반복을 막는다. */
+async function cachedJsonConfig(path: string): Promise<unknown> {
+  const entry = await cachedConfigEntry(path);
+  if (!entry || entry.text === undefined) return undefined;
+  if (!entry.jsonParsed) {
+    entry.jsonParsed = true;
+    try {
+      entry.json = JSON.parse(entry.text);
+    } catch {
+      entry.json = undefined;
+    }
+  }
+  return entry.json;
 }
 
 function projectClaudeSettings(cwd: string | undefined): string[] {
@@ -193,14 +261,7 @@ async function claudeDefault(cwd: string | undefined, chosenModel: string | unde
   let effort: string | undefined;
   const perModel = new Map<string, string>();
   for (const file of files) {
-    const raw = await cachedConfig(file);
-    if (!raw) continue;
-    let body: unknown;
-    try {
-      body = JSON.parse(raw);
-    } catch {
-      continue;
-    }
+    const body = await cachedJsonConfig(file);
     if (!body || typeof body !== "object") continue;
     const obj = body as Record<string, unknown>;
     if (typeof obj.model === "string" && obj.model.trim()) model = obj.model.trim();
@@ -254,14 +315,8 @@ export function parseAgyDefault(raw: string, chosenModel?: string): { model?: st
 
 async function agyDefault(chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {
   const root = process.env.AGY_HOME || join(homedir(), ".gemini", "antigravity-cli");
-  const raw = await cachedConfig(join(root, "settings.json"));
-  if (!raw) return undefined;
-  try {
-    const body = JSON.parse(raw) as { model?: unknown };
-    return typeof body?.model === "string" ? parseAgyDefault(body.model, chosenModel) : undefined;
-  } catch {
-    return undefined;
-  }
+  const body = (await cachedJsonConfig(join(root, "settings.json"))) as { model?: unknown } | undefined;
+  return typeof body?.model === "string" ? parseAgyDefault(body.model, chosenModel) : undefined;
 }
 
 async function codexDefault(chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {

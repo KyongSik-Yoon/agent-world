@@ -14,7 +14,7 @@
 // 카드에는 답도 그 파이프로 보낸다(answerCard). 카드의 글 칸은 터미널 안의 그림이라 키를 흉내 내 채우면 붙여넣기
 // 타이밍에 글을 잃는다 — 카드 단추가 하는 것처럼 답(JSON 한 덩어리)을 파이프에 써 넣는다.
 import { constants, existsSync } from "node:fs";
-import { lstat, open, readFile, readdir } from "node:fs/promises";
+import { lstat, open, readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
 import { askedQuestions, type AskedQuestion } from "./ask.ts";
@@ -26,6 +26,20 @@ const READER_GRACE_MS = 5_000;
 /** 에이전트 아래에서 cat 을 찾는 최대 깊이·프로세스 수. desk-look·desk-plan 은 에이전트의 직접 자식(깊이 1)으로 띄운다. */
 const READER_MAX_DEPTH = 2;
 const READER_MAX_PROCS = 64;
+/** fifoReaderAlive 결과 캐시 유지 시간(매초 /proc 순회 완화). */
+const READER_CACHE_TTL_MS = 2_500;
+/** 죽은 PID·없는 FIFO 등 무효 확정 표식을 다시 검사하지 않는 시간. */
+const INVALID_MARKER_TTL_MS = 5_000;
+const ASKING_CACHE_MAX = 200;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 interface Marker {
   v?: unknown;
@@ -153,31 +167,105 @@ export interface Card {
   questions?: AskedQuestion[];
 }
 
+interface ParsedMarker {
+  mtimeMs: number;
+  size: number;
+  marker: Marker | null;
+}
+
+interface DirCache {
+  mtimeMs: number;
+  names: string[];
+  files: Map<string, ParsedMarker>;
+}
+
+interface ScanCaches {
+  dirs: Map<string, DirCache>;
+  readerAlive: Map<string, { at: number; alive: boolean | null }>;
+  invalidMarkers: Map<string, number>;
+}
+
 /** 지금 카드를 띄워 답을 기다리는 pane 들. 이 서버가 붙은 herdr 세션의 pane 만 — pane id 는 세션마다 따로 매긴다. */
-async function scan(socket: string, readers: Map<string, number>, graceMs = READER_GRACE_MS, dirs = markerDirs()): Promise<Map<string, Card>> {
+async function scan(socket: string, readers: Map<string, number>, caches: ScanCaches, graceMs = READER_GRACE_MS, dirs = markerDirs()): Promise<Map<string, Card>> {
   const found = new Map<string, Card>();
   const now = Date.now();
+  const readerTtl = graceMs >= READER_GRACE_MS ? READER_CACHE_TTL_MS : 0;
+  const invalidTtl = Math.min(INVALID_MARKER_TTL_MS, graceMs);
+
+  const checkReaderAlive = async (pid: number, fifo: string): Promise<boolean | null> => {
+    if (readerTtl <= 0) return fifoReaderAlive(pid, fifo);
+    const key = `${pid}\0${fifo}`;
+    const hit = caches.readerAlive.get(key);
+    if (hit && now - hit.at < readerTtl) return hit.alive;
+    const alive = await fifoReaderAlive(pid, fifo);
+    setBounded(caches.readerAlive, key, { at: now, alive }, ASKING_CACHE_MAX);
+    return alive;
+  };
+
   await Promise.all(
     dirs.map(async (dir) => {
-      let names: string[];
-      try {
-        names = (await readdir(dir)).filter((n) => n.endsWith(".json"));
-      } catch {
+      const dirStat = await stat(dir).catch(() => undefined);
+      if (!dirStat) {
+        caches.dirs.delete(dir);
         return;
       }
+      let dirEntry = caches.dirs.get(dir);
+      if (!dirEntry || dirEntry.mtimeMs !== dirStat.mtimeMs) {
+        let names: string[];
+        try {
+          names = (await readdir(dir)).filter((n) => n.endsWith(".json"));
+        } catch {
+          caches.dirs.delete(dir);
+          return;
+        }
+        const prevFiles = dirEntry?.files;
+        const files = new Map<string, ParsedMarker>();
+        if (prevFiles) {
+          for (const n of names) {
+            const kept = prevFiles.get(n);
+            if (kept) files.set(n, kept);
+          }
+        }
+        dirEntry = { mtimeMs: dirStat.mtimeMs, names, files };
+        setBounded(caches.dirs, dir, dirEntry, ASKING_CACHE_MAX);
+      }
+
       await Promise.all(
-        names.map(async (name) => {
+        dirEntry.names.map(async (name) => {
+          const filePath = join(dir, name);
           try {
-            const m = JSON.parse(await readFile(join(dir, name), "utf8")) as Marker;
-            if (typeof m.pane !== "string" || typeof m.socket !== "string" || typeof m.fifo !== "string" || typeof m.pid !== "number") return;
+            const st = await stat(filePath);
+            const invalidKey = `${socket}\0${filePath}\0${st.mtimeMs}:${st.size}`;
+            const invalidAt = caches.invalidMarkers.get(invalidKey);
+            if (invalidAt !== undefined && now - invalidAt < invalidTtl) return;
+
+            let parsed = dirEntry.files.get(name);
+            if (!parsed || parsed.mtimeMs !== st.mtimeMs || parsed.size !== st.size) {
+              let marker: Marker | null = null;
+              try {
+                marker = JSON.parse(await readFile(filePath, "utf8")) as Marker;
+              } catch {
+                // 쓰는 중이거나 깨진 파일.
+              }
+              parsed = { mtimeMs: st.mtimeMs, size: st.size, marker };
+              dirEntry.files.set(name, parsed);
+            }
+            const m = parsed.marker;
+            if (!m || typeof m.pane !== "string" || typeof m.socket !== "string" || typeof m.fifo !== "string" || typeof m.pid !== "number") return;
             const fifo = resolve(m.fifo);
-            if (resolve(m.socket) !== socket || !(await holdsPane(m.pid, m.pane)) || !(await isFifo(fifo))) return;
+            if (resolve(m.socket) !== socket || !(await holdsPane(m.pid, m.pane)) || !(await isFifo(fifo))) {
+              if (invalidTtl > 0) setBounded(caches.invalidMarkers, invalidKey, now, ASKING_CACHE_MAX);
+              return;
+            }
             const since = typeof m.since === "number" ? m.since : undefined;
-            const live = await fifoReaderAlive(m.pid, fifo);
+            const live = await checkReaderAlive(m.pid, fifo);
             if (live === true) readers.set(fifo, now);
             else if (live === false) {
               const ref = readers.get(fifo) ?? since;
-              if (ref === undefined || now - ref >= graceMs) return;
+              if (ref === undefined || now - ref >= graceMs) {
+                if (invalidTtl > 0) setBounded(caches.invalidMarkers, invalidKey, now, ASKING_CACHE_MAX);
+                return;
+              }
             }
             const prev = found.get(m.pane);
             if (!prev || (since ?? 0) >= (prev.since ?? 0)) {
@@ -192,6 +280,7 @@ async function scan(socket: string, readers: Map<string, number>, graceMs = READ
             }
           } catch {
             // 쓰는 중이거나 그 사이에 지워졌다.
+            dirEntry.files.delete(name);
           }
         }),
       );
@@ -207,6 +296,11 @@ export class AskingPanes {
   private running: Promise<ReadonlyMap<string, Card>> | undefined;
   /** 마지막으로 읽는 프로세스(cat)를 본 시각(fifo → ms). 9분마다 다시 여는 틈을 메운다. */
   private readonly readers = new Map<string, number>();
+  private readonly caches: ScanCaches = {
+    dirs: new Map(),
+    readerAlive: new Map(),
+    invalidMarkers: new Map(),
+  };
 
   constructor(
     private readonly graceMs = READER_GRACE_MS,
@@ -215,7 +309,7 @@ export class AskingPanes {
 
   /** 카드를 띄워 놓고 답을 기다리는 pane 들. 동시에 부르면 한 번만 읽는다. */
   check(socket = resolve(herdrSocketPath())): Promise<ReadonlyMap<string, Card>> {
-    this.running ??= scan(socket, this.readers, this.graceMs, this.dirs ? this.dirs() : markerDirs()).finally(() => {
+    this.running ??= scan(socket, this.readers, this.caches, this.graceMs, this.dirs ? this.dirs() : markerDirs()).finally(() => {
       this.running = undefined;
     });
     return this.running;

@@ -80,6 +80,7 @@ const ALL_URL = (() => {
   return undefined;
 })();
 const encoder = new TextEncoder();
+const KEEPALIVE = encoder.encode(": keepalive\n\n");
 type Client = ReadableStreamDefaultController<Uint8Array>;
 /** 붙어 있는 화면들. 값은 전체 스냅샷을 한 번 받았는지 — 받은 화면에는 바뀐 것만 보낸다. */
 const clients = new Map<Client, boolean>();
@@ -89,6 +90,18 @@ let ticking = false;
 let sentAgents = new Map<string, string>();
 let sentOrder = "";
 let sentRest = "";
+/** 중계(전체 보기)에 최소 한 번 스냅샷을 넘겼는지. */
+let relayPrimed = false;
+
+function clearSent(): void {
+  sentAgents.clear();
+  sentOrder = "";
+  sentRest = "";
+}
+
+function removeClient(client: Client): void {
+  if (clients.delete(client) && clients.size === 0) clearSent();
+}
 
 function frame(snapshot: WorldSnapshot): Uint8Array {
   return encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`);
@@ -98,11 +111,12 @@ function send(client: Client, bytes: Uint8Array): void {
   try {
     client.enqueue(bytes);
   } catch {
-    clients.delete(client);
+    removeClient(client);
   }
 }
 
 function broadcast(bytes: Uint8Array): void {
+  if (clients.size === 0) return;
   for (const client of clients.keys()) send(client, bytes);
 }
 
@@ -110,7 +124,16 @@ function broadcast(bytes: Uint8Array): void {
  * 새 스냅샷을 내보낸다. 처음 붙은 화면에는 전체를, 이미 전체를 받은 화면에는 달라진 에이전트만 보낸다 —
  * 에이전트 하나가 일하는 동안 매초 스냅샷 전체(수십 KB)를 다시 보내지 않게.
  */
-function publish(snapshot: WorldSnapshot): void {
+function publish(snapshot: WorldSnapshot): boolean {
+  if (clients.size === 0) return false;
+  let hasPrimed = false;
+  for (const primed of clients.values()) {
+    if (primed) {
+      hasPrimed = true;
+      break;
+    }
+  }
+
   const { agents, at, ...rest } = snapshot;
   const now = new Map<string, string>();
   const changed: WorldSnapshot["agents"] = [];
@@ -118,12 +141,12 @@ function publish(snapshot: WorldSnapshot): void {
     // 로그 파일의 수정 시각은 화면이 쓰지 않는다. 그것만 바뀐 것은 변화로 치지 않는다.
     const body = JSON.stringify({ ...agent, logUpdatedAt: undefined });
     now.set(agent.id, body);
-    if (sentAgents.get(agent.id) !== body) changed.push(agent);
+    if (hasPrimed && sentAgents.get(agent.id) !== body) changed.push(agent);
   }
   const order = agents.map((a) => a.id).join("\n");
   const restBody = JSON.stringify(rest);
-  const restChanged = restBody !== sentRest;
-  const dirty = changed.length > 0 || order !== sentOrder || restChanged;
+  const restChanged = hasPrimed ? restBody !== sentRest : true;
+  const dirty = !hasPrimed || changed.length > 0 || order !== sentOrder || restChanged;
   sentAgents = now;
   sentOrder = order;
   sentRest = restBody;
@@ -133,7 +156,7 @@ function publish(snapshot: WorldSnapshot): void {
   for (const [client, primed] of clients) {
     if (!primed) {
       send(client, (full ??= frame(snapshot)));
-      clients.set(client, true);
+      if (clients.has(client)) clients.set(client, true);
     } else if (dirty) {
       if (!patch) {
         const body: SnapshotPatch = { at, order: agents.map((a) => a.id), agents: changed, ...(restChanged ? rest : {}) };
@@ -142,6 +165,7 @@ function publish(snapshot: WorldSnapshot): void {
       send(client, patch);
     }
   }
+  return dirty;
 }
 
 let again = false;
@@ -165,17 +189,22 @@ async function tick(force = false): Promise<void> {
     again ||= force;
     return;
   }
+  const watching = clients.size > 0 || Boolean(relay?.watching());
   // 보는 사람이 없으면 드문드문만 만든다 — 상태가 바뀐 시각을 크게 놓치지 않을 만큼만.
-  if (!force && clients.size === 0 && !relay?.watching() && Date.now() - (latest?.at ?? 0) < IDLE_TICK_MS) return;
+  if (!force && !watching && Date.now() - (latest?.at ?? 0) < IDLE_TICK_MS) return;
   ticking = true;
   const from = performance.now();
   try {
-    const snapshot = await world.snapshot();
+    const active = watching || pusher.hasSubscribers();
+    const snapshot = await world.snapshot(active);
     latest = snapshot;
     madeFrom = from;
     // 달라진 것이 없으면 아무것도 보내지 않는다 — 조용한 동안에는 브라우저가 아무 일도 하지 않는다.
-    publish(snapshot);
-    relay?.update(snapshot);
+    const dirty = publish(snapshot);
+    if (relay && (dirty || !relayPrimed || clients.size === 0)) {
+      relay.update(snapshot);
+      relayPrimed = true;
+    }
     pusher.observe(snapshot);
   } catch (e) {
     console.error(say(L("스냅샷 실패:", "Snapshot failed:")), e);
@@ -189,7 +218,7 @@ async function tick(force = false): Promise<void> {
 }
 
 setInterval(() => void tick(), TICK_MS);
-setInterval(() => broadcast(encoder.encode(": keepalive\n\n")), HEARTBEAT_MS);
+setInterval(() => broadcast(KEEPALIVE), HEARTBEAT_MS);
 
 /**
  * 화면 문서에 붙이는 지킴 머리말.
@@ -528,7 +557,10 @@ const listen = (at: number) =>
     // 묻는 쪽이 준 값(n)에 열쇠로 답을 달아, 이 서버가 열쇠를 가진 진짜 Agent World 임을 보인다.
     "/api/identity": { GET: guarded((req) => json({ ...identity, build: pageBuild, all: ALL_URL ?? (relay ? "/all" : undefined), origins: ALL_URL ? ownOrigins() : undefined, proof: proofOf(KEY, new URL(req.url).searchParams.get("n") ?? "", identity.socket) })) },
     "/api/snapshot": {
-      GET: guarded(async () => json(await world.snapshot())),
+      GET: guarded(async () => {
+        world.wakeUsage();
+        return json(await world.snapshot(true));
+      }),
     },
     // 전체 보기의 스트림. 화면이 그 기기에 기억한 월드별 열쇠를 본문으로 보낸다(EventSource 는 본문을 못 실어 fetch 로 읽는다).
     "/api/all/events": {
@@ -536,8 +568,9 @@ const listen = (at: number) =>
         if (!relay) return json({ error: "not found" }, 404);
         const body = (await req.json().catch(() => null)) as { keys?: unknown } | null;
         const keys = body?.keys && typeof body.keys === "object" ? (body.keys as Record<string, string>) : {};
+        const res = relay.stream(keys, req.signal);
         void tick(true);
-        return relay.stream(keys, req.signal);
+        return res;
       }),
     },
     "/api/events": {
@@ -546,19 +579,21 @@ const listen = (at: number) =>
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             self = controller;
+            const wasEmpty = clients.size === 0;
             // 묵은 스냅샷을 먼저 보내면 화면이 옛 상태를 기준 삼아, 곧이어 오는 새 스냅샷의 차이를
             // 전부 "방금 바뀐 것"으로 알린다. 신선할 때만 건네고, 아니면 바로 새로 만들어 전체를 보낸다.
             const fresh = latest !== undefined && Date.now() - latest.at < FRESH_MS;
             clients.set(controller, fresh);
+            if (wasEmpty) world.wakeUsage();
             if (fresh) controller.enqueue(frame(latest!));
             void tick(true);
           },
           cancel() {
-            if (self) clients.delete(self);
+            if (self) removeClient(self);
           },
         });
         req.signal.addEventListener("abort", () => {
-          if (self) clients.delete(self);
+          if (self) removeClient(self);
         });
         return new Response(stream, {
           headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" },

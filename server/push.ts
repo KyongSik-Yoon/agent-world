@@ -190,6 +190,19 @@ function firstLine(text: string | undefined, max: number): string {
 const MAX_PAYLOAD = 3800;
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 
+/** 글자 중간에서 자르지 않고 말줄임표 포함 max 바이트 안에 들어가는 가장 긴 앞부분을 이진 탐색으로 찾는다. */
+function fitBytes(text: string, max: number): string {
+  const chars = [...text];
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (bytesOf(`${chars.slice(0, mid).join("")}…`) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(0, lo).join("");
+}
+
 /** 알림에서 읽을 플랜이나 응답: 표시를 걷어 낸 줄들을 max 바이트까지. 워치에는 이것이 글을 읽는 유일한 자리다. */
 export function planBody(text: string, max: number): string {
   let out = "";
@@ -207,9 +220,7 @@ export function planBody(text: string, max: number): string {
       continue;
     }
     // 글자 중간에서 자르지 않게 글자 단위로 줄인다.
-    const chars = [...next];
-    while (chars.length > 0 && bytesOf(`${chars.join("")}…`) > max) chars.pop();
-    return `${chars.join("").trimEnd()}…`;
+    return `${fitBytes(next, max).trimEnd()}…`;
   }
   return out;
 }
@@ -310,6 +321,11 @@ export class Pusher {
     private readonly planText: (agentId: string) => Promise<{ text: string; at: number; card?: number } | undefined> = async () => undefined,
     private readonly askCard: (paneId: string) => Promise<{ card: number; questions: AskedQuestion[] } | undefined> = async () => undefined,
   ) {}
+
+  /** 지금 푸시 알림을 구독 중인 기기가 하나라도 있는지. */
+  hasSubscribers(): boolean {
+    return this.targets.size > 0;
+  }
 
   /** 적어 둔 구독을 읽는다(서버를 다시 띄워도 알림이 이어지게). 처음 한 번만 읽는다. */
   load(): Promise<void> {
@@ -436,6 +452,8 @@ export class Pusher {
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });
       else this.held.delete(a.id);
     }
+    // 스냅샷에서 사라진 에이전트의 턴 기록을 치운다.
+    for (const id of this.turns.keys()) if (!now.has(id)) this.turns.delete(id);
     this.release(now, at);
     this.last = now;
     this.compactions = compactions;

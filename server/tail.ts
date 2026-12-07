@@ -20,19 +20,26 @@ export interface LogReader<S> {
   ready(state: S): boolean;
 }
 
-async function readRange(path: string, start: number, end: number): Promise<Buffer> {
+type Handle = Awaited<ReturnType<typeof open>>;
+
+async function readRangeFrom(handle: Handle, start: number, end: number): Promise<Buffer> {
   const length = Math.max(0, end - start);
   const buf = Buffer.allocUnsafe(length);
   if (length === 0) return buf;
+  let got = 0;
+  while (got < length) {
+    const { bytesRead } = await handle.read(buf, got, length - got, start + got);
+    if (bytesRead === 0) break;
+    got += bytesRead;
+  }
+  return got === length ? buf : buf.subarray(0, got);
+}
+
+async function readRange(path: string, start: number, end: number): Promise<Buffer> {
+  if (end <= start) return Buffer.allocUnsafe(0);
   const handle = await open(path, "r");
   try {
-    let got = 0;
-    while (got < length) {
-      const { bytesRead } = await handle.read(buf, got, length - got, start + got);
-      if (bytesRead === 0) break;
-      got += bytesRead;
-    }
-    return got === length ? buf : buf.subarray(0, got);
+    return await readRangeFrom(handle, start, end);
   } finally {
     await handle.close();
   }
@@ -86,6 +93,28 @@ export class TailedLog<S> {
     this.state = reader.init();
   }
 
+  /** base: bytes 의 첫 바이트가 파일에서 놓인 위치. 유효한 JSON 행을 위치와 함께 모아 돌려준다. */
+  private parseBytes(bytes: Buffer, base: number): Array<{ row: unknown; pos: number }> {
+    const rows: Array<{ row: unknown; pos: number }> = [];
+    let from = 0;
+    while (from < bytes.length) {
+      let nl = bytes.indexOf(NEWLINE, from);
+      if (nl === -1) nl = bytes.length;
+      if (nl > from) {
+        const line = bytes.toString("utf8", from, nl);
+        if (!this.reader.want || this.reader.want(line)) {
+          try {
+            rows.push({ row: JSON.parse(line), pos: base + from });
+          } catch {
+            // 쓰는 중이라 잘린 행이거나 JSON 이 아닌 줄 — 건너뛴다.
+          }
+        }
+      }
+      from = nl + 1;
+    }
+    return rows;
+  }
+
   /** base: bytes 의 첫 바이트가 파일에서 놓인 위치. */
   private feedBytes(state: S, bytes: Buffer, base: number): void {
     let from = 0;
@@ -119,29 +148,80 @@ export class TailedLog<S> {
     if (this.loaded && info.size === this.size && info.mtimeMs === this.mtimeMs) return false;
 
     if (!this.loaded || info.size < this.offset) {
-      // 처음이거나 파일이 줄었다(다시 쓰였다) — 꼬리부터 새로 읽는다.
-      let window = FIRST_WINDOW;
-      for (;;) {
-        const start = Math.max(0, info.size - window);
-        let bytes = await readRange(this.path, start, info.size);
-        let base = start;
-        if (start > 0) {
-          const firstNl = bytes.indexOf(NEWLINE);
-          bytes = firstNl === -1 ? bytes.subarray(bytes.length) : bytes.subarray(firstNl + 1);
-          base = firstNl === -1 ? info.size : start + firstNl + 1;
+      // 처음이거나 파일이 줄었다(다시 쓰였다) — 꼬리부터 창을 키우되, 이미 읽고 파싱한 뒤 구간은 재사용한다.
+      const handle = await open(this.path, "r");
+      try {
+        let window = FIRST_WINDOW;
+        let prevStart = info.size;
+        /** 직전 창 맨 앞에 잘려 남아 있던 줄 꼬리([prevStart, prevBase), 마지막 바이트는 NEWLINE). */
+        let carry: Buffer = Buffer.alloc(0);
+        /** 파일 끝쪽에서 발견한 마지막 줄바꿈 바로 다음 바이트 위치(-1 이면 아직 줄바꿈을 못 봄). */
+        let eofEnd = -1;
+        /** 창 확장마다 새로 파싱된 앞 구간들(뒤에서 앞 순서 — 시간순 재생은 역순으로 순회). */
+        const segments: Array<Array<{ row: unknown; pos: number }>> = [];
+
+        for (;;) {
+          const start = Math.max(0, info.size - window);
+          const chunk = await readRangeFrom(handle, start, prevStart);
+          let base: number;
+          let offset: number;
+          let newComplete: Buffer = Buffer.alloc(0);
+
+          if (eofEnd === -1) {
+            const lastNl = chunk.lastIndexOf(NEWLINE);
+            if (lastNl === -1) {
+              // 아직 줄바꿈이 하나도 없다 — 이 구간 전체가 파일 끝의 미완성 줄이다.
+              base = start === 0 ? 0 : info.size;
+              offset = base;
+            } else {
+              eofEnd = start + lastNl + 1;
+              const valid = chunk.subarray(0, lastNl + 1);
+              if (start === 0) {
+                base = 0;
+                carry = Buffer.alloc(0);
+                newComplete = valid;
+              } else {
+                const firstNl = valid.indexOf(NEWLINE);
+                base = start + firstNl + 1;
+                carry = Buffer.from(valid.subarray(0, firstNl + 1));
+                newComplete = valid.subarray(firstNl + 1);
+              }
+              offset = eofEnd;
+            }
+          } else {
+            const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+            if (start === 0) {
+              base = 0;
+              carry = Buffer.alloc(0);
+              newComplete = buf;
+            } else {
+              const firstNl = buf.indexOf(NEWLINE);
+              base = start + firstNl + 1;
+              carry = Buffer.from(buf.subarray(0, firstNl + 1));
+              newComplete = buf.subarray(firstNl + 1);
+            }
+            offset = eofEnd;
+          }
+
+          if (newComplete.length > 0) segments.push(this.parseBytes(newComplete, base));
+          prevStart = start;
+
+          const state = this.reader.init();
+          for (let i = segments.length - 1; i >= 0; i -= 1) {
+            for (const item of segments[i]!) this.reader.feed(state, item.row, item.pos);
+          }
+
+          if (this.reader.ready(state) || start === 0 || window >= MAX_WINDOW) {
+            this.state = state;
+            this.start = base;
+            this.loads += 1;
+            this.offset = offset;
+            break;
+          }
+          window *= 4;
         }
-        const lastNl = bytes.lastIndexOf(NEWLINE);
-        const complete = lastNl === -1 ? bytes.subarray(0, 0) : bytes.subarray(0, lastNl + 1);
-        const state = this.reader.init();
-        this.feedBytes(state, complete, base);
-        if (this.reader.ready(state) || start === 0 || window >= MAX_WINDOW) {
-          this.state = state;
-          this.start = base;
-          this.loads += 1;
-          this.offset = info.size - (bytes.length - complete.length);
-          break;
-        }
-        window *= 4;
+      } finally {
+        await handle.close();
       }
       this.loaded = true;
     } else if (info.size > this.offset) {

@@ -20,11 +20,17 @@ import { L, say, type Text } from "./text.ts";
  * pane id → 값 하나씩의 기록 파일. herdr 세션마다 따로 둔다. pane id 는 세션 안에서만 고유해서(w1:p1 …), 한 파일을
  * 같이 쓰면 다른 세션에 붙은 월드가 서로의 기록을 "사라진 pane"으로 보고 지운다. 기본 소켓은 이름에 꼬리를 달지 않는다.
  */
+/** 외부 프로세스가 파일을 바꿨는지 다시 stat 하는 최소 간격. */
+const LOAD_COOLDOWN_MS = 2_000;
+
 abstract class PaneStore<T> {
   protected marks = new Map<string, T>();
   private writing: Promise<void> = Promise.resolve();
   /** 마지막으로 읽었거나 내가 쓴 파일의 모습(수정 시각과 크기). 달라졌으면 다른 서버가 쓴 것이다. */
   private stamp = "";
+  /** 마지막으로 파일 상태를 확인한 시각과 대상 경로. */
+  private checkedAt = 0;
+  private lastPath = "";
   /** 고친 횟수 — 파일을 읽는 사이에 고쳤는지 알아보는 데 쓴다. */
   private edits = 0;
 
@@ -41,18 +47,23 @@ abstract class PaneStore<T> {
 
   /**
    * 파일이 바뀌었으면 다시 읽는다. 같은 herdr 에 서버가 둘 붙을 수 있어서(조작용과 보기 전용) 처음 한 번만 읽으면
-   * 한쪽이 묵은 내용으로 다른 쪽의 기록을 덮어쓴다. 스냅샷을 만들 때마다 부른다.
+   * 한쪽이 묵은 내용으로 다른 쪽의 기록을 덮어쓴다. 짧은 쿨다운(2초) 동안은 중복 stat 을 생략한다.
    */
   async load(): Promise<void> {
     await this.writing;
+    const path = this.path();
+    const now = Date.now();
+    if (path === this.lastPath && this.checkedAt > 0 && now - this.checkedAt < LOAD_COOLDOWN_MS) return;
+    this.lastPath = path;
+    this.checkedAt = now;
     const edits = this.edits;
     let stamp: string;
     let body: string;
     try {
-      const info = await stat(this.path());
+      const info = await stat(path);
       stamp = `${info.mtimeMs}:${info.size}`;
       if (stamp === this.stamp) return;
-      body = await readFile(this.path(), "utf8");
+      body = await readFile(path, "utf8");
     } catch {
       // 아직 기록이 없다.
       return;
@@ -100,6 +111,8 @@ abstract class PaneStore<T> {
         await rename(tmp, path);
         const info = await stat(path);
         this.stamp = `${info.mtimeMs}:${info.size}`;
+        this.lastPath = path;
+        this.checkedAt = Date.now();
       })
       .catch((e) => console.error(say(this.failText), e));
   }

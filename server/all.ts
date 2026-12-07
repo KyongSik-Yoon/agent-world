@@ -51,45 +51,79 @@ type Agent = Pick<WorldSnapshot["agents"][number], "id" | "workspaceId" | "vendo
 
 const statusOf = (s: string): DigestStatus => (s === "working" || s === "blocked" || s === "done" ? s : "idle");
 
+const encoder = new TextEncoder();
+const KEEPALIVE = encoder.encode(": keepalive\n\n");
+
+interface DigestCache {
+  version: number;
+  digest: WorldDigest;
+  serializedDigest: string;
+  worldOpJson: string;
+  shape: string;
+}
+
+function buildDigest(target: Target, state: WorldDigest["state"], workspaces: Workspaces, agents: Iterable<Agent>): WorldDigest {
+  const base = { id: target.id, name: target.name, url: target.url, state };
+  if (state !== "open") return { ...base, lots: [], agents: [] };
+  const byId = new Map(workspaces.map((w) => [w.id, w]));
+  const house = (id: string, main: boolean): DigestHouse => {
+    const ws = byId.get(id);
+    return { id, n: ws?.number ?? 0, label: ws?.label ?? "", main };
+  };
+  const lots = groupLots(workspaces).map((lot) => {
+    // 본채를 가운데에 두고 별채를 오른쪽·왼쪽 번갈아 붙인다(web/world/layout.ts 와 같은 차례).
+    const right = lot.annexes.filter((_, k) => k % 2 === 0);
+    const left = lot.annexes.filter((_, k) => k % 2 === 1).reverse();
+    const main: DigestHouse = lot.main ? house(lot.main, true) : { id: lot.key, n: 0, label: lot.name ?? "", main: true };
+    return { key: lot.key, houses: [...left.map((id) => house(id, false)), main, ...right.map((id) => house(id, false))] };
+  });
+  const out: WorldDigest["agents"] = [];
+  for (const a of agents) {
+    if (byId.has(a.workspaceId)) out.push({ id: a.id, ws: a.workspaceId, v: a.vendor, s: statusOf(a.status) });
+  }
+  return { ...base, lots, agents: out };
+}
+
+function shapeOf(d: WorldDigest): string {
+  return JSON.stringify([d.state, d.name, d.url, d.lots, d.agents.map((a) => [a.id, a.ws, a.v])]);
+}
+
 /** 월드 하나를 따라가는 것. 제 월드(Local)와 다른 PC 의 월드(Remote)가 같은 모양이다. */
 abstract class Source {
   state: WorldDigest["state"] = "wait";
-  protected workspaces: Workspaces = [];
-  protected agents = new Map<string, Agent>();
-  protected order: string[] = [];
   readonly viewers = new Set<Viewer>();
+  private version = 0;
+  private cached: DigestCache | undefined;
 
   constructor(readonly target: Target) {}
 
-  digest(): WorldDigest {
-    const base = { id: this.target.id, name: this.target.name, url: this.target.url, state: this.state };
-    if (this.state !== "open") return { ...base, lots: [], agents: [] };
-    const byId = new Map(this.workspaces.map((w) => [w.id, w]));
-    const house = (id: string, main: boolean): DigestHouse => {
-      const ws = byId.get(id);
-      return { id, n: ws?.number ?? 0, label: ws?.label ?? "", main };
+  /** 현재 상태의 WorldDigest 를 계산한다. */
+  protected abstract computeDigest(): WorldDigest;
+
+  /** 캐시된 digest·직렬화 문자열을 반환한다. 같은 버전이면 여러 뷰어가 하나의 직렬화 결과를 나눠 쓴다. */
+  snapshotDigest(): DigestCache {
+    if (!this.cached) this.syncCache(this.computeDigest());
+    return this.cached!;
+  }
+
+  /** 기존과 비교해 digest 내용이 실제로 달라졌을 때만 버전을 올리고 캐시를 갱신한다. */
+  protected syncCache(digest: WorldDigest): boolean {
+    const serializedDigest = JSON.stringify(digest);
+    if (this.cached && this.cached.serializedDigest === serializedDigest) return false;
+    this.version += 1;
+    this.cached = {
+      version: this.version,
+      digest,
+      serializedDigest,
+      worldOpJson: `{"t":"world","w":${serializedDigest}}`,
+      shape: shapeOf(digest),
     };
-    const lots = groupLots(this.workspaces).map((lot) => {
-      // 본채를 가운데에 두고 별채를 오른쪽·왼쪽 번갈아 붙인다(web/world/layout.ts 와 같은 차례).
-      const right = lot.annexes.filter((_, k) => k % 2 === 0);
-      const left = lot.annexes.filter((_, k) => k % 2 === 1).reverse();
-      const main: DigestHouse = lot.main ? house(lot.main, true) : { id: lot.key, n: 0, label: lot.name ?? "", main: true };
-      return { key: lot.key, houses: [...left.map((id) => house(id, false)), main, ...right.map((id) => house(id, false))] };
-    });
-    const agents = this.order.flatMap((id) => {
-      const a = this.agents.get(id);
-      return a && byId.has(a.workspaceId) ? [{ id: a.id, ws: a.workspaceId, v: a.vendor, s: statusOf(a.status) }] : [];
-    });
-    return { ...base, lots, agents };
+    return true;
   }
 
-  protected take(snapshot: Pick<WorldSnapshot, "workspaces" | "agents">): void {
-    this.workspaces = snapshot.workspaces;
-    this.agents = new Map(snapshot.agents.map((a) => [a.id, a]));
-    this.order = snapshot.agents.map((a) => a.id);
-  }
-
-  protected changed(): void {
+  /** 변경이 확인된 경우에만 연결된 뷰어를 깨운다. */
+  protected commit(digest: WorldDigest): void {
+    if (!this.syncCache(digest)) return;
     for (const viewer of this.viewers) viewer.touch(this);
   }
 
@@ -103,18 +137,43 @@ abstract class Source {
 }
 
 class Local extends Source {
+  private latestSnapshot: WorldSnapshot | undefined;
+  private stale = false;
+
   constructor(name: string) {
     super({ id: "local", name, url: "/" });
   }
 
+  protected override computeDigest(): WorldDigest {
+    if (this.state !== "open" || !this.latestSnapshot) return buildDigest(this.target, this.state, [], []);
+    return buildDigest(this.target, "open", this.latestSnapshot.workspaces, this.latestSnapshot.agents);
+  }
+
+  override snapshotDigest(): DigestCache {
+    if (this.stale) {
+      this.stale = false;
+      this.syncCache(this.computeDigest());
+    }
+    return super.snapshotDigest();
+  }
+
   update(snapshot: WorldSnapshot): void {
     this.state = "open";
-    this.take(snapshot);
-    this.changed();
+    this.latestSnapshot = snapshot;
+    // 보는 화면이 없으면 digest 계산과 직렬화를 미루고, 새 화면이 붙을 때 한 번만 만든다.
+    if (this.viewers.size === 0) {
+      this.stale = true;
+      return;
+    }
+    this.stale = false;
+    this.commit(buildDigest(this.target, "open", snapshot.workspaces, snapshot.agents));
   }
 }
 
 class Remote extends Source {
+  private workspaces: Workspaces = [];
+  private agents = new Map<string, Agent>();
+  private order: string[] = [];
   private abort: AbortController | undefined;
   private linger: ReturnType<typeof setTimeout> | undefined;
 
@@ -125,6 +184,15 @@ class Remote extends Source {
   ) {
     super(target);
     void this.follow();
+  }
+
+  protected override computeDigest(): WorldDigest {
+    const ordered: Agent[] = [];
+    for (const id of this.order) {
+      const a = this.agents.get(id);
+      if (a) ordered.push(a);
+    }
+    return buildDigest(this.target, this.state, this.workspaces, ordered);
   }
 
   override attach(viewer: Viewer): void {
@@ -147,7 +215,7 @@ class Remote extends Source {
   private set(state: WorldDigest["state"]): void {
     if (this.state === state) return;
     this.state = state;
-    this.changed();
+    this.commit(this.computeDigest());
   }
 
   private async follow(): Promise<void> {
@@ -195,15 +263,21 @@ class Remote extends Source {
       const kept = new Set(this.order);
       for (const id of [...this.agents.keys()]) if (!kept.has(id)) this.agents.delete(id);
       if (body.workspaces) this.workspaces = body.workspaces as Workspaces;
-    } else this.take(body as WorldSnapshot);
+    } else {
+      const snapshot = body as WorldSnapshot;
+      this.workspaces = snapshot.workspaces;
+      this.agents = new Map(snapshot.agents.map((a) => [a.id, a]));
+      this.order = snapshot.agents.map((a) => a.id);
+    }
     this.state = "open";
-    this.changed();
+    this.commit(this.computeDigest());
   }
 }
 
 /** 전체 보기 화면 하나(열려 있는 스트림 하나). */
 class Viewer {
   private readonly sources = new Map<string, Source | Target>();
+  private readonly sentVersion = new Map<string, number>();
   private readonly sentShape = new Map<string, string>();
   private readonly sentStatus = new Map<string, Map<string, DigestStatus>>();
   private readonly dirty = new Set<string>();
@@ -213,6 +287,7 @@ class Viewer {
   constructor(
     private readonly controller: ReadableStreamDefaultController<Uint8Array>,
     sources: Array<Source | Target>,
+    private readonly onClose: (viewer: Viewer) => void,
   ) {
     for (const s of sources) {
       const id = s instanceof Source ? s.target.id : s.id;
@@ -231,25 +306,43 @@ class Viewer {
   private flush(): void {
     this.timer = undefined;
     if (this.closed) return;
-    const ops: AllOp[] = [];
+    const opsJson: string[] = [];
     for (const id of this.dirty) {
       const s = this.sources.get(id)!;
-      // 열쇠를 받지 못한 월드는 붙어 보지도 않는다 — 잠긴 것으로만 알린다.
-      const d: WorldDigest = s instanceof Source ? s.digest() : { ...s, state: "locked", lots: [], agents: [] };
-      const shape = JSON.stringify([d.state, d.name, d.url, d.lots, d.agents.map((a) => [a.id, a.ws, a.v])]);
-      const before = this.sentStatus.get(id);
-      if (shape !== this.sentShape.get(id)) ops.push({ t: "world", w: d });
-      else for (const a of d.agents) if (before?.get(a.id) !== a.s) ops.push({ t: "s", w: id, a: a.id, s: a.s });
-      this.sentShape.set(id, shape);
-      this.sentStatus.set(id, new Map(d.agents.map((a) => [a.id, a.s])));
+      if (s instanceof Source) {
+        const snap = s.snapshotDigest();
+        if (this.sentVersion.get(id) === snap.version) continue;
+        const d = snap.digest;
+        const before = this.sentStatus.get(id);
+        if (snap.shape !== this.sentShape.get(id)) {
+          opsJson.push(snap.worldOpJson);
+        } else {
+          for (const a of d.agents) {
+            if (before?.get(a.id) !== a.s) {
+              const op: AllOp = { t: "s", w: id, a: a.id, s: a.s };
+              opsJson.push(JSON.stringify(op));
+            }
+          }
+        }
+        this.sentVersion.set(id, snap.version);
+        this.sentShape.set(id, snap.shape);
+        this.sentStatus.set(id, new Map(d.agents.map((a) => [a.id, a.s])));
+      } else {
+        // 열쇠를 받지 못한 월드는 붙어 보지도 않는다 — 잠긴 것으로만 알린다.
+        if (this.sentShape.has(id)) continue;
+        const locked: WorldDigest = { ...s, state: "locked", lots: [], agents: [] };
+        const op: AllOp = { t: "world", w: locked };
+        opsJson.push(JSON.stringify(op));
+        this.sentShape.set(id, "locked");
+      }
     }
     this.dirty.clear();
-    if (ops.length) this.send(`data: ${JSON.stringify(ops)}\n\n`);
+    if (opsJson.length) this.sendBytes(encoder.encode(`data: [${opsJson.join(",")}]\n\n`));
   }
 
-  send(text: string): void {
+  sendBytes(bytes: Uint8Array): void {
     try {
-      this.controller.enqueue(encoder.encode(text));
+      this.controller.enqueue(bytes);
     } catch {
       this.close();
     }
@@ -260,14 +353,9 @@ class Viewer {
     this.closed = true;
     clearTimeout(this.timer);
     for (const s of this.sources.values()) if (s instanceof Source) s.detach(this);
-    viewers.delete(this);
+    this.onClose(this);
   }
 }
-
-const encoder = new TextEncoder();
-const viewers = new Set<Viewer>();
-/** 다른 월드를 따라가는 것들. 같은 월드를 같은 열쇠로 보는 화면들은 하나를 나눠 쓴다. */
-const remotes = new Map<string, Remote>();
 
 export interface Relay {
   /** 설정된 다른 월드들(이름과 주소). */
@@ -285,8 +373,12 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
   const targets = parseWorlds(spec);
   if (!targets.length) return undefined;
   const local = new Local(process.env.AGENT_WORLD_NAME?.trim() || hostname());
+  const viewers = new Set<Viewer>();
+  /** 다른 월드를 따라가는 것들. 같은 월드를 같은 열쇠로 보는 화면들은 하나를 나눠 쓴다. */
+  const remotes = new Map<string, Remote>();
   setInterval(() => {
-    for (const viewer of viewers) viewer.send(": keepalive\n\n");
+    if (viewers.size === 0) return;
+    for (const viewer of viewers) viewer.sendBytes(KEEPALIVE);
   }, HEARTBEAT_MS).unref();
   return {
     targets,
@@ -308,7 +400,7 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
             if (!remote) remotes.set(id, (remote = new Remote(target, key, () => remotes.delete(id))));
             sources.push(remote);
           }
-          viewer = new Viewer(controller, sources);
+          viewer = new Viewer(controller, sources, (v) => viewers.delete(v));
           viewers.add(viewer);
         },
         cancel() {

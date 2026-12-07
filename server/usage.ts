@@ -333,9 +333,9 @@ async function codexLimits(path: string, size: number): Promise<Reading | undefi
   const file = await open(path, "r");
   try {
     const length = Math.min(size, CODEX_TAIL_BYTES);
-    const buffer = Buffer.alloc(length);
-    await file.read(buffer, 0, length, size - length);
-    const lines = buffer.toString("utf8").split("\n");
+    const buffer = Buffer.allocUnsafe(length);
+    const { bytesRead } = await file.read(buffer, 0, length, size - length);
+    const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]!;
       if (!line.includes('"rate_limits"')) continue;
@@ -404,16 +404,43 @@ function agyWindowName(key: string): { group?: string; minutes?: number } {
   return { group: m[1] || undefined, minutes };
 }
 
+/** 동일 틱·짧은 구간 안의 중복 lstat·stat·readFile 을 막는 캐시 수명(파일 미존재·오류 포함). */
+const AGY_PAYLOAD_TTL_MS = 1000;
+let agyPayloadCache: { path: string; at: number; value: SmallJson | undefined } | undefined;
+let agyPayloadInflight: { path: string; promise: Promise<SmallJson | undefined> } | undefined;
+
 /** statusLine 스크립트가 받은 마지막 입력. 사용량과 함께 문맥 창 크기(`context_window`)도 여기서 읽는다(adapters/agy.ts). */
 export async function agyStatusPayload(): Promise<SmallJson | undefined> {
   const path = agyPayloadPath();
   if (!path) return undefined;
-  if (!process.env.AGENT_WORLD_AGY_PAYLOAD) {
-    // /tmp 아래다. 폴더가 내 것이고 링크가 아닐 때만 믿는다.
-    const dir = await lstat(join(path, "..")).catch(() => undefined);
-    if (!dir?.isDirectory() || dir.uid !== process.getuid?.()) return undefined;
+  const now = Date.now();
+  if (agyPayloadCache && agyPayloadCache.path === path && now - agyPayloadCache.at < AGY_PAYLOAD_TTL_MS) return agyPayloadCache.value;
+  if (agyPayloadInflight && agyPayloadInflight.path === path) return agyPayloadInflight.promise;
+  const skipDirCheck = Boolean(process.env.AGENT_WORLD_AGY_PAYLOAD);
+  const promise = (async () => {
+    let value: SmallJson | undefined;
+    try {
+      if (!skipDirCheck) {
+        // /tmp 아래다. 폴더가 내 것이고 링크가 아닐 때만 믿는다.
+        const dir = await lstat(join(path, "..")).catch(() => undefined);
+        if (!dir?.isDirectory() || dir.uid !== process.getuid?.()) value = undefined;
+        else value = await smallJson(path);
+      } else {
+        value = await smallJson(path);
+      }
+    } catch {
+      value = undefined;
+    }
+    agyPayloadCache = { path, at: Date.now(), value };
+    return value;
+  })();
+  const entry = { path, promise };
+  agyPayloadInflight = entry;
+  try {
+    return await promise;
+  } finally {
+    if (agyPayloadInflight === entry) agyPayloadInflight = undefined;
   }
-  return smallJson(path);
 }
 
 async function readAgy(): Promise<Reading | undefined> {
@@ -463,9 +490,14 @@ export class UsageWatch {
   private checkedAt = 0;
   private busy = false;
 
-  /** 지금 아는 값. 볼 때가 됐으면 뒤에서 다시 읽는다 — 스냅샷을 기다리게 하지 않는다. */
-  current(codexLogs: () => string[]): UsageView[] {
-    if (!this.busy && Date.now() - this.checkedAt >= CHECK_MS) {
+  /** 유휴에서 복귀했을 때 다음 활성 조회에서 즉시 1회 비동기 갱신이 돌게 시각을 초기화한다. */
+  wake(): void {
+    this.checkedAt = 0;
+  }
+
+  /** 지금 아는 값. 활성 상태이고 볼 때가 됐으면 뒤에서 다시 읽는다 — 스냅샷을 기다리게 하지 않는다. */
+  current(codexLogs: () => string[], active = true): UsageView[] {
+    if (active && !this.busy && Date.now() - this.checkedAt >= CHECK_MS) {
       this.busy = true;
       void this.refresh(codexLogs()).finally(() => {
         this.checkedAt = Date.now();

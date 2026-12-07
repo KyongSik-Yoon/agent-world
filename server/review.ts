@@ -153,7 +153,7 @@ async function scan(file: Handle, before: number, reader: LogReader<LogSummary>)
       }
       at = from;
     }
-    carry = head > 0 ? buf.subarray(0, head) : Buffer.alloc(0);
+    carry = head > 0 ? Buffer.from(buf.subarray(0, head)) : Buffer.alloc(0);
     end = start;
   }
   if (!call) return undefined;
@@ -162,20 +162,47 @@ async function scan(file: Handle, before: number, reader: LogReader<LogSummary>)
   reader.feed(s, JSON.parse(call.line), call.pos);
   const id = s.reviewCall?.id;
   if (!id) return undefined;
-  // 보고 뒤로는 그 호출의 결과 행과 '고치게 하기' 지시만 차례대로 다시 읽는다.
+  // 보고 뒤로는 그 호출의 결과 행과 '고치게 하기' 지시만 청크 단위로 차례대로 다시 읽는다.
   const after = call.pos + Buffer.byteLength(call.line) + 1;
-  const rest = await readBytes(file, after, Math.min(after + MAX_AFTER, (await file.stat()).size));
-  const starts = new Set<number>();
-  for (const mark of [`"${id}"`, ...REVIEW_FIX_MARKS].map((m) => Buffer.from(m))) {
-    for (let at = rest.indexOf(mark); at >= 0; at = rest.indexOf(mark, at + 1)) starts.add(lineAround(rest, at)[0]);
-  }
-  for (const from of [...starts].sort((a, b) => a - b)) {
-    const [, to] = lineAround(rest, from);
-    try {
-      reader.feed(s, JSON.parse(rest.toString("utf8", from, to)), after + from);
-    } catch {
-      // 쓰는 중인 줄.
+  let limit = Math.min(after + MAX_AFTER, (await file.stat()).size);
+  const marks = [`"${id}"`, ...REVIEW_FIX_MARKS].map((m) => Buffer.from(m));
+  let forwardCarry: Buffer = Buffer.alloc(0);
+  let edge = after;
+  while (edge < limit) {
+    const start = edge;
+    const end = Math.min(limit, edge + SCAN_CHUNK);
+    const chunk = await readBytes(file, start, end);
+    if (chunk.length < end - start) limit = start + chunk.length;
+    const buf = forwardCarry.length > 0 ? Buffer.concat([forwardCarry, chunk]) : chunk;
+    const base = start - forwardCarry.length;
+    const last = end >= limit;
+    const hi = !last ? buf.lastIndexOf(NL) + 1 : buf.length;
+    if (!last && hi === 0) {
+      // 줄바꿈이 하나도 없다 — 한 줄이 청크보다 길어 다음 청크와 이어 붙인다.
+      forwardCarry = buf;
+      edge = end;
+      continue;
     }
+    const starts = new Set<number>();
+    for (const mark of marks) {
+      for (let at = buf.indexOf(mark); at >= 0 && at < hi; ) {
+        const head = buf.lastIndexOf(NL, at) + 1;
+        const tail = buf.indexOf(NL, at);
+        starts.add(head);
+        at = tail < 0 || tail >= hi ? -1 : buf.indexOf(mark, tail + 1);
+      }
+    }
+    for (const from of [...starts].sort((a, b) => a - b)) {
+      const tail = buf.indexOf(NL, from);
+      const to = tail < 0 || tail > hi ? hi : tail;
+      try {
+        reader.feed(s, JSON.parse(buf.toString("utf8", from, to)), base + from);
+      } catch {
+        // 쓰는 중인 줄.
+      }
+    }
+    forwardCarry = hi < buf.length ? Buffer.from(buf.subarray(hi)) : Buffer.alloc(0);
+    edge = end;
   }
   return s.review;
 }

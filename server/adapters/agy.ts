@@ -18,6 +18,30 @@ import type { Harness, LogFile, Typed } from "./types.ts";
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TITLE_TTL_MS = 30_000;
+const ROWS_CACHE_MAX = 500;
+const TYPED_CACHE_MAX = 200;
+const DISCOVER_CONCURRENCY = 16;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+async function mapLimited<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 function root(): string {
   return process.env.AGY_HOME || join(homedir(), ".gemini", "antigravity-cli");
@@ -254,7 +278,7 @@ const typedReader: LogReader<{ rows: TypedRow[] }> = {
 
 let typedLog: { tail: TailedLog<{ rows: TypedRow[] }>; checkedAt: number } | undefined;
 
-async function typedRows(): Promise<TypedRow[]> {
+async function typedRows(): Promise<{ rows: TypedRow[]; stamp: string }> {
   const path = join(root(), "history.jsonl");
   if (typedLog?.tail.path !== path) typedLog = { tail: new TailedLog(path, typedReader), checkedAt: 0 };
   const now = Date.now();
@@ -262,7 +286,8 @@ async function typedRows(): Promise<TypedRow[]> {
     typedLog.checkedAt = now;
     await typedLog.tail.refresh().catch(() => false);
   }
-  return typedLog.tail.state.rows;
+  const stamp = `${typedLog.tail.path}:${typedLog.tail.mtimeMs}:${typedLog.tail.size}`;
+  return { rows: typedLog.tail.state.rows, stamp };
 }
 
 /** 대화를 비우는 명령(`/clear`, 다른 이름 `/new`). */
@@ -273,15 +298,24 @@ const SWITCHES = /^\/(resume|switch)(\s|$)/;
 
 const head = (text: string): string => text.replace(/\s+/g, " ").trim().slice(0, 64);
 
+/** history.jsonl 의 스탬프와 (세션, 폴더, 마지막 지시)별 계산 결과를 캐싱해 변경 없을 때 재스캔을 생략한다. */
+const typedCache = new Map<string, { stamp: string; expiresAt: number; result: Typed | undefined }>();
+
 /** 이 대화(아직 대화가 없는 행은 이 폴더)의 마지막 명령과, 로그의 마지막 지시 뒤에 친 글들. */
 async function typedFor(sessionId: string | undefined, cwd: string, last: { prompt?: string; at?: string }): Promise<Typed | undefined> {
-  const rows = await typedRows();
-  const loggedAt = last.at ? Date.parse(last.at) : NaN;
-  const since = Math.max(Number.isFinite(loggedAt) ? loggedAt : 0, Date.now() - QUEUED_FOR_MS);
+  const { rows, stamp } = await typedRows();
   const logged = last.prompt ? head(last.prompt) : undefined;
+  const cacheKey = `${sessionId ?? ""}\0${cwd}\0${last.at ?? ""}\0${logged ?? ""}`;
+  const now = Date.now();
+  const cached = typedCache.get(cacheKey);
+  if (cached && cached.stamp === stamp && now < cached.expiresAt) return cached.result;
+
+  const loggedAt = last.at ? Date.parse(last.at) : NaN;
+  const since = Math.max(Number.isFinite(loggedAt) ? loggedAt : 0, now - QUEUED_FOR_MS);
   let command: Typed["command"];
   let clearedAt: number | undefined;
   const queued: string[] = [];
+  let oldestQueuedAt: number | undefined;
   // `/clear` 는 곧바로 새 대화를 만들어 그 뒤의 명령에는 새 id 가 붙는데, herdr 는 첫 지시가 갈 때까지 비우기 전의 id 를 알려 준다.
   // 그래서 이 대화를 비운 뒤 같은 폴더에서 처음 나타난 id 를 이 pane 의 것으로 잇는다.
   const mine = new Set(sessionId ? [sessionId] : []);
@@ -310,9 +344,15 @@ async function typedFor(sessionId: string | undefined, cwd: string, last: { prom
     }
     if (r.command) command = { text: r.text, at: String(r.at) };
     // 로그의 시각은 초 단위라 같은 초에 보낸 지시가 "뒤"로 보인다 — 글이 같으면 이미 지시로 적힌 것이다.
-    else if (r.at > since && head(r.text) !== logged) queued.push(r.text);
+    else if (r.at > since && head(r.text) !== logged) {
+      queued.push(r.text);
+      if (oldestQueuedAt === undefined || r.at < oldestQueuedAt) oldestQueuedAt = r.at;
+    }
   }
-  return command || queued.length ? { command, clearedAt, queued: queued.length ? queued : undefined } : undefined;
+  const result = command || queued.length ? { command, clearedAt, queued: queued.length ? queued : undefined } : undefined;
+  const expiresAt = oldestQueuedAt !== undefined ? oldestQueuedAt + QUEUED_FOR_MS : Infinity;
+  setBounded(typedCache, cacheKey, { stamp, expiresAt, result }, TYPED_CACHE_MAX);
+  return result;
 }
 
 // 요약 DB 의 한 행. 제목과, 서브에이전트면 그것을 부른 대화.
@@ -326,24 +366,56 @@ const rows = new Map<string, { at: number; row: SummaryRow | null | undefined }>
 /** 행이 없던 id 는 금방 다시 본다 — 갓 만든 대화는 행이 조금 늦게 적힐 수 있다. */
 const MISSING_TTL_MS = 2_000;
 
+interface SummaryDbHandle {
+  db: Database;
+  stmt: ReturnType<Database["query"]>;
+}
+/** DB 경로별 읽기 전용 핸들과 prepared statement 재사용 캐시. */
+const summaryDbs = new Map<string, SummaryDbHandle>();
+
+function closeSummaryDb(dbPath: string): void {
+  const handle = summaryDbs.get(dbPath);
+  if (!handle) return;
+  summaryDbs.delete(dbPath);
+  try {
+    handle.db.close();
+  } catch {
+    // 이미 닫힌 핸들은 무시한다.
+  }
+}
+
+function openSummaryDb(dbPath: string): SummaryDbHandle {
+  const existing = summaryDbs.get(dbPath);
+  if (existing) return existing;
+  if (summaryDbs.size >= 8) {
+    const oldest = summaryDbs.keys().next().value;
+    if (oldest !== undefined) closeSummaryDb(oldest);
+  }
+  const db = new Database(dbPath, { readonly: true });
+  const stmt = db.query("select title, parent_conversation_id as parent from conversation_summaries where conversation_id = ?");
+  const handle = { db, stmt };
+  summaryDbs.set(dbPath, handle);
+  return handle;
+}
+
 function readRow(sessionId: string): SummaryRow | null | undefined {
   const hit = rows.get(sessionId);
   if (hit && Date.now() - hit.at < (hit.row === null ? MISSING_TTL_MS : TITLE_TTL_MS)) return hit.row;
+  const dbPath = join(root(), "conversation_summaries.db");
   let row: SummaryRow | null | undefined;
-  try {
-    const db = new Database(join(root(), "conversation_summaries.db"), { readonly: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const reused = summaryDbs.has(dbPath);
     try {
-      const r = db
-        .query("select title, parent_conversation_id as parent from conversation_summaries where conversation_id = ?")
-        .get(sessionId) as { title?: string; parent?: string } | null;
+      const r = openSummaryDb(dbPath).stmt.get(sessionId) as { title?: string; parent?: string } | null;
       row = r ? { title: r.title?.trim() || undefined, parent: r.parent?.trim() || undefined } : null;
-    } finally {
-      db.close();
+      break;
+    } catch {
+      closeSummaryDb(dbPath);
+      // 재사용하던 핸들이 낡았을 때만 1회 닫고 다시 열어 본다. DB 자체가 없으면 바로 빠져나간다.
+      if (!reused) break;
     }
-  } catch {
-    // DB 가 없거나 잠겨 있거나 열이 다르다 — 모르는 채로 간다.
   }
-  rows.set(sessionId, { at: Date.now(), row });
+  setBounded(rows, sessionId, { at: Date.now(), row }, ROWS_CACHE_MAX);
   return row;
 }
 
@@ -392,15 +464,13 @@ export const agy: Harness = {
       return [];
     }
     const found: LogFile[] = [];
-    await Promise.all(
-      ids.map(async (sessionId) => {
-        if (!SESSION_ID.test(sessionId)) return;
-        // 로그가 아직 없는 대화는 null 이다.
-        const log = await findLog(sessionId);
-        // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
-        if (log && log.mtimeMs >= sinceMs && !readRow(sessionId)?.parent) found.push({ sessionId, ...log });
-      }),
-    );
+    const validIds = ids.filter((id) => SESSION_ID.test(id));
+    await mapLimited(validIds, DISCOVER_CONCURRENCY, async (sessionId) => {
+      // 로그가 아직 없는 대화는 null 이다.
+      const log = await findLog(sessionId);
+      // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
+      if (log && log.mtimeMs >= sinceMs && !readRow(sessionId)?.parent) found.push({ sessionId, ...log });
+    });
     return found;
   },
 };

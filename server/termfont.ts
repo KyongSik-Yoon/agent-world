@@ -96,7 +96,7 @@ async function build(): Promise<TermFonts> {
 }
 
 let fonts: Promise<TermFonts> | undefined;
-const packedFiles = new Map<string, Promise<{ br: Uint8Array<ArrayBuffer>; raw: Uint8Array<ArrayBuffer>; headers: Record<string, string> }>>();
+const packedFiles = new Map<string, Promise<{ br: Uint8Array<ArrayBuffer>; headers: Record<string, string> }>>();
 
 /** /font/term.css 와 /font/term/<번호>. 글꼴은 비밀이 아니고 CSS 가 부르는 주소에는 열쇠를 실을 수 없어 열쇠를 요구하지 않는다. */
 export function termFontRoutes(): Record<string, { GET: (req: Request) => Promise<Response> }> {
@@ -124,14 +124,15 @@ export function termFontRoutes(): Record<string, { GET: (req: Request) => Promis
               etag: `"${Bun.hash(raw).toString(16)}"`,
               vary: "accept-encoding",
             };
-            return { raw, br: new Uint8Array(brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } })), headers };
+            // 비압축 원본은 캐시에 남기지 않는다 — 대부분 브라우저는 br 을 쓰며, 없는 요청만 파일에서 바로 흘려보낸다.
+            return { br: new Uint8Array(brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } })), headers };
           })();
           packedFiles.set(path, packed);
         }
         const font = await packed;
         if (req.headers.get("if-none-match") === font.headers.etag) return new Response(null, { status: 304, headers: font.headers });
         if (/\bbr\b/.test(req.headers.get("accept-encoding") ?? "")) return new Response(font.br, { headers: { ...font.headers, "content-encoding": "br" } });
-        return new Response(font.raw, { headers: font.headers });
+        return new Response(Bun.file(path), { headers: font.headers });
       },
     },
   };

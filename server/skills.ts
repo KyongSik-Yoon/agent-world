@@ -23,6 +23,16 @@ const LISTING_MARK = '"type":"skill_listing"';
 /** 디스크에서 읽은 머리말을 다시 쓰는 시간. 고르는 창을 열 때마다 수십 개 파일을 읽지 않게 한다. */
 const DISK_TTL_MS = 30_000;
 const MAX_DESCRIPTION = 300;
+const CACHE_MAX = 200;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 /**
  * 목록에 싣는 내장 명령(Claude Code 2.1.330 에서 확인). 싣는 조건은 셋이다:
@@ -66,7 +76,7 @@ async function listingOf(path: string): Promise<Map<string, string>> {
   let found = listings.get(path);
   if (!found || found.offset > size) {
     found = { offset: 0, skills: new Map() };
-    listings.set(path, found);
+    setBounded(listings, path, found, CACHE_MAX);
   }
   if (found.offset === size) return found.skills;
   const stream = createReadStream(path, { start: found.offset, end: size - 1 });
@@ -242,7 +252,7 @@ async function diskOf(cwd: string | undefined): Promise<Disk> {
   await scanRoot(configDir(), "", disk);
   for (const p of projects) await scanRoot(p, "", disk);
   for (const plugin of await enabledPlugins(projects)) await scanRoot(plugin.path, `${plugin.name}:`, disk);
-  disks.set(key, disk);
+  setBounded(disks, key, disk, CACHE_MAX);
   return disk;
 }
 
@@ -299,8 +309,7 @@ async function borrowedListing(cwd: string | undefined): Promise<Map<string, str
     skills = await headListing(f.path).catch(() => new Map<string, string>());
     if (skills.size > 0) break;
   }
-  if (borrowed.size > 200) borrowed.clear();
-  borrowed.set(cwd, { at: Date.now(), skills });
+  setBounded(borrowed, cwd, { at: Date.now(), skills }, CACHE_MAX);
   return skills;
 }
 
@@ -393,8 +402,7 @@ async function agyDiskOf(cwd: string | undefined): Promise<Skill[]> {
     if (set[plugin]?.enabled !== false) await scanAgyRoot(join(config, "plugins", plugin), `${plugin}:`, found);
   }
   const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
-  if (agyDisks.size > 200) agyDisks.clear();
-  agyDisks.set(key, { at: Date.now(), skills });
+  setBounded(agyDisks, key, { at: Date.now(), skills }, CACHE_MAX);
   return skills;
 }
 

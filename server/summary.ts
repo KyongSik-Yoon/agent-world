@@ -98,8 +98,20 @@ export function num(v: unknown): number | undefined {
 }
 
 export function clip(text: string, max: number): string {
-  const chars = [...text];
-  return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
+  if (text.length <= max) return text;
+  if (max <= 0) return "…";
+  let count = 0;
+  let cutAt = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    const step = code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff ? 2 : 1;
+    count += 1;
+    if (count === max - 1) cutAt = i + step;
+    if (count > max) return `${text.slice(0, cutAt)}…`;
+    i += step;
+  }
+  return text;
 }
 
 /**
@@ -117,7 +129,48 @@ export function markCut(title: string, prompt: string | undefined): string {
 
 /** 여러 줄 텍스트를 말풍선용 한 줄로 줄인다. */
 export function oneLine(text: string, max = MAX_ACTIVITY_CHARS): string {
-  return clip(text.replace(/\s+/g, " ").trim(), max);
+  if (text.length <= max * 8) return clip(text.replace(/\s+/g, " ").trim(), max);
+  // 매우 긴 입력은 전체 정규식 치환을 피하고 앞쪽부터 청크 단위로 공백을 접어 max + 1 글자가 모이면 멈춘다.
+  const step = Math.max(256, max * 4);
+  let out = "";
+  let count = 0;
+  let pendingSpace = false;
+  for (let pos = 0; pos < text.length; pos += step) {
+    const chunk = text.slice(pos, pos + step);
+    if (out.length > 0 && /^\s/.test(chunk)) pendingSpace = true;
+    const re = /\S+/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(chunk)) !== null) {
+      if (out.length > 0 && (pendingSpace || m.index > 0)) {
+        out += " ";
+        count += 1;
+        pendingSpace = false;
+        if (count > max) return clip(out, max);
+      }
+      let word = m[0];
+      // 청크 경계에 서러게이트 쌍이 걸렸으면 뒤 반쪽을 함께 당긴다.
+      if (m.index + word.length === chunk.length && pos + step < text.length) {
+        const lastCode = word.charCodeAt(word.length - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          const nextCode = text.charCodeAt(pos + step);
+          if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+            word += text[pos + step];
+            pos += 1;
+          }
+        }
+      }
+      let i = 0;
+      while (i < word.length && count <= max) {
+        const code = word.charCodeAt(i);
+        i += code >= 0xd800 && code <= 0xdbff && i + 1 < word.length && word.charCodeAt(i + 1) >= 0xdc00 && word.charCodeAt(i + 1) <= 0xdfff ? 2 : 1;
+        count += 1;
+      }
+      out += i === word.length ? word : word.slice(0, i);
+      if (count > max) return clip(out, max);
+    }
+    if (out.length > 0 && /\s$/.test(chunk)) pendingSpace = true;
+  }
+  return clip(out, max);
 }
 
 /**

@@ -237,9 +237,28 @@ async function discover(sinceMs: number): Promise<LogFile[]> {
   return found;
 }
 
+const CACHE_MAX = 500;
 const pathCache = new Map<string, string>();
 /** 날짜 폴더를 전부 뒤졌는데 로그가 없던 세션. 아직 첫 줄을 쓰지 않은 것이라, 그 뒤로는 최근 폴더만 본다. */
 const missed = new Set<string>();
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function addBounded<V>(set: Set<V>, value: V, max: number): void {
+  if (set.has(value)) set.delete(value);
+  else if (set.size >= max) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
 
 export const codex: Harness = {
   vendor: "codex",
@@ -255,11 +274,11 @@ export const codex: Harness = {
       const name = (await list(dir)).find((n) => ROLLOUT.exec(n)?.[1] === sessionId);
       if (!name) continue;
       const path = join(dir, name);
-      pathCache.set(sessionId, path);
+      setBounded(pathCache, sessionId, path, CACHE_MAX);
       missed.delete(sessionId);
       return path;
     }
-    missed.add(sessionId);
+    addBounded(missed, sessionId, CACHE_MAX);
     return null;
   },
   discover,

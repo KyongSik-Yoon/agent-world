@@ -25,6 +25,8 @@ import {
   herdrSplit,
   herdrStartAgent,
   herdrTerm,
+  type HerdrPane,
+  type HerdrSnapshot,
   type Kind,
 } from "./herdr.ts";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
@@ -57,6 +59,10 @@ const TERM_BACK_POLL_MS = 1500;
 const TERM_BACK_ECHO_MS = 150;
 /** 이만큼 보낸 것이 없으면 연결이 살아 있다는 표시를 보낸다. */
 const TERM_KEEPALIVE_MS = 12_000;
+const ENCODER = new TextEncoder();
+const KEEPALIVE = ENCODER.encode(": keepalive\n\n");
+/** 완료 알림 답장 기록의 상한 — 오래된 pane 기록이 끝없이 쌓이지 않게. */
+const MAX_REPLIED = 500;
 /** 화면을 읽고 있는 pane 은 이 시간 안에 herdr 가 "있다"고 답한 것이다 — 키 입력마다 다시 묻지 않는다. */
 const WATCH_FRESH_MS = 1500;
 /** 키 입력이 이어지는 동안에는 월드 스냅샷을 다시 만들지 않고, 멎은 뒤에 한 번 만든다. */
@@ -184,16 +190,260 @@ interface Watcher {
   okAt: number;
 }
 
+/** `/api/term` SSE 구독 연결 하나. */
+interface TermClient {
+  live: boolean;
+  liveMs: number;
+  last: string[] | undefined;
+  sentAt: number;
+  stalled: boolean;
+  closed: boolean;
+  send(event: string, data: unknown): boolean;
+  keepalive(now: number): boolean;
+  gone(error: string): void;
+}
+
+/**
+ * 동일 `(paneId, back)` 구독자들이 공유하는 터미널 폴러(fan-out).
+ * 여러 탭·창이 같은 pane 화면을 보더라도 herdr IPC 는 한 번만 수행하고,
+ * 구독자 중 가장 빠른 폴링 요구(pokedAt·live·liveMs)에 맞춰 결과를 전파한다.
+ */
+class TermPoller implements Watcher {
+  readonly clients = new Set<TermClient>();
+  okAt = 0;
+  lastRaw: string | undefined;
+  lastScreen: string[] | undefined;
+  stalledError: string | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private nextAt = 0;
+  private lastDoneAt = 0;
+  private reading = false;
+  /** 읽는 도중에 입력이 들어갔다 — 그 읽기는 입력 전의 화면일 수 있으니 끝나자마자 다시 읽는다. */
+  private stale = false;
+  private changedAt = 0;
+  private pokedAt = 0;
+
+  constructor(
+    readonly key: string,
+    readonly paneId: string,
+    readonly back: number,
+    private readonly onDispose: (poller: TermPoller) => void,
+  ) {}
+
+  add(client: TermClient): void {
+    const first = this.clients.size === 0;
+    this.clients.add(client);
+    if (first) {
+      void this.loop();
+      return;
+    }
+    // 이미 받아 둔 최신 화면이 있으면 새 구독자에게 즉시 보내 체감 지연을 없앤다.
+    if (this.lastRaw !== undefined && this.lastScreen !== undefined) {
+      if (!client.send("screen", { text: this.lastRaw })) return;
+      client.last = this.lastScreen;
+    }
+    if (this.stalledError !== undefined) {
+      client.stalled = true;
+      if (!client.send("stalled", { error: this.stalledError })) return;
+    }
+    if (!client.closed) this.reschedule();
+  }
+
+  remove(client: TermClient): void {
+    this.clients.delete(client);
+    if (this.clients.size === 0) this.dispose();
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.onDispose(this);
+  }
+
+  poke(): void {
+    this.pokedAt = Date.now();
+    if (this.reading) this.stale = true;
+    else void this.loop();
+  }
+
+  private wait(now = Date.now()): number {
+    if (this.back > 0) return now - this.pokedAt < TERM_ECHO_FOR_MS ? TERM_BACK_ECHO_MS : TERM_BACK_POLL_MS;
+    if (now - this.pokedAt < TERM_ECHO_FOR_MS) return TERM_ECHO_MS;
+    if (now - this.changedAt < TERM_LIVE_FOR_MS) {
+      let min = TERM_POLL_MS;
+      for (const c of this.clients) if (c.live && c.liveMs < min) min = c.liveMs;
+      return min;
+    }
+    return TERM_POLL_MS;
+  }
+
+  private schedule(): void {
+    if (this.clients.size === 0) return;
+    const now = Date.now();
+    const delay = this.wait(now);
+    this.nextAt = now + delay;
+    this.timer = setTimeout(() => void this.loop(), delay);
+  }
+
+  private reschedule(): void {
+    if (this.reading || this.timer === undefined || this.clients.size === 0) return;
+    const now = Date.now();
+    const desiredAt = this.lastDoneAt + this.wait(now);
+    if (desiredAt < this.nextAt) {
+      clearTimeout(this.timer);
+      this.nextAt = desiredAt;
+      this.timer = setTimeout(() => void this.loop(), Math.max(0, desiredAt - now));
+    }
+  }
+
+  private deliverCustom(client: TermClient, rawText: string, screen: string[], now: number): void {
+    const prev = client.last;
+    if (!prev) {
+      if (client.send("screen", { text: rawText })) client.last = screen;
+      return;
+    }
+    const diff: Array<[number, string]> = [];
+    if (prev.length === screen.length) {
+      for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) diff.push([i, screen[i]!]);
+    }
+    if (prev.length !== screen.length || diff.length > screen.length / 2) {
+      if (!client.send("screen", { text: rawText })) return;
+    } else if (diff.length > 0) {
+      if (!client.send("lines", { set: diff })) return;
+    } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+      if (!client.keepalive(now)) return;
+    }
+    client.last = screen;
+  }
+
+  private async loop(): Promise<void> {
+    if (this.clients.size === 0 || this.reading) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.reading = true;
+    try {
+      const rawText = this.back > 0 ? await herdrTerm(this.paneId, "recent", this.back) : await herdrTerm(this.paneId, "visible");
+      if (this.clients.size === 0) return;
+      const now = Date.now();
+      this.okAt = now;
+      this.stalledError = undefined;
+
+      if (this.lastRaw !== undefined && rawText === this.lastRaw && this.lastScreen !== undefined) {
+        for (const client of [...this.clients]) {
+          if (client.closed) continue;
+          if (client.stalled) {
+            client.stalled = false;
+            if (!client.send("resumed", {})) continue;
+          }
+          if (client.last === this.lastScreen) {
+            if (now - client.sentAt > TERM_KEEPALIVE_MS) client.keepalive(now);
+          } else {
+            this.deliverCustom(client, rawText, this.lastScreen, now);
+          }
+        }
+      } else {
+        const screen = rawText.split(/\r?\n/);
+        const prev = this.lastScreen;
+        // 달라진 줄만 보낸다. 줄 수가 바뀌었거나 절반 넘게 달라졌으면 원문 통째로 보내는 편이 싸다.
+        const sharedDiff: Array<[number, string]> = [];
+        if (prev?.length === screen.length) {
+          for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) sharedDiff.push([i, screen[i]!]);
+        }
+        const changed = !prev || prev.length !== screen.length || sharedDiff.length > 0;
+        if (changed) this.changedAt = now;
+        const sendFullShared = !prev || prev.length !== screen.length || sharedDiff.length > screen.length / 2;
+
+        for (const client of [...this.clients]) {
+          if (client.closed) continue;
+          if (client.stalled) {
+            client.stalled = false;
+            if (!client.send("resumed", {})) continue;
+          }
+          if (client.last === undefined) {
+            if (!client.send("screen", { text: rawText })) continue;
+            client.last = screen;
+          } else if (client.last === prev) {
+            if (sendFullShared) {
+              if (!client.send("screen", { text: rawText })) continue;
+            } else if (sharedDiff.length > 0) {
+              if (!client.send("lines", { set: sharedDiff })) continue;
+            } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+              if (!client.keepalive(now)) continue;
+            }
+            client.last = screen;
+          } else {
+            this.deliverCustom(client, rawText, screen, now);
+          }
+        }
+        this.lastRaw = rawText;
+        this.lastScreen = screen;
+      }
+    } catch (e) {
+      if (this.clients.size === 0) return;
+      // pane 이 닫혔으면 모든 구독을 끝내고 폴러를 정리한다. 그 밖의 실패는 잠깐 쉬었다 다시 읽는다.
+      if (e instanceof HerdrError && e.code === "pane_not_found") {
+        for (const client of [...this.clients]) client.gone(e.message);
+        this.dispose();
+        return;
+      }
+      // 멈춘 화면을 살아 있는 것으로 보이게 두지 않는다. 연결이 살아 있다는 표시도 여기서 이어 간다.
+      const errMsg = (e as Error).message;
+      this.stalledError = errMsg;
+      const now = Date.now();
+      for (const client of [...this.clients]) {
+        if (client.closed) continue;
+        if (!client.stalled) {
+          client.stalled = true;
+          client.send("stalled", { error: errMsg });
+        } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+          client.keepalive(now);
+        }
+      }
+    } finally {
+      this.reading = false;
+      this.lastDoneAt = Date.now();
+    }
+    if (this.clients.size === 0) return;
+    if (this.stale) {
+      this.stale = false;
+      return this.loop();
+    }
+    this.schedule();
+  }
+}
+
 export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
+  const pollers = new Map<string, TermPoller>();
   const poke = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.poke());
-  const watched = (paneId: string): boolean => [...(watchers.get(paneId) ?? [])].some((w) => Date.now() - w.okAt < WATCH_FRESH_MS);
+  const watched = (paneId: string): boolean => {
+    const set = watchers.get(paneId);
+    if (!set) return false;
+    const now = Date.now();
+    for (const w of set) if (now - w.okAt < WATCH_FRESH_MS) return true;
+    return false;
+  };
   /** pane 마다 마지막으로 답장에 쓴 알림의 표 — 같은 알림의 답이 두 번 들어가지 않게. */
   const replied = new Map<string, string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
 
+  const needSnap = async (kind: Kind, id: string): Promise<HerdrSnapshot> => {
+    if (!id) throw new Reject(L("지금 herdr 에 없는 대상입니다: (비어 있음)", "No longer in herdr: (empty)"), 404);
+    const snap = await herdrSnapshot();
+    const ok =
+      kind === "workspace"
+        ? snap.workspaces.some((w) => w.workspace_id === id)
+        : kind === "tab"
+          ? snap.tabs.some((t) => t.tab_id === id)
+          : kind === "agent"
+            ? snap.agents.some((p) => p.pane_id === id && p.agent)
+            : snap.panes.some((p) => p.pane_id === id);
+    if (!ok) throw new Reject(L(`지금 herdr 에 없는 대상입니다: ${id}`, `No longer in herdr: ${id}`), 404);
+    return snap;
+  };
+
   const need = async (kind: Kind, id: string): Promise<string> => {
-    if (!(await world.has(kind, id))) throw new Reject(L(`지금 herdr 에 없는 대상입니다: ${id || "(비어 있음)"}`, `No longer in herdr: ${id || "(empty)"}`), 404);
+    await needSnap(kind, id);
     return id;
   };
 
@@ -236,10 +486,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
    * 지시를 보낸다. herdr 가 제때 답하지 않은 것은 "못 보냈다"가 아니다 — 늦게라도 들어갔을 수 있어서,
    * 실패로만 알리면 다시 보내 같은 지시가 두 번 들어간다.
    */
-  const deliver = async (paneId: string, prompt: string): Promise<void> => {
+  const deliver = async (paneId: string, prompt: string, knownPane?: HerdrPane): Promise<void> => {
     await refuseIfAsking(paneId);
     try {
-      const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
+      const pane = knownPane ?? (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
       if (pane?.agent === "claude") await submitToClaude(paneId, prompt, pane.agent_status);
       else {
         // 위로 넘겨 둔 agy 는 지시를 받아도 그 자리에 머물러, 보낸 지시와 그 답이 pane 화면에도 미리보기에도 안 보인다.
@@ -336,99 +586,77 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         } catch (e) {
           return herdrDown(e, req);
         }
-        const encoder = new TextEncoder();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let closed = false;
-        const watcher: Watcher = { poke: () => {}, okAt: 0 };
+        const pollerKey = `${paneId}:${back}`;
+        let poller: TermPoller | undefined;
+        let client: TermClient | undefined;
         const stop = () => {
-          closed = true;
-          clearTimeout(timer);
-          const set = watchers.get(paneId);
-          set?.delete(watcher);
-          if (set?.size === 0) watchers.delete(paneId);
+          if (client?.closed) return;
+          if (client) client.closed = true;
+          req.signal.removeEventListener("abort", stop);
+          if (poller && client) poller.remove(client);
         };
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
-            let last: string[] | undefined;
-            let changedAt = 0;
-            let pokedAt = 0;
-            let sentAt = Date.now();
-            let reading = false;
-            /** 읽는 도중에 입력이 들어갔다 — 그 읽기는 입력 전의 화면일 수 있으니 끝나자마자 다시 읽는다. */
-            let stale = false;
-            /** herdr 가 읽기에 답하지 않고 있다 — 화면에 알려 두었고, 다시 읽히면 풀어 준다. */
-            let stalled = false;
-            const send = (event: string, data: unknown) => {
-              sentAt = Date.now();
-              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-            };
-            const wait = (): number => {
-              const now = Date.now();
-              if (back > 0) return now - pokedAt < TERM_ECHO_FOR_MS ? TERM_BACK_ECHO_MS : TERM_BACK_POLL_MS;
-              if (now - pokedAt < TERM_ECHO_FOR_MS) return TERM_ECHO_MS;
-              return live && now - changedAt < TERM_LIVE_FOR_MS ? liveMs : TERM_POLL_MS;
-            };
-            const loop = async (): Promise<void> => {
-              if (closed || reading) return;
-              clearTimeout(timer);
-              reading = true;
+            if (req.signal.aborted) {
               try {
-                const screen = (back > 0 ? await herdrTerm(paneId, "recent", back) : await herdrTerm(paneId, "visible")).split(/\r?\n/);
-                if (closed) return;
-                watcher.okAt = Date.now();
-                if (stalled) {
-                  stalled = false;
-                  send("resumed", {});
-                }
-                // 달라진 줄만 보낸다. 줄 수가 바뀌었거나 절반 넘게 달라졌으면 통째로 보내는 편이 싸다.
-                const diff: Array<[number, string]> = [];
-                if (last?.length === screen.length) screen.forEach((line, i) => line !== last![i] && diff.push([i, line]));
-                if (!last || last.length !== screen.length || diff.length > screen.length / 2) send("screen", { text: screen.join("\n") });
-                else if (diff.length > 0) send("lines", { set: diff });
-                else if (Date.now() - sentAt > TERM_KEEPALIVE_MS) {
-                  sentAt = Date.now();
-                  controller.enqueue(encoder.encode(": keepalive\n\n"));
-                }
-                if (!last || last.length !== screen.length || diff.length > 0) changedAt = Date.now();
-                last = screen;
-              } catch (e) {
-                if (closed) return;
-                // pane 이 닫혔으면 여기서 끝낸다. 그 밖의 실패는 잠깐 쉬었다 다시 읽는다.
-                if (e instanceof HerdrError && e.code === "pane_not_found") {
-                  send("gone", { error: e.message });
-                  stop();
+                controller.close();
+              } catch {
+                // 이미 닫힌 스트림.
+              }
+              return;
+            }
+            const enqueue = (chunk: Uint8Array): boolean => {
+              if (client!.closed) return false;
+              try {
+                controller.enqueue(chunk);
+                return true;
+              } catch {
+                stop();
+                return false;
+              }
+            };
+            client = {
+              live,
+              liveMs,
+              last: undefined,
+              sentAt: Date.now(),
+              stalled: false,
+              closed: false,
+              send(event: string, data: unknown): boolean {
+                this.sentAt = Date.now();
+                return enqueue(ENCODER.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+              },
+              keepalive(now: number): boolean {
+                this.sentAt = now;
+                return enqueue(KEEPALIVE);
+              },
+              gone(error: string): void {
+                this.send("gone", { error });
+                stop();
+                try {
                   controller.close();
-                  return;
+                } catch {
+                  // 이미 닫혔거나 취소된 스트림.
                 }
-                // 멈춘 화면을 살아 있는 것으로 보이게 두지 않는다. 연결이 살아 있다는 표시도 여기서 이어 간다.
-                if (!stalled) {
-                  stalled = true;
-                  send("stalled", { error: (e as Error).message });
-                } else if (Date.now() - sentAt > TERM_KEEPALIVE_MS) {
-                  sentAt = Date.now();
-                  controller.enqueue(encoder.encode(": keepalive\n\n"));
-                }
-              } finally {
-                reading = false;
-              }
-              if (stale) {
-                stale = false;
-                return loop();
-              }
-              timer = setTimeout(() => void loop(), wait());
+              },
             };
-            watcher.poke = () => {
-              pokedAt = Date.now();
-              if (reading) stale = true;
-              else void loop();
-            };
-            const set = watchers.get(paneId) ?? new Set<Watcher>();
-            watchers.set(paneId, set.add(watcher));
-            void loop();
+            poller = pollers.get(pollerKey);
+            if (!poller) {
+              poller = new TermPoller(pollerKey, paneId, back, (p) => {
+                if (pollers.get(p.key) === p) pollers.delete(p.key);
+                const set = watchers.get(p.paneId);
+                set?.delete(p);
+                if (set?.size === 0) watchers.delete(p.paneId);
+              });
+              pollers.set(pollerKey, poller);
+              const set = watchers.get(paneId) ?? new Set<Watcher>();
+              watchers.set(paneId, set.add(poller));
+            }
+            poller.add(client);
           },
           cancel: stop,
         });
-        req.signal.addEventListener("abort", stop);
+        req.signal.addEventListener("abort", stop, { once: true });
         return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" } });
       }),
     },
@@ -439,11 +667,13 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       GET: guarded(async (req) => {
         const paneId = new URL(req.url).searchParams.get("pane") ?? "";
         try {
-          if (!(await world.hasPane(paneId))) return json({ error: say(NO_PANE, langOf(req)) }, 404);
+          if (!paneId) return json({ error: say(NO_PANE, langOf(req)) }, 404);
+          const snap = await herdrSnapshot();
+          if (!snap.panes.some((p) => p.pane_id === paneId)) return json({ error: say(NO_PANE, langOf(req)) }, 404);
           const visible = (await herdrTerm(paneId, "visible")).split(/\r?\n/).length;
           const recent = (await herdrTerm(paneId, "recent", visible + 1)).split(/\r?\n/).length;
           // 셸처럼 화면이 덜 찬 pane 도 스크롤백이 없을 수 있다 — 넘김 키는 에이전트에게만 보낸다.
-          const agent = recent <= visible && !readonly ? (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId)?.agent : undefined;
+          const agent = recent <= visible && !readonly ? snap.agents.find((p) => p.pane_id === paneId)?.agent : undefined;
           // 이미 위로 넘겨져 있는 agy 면 아래에 남은 줄 수 — 화면이 "지금 화면으로"를 띄운다.
           const below = agent && agy.matches(agent) ? agyLinesBelow(await herdrScreen(paneId)) : 0;
           // 휠 신호(SGR 마우스)는 마우스를 받지 않는 앱의 입력창에 글자로 찍힐 수 있다. herdr 는 pane 이 마우스를 켰는지
@@ -480,16 +710,17 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }),
     },
     "/api/prompt": mutate(async (body) => {
-      const paneId = await need("agent", text(body, "paneId"));
+      const paneId = text(body, "paneId");
+      const snap = await needSnap("agent", paneId);
+      const pane = snap.agents.find((p) => p.pane_id === paneId);
       const prompt = text(body, "text", MAX_TEXT);
       const ids = Array.isArray(body.images) ? body.images : [];
       if (ids.length > MAX_IMAGES) throw new Reject(L(`이미지는 한 번에 ${MAX_IMAGES}장까지 보낼 수 있습니다.`, `You can send up to ${MAX_IMAGES} images at once.`), 400);
       const images: string[] = [];
       for (const id of ids) images.push((typeof id === "string" && (await imagePath(id))) || reject(L("붙인 이미지를 찾지 못했습니다. 다시 붙여 주세요.", "The attached image is gone. Attach it again."), 400));
       if (!prompt.trim() && images.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
-      if (images.length === 0) await deliver(paneId, prompt);
+      if (images.length === 0) await deliver(paneId, prompt, pane);
       else {
-        const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
         // 질문에 막혀 있으면 붙여넣은 경로가 대화상자로 들어간다. agent.prompt 가 거절하는 것과 같은 이유로 먼저 막는다.
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
         await refuseIfAsking(paneId);
@@ -505,11 +736,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
             attached = [...(await marks())].filter((m) => !before.has(m)).length >= images.length;
           }
           if (!attached) throw new Reject(L("이미지가 에이전트 입력창에 붙지 않았습니다. 터미널 화면을 확인해 주세요.", "The image did not attach to the agent's input. Check the terminal."), 409, "image_not_attached");
-          if (prompt.trim()) await deliver(paneId, prompt);
+          if (prompt.trim()) await deliver(paneId, prompt, pane);
           else await herdrInput(paneId, undefined, ["enter"]);
         } else {
           // 그 밖의 하네스는 경로를 글에 실어 보낸다 — 에이전트가 제 도구로 파일을 연다.
-          await deliver(paneId, [prompt.trim(), ...images].filter(Boolean).join("\n"));
+          await deliver(paneId, [prompt.trim(), ...images].filter(Boolean).join("\n"), pane);
         }
       }
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
@@ -529,7 +760,9 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (!agent) throw new Reject(NO_PANE, 404);
       if (!ticket || replied.get(paneId) === ticket || !stillDone(agent, ticket))
         throw new Reject(L("그사이 새 일을 시작했거나 확인을 기다리고 있어 보내지 않았습니다.", "It has started something new or is waiting for you, so this was not sent."), 409, "stale");
+      replied.delete(paneId);
       replied.set(paneId, ticket);
+      while (replied.size > MAX_REPLIED) replied.delete(replied.keys().next().value!);
       try {
         await deliver(paneId, prompt);
       } catch (e) {
@@ -565,10 +798,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     // 넘긴 정도를 화면에서 읽을 수 없는 앱은 화면이 넘긴 쪽 수(pages)보다 조금 더 PageDown 을 보낸다. wheel 은 Claude 의 Ctrl+End.
     "/api/term/bottom": mutate(async (body) => {
       const paneId = text(body, "paneId");
-      if (!watched(paneId)) await need("pane", paneId);
+      const snap = watched(paneId) ? undefined : await needSnap("pane", paneId);
       if (body.wheel === true) await herdrRaw(paneId, CTRL_END);
       else {
-        const agent = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId)?.agent ?? "";
+        const agent = (snap ?? (await herdrSnapshot())).agents.find((p) => p.pane_id === paneId)?.agent ?? "";
         const pages = Math.min(MAX_PAGES, Math.max(0, Math.floor(Number(body.pages) || 0)));
         if (agy.matches(agent)) await agyToBottom(paneId);
         else if (pages > 0) await herdrRaw(paneId, PAGE_DOWN.repeat(pages + 2));
@@ -582,10 +815,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     //   - 백그라운드 에이전트가 돌면 턴이 끝나도 제목 스피너가 남는다 → 그 에이전트들을 끈다.
     // 사람이 멈춘 것이라 그 뒤의 완료는 알리지 않는다(stopRequested). 멈추지 못했으면 그 표시를 거둔다.
     "/api/stop": mutate(async (body) => {
-      const paneId = await need("agent", text(body, "paneId"));
+      const paneId = text(body, "paneId");
+      const snap = await needSnap("agent", paneId);
       await refuseIfAsking(paneId);
       const agent = async () => (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
-      const now = await agent();
+      const now = snap.agents.find((p) => p.pane_id === paneId);
       if (now?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
       const working = now?.agent_status === "working";
       if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
@@ -729,10 +963,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       let workspaceId = text(body, "workspaceId");
       let cwd = text(body, "cwd", 4096);
       if (workspaceId) {
-        await need("workspace", workspaceId);
+        const snap = await needSnap("workspace", workspaceId);
         // herdr 는 워크트리를 저장소의 본체 스페이스에서만 새로 연다(별채에서 시작하면 linked_worktree_source).
         // 별채에서 '워크트리 추가'를 누르면 같은 저장소의 본체 스페이스로, 본체가 닫혀 있으면 저장소 경로로 바꿔 보낸다.
-        const spaces = (await herdrSnapshot()).workspaces;
+        const spaces = snap.workspaces;
         const from = spaces.find((w) => w.workspace_id === workspaceId)?.worktree;
         if (from?.is_linked_worktree && from.repo_key) {
           const main = spaces.find((w) => w.worktree?.repo_key === from.repo_key && w.worktree?.is_linked_worktree === false);
@@ -782,8 +1016,9 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
     }),
     "/api/model": mutate(async (body) => {
-      const paneId = await need("agent", text(body, "paneId"));
-      const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
+      const paneId = text(body, "paneId");
+      const snap = await needSnap("agent", paneId);
+      const pane = snap.agents.find((p) => p.pane_id === paneId);
       // 일하는 중에 바꾸는 것은 하네스마다 어떻게 되는지 확인하지 않았다. 턴 사이에만 바꾼다.
       if (pane?.agent_status === "working") throw new Reject(L("일하는 중에는 모델을 바꾸지 않습니다. 이번 일이 끝난 뒤에 바꿔 주세요.", "The model is not switched mid-task. Switch it once this task is done."), 409, "agent_busy");
       if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");

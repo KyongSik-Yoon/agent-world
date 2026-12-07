@@ -2,7 +2,6 @@
 //
 // 누가 있고 어떤 상태인지는 herdr 가 정본이고, 무엇을 하고 있는지·모델·effort 는 로그에서 읽는다.
 // herdr 에 없는 세션(다른 터미널, 데스크톱 앱)은 로그만으로 찾아 상태를 추정한다.
-import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
@@ -30,7 +29,25 @@ import { UsageWatch } from "./usage.ts";
 const HARNESSES: Harness[] = [claude, agy, codex];
 
 const RESOLVE_RETRY_MS = 5_000;
+/** 첫 지시 직후(eager)에도 매초 전체 프로젝트 디렉터리를 다시 훑지 않도록 최소 쿨다운을 둔다. */
+const EAGER_RESOLVE_RETRY_MS = 1_500;
+/** 재시작 시 pane 로그 초기화가 한꺼번에 대형 버퍼를 할당하지 않도록 동시 처리 상한을 둔다. */
+const PANE_CONCURRENCY = 6;
 const DISCOVER_EVERY_MS = 10_000;
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  if (items.length === 0) return out;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 /** herdr 밖 세션은 로그가 이 시간 안에 움직였을 때만 월드에 둔다. */
 const EXTERNAL_KEEP_MS = 30 * 60_000;
 /** 턴이 열린 채 로그가 이만큼 조용하면 더는 일하는 중으로 보지 않는다(긴 도구 실행을 감안한 값). */
@@ -195,8 +212,9 @@ export class World {
     let entry = this.tracked.get(key);
     if (entry && knownPath && knownPath !== entry.path) entry = undefined;
     if (!entry) {
+      const retryMs = eager ? EAGER_RESOLVE_RETRY_MS : RESOLVE_RETRY_MS;
       const missedAt = this.unresolved.get(key);
-      if (!knownPath && !eager && missedAt !== undefined && Date.now() - missedAt < RESOLVE_RETRY_MS) return undefined;
+      if (!knownPath && missedAt !== undefined && Date.now() - missedAt < retryMs) return undefined;
       const path = knownPath ?? (await harness.resolve(sessionId));
       if (!path) {
         this.unresolved.set(key, Date.now());
@@ -607,24 +625,29 @@ export class World {
   private running: Promise<WorldSnapshot> | undefined;
 
   /** 스냅샷을 만든다. 만드는 중에 또 부르면 같은 결과를 함께 기다린다. */
-  snapshot(): Promise<WorldSnapshot> {
-    this.running ??= this.build().finally(() => {
+  snapshot(active = true): Promise<WorldSnapshot> {
+    this.running ??= this.build(active).finally(() => {
       this.running = undefined;
     });
     return this.running;
   }
 
+  /** 사용량 감시를 깨운다(클라이언트가 접속했을 때 등). */
+  wakeUsage(): void {
+    this.usage.wake();
+  }
+
   /** 폴더 → git 저장소 안인지. 스냅샷마다 묻지 않게 1분 동안 기억한다(git init 을 하면 1분 안에 따라온다). */
   private readonly repoDirs = new Map<string, { inRepo: boolean; at: number }>();
 
-  private inRepo(dir: string): boolean {
+  private async inRepo(dir: string): Promise<boolean> {
     const now = Date.now();
     const hit = this.repoDirs.get(dir);
     if (hit && now - hit.at < 60_000) return hit.inRepo;
     let inRepo = false;
     for (let d = dir; ; d = dirname(d)) {
       try {
-        statSync(join(d, ".git"));
+        await stat(join(d, ".git"));
         inRepo = true;
         break;
       } catch {
@@ -632,12 +655,15 @@ export class World {
       }
       if (dirname(d) === d) break;
     }
-    if (this.repoDirs.size > 500) this.repoDirs.clear();
+    if (this.repoDirs.size >= 500) {
+      const oldest = this.repoDirs.keys().next().value;
+      if (oldest !== undefined) this.repoDirs.delete(oldest);
+    }
     this.repoDirs.set(dir, { inRepo, at: now });
     return inRepo;
   }
 
-  private async build(): Promise<WorldSnapshot> {
+  private async build(active: boolean): Promise<WorldSnapshot> {
     this.used = new Set();
     await Promise.all([this.seen.load(), this.names.load(), this.closed.load()]);
     let snap: HerdrSnapshot | undefined;
@@ -672,17 +698,20 @@ export class World {
         });
       }
       // herdr 가 저장소 정보를 안 붙인 스페이스는 첫 pane 의 시작 폴더가 git 저장소 안인지 직접 본다.
-      for (const ws of workspaces.values()) {
-        if (ws.worktree) continue;
-        const cwd = snap.panes.find((p) => p.workspace_id === ws.id && p.cwd)?.cwd;
-        if (cwd && this.inRepo(cwd)) ws.inRepo = true;
-      }
+      await mapConcurrent(
+        [...workspaces.values()].filter((ws) => !ws.worktree),
+        8,
+        async (ws) => {
+          const cwd = snap.panes.find((p) => p.workspace_id === ws.id && p.cwd)?.cwd;
+          if (cwd && (await this.inRepo(cwd))) ws.inRepo = true;
+        },
+      );
       for (const tab of snap.tabs) tabs.push({ id: tab.tab_id, workspaceId: tab.workspace_id, label: tab.label ?? "", number: tab.number ?? 0 });
 
       const asking = snap.agents.some((p) => p.agent_status === "working") ? await this.asking.check() : new Map<string, Card>();
       for (const paneId of this.plans.keys()) if (!asking.get(paneId)?.plan) this.plans.delete(paneId);
       const panesWithAgent = snap.agents.filter((p) => p.agent);
-      const views = await Promise.all(panesWithAgent.map((p) => this.paneView(p, snap, asking)));
+      const views = await mapConcurrent(panesWithAgent, PANE_CONCURRENCY, (p) => this.paneView(p, snap, asking));
       for (let i = 0; i < views.length; i += 1) {
         const view = views[i]!;
         const pane = panesWithAgent[i]!;
@@ -738,7 +767,7 @@ export class World {
       const left = this.lastInHerdr.get(key);
       return left === undefined || f.mtimeMs > left + RETIRED_GRACE_MS;
     });
-    const extViews = await Promise.all(outside.map((f) => this.externalView(f)));
+    const extViews = await mapConcurrent(outside, PANE_CONCURRENCY, (f) => this.externalView(f));
     for (const view of extViews) {
       if (!view) continue;
       agents.push(view);
@@ -747,11 +776,13 @@ export class World {
       }
     }
 
-    // 사라진 에이전트의 상태 기록과, 더는 읽지 않는 로그를 치운다.
+    // 사라진 에이전트의 상태 기록과, 더는 읽지 않는 로그·미해결 세션 캐시를 치운다.
     const alive = new Set(agents.map((a) => a.id));
     for (const id of this.since.keys()) if (!alive.has(id)) this.since.delete(id);
     for (const id of this.logOf.keys()) if (!alive.has(id)) this.logOf.delete(id);
+    for (const id of this.switched.keys()) if (!alive.has(id)) this.switched.delete(id);
     for (const key of this.tracked.keys()) if (!this.used.has(key)) this.tracked.delete(key);
+    for (const key of this.unresolved.keys()) if (!this.used.has(key)) this.unresolved.delete(key);
 
     this.builtAt = Date.now();
     return {
@@ -764,7 +795,7 @@ export class World {
       tabs,
       panes,
       agents,
-      usage: this.usage.current(() => [...this.tracked.values()].filter((t) => t.harness.vendor === "codex").map((t) => t.path)),
+      usage: this.usage.current(() => [...this.tracked.values()].filter((t) => t.harness.vendor === "codex").map((t) => t.path), active),
     };
   }
 
