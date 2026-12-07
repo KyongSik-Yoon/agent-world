@@ -12,6 +12,7 @@ import { codex } from "./adapters/codex.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
 import type { AskedQuestion } from "./ask.ts";
 import { AskingPanes, answerCard, type Card } from "./asking.ts";
+import { checkedOutBranch } from "./branch.ts";
 import { AgyDialogs } from "./dialog.ts";
 import { herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
 import { asText, type Lang, type Text } from "./text.ts";
@@ -325,7 +326,8 @@ export class World {
     view.permissionMode = s.permissionMode;
     if (s.codeMode) view.codeMode = true;
     view.harnessVersion = s.harnessVersion;
-    view.branch = s.branch;
+    // 로그의 "HEAD" 는 브랜치 이름이 아니다 — 브랜치 없이 체크아웃한 것일 수도, 하네스가 묵은 값을 들고 있는 것일 수도 있어 폴더에서 다시 읽는다.
+    view.branch = s.branch === "HEAD" && s.cwd ? ((await checkedOutBranch(s.cwd)) ?? s.branch) : s.branch;
     view.contextTokens = s.contextTokens;
     view.contextWindow = s.contextWindow ?? (s.contextTokens && harness.contextWindow ? await harness.contextWindow(activeId, s.model) : undefined);
     view.recent = s.recent;
