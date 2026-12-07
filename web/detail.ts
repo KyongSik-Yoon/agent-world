@@ -1180,6 +1180,7 @@ export class DetailPanel {
       ["facts", this.facts(a)],
       ["actions", this.actions(a)],
       ["prompt", a.lastPrompt ? this.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
+      ["queued", a.queued?.length ? this.queuedSection(a.queued) : null],
       ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply") : null],
       ["screen", a.paneId && !blocked && !this.staged ? this.screenSection(a.paneId) : null],
       ["log", a.recent.length > 0 ? this.logSection(a) : null],
@@ -1557,6 +1558,18 @@ export class DetailPanel {
     }
     const el = h("section", {}, head, box);
     this.sectionOf[key] = { stamp, el };
+    return el;
+  }
+
+  /** 일하는 중에 보내 아직 줄에 서 있는 지시. 에이전트가 읽기 전이라 "마지막 지시"는 그대로다 — 보낸 글이 어디 갔는지 여기서 보인다. */
+  private queuedCache?: { stamp: string; el: HTMLElement };
+
+  private queuedSection(queued: string[]): HTMLElement {
+    const stamp = queued.join("\u0000");
+    if (this.queuedCache?.stamp === stamp) return this.queuedCache.el;
+    const head = h("h3", {}, t("줄 선 지시"), h("span", { class: "hint" }, t("하던 일이 끊기는 대로 읽습니다")));
+    const el = h("section", { class: "queued" }, head, ...queued.map((q) => h("div", { class: "prose" }, prose(q))));
+    this.queuedCache = { stamp, el };
     return el;
   }
 

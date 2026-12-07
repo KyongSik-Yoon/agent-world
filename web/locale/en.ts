@@ -350,6 +350,8 @@ export const en: Record<string, string> = {
   "herdr 가 아직 이 에이전트의 세션 id 를 알려 주지 않았습니다. 알려 주면 모델과 활동이 채워집니다.": "herdr has not reported a session id for this agent yet. Model and activity appear once it does.",
   "이 하네스의 로그는 아직 읽지 못합니다. herdr 가 알려 준 제목과 상태만 보여 줍니다.": "Logs from this harness can't be read yet. Only the title and status from herdr are shown.",
   "마지막 지시": "Last prompt",
+  "줄 선 지시": "Queued prompts",
+  "하던 일이 끊기는 대로 읽습니다": "Read at the next pause in the current work",
   "마지막 응답": "Last reply",
   "크게 보기": "Expand",
   "답을 기다리고 있어요": "Waiting for your answer",
