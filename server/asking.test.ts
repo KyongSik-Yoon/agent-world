@@ -14,8 +14,17 @@ import { SeenStore } from "./seen.ts";
 describe("AskingPanes 디렉터리·프로세스 캐시", () => {
   const dirs: string[] = [];
   const procs: Array<ReturnType<typeof Bun.spawn>> = [];
+  /** 에이전트 노릇을 하는 sh 가 뒤에 띄운 cat. sh 만 죽이면 파이프를 여는 데서 멈춘 cat 이 고아로 남는다. */
+  const readers: number[] = [];
 
   afterEach(async () => {
+    while (readers.length > 0) {
+      try {
+        process.kill(readers.pop()!, "SIGKILL");
+      } catch {
+        // 이미 종료됨.
+      }
+    }
     while (procs.length > 0) {
       const p = procs.pop()!;
       try {
@@ -39,14 +48,19 @@ describe("AskingPanes 디렉터리·프로세스 캐시", () => {
 
     // 실제 에이전트(HERDR_PANE_ID 보유) 아래에서 cat <fifo> 가 대기하는 구조를 재현한다.
     const socket = join(dir, "herdr.sock");
-    const agent = Bun.spawn(["sh", "-c", 'cat "$1" >/dev/null & wait', "_", fifo], {
+    const agent = Bun.spawn(["sh", "-c", 'cat "$1" >/dev/null & echo $!; wait', "_", fifo], {
       env: { ...process.env, HERDR_PANE_ID: "w1:p9" },
-      stdout: "ignore",
+      stdout: "pipe",
       stderr: "ignore",
     });
     procs.push(agent);
 
-    // cat 자식이 뜰 때까지 짧게 대기.
+    // sh 가 알려 주는 cat 의 pid 를 받는다 — 끝날 때 그것부터 끈다.
+    const { value } = await agent.stdout.getReader().read();
+    const reader = Number(new TextDecoder().decode(value).trim());
+    expect(reader).toBeGreaterThan(0);
+    readers.push(reader);
+    // sh 가 cat 으로 바뀔(exec) 때까지 짧게 대기.
     await Bun.sleep(100);
 
     const asking = new AskingPanes(5_000, () => [waitingDir]);
