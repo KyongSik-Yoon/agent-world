@@ -17,7 +17,26 @@ if (typeof globalThis.document === "undefined") {
     head: { append: () => {} },
     addEventListener: () => {},
     removeEventListener: () => {},
-    createElement: () => ({ textContent: "" }),
+    createElement: () => {
+      const listeners = new Map<string, Array<(e: unknown) => void>>();
+      return {
+        textContent: "",
+        value: "",
+        className: "",
+        rows: 1,
+        autocapitalize: "",
+        spellcheck: false,
+        setAttribute: () => {},
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        dispatch: (type: string, event: Record<string, unknown>) => {
+          for (const fn of listeners.get(type) ?? []) fn(event);
+        },
+      };
+    },
   };
 }
 if (typeof globalThis.matchMedia !== "function") {
@@ -28,7 +47,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
+const { TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -207,5 +226,107 @@ describe("applySgr 와 plainText", () => {
     expect(plainText("\x1b[1;38;2;255;0;0mhello\x1b[0m\uFDD0")).toBe("hello");
     expect(plainText("\u{10EEEE}\u0305\u0305\u{10EEEE}\u0305abc")).toBe("  abc");
     expect(plainText("plain text")).toBe("plain text");
+  });
+});
+
+describe("TermKeys 한글 IME 연속 코드 에코 차단", () => {
+  type FakeIme = {
+    value: string;
+    dispatch: (type: string, event: Record<string, unknown>) => void;
+  };
+
+  function makeHarness() {
+    const sent: Array<{ paneId: string; text?: string; keys?: string[]; raw?: boolean }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const keys = new TermKeys(() => "w1:p1");
+    const ime = keys.ime as unknown as FakeIme;
+    const keydown = (init: Partial<KeyboardEvent>) => {
+      ime.dispatch("keydown", {
+        key: "",
+        code: "",
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+        isComposing: false,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+        ...init,
+      });
+    };
+    const restore = () => {
+      globalThis.fetch = origFetch;
+    };
+    return { keys, ime, sent, keydown, restore };
+  }
+
+  test("한글 IME 중 ctrl+x x 뒤 input·compositionend 자모(ㅌ)가 누수되지 않고 2회 연속 닫기가 유지된다", async () => {
+    const { ime, sent, keydown, restore } = makeHarness();
+    try {
+      // 1회차 ctrl+x, x (한글 IME Process 상태)
+      keydown({ key: "Process", code: "KeyX", ctrlKey: true });
+      keydown({ key: "Process", code: "KeyX" });
+      ime.dispatch("compositionstart", {});
+      ime.value = "ㅌ";
+      ime.dispatch("input", { isComposing: true, data: "ㅌ" });
+      // input 에서 입력란을 비운 뒤 compositionend 가 뒤따라 와도 ㅌ 를 보내지 않는다.
+      ime.dispatch("compositionend", { data: "ㅌ" });
+
+      // 2회차 ctrl+x, x (1회차 자모가 뒤늦게 다음 키에 겹쳐도 차단)
+      keydown({ key: "Process", code: "KeyX", ctrlKey: true });
+      keydown({ key: "Process", code: "KeyX" });
+      ime.dispatch("compositionstart", {});
+      ime.value = "ㅌ";
+      ime.dispatch("input", { isComposing: true, data: "ㅌ" });
+      // 2회차 직전 compositionend 가 지연돼 다음 ctrl+x, x 사이에 도착하는 경우도 재현한다.
+      keydown({ key: "Process", code: "KeyX", ctrlKey: true });
+      keydown({ key: "Process", code: "KeyX" });
+      ime.dispatch("compositionend", { data: "ㅌ" });
+      ime.dispatch("compositionstart", {});
+      ime.value = "ㅌ";
+      ime.dispatch("input", { isComposing: true, data: "ㅌ" });
+      ime.dispatch("compositionend", { data: "ㅌ" });
+
+      // 이후 일반 한글 입력은 정상 전송된다.
+      ime.dispatch("compositionstart", {});
+      ime.value = "가";
+      ime.dispatch("input", { isComposing: true, data: "가" });
+      ime.dispatch("compositionend", { data: "가" });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sent).toEqual([
+        { paneId: "w1:p1", keys: ["ctrl+x"] },
+        { paneId: "w1:p1", text: "x", raw: true },
+        { paneId: "w1:p1", keys: ["ctrl+x"] },
+        { paneId: "w1:p1", text: "x", raw: true },
+        { paneId: "w1:p1", keys: ["ctrl+x"] },
+        { paneId: "w1:p1", text: "x", raw: true },
+        { paneId: "w1:p1", text: "가", raw: true },
+      ]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("두벌식 자모(ㅌ)가 keydown 으로 직접 들어오는 환경에서도 후속 에코를 버린다", async () => {
+    const { ime, sent, keydown, restore } = makeHarness();
+    try {
+      keydown({ key: "ㅌ", code: "KeyX", ctrlKey: true });
+      keydown({ key: "ㅌ", code: "KeyX" });
+      ime.value = "ㅌ";
+      ime.dispatch("input", { isComposing: false, data: "ㅌ" });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sent).toEqual([
+        { paneId: "w1:p1", keys: ["ctrl+x"] },
+        { paneId: "w1:p1", text: "x", raw: true },
+      ]);
+    } finally {
+      restore();
+    }
   });
 });

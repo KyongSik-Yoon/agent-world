@@ -3490,18 +3490,21 @@ export class TermKeys {
       this.sentEarly = "";
     });
     this.ime.addEventListener("input", (e) => {
+      const ie = e as InputEvent;
       if (this.dropEchoUntil > 0) {
         const dropping = performance.now() <= this.dropEchoUntil;
         this.dropEchoUntil = 0;
         if (dropping) {
+          // 조합 중 입력란을 비우면 직후(또는 다음 키를 누를 때) compositionend 로 같은 자모가 뒤늦게 돌아온다.
+          // sentEarly 에 기록해 두어 takeEarly 가 뒤따르는 에코까지 마저 떼어 내게 한다.
+          this.sentEarly = ie.isComposing ? (ie.data || this.ime.value) : "";
           this.ime.value = "";
           this.composing = false;
-          this.sentEarly = "";
           return;
         }
       }
-      const data = (e as InputEvent).data;
-      if ((e as InputEvent).isComposing) {
+      const data = ie.data;
+      if (ie.isComposing) {
         this.composing = true;
         // 조합 키를 걸어 두었으면 조합이 끝나기를 기다리지 않는다 — 한글 자판은 ㅡ 하나를 다음 글자가 올 때까지 쥐고 있다.
         // 첫 글자에 조합 키를 붙여 보내고, 입력란을 비워 조합을 끊는다.
@@ -3533,13 +3536,20 @@ export class TermKeys {
     });
     this.ime.addEventListener("compositionend", (e) => {
       this.composing = false;
-      if (this.dropEchoUntil > 0 && performance.now() <= this.dropEchoUntil) {
-        this.dropEchoUntil = 0;
+      const rest = this.takeEarly(e.data ?? "");
+      if (!rest) {
         this.ime.value = "";
-        this.sentEarly = "";
         return;
       }
-      this.type(this.takeEarly(e.data ?? ""));
+      if (this.dropEchoUntil > 0) {
+        const dropping = performance.now() <= this.dropEchoUntil;
+        this.dropEchoUntil = 0;
+        if (dropping) {
+          this.ime.value = "";
+          return;
+        }
+      }
+      this.type(rest);
       this.ime.value = "";
     });
     this.ime.addEventListener("paste", (e) => {
@@ -3702,10 +3712,9 @@ export class TermKeys {
       const input = chord(key, { ctrl: false, alt: false, shift: e.shiftKey });
       if (!input) return;
       e.preventDefault();
-      if (e.isComposing || e.key === "Process") {
+      if (e.isComposing || e.key === "Process" || e.key in DUBEOLSIK) {
         this.ime.value = "";
         this.composing = false;
-        this.sentEarly = "";
         this.dropEchoUntil = performance.now() + CHORD_ECHO_DROP_MS;
       }
       this.flush();
