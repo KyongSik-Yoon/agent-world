@@ -74,6 +74,9 @@ interface Label extends LabelSpec {
   wroteShift: number;
   wroteShown: boolean;
   depth: number;
+  /** 이번 update() 동안 재사용하는 rank()·sizes() 캐시. */
+  cachedRank: number;
+  cachedSizes: readonly Size[];
 }
 
 /** 이름표 사이에 두는 틈(px). */
@@ -111,6 +114,7 @@ function easeOut(p: number): number {
 }
 
 const DEFAULT_CENTER: readonly [number, number] = [0.5, 1];
+const EMPTY_SIZES: readonly Size[] = [];
 
 /** 평탄한 네모 배열([l, t, r, b, ...]) 중 하나라도 겹치는지 본다. */
 function overlapsAny(arr: readonly number[], l: number, t: number, r: number, b: number): boolean {
@@ -132,13 +136,35 @@ function overlapSum(arr: readonly number[], l: number, t: number, r: number, b: 
   return sum;
 }
 
+/** 문패를 옆으로 내어 걸었을 때의 겹침 비용(이미 자리 잡은 것과 겹치면 크게 피하고, 펴진 이름표를 덜 가리는 쪽을 고른다). */
+function shiftCost(
+  taken: readonly number[],
+  wished: readonly number[],
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  shift: number,
+): number {
+  const pad = GAP / 2;
+  const left = x - w * (cx - shift);
+  const top = y - h * cy;
+  const rl = left - pad;
+  const rt = top - pad;
+  const rr = left + w + pad;
+  const rb = top + h + pad;
+  return (overlapsAny(taken, rl, rt, rr, rb) ? 1e6 : 0) + overlapSum(wished, rl, rt, rr, rb);
+}
+
 function comparePlacing(a: Label, b: Label): number {
-  return a.rank() - b.rank() || (a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
+  return a.cachedRank - b.cachedRank || (a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
 }
 
 function compareStacked(a: Label, b: Label): number {
-  const ta = a.shifts ? 99 : a.rank();
-  const tb = b.shifts ? 99 : b.rank();
+  const ta = a.shifts ? 99 : a.cachedRank;
+  const tb = b.shifts ? 99 : b.cachedRank;
   return tb - ta || b.depth - a.depth;
 }
 
@@ -185,7 +211,30 @@ export class LabelLayer {
     // 자리를 받기 전에는 보이지 않게 둔다(왼쪽 위 구석에 한 프레임 비치지 않도록).
     slot.style.visibility = "hidden";
     slot.append(spec.el);
-    const label: Label = { ...spec, slot, level: 0, lift: 0, shift: 0, shownLift: 0, shownShift: 0, slide: null, roomSince: 0, shown: false, x: 0, y: 0, z: 0, wroteX: NaN, wroteY: NaN, wroteZ: NaN, wroteLift: 0, wroteShift: 0, wroteShown: false, depth: 0 };
+    const label: Label = {
+      ...spec,
+      slot,
+      level: 0,
+      lift: 0,
+      shift: 0,
+      shownLift: 0,
+      shownShift: 0,
+      slide: null,
+      roomSince: 0,
+      shown: false,
+      x: 0,
+      y: 0,
+      z: 0,
+      wroteX: NaN,
+      wroteY: NaN,
+      wroteZ: NaN,
+      wroteLift: 0,
+      wroteShift: 0,
+      wroteShown: false,
+      depth: 0,
+      cachedRank: 0,
+      cachedSizes: EMPTY_SIZES,
+    };
     this.labels.set(spec.el, label);
     this.list.push(label);
     this.domElement.append(slot);
@@ -242,6 +291,8 @@ export class LabelLayer {
         point.z >= -1 && point.z <= 1 && label.x > -OFFSCREEN && label.x < this.width + OFFSCREEN && label.y > -OFFSCREEN && label.y < this.height + OFFSCREEN * 3;
       label.shown = shown;
       if (shown) {
+        label.cachedRank = label.rank();
+        label.cachedSizes = label.sizes();
         placing.push(label);
         stacked.push(label);
         if (label.shifts) hasShifts = true;
@@ -255,7 +306,7 @@ export class LabelLayer {
       for (let i = 0; i < placing.length; i += 1) {
         const l = placing[i]!;
         if (l.shifts) continue;
-        const size = l.sizes()[0]!;
+        const size = l.cachedSizes[0]!;
         const [cx, cy] = l.center ?? DEFAULT_CENTER;
         const pad = GAP / 2;
         const left = l.x - size[0] * cx;
@@ -266,27 +317,18 @@ export class LabelLayer {
     let waiting = false;
     for (let i = 0; i < placing.length; i += 1) {
       const label = placing[i]!;
-      const sizes = label.sizes();
+      const sizes = label.cachedSizes;
       const last = sizes.length - 1;
       const pinned = label.pinned?.() ?? false;
       const [cx, cy] = label.center ?? DEFAULT_CENTER;
       if (label.shifts) {
         // 이미 자리 잡은 것과 겹치는 쪽은 피하고, 그다음으로 펴진 이름표를 덜 가리는 쪽. 비슷하면 지금 자리를 지킨다.
         const s0 = sizes[0]!;
-        const pad = GAP / 2;
-        const cost = (shift: number): number => {
-          const left = label.x - s0[0] * (cx - shift);
-          const top = label.y - s0[1] * cy;
-          const rl = left - pad;
-          const rt = top - pad;
-          const rr = left + s0[0] + pad;
-          const rb = top + s0[1] + pad;
-          return (overlapsAny(taken, rl, rt, rr, rb) ? 1e6 : 0) + overlapSum(wished, rl, rt, rr, rb);
-        };
         let best = label.shift;
-        let least = cost(label.shift) - KEEP_SHIFT;
-        for (const shift of label.shifts) {
-          const c = cost(shift);
+        let least = shiftCost(taken, wished, label.x, label.y, s0[0], s0[1], cx, cy, label.shift) - KEEP_SHIFT;
+        for (let s = 0; s < label.shifts.length; s += 1) {
+          const shift = label.shifts[s]!;
+          const c = shiftCost(taken, wished, label.x, label.y, s0[0], s0[1], cx, cy, shift);
           if (c < least) {
             least = c;
             best = shift;
@@ -382,7 +424,7 @@ export class LabelLayer {
         if (k >= 1) label.slide = null;
         else waiting = true;
       }
-      const visible = label.shown && label.level < label.sizes().length;
+      const visible = label.shown && label.level < label.cachedSizes.length;
       if (visible !== label.wroteShown) {
         label.slot.style.visibility = visible ? "" : "hidden";
         label.wroteShown = visible;

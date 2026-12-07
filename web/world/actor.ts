@@ -116,15 +116,26 @@ export class Actor {
   private readonly bubble: HTMLDivElement;
   private readonly plate: HTMLDivElement;
   /** 브라우저가 알려 준 조각들의 크기. 이름표가 겹치는지는 이 값으로 셈한다. */
-  private bubbleSize: Size = GUESS.bubble;
+  private bubbleW: number = GUESS.bubble[0];
+  private bubbleH: number = GUESS.bubble[1];
   /** 말풍선에 지금 그려 둔 그림과 글 — 같으면 다시 짓지 않는다. */
   private bubbleKey = "";
-  private plateSize: Size = GUESS.plate;
-  private compactSize: Size = GUESS.compact;
+  private plateW: number = GUESS.plate[0];
+  private plateH: number = GUESS.plate[1];
+  private compactW: number = GUESS.compact[0];
+  private compactH: number = GUESS.compact[1];
+  /** sizes() 캐시 버퍼 — 측정 크기·말풍선 표시·원거리 접기가 바뀔 때만 갱신해 호출마다 배열을 할당하지 않는다. */
+  private readonly sizeFull: [number, number] = [0, 0];
+  private readonly sizePlate: [number, number] = [0, 0];
+  private readonly sizeCompact: [number, number] = [0, 0];
+  private readonly cachedSizes: readonly Size[] = [this.sizeFull, this.sizePlate, this.sizeCompact];
+  private sizesDirty = true;
+  private sizesFarFolds = false;
+  private sizesBubbleHidden = false;
   private lod = 0;
   private far = false;
-  /** 마지막으로 이름표에 적어 둔 표시들 — 달라졌을 때만 클래스를 고친다. */
-  private shownAs = "";
+  /** 마지막으로 이름표에 적어 둔 표시 비트마스크 — 달라졌을 때만 클래스를 고친다. */
+  private shownMask = -1;
   private readonly plateNum: HTMLSpanElement;
   private readonly plateName: HTMLSpanElement;
   private readonly followers: Array<{ rig: Rig; phase: number }> = [];
@@ -140,9 +151,13 @@ export class Actor {
   private bubbleFull = false;
   private inTransit = false;
   private isMoving = false;
-  /** 직전 프레임의 목표 자리 캐시 — 배치·상태·순번이 같으면 매 프레임 Vector3 를 새로 잡지 않는다. */
+  /** 직전 프레임의 목표 자리 캐시 — 배치·상태·순번이 같으면 매 프레임 문자열·Vector3 를 새로 잡지 않는다. */
   private goalLayout: Layout | undefined;
-  private goalKey = "";
+  private goalWorkspaceId = "";
+  private goalStatus: AgentStatus | "" = "";
+  private goalPlaza = -1;
+  private goalInPlot = -1;
+  private goalSpotIndex = -1;
   private goalSpot: Spot | undefined;
 
   constructor(view: AgentView, onSelect: (id: string) => void, onHover: (id: string | null) => void) {
@@ -223,12 +238,25 @@ export class Actor {
       },
     });
     labels.measure(this.bubble, (w, h) => {
-      this.bubbleSize = [w, h];
+      if (this.bubbleW !== w || this.bubbleH !== h) {
+        this.bubbleW = w;
+        this.bubbleH = h;
+        this.sizesDirty = true;
+      }
     });
     labels.measure(plate, (w, h) => {
       // 이름을 접은 동안에 잰 것은 번호만 남은 모습의 크기다.
-      if (this.nameHidden()) this.compactSize = [w, h];
-      else this.plateSize = [w, h];
+      if (this.nameHidden()) {
+        if (this.compactW !== w || this.compactH !== h) {
+          this.compactW = w;
+          this.compactH = h;
+          this.sizesDirty = true;
+        }
+      } else if (this.plateW !== w || this.plateH !== h) {
+        this.plateW = w;
+        this.plateH = h;
+        this.sizesDirty = true;
+      }
     });
 
     this.apply(view);
@@ -307,11 +335,24 @@ export class Actor {
 
   /** 이름표가 줄어들 수 있는 모습들의 크기: 말풍선과 이름 → 이름만 → 번호만. */
   private sizes(): readonly Size[] {
-    const plate = this.farFolds() ? this.compactSize : this.plateSize;
-    const gap = 4;
-    const foot = 6;
-    const full: Size = this.bubble.hidden ? [plate[0], plate[1] + foot] : [Math.max(this.bubbleSize[0], plate[0]), this.bubbleSize[1] + gap + plate[1] + foot];
-    return [full, [plate[0], plate[1] + foot], [this.compactSize[0], this.compactSize[1] + foot]];
+    const folds = this.farFolds();
+    const hidden = Boolean(this.bubble.hidden);
+    if (this.sizesDirty || folds !== this.sizesFarFolds || hidden !== this.sizesBubbleHidden) {
+      this.sizesDirty = false;
+      this.sizesFarFolds = folds;
+      this.sizesBubbleHidden = hidden;
+      const pw = folds ? this.compactW : this.plateW;
+      const ph = folds ? this.compactH : this.plateH;
+      const gap = 4;
+      const foot = 6;
+      this.sizeFull[0] = hidden ? pw : Math.max(this.bubbleW, pw);
+      this.sizeFull[1] = hidden ? ph + foot : this.bubbleH + gap + ph + foot;
+      this.sizePlate[0] = pw;
+      this.sizePlate[1] = ph + foot;
+      this.sizeCompact[0] = this.compactW;
+      this.sizeCompact[1] = this.compactH + foot;
+    }
+    return this.cachedSizes;
   }
 
   private syncFollowers(): void {
@@ -339,10 +380,26 @@ export class Actor {
       this.spotIndex = (this.spotIndex + 1 + Math.floor(hash(`${this.view.id}${Math.floor(t)}`) * 2)) % spots.length;
       this.nextWanderAt = t + 7 + hash(`${this.view.id}w${Math.floor(t)}`) * 9;
     }
-    const key = `${this.view.workspaceId}|${status}|${this.placement.plaza}|${this.placement.inPlot}|${this.spotIndex}`;
-    if (this.goalSpot && this.goalLayout === layout && this.goalKey === key) return this.goalSpot;
+    const wsId = this.view.workspaceId;
+    const plaza = this.placement.plaza;
+    const inPlot = this.placement.inPlot;
+    if (
+      this.goalSpot &&
+      this.goalLayout === layout &&
+      this.goalWorkspaceId === wsId &&
+      this.goalStatus === status &&
+      this.goalPlaza === plaza &&
+      this.goalInPlot === inPlot &&
+      this.goalSpotIndex === this.spotIndex
+    ) {
+      return this.goalSpot;
+    }
     this.goalLayout = layout;
-    this.goalKey = key;
+    this.goalWorkspaceId = wsId;
+    this.goalStatus = status;
+    this.goalPlaza = plaza;
+    this.goalInPlot = inPlot;
+    this.goalSpotIndex = this.spotIndex;
     if (!plot) return (this.goalSpot = { pos: plazaSlot(20 + this.placement.plaza), look: ORIGIN });
     switch (status) {
       case "done":
@@ -434,11 +491,17 @@ export class Actor {
 
     this.syncBubble();
     this.far = camera.position.distanceTo(pos) > FAR_DISTANCE;
-    // 매 프레임 불리지만 표시는 드물게 바뀐다. 달라졌을 때만 DOM 을 건드린다.
-    const shownAs = `tag${this.far ? " far" : ""}${this.hovered ? " hovered" : ""}${this.selected ? " selected" : ""}${this.muted ? " muted" : ""} ${LOD_CLASS[this.lod] ?? "lod2"}`;
-    if (shownAs !== this.shownAs) {
-      this.tag.className = shownAs;
-      this.shownAs = shownAs;
+    // 매 프레임 불리지만 표시는 드물게 바뀐다. 비트마스크로 비교해 달라졌을 때만 문자열을 만들고 DOM 을 건드린다.
+    const lodIdx = this.lod >= 0 && this.lod < LOD_CLASS.length ? this.lod : 2;
+    const shownMask =
+      (this.far ? 1 : 0) |
+      (this.hovered ? 2 : 0) |
+      (this.selected ? 4 : 0) |
+      (this.muted ? 8 : 0) |
+      (lodIdx << 4);
+    if (shownMask !== this.shownMask) {
+      this.shownMask = shownMask;
+      this.tag.className = `tag${this.far ? " far" : ""}${this.hovered ? " hovered" : ""}${this.selected ? " selected" : ""}${this.muted ? " muted" : ""} ${LOD_CLASS[lodIdx]}`;
     }
   }
 

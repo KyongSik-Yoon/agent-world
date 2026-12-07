@@ -80,9 +80,16 @@ export interface KeyInput {
 const queues = new Map<string, Promise<void>>();
 
 function enqueue(paneId: string, run: () => Promise<unknown>): Promise<void> {
-  const next = (queues.get(paneId) ?? Promise.resolve()).catch(() => {}).then(async () => {
-    await run();
-  });
+  const prev = queues.get(paneId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await run();
+      } finally {
+        if (queues.get(paneId) === next) queues.delete(paneId);
+      }
+    });
   queues.set(paneId, next);
   return next;
 }

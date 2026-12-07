@@ -87,7 +87,7 @@ export class Environment {
   private glows: Array<{ mat: THREE.MeshStandardMaterial; glow: number }> = [];
   private readonly staticGroup = new THREE.Group();
   private plotGroup = new THREE.Group();
-  private readonly clouds: THREE.Group[] = [];
+  private readonly clouds: Array<{ mesh: THREE.Mesh; radius: number; angle: number; speed: number }> = [];
   private readonly signs = new Map<string, { el: HTMLElement; key: string }>();
   private theme: Theme = "day";
   private islandRadius = 0;
@@ -125,6 +125,7 @@ export class Environment {
   rebuild(layout: Layout, workspaces: readonly WorkspaceView[]): void {
     this.disposeTree(this.staticGroup);
     this.disposeTree(this.plotGroup);
+    for (const t of this.themed) t.mat.dispose();
     this.themed = [];
     this.ranges = [];
     for (const g of this.glows) g.mat.dispose();
@@ -172,7 +173,7 @@ export class Environment {
     this.group.updateMatrixWorld(true);
     const toLocal = this.staticGroup.matrixWorld.clone().invert();
     const moving = new Set<THREE.Object3D>();
-    for (const cloud of this.clouds) cloud.traverse((o) => moving.add(o));
+    for (const cloud of this.clouds) moving.add(cloud.mesh);
     const themedOf = new Map(this.themed.map((t) => [t.mat as THREE.Material, t]));
 
     interface Part {
@@ -519,7 +520,6 @@ export class Environment {
     // 구름: 섬을 둘러싼 운해. 카메라와 마을 사이를 가리지 않게 지면보다 낮게 깐다.
     const cloudMat = this.mat("#FFFFFF", "#6F7396", { roughness: 1, transparent: true, opacity: 0.92 });
     for (let i = 0; i < 16; i += 1) {
-      const cloud = new THREE.Group();
       const puffs = 3 + Math.floor(rng() * 3);
       // 구름 한 덩이는 송이 여럿이지만 함께 움직이므로 메시 하나로 합쳐 그린다.
       const parts: Array<{ geo: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
@@ -528,14 +528,13 @@ export class Environment {
         const at = new THREE.Vector3(k * 2.1 - puffs * 1.05, rng() * 0.7, rng() * 1.8);
         parts.push({ geo, matrix: new THREE.Matrix4().compose(at, new THREE.Quaternion(), new THREE.Vector3(1, 0.55, 1)) });
       }
-      this.mesh(mergeParts(parts).geometry, cloudMat, cloud, { cast: false });
+      const mesh = this.mesh(mergeParts(parts).geometry, cloudMat, g, { cast: false });
       for (const part of parts) part.geo.dispose();
-      cloud.userData.radius = layout.islandRadius * (1.12 + rng() * 0.75);
-      cloud.userData.angle = (i / 16) * Math.PI * 2 + rng() * 0.3;
-      cloud.userData.speed = 0.006 + rng() * 0.01;
-      cloud.position.y = -7.5 + rng() * 5;
-      g.add(cloud);
-      this.clouds.push(cloud);
+      const radius = layout.islandRadius * (1.12 + rng() * 0.75);
+      const angle = (i / 16) * Math.PI * 2 + rng() * 0.3;
+      const speed = 0.006 + rng() * 0.01;
+      mesh.position.y = -7.5 + rng() * 5;
+      this.clouds.push({ mesh, radius, angle, speed });
     }
   }
 
@@ -579,11 +578,11 @@ export class Environment {
     this.crystal.rotation.y = t * (0.5 + urgent * 0.5);
     this.crystal.position.y = 3.5 + Math.sin(t * 1.6) * 0.12;
     this.crystalMat.emissiveIntensity = urgent === 0 ? 0.45 : 1.2 + Math.sin(t * (urgent === 2 ? 7 : 3.2)) * 0.8;
-    for (const cloud of this.clouds) {
-      cloud.userData.angle = (cloud.userData.angle as number) + (cloud.userData.speed as number) * dt;
-      const r = cloud.userData.radius as number;
-      cloud.position.x = Math.cos(cloud.userData.angle as number) * r;
-      cloud.position.z = Math.sin(cloud.userData.angle as number) * r;
+    for (let i = 0; i < this.clouds.length; i += 1) {
+      const cloud = this.clouds[i]!;
+      cloud.angle += cloud.speed * dt;
+      cloud.mesh.position.x = Math.cos(cloud.angle) * cloud.radius;
+      cloud.mesh.position.z = Math.sin(cloud.angle) * cloud.radius;
     }
     void this.islandRadius;
   }

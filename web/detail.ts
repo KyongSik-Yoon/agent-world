@@ -92,6 +92,8 @@ function logKey(a: Activity, n: number): string {
 const OMITTED = /<truncated omitted_approx_tokens="(\d+)"\s*\/>/g;
 /** 한 번에 붙일 수 있는 이미지 수(서버의 MAX_IMAGES 와 같다). */
 const MAX_SHOTS = 8;
+/** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
+const MAX_LOG_TEXT = 30;
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
 const MAX_INPUT_PX = 220;
 /** 창이 아주 낮아도 글 칸은 두 줄쯤은 남긴다. */
@@ -173,6 +175,8 @@ export class DetailPanel {
   private artifactCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private docCache: { sig: string; el: HTMLElement; sub: HTMLElement } | undefined;
   private logCache: { sig: string; el: HTMLElement; list: HTMLOListElement; rows: Map<string, { sig: string; el: HTMLLIElement }> } | undefined;
+  private shellCache: { sig: string; parts: Child[] } | undefined;
+  private houseCache: { sig: string; parts: Child[]; ages: Array<{ el: HTMLElement; agentId: string }> } | undefined;
   /** 집 보기에서 15초마다 경과 시간 문구만 제자리 갱신할 목록. */
   private houseAges: Array<{ el: HTMLElement; agentId: string }> = [];
   /** 직전 render 가 그린 대상 — 다른 에이전트만 바뀐 patch 에서는 상태 창을 건드리지 않는다. */
@@ -193,8 +197,8 @@ export class DetailPanel {
   private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
   /** 활동 로그에서 펼친 줄(logKey). 원문은 펼칠 때 서버에서 받아 둔다 — 스냅샷에는 한 줄 요약만 온다. */
   private logOpen: string | null = null;
-  /** logKey → 받아 온 원문(받는 중이면 빈 객체). 그려 둔 상자도 같이 둬서 스냅샷마다 다시 짓지 않는다. */
-  private readonly logText = new Map<string, { text?: string; error?: string; el?: HTMLElement }>();
+  /** logKey → 받아 온 원문(받는 중이면 빈 객체). 그려 둔 상자와 상단 표식(stuckWatch 관찰 대상)도 함께 둔다. */
+  private readonly logText = new Map<string, { text?: string; error?: string; el?: HTMLElement; mark?: HTMLElement }>();
   /** 접은 뒤 보이는 자리로 데려올 줄(다시 그린 다음에 쓴다). */
   private logReveal: HTMLElement | null = null;
   private logRevealKey: string | null = null;
@@ -658,6 +662,13 @@ export class DetailPanel {
     }
     this.held = false;
 
+    // 스냅샷에서 사라진 에이전트의 스킬 캐시는 즉시 정리한다.
+    if (this.skillCache.size > 0) {
+      for (const id of this.skillCache.keys()) {
+        if (!snapshot.agents.some((a) => a.id === id)) this.skillCache.delete(id);
+      }
+    }
+
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
     const pane = !agent && selectedId ? snapshot.panes.find((p) => p.id === selectedId) : undefined;
     const ws = selectedId?.startsWith("ws:") ? snapshot.workspaces.find((w) => workspaceKey(w.id) === selectedId) : undefined;
@@ -707,7 +718,19 @@ export class DetailPanel {
       this.logPin = null;
       this.logText.clear();
       this.stuckWatch.disconnect();
-      this.statusCache = this.nowCache = this.factsCache = this.actionsCache = this.reviewCache = this.artifactCache = this.docCache = this.logCache = undefined;
+      this.statusCache =
+        this.nowCache =
+        this.factsCache =
+        this.actionsCache =
+        this.reviewCache =
+        this.artifactCache =
+        this.docCache =
+        this.logCache =
+        this.asked =
+        this.screened =
+        this.shellCache =
+        this.houseCache =
+          undefined;
     }
     this.houseAges = [];
     this.snapshot = snapshot;
@@ -725,7 +748,7 @@ export class DetailPanel {
       this.lastRender = null;
       this.pendingScroll = null;
       this.setDock(null);
-      this.preview.stop();
+      this.preview.clear();
       this.syncStage(false);
       return;
     }
@@ -778,6 +801,7 @@ export class DetailPanel {
     // 보는 pane 이 바뀌면 치던 것을 놓는다 — 다음 키가 방금 고른 다른 주민에게 가지 않게.
     if (wantPreview !== this.preview.pane) this.stageKeys.ime.blur();
     if (wantPreview && !this.covered && !this.asleep) this.preview.start(wantPreview);
+    else if (!wantPreview) this.preview.clear();
     else this.preview.stop();
     // 미리보기 노드가 다른 자리로 옮겨 붙었거나 pane 이 바뀐 때만 스크롤을 되살린다 — 안 그러면 매초 강제 리플로우가 난다.
     if (this.preview.el.parentElement !== prevPreviewParent || wantPreview !== prevPreviewPane) this.preview.restoreScroll();
@@ -1553,6 +1577,7 @@ export class DetailPanel {
     const seen = new Map<string, number>();
     const nextRows = new Map<string, { sig: string; el: HTMLLIElement }>();
     const nodes: HTMLElement[] = [];
+    let openedInList = false;
     [...a.recent].reverse().forEach((item, i) => {
       const same = `${item.at}\n${item.text}`;
       const n = seen.get(same) ?? 0;
@@ -1594,8 +1619,12 @@ export class DetailPanel {
       }
       nextRows.set(key, { sig: rowSig, el: row });
       nodes.push(row);
-      if (open) nodes.push(this.logDetail(a.id, item, n));
+      if (open) {
+        openedInList = true;
+        nodes.push(this.logDetail(a.id, item, n));
+      }
     });
+    if (this.logOpen && !openedInList) this.unwatchLog(this.logOpen);
     cache.rows = nextRows;
     cache.sig = sig;
     const list = cache.list;
@@ -1646,13 +1675,32 @@ export class DetailPanel {
     return box.bottom > view.top && box.top < view.bottom ? el : undefined;
   }
 
+  private unwatchLog(ref: string): void {
+    const entry = this.logText.get(ref);
+    if (!entry?.mark) return;
+    this.stuckWatch.unobserve(entry.mark);
+    entry.mark.nextElementSibling?.classList.remove("stuck");
+  }
+
+  private pruneLogText(): void {
+    if (this.logText.size <= MAX_LOG_TEXT) return;
+    for (const [k, v] of this.logText) {
+      if (this.logText.size <= MAX_LOG_TEXT) break;
+      if (k === this.logOpen) continue;
+      if (v.mark) this.stuckWatch.unobserve(v.mark);
+      this.logText.delete(k);
+    }
+  }
+
   private toggleLog(agentId: string, item: Activity, n: number): void {
     const ref = logKey(item, n);
     const key = `log:${ref}`;
     const row = [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === key);
     if (row) this.logPin = { key, top: row.getBoundingClientRect().top };
-    if (this.logOpen === ref) this.logRevealKey = ref;
-    this.logOpen = this.logOpen === ref ? null : ref;
+    const prevOpen = this.logOpen;
+    if (prevOpen === ref) this.logRevealKey = ref;
+    this.logOpen = prevOpen === ref ? null : ref;
+    if (prevOpen && prevOpen !== this.logOpen) this.unwatchLog(prevOpen);
     const got = this.logText.get(ref);
     if (this.logOpen && (!got || got.error)) void this.loadLog(agentId, item, n);
     this.rerender();
@@ -1660,7 +1708,11 @@ export class DetailPanel {
 
   private async loadLog(agentId: string, item: Activity, n: number): Promise<void> {
     const ref = logKey(item, n);
+    const prev = this.logText.get(ref);
+    if (prev?.mark) this.stuckWatch.unobserve(prev.mark);
+    this.logText.delete(ref);
     this.logText.set(ref, {});
+    this.pruneLogText();
     let got: { text?: string; error?: string };
     try {
       const query = new URLSearchParams({ agent: agentId, at: item.at, text: item.text, n: String(n) });
@@ -1672,7 +1724,9 @@ export class DetailPanel {
     }
     // 받는 사이에 다른 주민으로 옮겼으면 버린다(옮길 때 받아 둔 것을 비웠다).
     if (this.selectedId !== agentId || !this.logText.has(ref)) return;
+    this.logText.delete(ref);
     this.logText.set(ref, got);
+    this.pruneLogText();
     this.lastRender = null;
     // 사용자가 창 안의 글을 고르는 중이면 다시 그리기를 미루는 평소 경로로 그린다.
     if (this.snapshot) this.render(this.snapshot, this.selectedId);
@@ -1680,10 +1734,14 @@ export class DetailPanel {
 
   /** 펼친 줄 아래의 원문. 응답·지시는 글로, 도구 호출은 입력 그대로 고정폭으로. */
   private logDetail(agentId: string, item: Activity, n: number): HTMLElement {
-    const got = this.logText.get(logKey(item, n));
+    const ref = logKey(item, n);
+    const got = this.logText.get(ref);
     if (!got || (got.text === undefined && !got.error)) return h("li", { class: "log-detail wait" }, t("원문을 불러오는 중…"));
     if (got.text === undefined) return h("li", { class: "log-detail err" }, got.error ?? "");
-    if (got.el) return got.el;
+    if (got.el) {
+      if (got.mark) this.stuckWatch.observe(got.mark);
+      return got.el;
+    }
     const raw = got.text;
     const text = raw.replace(OMITTED, (_, n: string) => t("…(약 {n}토큰 생략)…", { n }));
     const body = item.kind === "tool" ? h("pre", {}, text || item.name) : h("div", { class: "prose" }, prose(text));
@@ -1697,6 +1755,7 @@ export class DetailPanel {
     );
     const mark = h("i", { class: "log-top" });
     this.stuckWatch.observe(mark);
+    got.mark = mark;
     got.el = h("li", { class: "log-detail" }, mark, bar, body);
     return got.el;
   }
@@ -1746,7 +1805,19 @@ export class DetailPanel {
     const snap = this.snapshot!;
     const ws = snap.workspaces.find((w) => w.id === p.workspaceId);
     const tab = snap.tabs.find((tb) => tb.id === p.tabId);
-    this.setHead(`pane:${p.id}`, () => h("span", { class: "shell-tile big" }, ">_"), p.label || p.title || t("터미널"), t("셸 · {where}", { where: ws ? ws.label : p.workspaceId }));
+    const title = p.label || p.title || t("터미널");
+    const where = ws ? ws.label : p.workspaceId;
+    this.setHead(`pane:${p.id}`, () => h("span", { class: "shell-tile big" }, ">_"), title, t("셸 · {where}", { where }));
+    if (this.stageTitle.textContent !== title) this.stageTitle.textContent = title;
+    if (this.stageSub.textContent !== where) this.stageSub.textContent = where;
+
+    const staged = this.staged;
+    const sig = JSON.stringify([p.id, p.workspaceId, p.label ?? "", p.title ?? "", p.cols ?? 0, p.rows ?? 0, p.cwd ?? "", tab?.label ?? "", snap.control, staged, Boolean(this.stage && this.stageRoom && this.stageOff)]);
+    if (this.shellCache?.sig === sig && (staged || this.shellCache.parts.some((n) => n instanceof Node && n.contains(this.preview.el)))) {
+      this.setBody(...this.shellCache.parts);
+      return p.id;
+    }
+
     const rows: Fact[] = [
       { label: t("Pane"), value: tab?.label ? `${p.id} · ${tab.label}` : p.id, mono: true },
       { label: t("크기"), value: p.cols && p.rows ? `${p.cols} × ${p.rows}` : "—", mono: true },
@@ -1776,9 +1847,8 @@ export class DetailPanel {
         ),
       );
     }
-    this.stageTitle.textContent = p.label || p.title || t("터미널");
-    this.stageSub.textContent = ws ? ws.label : p.workspaceId;
-    if (!this.staged) parts.push(h("section", {}, h("h3", {}, t("터미널 화면"), this.stageButton()), this.preview.el));
+    if (!staged) parts.push(h("section", {}, h("h3", {}, t("터미널 화면"), this.stageButton()), this.preview.el));
+    this.shellCache = { sig, parts };
     this.setBody(...parts);
     return p.id;
   }
@@ -1791,6 +1861,50 @@ export class DetailPanel {
     const panes = snap.panes.filter((p) => p.workspaceId === ws.id);
     const sub = ws.managed ? `${t("스페이스 {n}", { n: ws.number })}${ws.repo ? ` · ${ws.repo}` : ""}${ws.worktree?.linked ? ` · ${t("워크트리")}` : ""}` : t("herdr 밖의 세션들");
     this.setHead(`house:${ws.id}`, () => h("span", { class: "house-tile" }, icon("house")), ws.label, sub);
+
+    // 같은 저장소의 본채·별채 — 섬에서 한 집터에 모여 있는 집들.
+    const repoKey = ws.worktree?.repoKey;
+    const kin = repoKey ? snap.workspaces.filter((w) => w.id !== ws.id && w.worktree?.repoKey === repoKey) : [];
+    const wsTabs = ws.managed ? snap.tabs.filter((tb) => tb.workspaceId === ws.id) : [];
+    const agentById = new Map(agents.map((a) => [a.id, a]));
+    const agentSig = (a: AgentView): unknown[] => [a.id, tileLook(a), a.status, Boolean(a.seen), a.title];
+    const sig = JSON.stringify([
+      ws.id,
+      ws.label,
+      ws.managed,
+      ws.number,
+      ws.repo ?? "",
+      ws.topic ?? "",
+      Boolean(ws.inRepo),
+      Boolean(ws.worktree?.linked),
+      ws.worktree?.path ?? "",
+      repoKey ?? "",
+      snap.control,
+      kin.map((w) => [w.id, w.number, w.label, Boolean(w.worktree?.linked), w.worktree?.path ?? ""]),
+      ws.managed
+        ? wsTabs.map((tb) => [
+            tb.id,
+            tb.label,
+            panes
+              .filter((x) => x.tabId === tb.id)
+              .map((p) => {
+                const a = p.agentId ? agentById.get(p.agentId) : undefined;
+                return a ? ["a", ...agentSig(a)] : ["p", p.id, p.label ?? "", p.title ?? "", p.cwd ?? ""];
+              }),
+          ])
+        : agents.map(agentSig),
+    ]);
+    if (this.houseCache?.sig === sig) {
+      this.houseAges = this.houseCache.ages;
+      for (const item of this.houseAges) {
+        const a = agentById.get(item.agentId);
+        if (!a) continue;
+        const next = `${ws.managed && a.seen ? t("확인함") : STATUS_LABEL[a.status]} · ${statusAge(a)}`;
+        if (item.el.textContent !== next) item.el.textContent = next;
+      }
+      this.setBody(...this.houseCache.parts);
+      return;
+    }
 
     const parts: Child[] = [];
     if (ws.topic) parts.push(h("div", { class: "now" }, ws.topic));
@@ -1808,7 +1922,7 @@ export class DetailPanel {
             this.button(t("새 주민"), () => this.callbacks.act({ type: "new-agent", workspaceId: ws.id }), { cls: "btn primary", icon: "plus", title: t("이 집에 에이전트를 하나 더 들입니다") }),
             this.button(t("새 탭"), () => this.callbacks.act({ type: "new-tab", workspaceId: ws.id }), { icon: "plus", title: t("셸만 있는 새 탭을 엽니다") }),
             ...(ws.worktree?.repoKey || ws.inRepo
-              ? [this.button(t("워크트리 추가"), () => this.callbacks.act({ type: "new-worktree", workspace: ws }), { icon: "plus", title: t("이 저장소에 새 브랜치를 따로 체크아웃해 별채로 짓습니다") })]
+              ? [this.button(t("워크트리 추가"), () => this.callbacks.act({ type: "new-worktree", workspace: this.snapshot?.workspaces.find((w) => w.id === ws.id) ?? ws }), { icon: "plus", title: t("이 저장소에 새 브랜치를 따로 체크아웃해 별채로 짓습니다") })]
               : []),
           ),
           h(
@@ -1821,17 +1935,15 @@ export class DetailPanel {
       );
     }
 
+    const ages: Array<{ el: HTMLElement; agentId: string }> = [];
     const row = (tile: Node, title: string, sub2: string, id: string, status?: AgentView["status"], trackAgeId?: string): HTMLElement => {
       const subEl = h("span", { class: "sub" }, sub2);
-      if (trackAgeId) this.houseAges.push({ el: subEl, agentId: trackAgeId });
+      if (trackAgeId) ages.push({ el: subEl, agentId: trackAgeId });
       const el = h("button", { class: "prow", type: "button" }, tile, h("span", { class: "title" }, title), subEl);
       if (status) el.dataset.status = status;
       el.addEventListener("click", () => this.callbacks.act({ type: "select", id }));
       return el;
     };
-    // 같은 저장소의 본채·별채 — 섬에서 한 집터에 모여 있는 집들.
-    const repoKey = ws.worktree?.repoKey;
-    const kin = repoKey ? snap.workspaces.filter((w) => w.id !== ws.id && w.worktree?.repoKey === repoKey) : [];
     if (kin.length > 0) {
       const section = h("section", {}, h("h3", {}, t("같은 저장소")));
       for (const w of kin) {
@@ -1841,7 +1953,6 @@ export class DetailPanel {
       parts.push(section);
     }
     if (ws.managed) {
-      const wsTabs = snap.tabs.filter((tb) => tb.workspaceId === ws.id);
       for (const [i, tab] of wsTabs.entries()) {
         // herdr 의 tab.number 는 만든 순번이라 닫힌 탭만큼 건너뛴다(두 번째 탭이 3). herdr 화면의 번호는 목록 순서이고,
         // 이름을 짓지 않은 탭의 label 은 herdr 가 "<순서> · <제목>" 으로 채운다. 그 앞머리를 떼어 번호가 두 번 찍히지 않게 한다.
@@ -1858,7 +1969,7 @@ export class DetailPanel {
         }
         const section = h("section", { class: "tab" }, head);
         for (const p of panes.filter((x) => x.tabId === tab.id)) {
-          const a = p.agentId ? agents.find((x) => x.id === p.agentId) : undefined;
+          const a = p.agentId ? agentById.get(p.agentId) : undefined;
           if (a) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${a.seen ? t("확인함") : STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status, a.id));
           else section.append(row(h("span", { class: "shell-tile" }, ">_"), p.label || p.title || t("터미널"), t("셸 · {where}", { where: shortPath(p.cwd) }), p.id));
         }
@@ -1869,6 +1980,8 @@ export class DetailPanel {
       for (const a of agents) section.append(row(brandTile(a.vendor, 26, a.status === "working", a), a.title, `${STATUS_LABEL[a.status]} · ${statusAge(a)}`, a.id, a.status, a.id));
       parts.push(section);
     }
+    this.houseAges = ages;
+    this.houseCache = { sig, parts, ages };
     this.setBody(...parts);
   }
 }

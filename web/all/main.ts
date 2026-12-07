@@ -154,6 +154,16 @@ function apply(ops: AllOp[]): void {
 // ── 스트림 ─────────────────────────────────────────────────────────
 // EventSource 는 본문을 실을 수 없어(열쇠를 주소에 적게 된다) fetch 로 읽는다.
 let stream: AbortController | undefined;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+/** 화면이 가려져 연결을 닫아 두었다. */
+let parked = false;
+
+function disconnect(): void {
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  stream?.abort();
+  stream = undefined;
+}
 
 function say(text: string, bad = false): void {
   conn.textContent = text;
@@ -162,17 +172,19 @@ function say(text: string, bad = false): void {
 }
 
 async function connect(): Promise<void> {
-  stream?.abort();
+  disconnect();
   const mine = (stream = new AbortController());
   sent = { ...keys };
   if (handed) for (const id of handed.ids) sent[id] = handed.key;
   try {
     const res = await fetch("/api/all/events", { method: "POST", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify({ keys: sent }), signal: mine.signal });
     if (res.status === 401) {
+      if (stream === mine) stream = undefined;
       askKey(null);
       return;
     }
     if (res.status === 404) {
+      if (stream === mine) stream = undefined;
       say(t("이 서버는 전체 보기를 내주지 않습니다(AGENT_WORLD_WORLDS 가 없습니다)."), true);
       return;
     }
@@ -197,8 +209,9 @@ async function connect(): Promise<void> {
   }
   if (mine.signal.aborted) return;
   say(t("서버와 연결이 끊겼습니다. 다시 붙는 중…"), true);
-  setTimeout(() => {
-    if (!mine.signal.aborted) void connect();
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    if (!mine.signal.aborted && !document.hidden) void connect();
   }, 2000);
 }
 
@@ -244,6 +257,7 @@ document.getElementById("key-form")!.addEventListener("submit", (e) => {
     saveKeys();
   }
   dialog.close();
+  parked = false;
   void connect();
 });
 document.getElementById("key-cancel")!.addEventListener("click", () => dialog.close());
@@ -291,7 +305,20 @@ grid.addEventListener("click", (e) => {
 
 // 다른 주소로 넘어가면 스트림을 끊는다. 브라우저가 이 화면을 뒤로 가기용으로 묵혀 두는 동안(bfcache) 스트림이 살아
 // 있으면, 보는 사람이 없는데도 중계가 월드들에 계속 붙어 있게 된다.
-addEventListener("pagehide", () => stream?.abort());
+addEventListener("pagehide", disconnect);
+
+// 탭이 가려지면 스트림을 닫아 중계·브라우저 유휴 부하를 없애고, 다시 보일 때 이어 붙인다.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    if (!stream) return;
+    disconnect();
+    parked = true;
+    return;
+  }
+  if (!parked) return;
+  parked = false;
+  void connect();
+});
 
 // 뒤로 가기로 돌아왔을 때(bfcache) 덮개와 키워 둔 섬을 되돌린다.
 addEventListener("pageshow", (e: PageTransitionEvent) => {
@@ -300,7 +327,13 @@ addEventListener("pageshow", (e: PageTransitionEvent) => {
   for (const anim of document.getAnimations()) anim.cancel();
   for (const el of document.querySelectorAll<HTMLElement>(".isle")) el.style.willChange = "";
   for (const el of document.querySelectorAll<HTMLElement>("a.world")) el.style.zIndex = "";
+  if (document.hidden) {
+    parked = true;
+    return;
+  }
+  parked = false;
   void connect();
 });
 
-void connect();
+if (document.hidden) parked = true;
+else void connect();

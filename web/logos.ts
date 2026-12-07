@@ -351,6 +351,23 @@ const activeStrips = new Set<HTMLElement>();
 let rosterVisible = true;
 let rosterEl: HTMLElement | null = null;
 let detailEl: HTMLElement | null = null;
+let onDetailWake: (() => void) | undefined;
+let wakeQueued = false;
+
+/** 상태 창(#detail)에 움직이는 로고 띠가 붙었을 때 받을 콜백을 등록한다(beat.ts 의 solo 박자 깨우기). */
+export function onDetailStrip(fn: () => void): void {
+  onDetailWake = fn;
+}
+
+/** 타일이 DOM 에 붙은 직후(같은 턴 끝)에 #detail 안의 로고 띠 유무를 확인해 solo 박자를 깨운다. */
+function scheduleDetailWake(): void {
+  if (!onDetailWake || wakeQueued) return;
+  wakeQueued = true;
+  queueMicrotask(() => {
+    wakeQueued = false;
+    if (hasDetailStrip()) onDetailWake?.();
+  });
+}
 
 /** 띠를 지금의 칸에 놓는다. */
 function place(strip: HTMLElement): void {
@@ -416,6 +433,7 @@ function play(tile: HTMLElement, key: string, url: string): void {
   place(strip);
   tile.append(strip);
   activeStrips.add(strip);
+  scheduleDetailWake();
 }
 
 /** 타일 자리에 놓을 로고. active 면 움직인다. */

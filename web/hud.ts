@@ -1,5 +1,5 @@
 // 장면 위에 얹는 화면: 상태 칩, 에이전트 목록, 고른 에이전트의 상태 창, 알림.
-import type { AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
+import type { AgentStatus, AgentView, UsageView, WorldSnapshot } from "../shared/types.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { setLogoActive } from "./logos.ts";
 import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
@@ -24,8 +24,19 @@ function matches(a: AgentView, query: string): boolean {
  * 알림을 ms 뒤에 치우고, 그 전에도 옆으로 밀면 치운다. 누르고 있는 동안에는 시간을 세지 않는다 — 읽는 중에 사라지지 않게.
  * 옆으로 조금이라도 끌었으면 손을 뗄 때의 누르기(click)는 버린다. 위아래로 끄는 것은 화면 스크롤에 맡긴다(touch-action: pan-y).
  */
-/** 목록과 상태 창 사이가 이보다 좁으면 알림을 그 사이에 두지 않는다. */
+/** 알림이 떠 있는 동안 목록과 상태 창 사이가 이보다 좁으면 알림을 그 사이에 두지 않는다. */
 const TOAST_ROOM_PX = 360;
+const EMPTY_USAGE: UsageView[] = [];
+
+interface RowEntry {
+  el: HTMLButtonElement;
+  tile: Element;
+  title: HTMLElement;
+  age: HTMLElement;
+  sub: HTMLElement;
+  /** 마지막으로 행에 반영한 에이전트 참조 — 참조가 같으면 타일·말풍선 정규식 재계산을 건너뛴다. */
+  agent?: AgentView;
+}
 
 /** ms 가 Infinity 면 저절로 사라지지 않는다 — 누르거나 밀어서 닫는다. */
 function swipeAway(el: HTMLElement, ms: number): void {
@@ -122,7 +133,7 @@ export class Hud {
   private hoveredId: string | null = null;
   private statusFilter: AgentStatus | null = null;
   private query = "";
-  private readonly rows = new Map<string, HTMLButtonElement>();
+  private readonly rows = new Map<string, RowEntry>();
   private readonly groupHeads = new Map<AgentStatus, { el: HTMLDivElement; label: Text }>();
   private readonly chips = document.getElementById("chips")!;
   private readonly list = document.getElementById("roster-list")!;
@@ -160,6 +171,9 @@ export class Hud {
     this.syncSearchClear();
     // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
     setInterval(() => this.refreshAges(), 15_000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.refreshAges();
+    });
     // 알림이 떠 있는 동안 머리줄이나 옆 창의 자리가 바뀌면(창 폭, 상태 창 여닫기·폭 조절) 따라 옮긴다.
     const moved = new ResizeObserver(() => {
       if (this.toasts.childElementCount > 0) this.placeToasts();
@@ -208,7 +222,7 @@ export class Hud {
 
   update(snapshot: WorldSnapshot): void {
     this.snapshot = snapshot;
-    this.usage.update(snapshot.usage ?? []);
+    this.usage.update(snapshot.usage ?? EMPTY_USAGE);
     const id = this.selectedId;
     const alive = id === null || snapshot.agents.some((a) => a.id === id) || snapshot.panes.some((p) => p.id === id) || snapshot.workspaces.some((w) => workspaceKey(w.id) === id);
     // 고른 것이 사라졌으면 고르기를 푼다 — 장면과 메인도 함께 알도록 바깥을 거친다.
@@ -229,7 +243,7 @@ export class Hud {
 
   setHover(id: string | null): void {
     this.hoveredId = id;
-    for (const [rowId, row] of this.rows) row.classList.toggle("hovered", rowId === id);
+    for (const [rowId, entry] of this.rows) entry.el.classList.toggle("hovered", rowId === id);
   }
 
   focusSearch(): void {
@@ -252,14 +266,14 @@ export class Hud {
 
   /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
   private refreshAges(): void {
+    if (document.hidden) return;
     const snap = this.snapshot;
     if (!snap) return;
     for (const a of snap.agents) {
-      const row = this.rows.get(a.id);
-      if (!row) continue;
-      const age = row.children[2] as HTMLElement | undefined;
+      const entry = this.rows.get(a.id);
+      if (!entry) continue;
       const ageText = statusAge(a);
-      if (age && age.textContent !== ageText) age.textContent = ageText;
+      if (entry.age.textContent !== ageText) entry.age.textContent = ageText;
     }
     this.panel.refreshAges();
   }
@@ -319,9 +333,10 @@ export class Hud {
   }
 
   private renderRoster(): void {
-    const agents = this.snapshot!.agents.filter((a) => this.pass(a));
+    const all = this.snapshot!.agents;
+    const agents = all.filter((a) => this.pass(a));
     const children: Node[] = [];
-    const alive = new Set<string>();
+    const shown = new Set<string>();
     for (const status of STATUS_ORDER) {
       const group = agents
         .filter((a) => a.status === status)
@@ -339,11 +354,21 @@ export class Hud {
       if (head.label.data !== heading) head.label.data = heading;
       children.push(head.el);
       for (const a of group) {
-        alive.add(a.id);
+        shown.add(a.id);
         children.push(this.row(a));
       }
     }
-    for (const id of [...this.rows.keys()]) if (!alive.has(id)) this.rows.delete(id);
+    // 스냅샷에서 실제로 사라진 에이전트만 폐기하고, 상태·검색 필터로 일시 숨겨진 행은 유지해 토글 시 타일 재생성을 막는다.
+    const alive = new Set(all.map((a) => a.id));
+    for (const [id, entry] of this.rows) {
+      if (!alive.has(id)) {
+        setLogoActive(entry.tile, false);
+        this.rows.delete(id);
+      } else if (!shown.has(id)) {
+        // DOM 에서 빠진 동안 로고 띠가 activeStrips 에서 정리되므로 끄고, 필터 해제 시 다시 켜지도록 맞춘다.
+        setLogoActive(entry.tile, false);
+      }
+    }
     if (children.length === 0) {
       const snap = this.snapshot!;
       // 처음 띄운 사람이 가장 먼저 보는 글이다 — 왜 비었고 무엇을 하면 되는지까지 적는다.
@@ -370,36 +395,48 @@ export class Hud {
   }
 
   private row(a: AgentView): HTMLButtonElement {
-    let row = this.rows.get(a.id);
-    if (!row) {
-      row = h("button", { class: "row", type: "button" });
-      row.dataset.look = tileLook(a);
-      row.append(brandTile(a.vendor, 26, false, a), h("span", { class: "title" }), h("span", { class: "age" }), h("span", { class: "sub" }));
+    let entry = this.rows.get(a.id);
+    if (!entry) {
+      const el = h("button", { class: "row", type: "button" });
+      el.dataset.look = tileLook(a);
+      const tile = brandTile(a.vendor, 26, false, a);
+      const title = h("span", { class: "title" });
+      const age = h("span", { class: "age" });
+      const sub = h("span", { class: "sub" });
+      el.append(tile, title, age, sub);
       const id = a.id;
-      row.addEventListener("click", () => this.callbacks.onSelect(id));
+      el.addEventListener("click", () => this.callbacks.onSelect(id));
       // 손가락에는 올려놓기가 없다. 목록을 밀려고 댄 손가락이 그 주민의 이름표를 펴 하던 일이 월드에 비치지 않게 한다.
-      row.addEventListener("pointerenter", (e) => e.pointerType !== "touch" && this.callbacks.onHover(id));
-      row.addEventListener("pointerleave", (e) => e.pointerType !== "touch" && this.callbacks.onHover(null));
-      this.rows.set(a.id, row);
+      el.addEventListener("pointerenter", (e) => e.pointerType !== "touch" && this.callbacks.onHover(id));
+      el.addEventListener("pointerleave", (e) => e.pointerType !== "touch" && this.callbacks.onHover(null));
+      entry = { el, tile, title, age, sub };
+      this.rows.set(a.id, entry);
     }
+    const row = entry.el;
+    row.classList.toggle("selected", a.id === this.selectedId);
+    row.classList.toggle("hovered", a.id === this.hoveredId);
+    if (entry.agent === a) {
+      setLogoActive(entry.tile, a.status === "working");
+      return row;
+    }
+    entry.agent = a;
     // 차림(Code Mode, 모델)은 첫 지시 뒤 로그에서 알게 되고 도중에 바뀌기도 한다 — 그때 타일을 바꿔 단다.
     const look = tileLook(a);
     if (row.dataset.look !== look) {
       row.dataset.look = look;
-      row.firstElementChild!.replaceWith(brandTile(a.vendor, 26, false, a));
+      const nextTile = brandTile(a.vendor, 26, false, a);
+      entry.tile.replaceWith(nextTile);
+      entry.tile = nextTile;
     }
     if (row.dataset.status !== a.status) row.dataset.status = a.status;
-    row.classList.toggle("selected", a.id === this.selectedId);
-    row.classList.toggle("hovered", a.id === this.hoveredId);
-    const [tile, title, age, sub] = row.children as unknown as [Element, HTMLElement, HTMLElement, HTMLElement];
-    setLogoActive(tile, a.status === "working");
-    if (title.textContent !== a.title) title.textContent = a.title;
+    setLogoActive(entry.tile, a.status === "working");
+    if (entry.title.textContent !== a.title) entry.title.textContent = a.title;
     const ageText = statusAge(a);
-    if (age.textContent !== ageText) age.textContent = ageText;
+    if (entry.age.textContent !== ageText) entry.age.textContent = ageText;
     const where = a.workspaceNumber ? `${a.workspaceNumber} · ${a.workspaceLabel}` : a.workspaceLabel;
     const doing = a.status === "working" || a.status === "blocked" ? bubbleText(a) : null;
     const subText = doing ? `${where} — ${doing}` : where;
-    if (sub.textContent !== subText) sub.textContent = subText;
+    if (entry.sub.textContent !== subText) entry.sub.textContent = subText;
     const tip = `${a.title}\n${where}`;
     if (row.title !== tip) row.title = tip;
     return row;

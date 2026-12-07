@@ -21,6 +21,18 @@ interface Actor {
 const pct = (n: number, of: number): string => `${((n / of) * 100).toFixed(1)}%`;
 const NS = "http://www.w3.org/2000/svg";
 
+/** 섬의 땅 그림과 문패를 결정하는 배치 시그니처. 달라지지 않았으면 SVG·문패 DOM 을 다시 짓지 않는다. */
+function layoutSignature(world: WorldDigest): string {
+  let sig = world.id;
+  for (const lot of world.lots) {
+    sig += `\x1e${lot.key}`;
+    for (const h of lot.houses) {
+      sig += `\x1f${h.id}\x1d${h.n}\x1d${h.main ? 1 : 0}\x1d${h.label}`;
+    }
+  }
+  return sig;
+}
+
 function lockIcon(): SVGSVGElement {
   const svg = document.createElementNS(NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -40,6 +52,7 @@ export class Isle {
   private readonly noteEl = document.createElement("span");
   private readonly chips = new Map<DigestStatus, HTMLElement>();
   private geo!: Geo;
+  private layoutSig: string | undefined;
   private readonly actors = new Map<string, Actor>();
   /** 자리 배정 — 한 번 잡은 자리를 지킨다(한 명이 떠나도 나머지가 자리를 옮기지 않게). */
   private readonly slots = new Map<string, Array<string | null>>();
@@ -72,33 +85,15 @@ export class Isle {
     this.build(world);
   }
 
-  /** 배치나 주민, 열림·잠김이 바뀌었을 때 — 땅 그림과 문패를 다시 만든다. */
+  /** 배치나 주민, 열림·잠김이 바뀌었을 때 — 배치가 달라진 경우에만 땅 그림과 문패를 다시 만든다. */
   build(world: WorldDigest): void {
     this.world = world;
-    this.el.href = world.url;
-    this.el.dataset.id = world.id;
-    this.el.dataset.state = world.state;
-    this.nameEl.textContent = world.name;
+    if (this.el.getAttribute("href") !== world.url) this.el.href = world.url;
+    if (this.el.dataset.id !== world.id) this.el.dataset.id = world.id;
+    if (this.el.dataset.state !== world.state) this.el.dataset.state = world.state;
+    if (this.nameEl.textContent !== world.name) this.nameEl.textContent = world.name;
     this.note();
-    this.geo = geometry(world.lots);
-    const signs = document.createElement("div");
-    signs.className = "signs";
-    for (const p of this.geo.list) {
-      const [x, y] = at(this.geo, p, HOUSE_AT, 0);
-      const sign = document.createElement("span");
-      sign.className = "doorsign";
-      // 지붕 위에 건다 — 마당의 캐릭터와 겹치지 않게.
-      sign.style.cssText = `left:${pct(x, VW)};top:${pct(y - 74 * this.geo.hs * p.scale, VH)};--h:${p.hue}`;
-      if (p.house.n > 0) {
-        const n = document.createElement("b");
-        n.textContent = String(p.house.n);
-        sign.append(n);
-      }
-      const label = document.createElement("i");
-      label.textContent = p.house.label;
-      sign.append(label);
-      signs.append(sign);
-    }
+    const sig = layoutSignature(world);
     const keep = new Set(world.agents.map((a) => a.id));
     for (const [id, actor] of this.actors) {
       if (keep.has(id)) continue;
@@ -108,9 +103,31 @@ export class Isle {
     }
     this.slots.clear();
     for (const actor of this.actors.values()) actor.slot = "";
-    // 집 그림이 작아지면 캐릭터도 같이 줄인다(캐릭터의 치수는 em 이다).
-    this.actorsEl.style.fontSize = `${(0.55 + ((this.geo.hs - 0.3) / 0.3) * 0.45).toFixed(3)}cqw`;
-    this.stage.replaceChildren(ground(world.id, this.geo), signs, this.actorsEl);
+    if (sig !== this.layoutSig) {
+      this.layoutSig = sig;
+      this.geo = geometry(world.lots);
+      const signs = document.createElement("div");
+      signs.className = "signs";
+      for (const p of this.geo.list) {
+        const [x, y] = at(this.geo, p, HOUSE_AT, 0);
+        const sign = document.createElement("span");
+        sign.className = "doorsign";
+        // 지붕 위에 건다 — 마당의 캐릭터와 겹치지 않게.
+        sign.style.cssText = `left:${pct(x, VW)};top:${pct(y - 74 * this.geo.hs * p.scale, VH)};--h:${p.hue}`;
+        if (p.house.n > 0) {
+          const n = document.createElement("b");
+          n.textContent = String(p.house.n);
+          sign.append(n);
+        }
+        const label = document.createElement("i");
+        label.textContent = p.house.label;
+        sign.append(label);
+        signs.append(sign);
+      }
+      // 집 그림이 작아지면 캐릭터도 같이 줄인다(캐릭터의 치수는 em 이다).
+      this.actorsEl.style.fontSize = `${(0.55 + ((this.geo.hs - 0.3) / 0.3) * 0.45).toFixed(3)}cqw`;
+      this.stage.replaceChildren(ground(world.id, this.geo), signs, this.actorsEl);
+    }
     for (const d of world.agents) this.put(d, false);
     this.count();
   }
@@ -166,11 +183,14 @@ export class Isle {
     actor.x = x;
     actor.y = y;
     const el = actor.el;
-    el.dataset.s = d.s;
-    el.style.left = pct(x, VW);
-    el.style.top = pct(y, VH);
+    const left = pct(x, VW);
+    const top = pct(y, VH);
     // 앞에 선 캐릭터가 뒤의 캐릭터를 가린다.
-    el.style.zIndex = String(Math.round(y));
+    const z = String(Math.round(y));
+    if (el.dataset.s !== d.s) el.dataset.s = d.s;
+    if (el.style.left !== left) el.style.left = left;
+    if (el.style.top !== top) el.style.top = top;
+    if (el.style.zIndex !== z) el.style.zIndex = z;
     if (moving) walk(el, dx, dy);
     else settle(el);
   }

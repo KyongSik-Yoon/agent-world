@@ -6,7 +6,7 @@
 // 고정비가 든다 — 그래서 바꿀 것을 장면의 프레임 안에서 바꿔 그 프레임에 묻어 나가게 한다.
 //
 // 장면이 그리지 않는 동안(터미널 크게 보기에 덮였을 때, 탭이 가려졌을 때)에는 박자도 선다.
-import { hasDetailStrip, stepLogos } from "./logos.ts";
+import { hasDetailStrip, onDetailStrip, stepLogos } from "./logos.ts";
 
 interface Tick {
   /** 박자 사이의 간격(ms). */
@@ -59,39 +59,67 @@ export function rideFrame(fn: () => void): () => void {
   return () => riders.delete(fn);
 }
 
+const stillness = matchMedia("(prefers-reduced-motion: reduce)");
+
 /** 장면은 덮여 멈췄는데 그 위의 창(휴대폰의 상태 창)은 보이는 중이다. */
 let solo = false;
 let soloTimer: ReturnType<typeof setTimeout> | undefined;
+let soloRaf: number | undefined;
+
+function stopSolo(): void {
+  clearTimeout(soloTimer);
+  soloTimer = undefined;
+  if (soloRaf !== undefined) {
+    cancelAnimationFrame(soloRaf);
+    soloRaf = undefined;
+  }
+}
+
+function scheduleSolo(): void {
+  // 움직일 로고가 없거나 화면이 가려진 동안에는 유휴 타이머를 돌리지 않는다.
+  if (!solo || soloTimer !== undefined || soloRaf !== undefined || document.hidden || stillness.matches || !hasDetailStrip()) return;
+  soloTimer = setTimeout(() => {
+    soloTimer = undefined;
+    if (!solo || document.hidden || stillness.matches || !hasDetailStrip()) return;
+    soloRaf = requestAnimationFrame(() => {
+      soloRaf = undefined;
+      if (!solo || document.hidden || stillness.matches || !hasDetailStrip()) return;
+      stepLogos();
+      scheduleSolo();
+    });
+  }, LOGO_STEP_MS);
+}
+
+/** 상태 창(#detail)에 움직이는 로고 띠가 추가되거나 화면이 다시 보일 때 solo 박자를 깨운다. */
+export function wakeSolo(): void {
+  scheduleSolo();
+}
+
+onDetailStrip(wakeSolo);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopSolo();
+  else wakeSolo();
+});
+stillness.addEventListener("change", () => {
+  if (stillness.matches) stopSolo();
+  else wakeSolo();
+});
 
 /**
  * 장면이 덮여 멈춘 동안 그 위에 보이는 창의 박자를 따로 이어 간다. 넘기는 것은 일하는 로고뿐이다 — 깜빡이는 이름표는
- * 장면과 같이 가려져 있다. 탭이 가려지면 requestAnimationFrame 이 오지 않아 여기서 같이 선다.
+ * 장면과 같이 가려져 있다. 움직일 로고가 없거나 탭이 가려지면 타이머를 멈추고, 로고가 붙거나 복귀할 때 다시 깨운다.
  */
 export function setSolo(on: boolean): void {
   if (on === solo) return;
   solo = on;
-  clearTimeout(soloTimer);
-  soloTimer = undefined;
+  stopSolo();
   if (!on) return;
   if (riders.size > 0) {
     clearTimeout(stranded);
     stranded = setTimeout(() => requestAnimationFrame(flush), 0);
   }
-  const step = (): void => {
-    soloTimer = setTimeout(() => {
-      // 그 창에 움직일 로고가 없으면 프레임을 걸지 않는다 — 걸기만 해도 브라우저가 화면 합성까지 깨어난다.
-      if (stillness.matches || !hasDetailStrip()) return step();
-      requestAnimationFrame(() => {
-        if (!solo) return;
-        stepLogos();
-        step();
-      });
-    }, LOGO_STEP_MS);
-  };
-  step();
+  wakeSolo();
 }
-
-const stillness = matchMedia("(prefers-reduced-motion: reduce)");
 
 /**
  * 장면이 한 장 그릴 때마다 부른다. frameMs 는 지금 장면이 그리는 간격이다.

@@ -7,7 +7,7 @@ import { beat } from "../beat.ts";
 import { t } from "../i18n.ts";
 import { Actor, PICK_LAYER } from "./actor.ts";
 import { Environment, type Theme } from "./environment.ts";
-import { labels } from "./labels.ts";
+import { labels, type Size } from "./labels.ts";
 import { buildLayout, groupLots, lotsKey, shellSpot, type Layout, type Plot } from "./layout.ts";
 
 export interface SceneCallbacks {
@@ -94,6 +94,9 @@ const FREE_MARGIN = 56;
 const FREE_TOP = 120;
 /** 걷는 캐릭터가 없을 때 그림자 지도를 다시 그리는 간격(제자리 몸짓·수정 회전은 초당 ~15회면 충분하다). */
 const SHADOW_MS = 65;
+/** 셸 단말기 이름표의 중심·크기 상수(매 프레임 배열 할당 방지). */
+const SHELL_CENTER: readonly [number, number] = [0.5, 0.5];
+const SHELL_SIZES: readonly Size[] = [[30, 16]];
 
 let sharedShellAssets:
   | { standGeo: THREE.BoxGeometry; standMat: THREE.MeshStandardMaterial; screenGeo: THREE.BoxGeometry; screenMat: THREE.MeshStandardMaterial }
@@ -121,9 +124,18 @@ export class WorldScene {
   /** 포인터 이동마다 새로 만들지 않기 위한 클릭 상자 사본(추가·제거 때만 갱신). */
   private hitList: THREE.Mesh[] = [];
   private readonly raycaster = new THREE.Raycaster();
+  /** 레이캐스팅 결과 재사용 버퍼. */
+  private readonly pickHits: THREE.Intersection[] = [];
   /** 고른 캐릭터까지 시야가 트였는지 보는 광선. */
   private readonly sight = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
+  /** 캔버스 화면 사각형 캐시 — pointermove 마다 동기 getBoundingClientRect() 를 부르지 않는다. */
+  private readonly canvasRect = { left: 0, top: 0, width: 1, height: 1 };
+  private rectDirty = true;
+  /** 호버 레이캐스팅 보류 좌표 — 장면 프레임에서 프레임당 최대 1회 처리한다. */
+  private pendingHoverX = 0;
+  private pendingHoverY = 0;
+  private hasPendingHover = false;
   /** 지금 곁눈질 화면(초당 3장)으로 그리는 중이다. */
   private ambient = false;
   private readonly probe = new THREE.Vector3();
@@ -150,8 +162,11 @@ export class WorldScene {
   private dueAt = 0;
   /** 바로 앞 프레임의 requestAnimationFrame 시각. 연달아 온 프레임 사이의 간격으로 화면 주사율을 잰다. */
   private lastStamp = 0;
-  /** 연달아 그린 프레임 사이의 간격 표본(ms). 가운데 값이 화면이 한 번 바뀌는 간격이다. */
-  private readonly refreshSamples: number[] = [];
+  /** 연달아 그린 프레임 사이의 간격 표본(ms) 링 버퍼. 가운데 값이 화면이 한 번 바뀌는 간격이다. */
+  private readonly refreshSamples = new Float64Array(31);
+  private readonly refreshSorted = new Float64Array(31);
+  private refreshCount = 0;
+  private refreshCursor = 0;
   private refreshMs = 1000 / 60;
   /** 장면을 직접 건드린(끌기·휠·단축키·고르기) 마지막 때. 이 뒤 ACTIVE_MS 는 주사율 그대로 그린다. */
   private lastInputAt = performance.now();
@@ -165,6 +180,8 @@ export class WorldScene {
   private raf = 0;
   /** 다른 화면(터미널 크게 보기)에 덮여 보이지 않는다 — 그리지 않는다. */
   private covered = false;
+  /** 큰 모달 대화상자(플랜·리뷰·빌더 등)가 열려 있다 — 장면은 곁눈질(초당 3장)으로 낮춘다. */
+  private dialogOpen = false;
   /** 덮여 있어 다음 프레임을 걸지 않고 멈춰 있다. */
   private parked = false;
   /** 앱이 가려져(다른 앱·탭·꺼진 화면) 그림 버퍼와 그림자 지도를 내려놓았다. */
@@ -244,9 +261,17 @@ export class WorldScene {
     el.addEventListener("pointermove", (e) => this.onPointerMove(e));
     el.addEventListener("pointerdown", (e) => {
       this.downAt = { x: e.clientX, y: e.clientY };
+      if (e.pointerType !== "touch") {
+        this.hasPendingHover = false;
+        this.setHover(this.pickAt(e.clientX, e.clientY));
+      }
     });
     el.addEventListener("pointerup", (e) => this.onPointerUp(e));
-    el.addEventListener("pointerleave", (e) => e.pointerType !== "touch" && this.setHover(null));
+    el.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "touch") return;
+      this.hasPendingHover = false;
+      this.setHover(null);
+    });
 
     // 조작하는 동안에는 화면 주사율 그대로, 가만히 두면 느긋하게 그린다.
     const touched = (e: Event): void => {
@@ -254,9 +279,11 @@ export class WorldScene {
       // 휴대폰에서 목록 서랍 안을 만지는 것은 섬을 보고 있다는 뜻이 아니다 — 서랍이 화면의 62% 를 덮고 눈은 목록에 있다. 그것까지
       // 보는 중으로 치면 목록을 넘기는 내내 섬을 30장으로 그렸다(휴대폰 크기 실측: 렌더러 26 → 15%, GPU 27.5 → 18%, 사용자 선택
       // 2026-11-22). 서랍을 여는 단추는 서랍 밖이라 지금처럼 5초 동안 깨운다.
-      // 입력란(input·textarea 등)에서 타이핑하는 동안에도 시선은 패널에 있으므로 3D 장면을 30장으로 깨우지 않는다.
-      const aimed = this.aimedAtScene(e);
-      if (!(touchDevice.matches && e.target instanceof Element && e.target.closest("#roster")) && !(e.type === "keydown" && !aimed)) {
+      // 입력란(input·textarea 등)이나 모달 대화상자(dialog) 안에서의 입력도 시선이 장면 밖에 있으므로 3D 장면을 깨우지 않는다.
+      const target = e.target instanceof Element ? e.target : null;
+      const inDialog = target !== null && target.closest("dialog") !== null;
+      const aimed = !inDialog && this.aimedAtScene(e);
+      if (!inDialog && !(touchDevice.matches && target?.closest("#roster")) && !(e.type === "keydown" && !aimed)) {
         this.lastSeenAt = now;
       }
       // 목록·위쪽 막대·입력란에서 온 입력은 장면을 움직이지 않는다. 그것까지 조작으로 치면 목록 위에서 포인터만
@@ -354,6 +381,7 @@ export class WorldScene {
     this.renderer.setPixelRatio(this.pixelRatio(w, h));
     this.renderer.setSize(w, h);
     this.labels.setSize(w, h);
+    this.rectDirty = true;
     this.labelsDirty = 3;
   }
 
@@ -475,7 +503,7 @@ export class WorldScene {
       tag.position.set(0, 1.25, 0);
       tag.userData.label = el;
       // 셸 표시는 가장 덜 급하다. 다른 이름표와 겹치면 숨는다(단말기 자체는 그대로 보이고 눌린다).
-      this.labels.attach({ el, anchor: tag, center: [0.5, 0.5], order: pane.id, rank: () => 6, sizes: () => [[30, 16]], hideable: () => true });
+      this.labels.attach({ el, anchor: tag, center: SHELL_CENTER, order: pane.id, rank: () => 6, sizes: () => SHELL_SIZES, hideable: () => true });
       group.add(stand, screen, tag);
       this.shells.set(pane.id, group);
       this.scene.add(group);
@@ -685,6 +713,7 @@ export class WorldScene {
   }
 
   setExternalHover(id: string | null): void {
+    this.hasPendingHover = false;
     this.setHover(id, false);
   }
 
@@ -763,17 +792,38 @@ export class WorldScene {
     if (plot) this.flight = { target: plot.center.clone().setY(0.8), distance: 21, at: performance.now() };
   }
 
-  private pick(e: PointerEvent): string | null {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  private getCanvasRect(): { left: number; top: number; width: number; height: number } {
+    if (this.rectDirty) {
+      const r = this.renderer.domElement.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        this.canvasRect.left = r.left;
+        this.canvasRect.top = r.top;
+        this.canvasRect.width = r.width;
+        this.canvasRect.height = r.height;
+        this.rectDirty = false;
+      }
+    }
+    return this.canvasRect;
+  }
+
+  private pickAt(clientX: number, clientY: number): string | null {
+    if (this.hitList.length === 0) return null;
+    const rect = this.getCanvasRect();
+    this.pointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObjects(this.hitList, false);
-    return (hits[0]?.object.userData.actorId as string | undefined) ?? null;
+    this.pickHits.length = 0;
+    this.raycaster.intersectObjects(this.hitList, false, this.pickHits);
+    return (this.pickHits[0]?.object.userData.actorId as string | undefined) ?? null;
   }
 
   private onPointerMove(e: PointerEvent): void {
-    if (e.buttons !== 0 || e.pointerType === "touch") return;
-    this.setHover(this.pick(e));
+    if (e.buttons !== 0 || e.pointerType === "touch") {
+      this.hasPendingHover = false;
+      return;
+    }
+    this.pendingHoverX = e.clientX;
+    this.pendingHoverY = e.clientY;
+    this.hasPendingHover = true;
   }
 
   private onPointerUp(e: PointerEvent): void {
@@ -781,7 +831,8 @@ export class WorldScene {
     this.downAt = null;
     // 끌어서 카메라를 돌린 것은 클릭이 아니다.
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5 || e.button !== 0) return;
-    this.callbacks.onSelect(this.pick(e));
+    this.hasPendingHover = false;
+    this.callbacks.onSelect(this.pickAt(e.clientX, e.clientY));
   }
 
   /** 화면이 다른 것에 덮여 있는 동안에는 그리기를 멈추고, 걷히면 바로 이어 그린다. */
@@ -793,11 +844,22 @@ export class WorldScene {
     this.scheduleFrame();
   }
 
+  /** 큰 모달 대화상자가 열려 있는 동안에는 뒤의 3D 장면을 곁눈질(초당 3장)으로 낮춘다. */
+  setDialogOpen(open: boolean): void {
+    if (open === this.dialogOpen) return;
+    this.dialogOpen = open;
+    if (!open) {
+      this.lastSeenAt = performance.now();
+      this.wake();
+    }
+  }
+
   /**
    * 지금 몇 ms 간격으로 그릴지: 조작 중 0(주사율 그대로, 60Hz 넘는 화면은 박자를 걸러 60장 언저리 — ACTIVE_FRAME_MS), 가만히 두면 30장쯤, 곁눈질 화면이면 3장.
    * 카메라가 옮겨 가는 중(flight)이면 조작 중이다 — 닿으면 flight 는 지워진다.
    */
   private pace(now: number): number {
+    if (this.dialogOpen) return AMBIENT_FRAME_MS;
     if (this.flight !== null || now - this.lastInputAt < ACTIVE_MS || now < this.easeUntil) return 0;
     const quiet = now - Math.max(this.lastInputAt, this.lastSeenAt);
     return quiet > (touchDevice.matches ? AMBIENT_AFTER_TOUCH_MS : AMBIENT_AFTER_MS) || !document.hasFocus() ? AMBIENT_FRAME_MS : IDLE_FRAME_MS;
@@ -876,9 +938,23 @@ export class WorldScene {
     // 한두 프레임을 거른 간격이나 탭 전환 뒤의 긴 간격은 버린다(30Hz~360Hz).
     if (ms < 2.5 || ms > 34) return;
     const samples = this.refreshSamples;
-    samples.push(ms);
-    if (samples.length > 31) samples.shift();
-    if (samples.length >= 9) this.refreshMs = [...samples].sort((x, y) => x - y)[samples.length >> 1]!;
+    samples[this.refreshCursor] = ms;
+    this.refreshCursor = (this.refreshCursor + 1) % samples.length;
+    if (this.refreshCount < samples.length) this.refreshCount += 1;
+    const n = this.refreshCount;
+    if (n < 9) return;
+    // 재사용 버퍼에 옮겨 삽입 정렬로 중앙값을 구한다(n ≤ 31, 힙 할당 없음).
+    const sorted = this.refreshSorted;
+    for (let i = 0; i < n; i += 1) {
+      const v = samples[i]!;
+      let j = i - 1;
+      while (j >= 0 && sorted[j]! > v) {
+        sorted[j + 1] = sorted[j]!;
+        j -= 1;
+      }
+      sorted[j + 1] = v;
+    }
+    this.refreshMs = sorted[n >> 1]!;
   }
 
   private frame(): void {
@@ -886,6 +962,10 @@ export class WorldScene {
     // 이름표의 깜빡임과 일하는 로고는 이 프레임에 묻어 넘어간다 — 따로 화면을 내보내지 않게.
     beat(now, Math.min(now - this.lastFrameAt, AMBIENT_FRAME_MS));
     this.lastFrameAt = now;
+    if (this.hasPendingHover) {
+      this.hasPendingHover = false;
+      this.setHover(this.pickAt(this.pendingHoverX, this.pendingHoverY));
+    }
 
     const dt = Math.min(this.clock.getDelta(), MAX_STEP_S);
     const t = this.clock.elapsedTime;

@@ -185,35 +185,48 @@ interface Style {
   strike?: boolean;
 }
 
-function applySgr(style: Style, params: number[]): Style {
+export function applySgr(style: Style, params: number[]): Style {
   let s = style;
+  let cloned = false;
+  const mut = (): Style => {
+    if (!cloned) {
+      s = { ...s };
+      cloned = true;
+    }
+    return s;
+  };
   for (let i = 0; i < params.length; i += 1) {
     const p = params[i]!;
-    if (p === 0) s = {};
-    else if (p === 1) s = { ...s, bold: true };
-    else if (p === 2) s = { ...s, dim: true };
-    else if (p === 3) s = { ...s, italic: true };
-    else if (p === 4) s = { ...s, underline: true };
-    else if (p === 7) s = { ...s, inverse: true };
-    else if (p === 9) s = { ...s, strike: true };
-    else if (p === 22) s = { ...s, bold: false, dim: false };
-    else if (p === 23) s = { ...s, italic: false };
-    else if (p === 24) s = { ...s, underline: false };
-    else if (p === 27) s = { ...s, inverse: false };
-    else if (p === 29) s = { ...s, strike: false };
-    else if (p >= 30 && p <= 37) s = { ...s, fg: color256(p - 30) };
-    else if (p >= 90 && p <= 97) s = { ...s, fg: color256(p - 90 + 8) };
-    else if (p === 39) s = { ...s, fg: undefined };
-    else if (p >= 40 && p <= 47) s = { ...s, bg: color256(p - 40) };
-    else if (p >= 100 && p <= 107) s = { ...s, bg: color256(p - 100 + 8) };
-    else if (p === 49) s = { ...s, bg: undefined };
+    if (p === 0) {
+      s = {};
+      cloned = true;
+    } else if (p === 1) mut().bold = true;
+    else if (p === 2) mut().dim = true;
+    else if (p === 3) mut().italic = true;
+    else if (p === 4) mut().underline = true;
+    else if (p === 7) mut().inverse = true;
+    else if (p === 9) mut().strike = true;
+    else if (p === 22) {
+      const m = mut();
+      m.bold = false;
+      m.dim = false;
+    } else if (p === 23) mut().italic = false;
+    else if (p === 24) mut().underline = false;
+    else if (p === 27) mut().inverse = false;
+    else if (p === 29) mut().strike = false;
+    else if (p >= 30 && p <= 37) mut().fg = color256(p - 30);
+    else if (p >= 90 && p <= 97) mut().fg = color256(p - 90 + 8);
+    else if (p === 39) mut().fg = undefined;
+    else if (p >= 40 && p <= 47) mut().bg = color256(p - 40);
+    else if (p >= 100 && p <= 107) mut().bg = color256(p - 100 + 8);
+    else if (p === 49) mut().bg = undefined;
     else if (p === 38 || p === 48) {
       const key = p === 38 ? "fg" : "bg";
       if (params[i + 1] === 5) {
-        s = { ...s, [key]: color256(params[i + 2] ?? 0) };
+        mut()[key] = color256(params[i + 2] ?? 0);
         i += 2;
       } else if (params[i + 1] === 2) {
-        s = { ...s, [key]: `rgb(${params[i + 2] ?? 0},${params[i + 3] ?? 0},${params[i + 4] ?? 0})` };
+        mut()[key] = `rgb(${params[i + 2] ?? 0},${params[i + 3] ?? 0},${params[i + 4] ?? 0})`;
         i += 4;
       }
     }
@@ -274,6 +287,16 @@ const IMAGE_ORIGIN = "\u0305\u0305";
 
 /** 터미널 입력창의 커서 자리 표식(유니코드 비문자). cells() 가 폭 0 의 막대 요소(.caret)로 바꾼다. */
 const CARET_MARK = "\uFDD0";
+/** kitty 이미지 자리표시 1칸(자리표시 + 뒤따르는 결합 문자들). plainText 가 renderLine 과 같은 공백 1칸으로 바꾼다. */
+const IMAGE_CELL_RE = /\u{10EEEE}[\p{M}\u200D\u1160-\u11FF]*/gu;
+
+/** renderLine 이 만드는 textContent 와 동일한 평문(DOM 생성 없이 오프스크린 줄 판별용). */
+export function plainText(raw: string): string {
+  let text = raw.includes("\x1b") ? raw.replace(ESCAPE, "") : raw;
+  if (text.includes(CARET_MARK)) text = text.replaceAll(CARET_MARK, "");
+  if (text.includes(IMAGE_CELL)) text = text.replace(IMAGE_CELL_RE, " ");
+  return text;
+}
 
 /** 한 줄 안의 글을 칸에 맞춰 노드로 만든다. */
 function cells(text: string, into: HTMLElement): void {
@@ -449,7 +472,7 @@ interface BoxForm {
   cutPanel?: { cut: number; lines: Array<string | null>; joins: Map<number, PanelJoin[]> };
 }
 
-function boxForm(group: readonly Row[]): BoxForm {
+function boxForm(group: ReadonlyArray<{ text: string; line: string }>): BoxForm {
   const texts = group.map((r) => r.text);
   const drop = blankColumns(texts);
   const shown = drop ? texts.map((t) => dropColumns(t, drop)) : texts;
@@ -2487,7 +2510,7 @@ export class TermScreen {
     // 같은 화면에 다시 붙는 것이면, 새 화면이 올 때까지 보던 것을 그대로 둔다.
     if (!same || !this.raw) {
       this.raw = undefined;
-      this.clear(t("화면을 읽는 중…"));
+      this.resetMessage(t("화면을 읽는 중…"));
     }
     // 손가락으로 쓰는 기기(휴대폰·태블릿)는 흐르는 화면을 초당 4번까지만 받는다 — 배터리와 발열 때문이다(서버의 TERM_CALM_LIVE_MS).
     const calm = this.options.live && matchMedia("(pointer: coarse)").matches ? "&calm=1" : "";
@@ -2512,7 +2535,7 @@ export class TermScreen {
     const gone = () => {
       this.stop();
       this.raw = undefined;
-      this.clear(t("이 pane 은 닫혔습니다."));
+      this.resetMessage(t("이 pane 은 닫혔습니다."));
       this.onGone?.();
     };
     source.addEventListener("gone", gone);
@@ -2648,13 +2671,36 @@ export class TermScreen {
     return this.source !== undefined;
   }
 
-  private clear(message: string): void {
+  /** 스트림을 멈추고 그려 둔 터미널 DOM 과 내부 버퍼를 즉시 해제한다(창 닫기·미리보기 숨김용). */
+  clear(): void {
+    this.stop();
+    this.paneId = "";
+    this.back = 0;
+    this.raw = undefined;
     this.rows = [];
     this.rawRows = 0;
     this.rawCols = 0;
     this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
+    this.boxForms.clear();
+    this.band = undefined;
+    this.gridded = false;
+    this.footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
+    this.savedTop = 0;
+    this.el.replaceChildren();
+  }
+
+  private resetMessage(message: string): void {
+    this.rows = [];
+    this.rawRows = 0;
+    this.rawCols = 0;
+    this.flowOrigins = undefined;
+    this.splitView = undefined;
+    this.splitHint = 0;
+    this.boxForms.clear();
+    this.band = undefined;
+    this.gridded = false;
     this.el.textContent = message;
   }
 
@@ -2818,14 +2864,18 @@ export class TermScreen {
     const reflow = this.flowing;
     if (this.untuned) this.tune();
     // 앞서 그린 줄 가운데 글과 스타일이 같은 것은 요소를 그대로 쓴다. 글자를 치면 그 한 줄만 다시 만든다(큰 화면에서
-    // 0.3ms — 전부 새로 만들면 20ms 안팎). 화면이 통째로 밀릴 때는 줄을 다시 써도 배치 값이 그대로라 덕을 보지 못한다.
-    const pool = new Map<string, Row[]>();
-    for (let i = this.rows.length - 1; i >= 0; i -= 1) {
-      const row = this.rows[i]!;
-      const same = pool.get(row.key);
-      if (same) same.push(row);
-      else pool.set(row.key, [row]);
-    }
+    // 0.3ms — 전부 새로 만들면 20ms 안팎). 데스크톱 기본 경로(!reflow && !tail && live)는 matchRows 가 자체 매칭하므로
+    // pool 을 실제로 쓰는 분기에서만 만든다.
+    const buildPool = (): Map<string, Row[]> => {
+      const p = new Map<string, Row[]>();
+      for (let i = this.rows.length - 1; i >= 0; i -= 1) {
+        const row = this.rows[i]!;
+        const same = p.get(row.key);
+        if (same) same.push(row);
+        else p.set(row.key, [row]);
+      }
+      return p;
+    };
 
     // 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)은 좌·우를 독립 풀·컨테이너로 그린다.
     // 합쳐진 1줄을 통째로 키로 삼으면 한쪽만 굴려도 모든 줄의 키가 달라져 85줄(2,400+ span)을 매 프레임 갈아엎는다.
@@ -2833,6 +2883,7 @@ export class TermScreen {
     const live = this.back === 0;
     const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint) : null;
     if (split) {
+      const pool = buildPool();
       this.flowOrigins = undefined;
       this.splitHint = split.col;
       const prev = this.splitView;
@@ -2954,6 +3005,7 @@ export class TermScreen {
       if (this.pinned && changed) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
+    const pool = buildPool();
     let style: Style = {};
     const trackFlow = reflow && !tail && live;
     let origins: FlowOrigin[] | undefined;
@@ -2966,33 +3018,63 @@ export class TermScreen {
     } else {
       flowed = raw;
     }
-    let rows = (live ? this.decorateInput(flowed) : flowed).map((full) => {
-      const line = reflow ? trimTrailing(full) : full;
-      const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
-      // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
-      style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
-      return row;
-    });
-    this.rows = rows;
-    if (tail || reflow || this.back > 0) {
-      let end = rows.length;
-      while (end > 1 && rows[end - 1]!.text.trim() === "") end -= 1;
-      if (end < rows.length) {
-        rows = rows.slice(0, end);
-        if (origins) origins = origins.slice(0, end);
-      }
-    }
-    let footerAt = reflow && this.fitFooter ? footerStart(rows.map((r) => r.text)) : -1;
-    // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
-    // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
-    const whole = rows;
-    const grids = reflow ? gridRanges(whole.map((r) => r.text), footerAt >= 0 ? footerAt : whole.length) : [];
+    const decorated = live ? this.decorateInput(flowed) : flowed;
+    let rows: Row[];
+    let whole: Array<{ key: string; text: string; line: string }>;
+    let wholeTexts: string[];
     let offset = 0;
     if (tail) {
-      offset = Math.max(0, rows.length - tail);
-      rows = rows.slice(-tail);
-      if (footerAt >= 0) footerAt = Math.max(0, footerAt - offset);
+      // 미리보기(tail)에서는 오프스크린 상단 줄의 DOM 을 만들지 않고, 표·박스·상태줄 판별과 SGR 전파에 필요한 최소 평문만 계산한다.
+      let end = decorated.length;
+      while (end > 1 && plainText(decorated[end - 1]!).trim() === "") end -= 1;
+      offset = Math.max(0, end - tail);
+      whole = new Array<{ key: string; text: string; line: string }>(end);
+      wholeTexts = new Array<string>(end);
+      for (let i = 0; i < offset; i += 1) {
+        const full = decorated[i]!;
+        const line = reflow ? trimTrailing(full) : full;
+        const text = plainText(line);
+        whole[i] = { key: styleKey(style) + line, text, line };
+        wholeTexts[i] = text;
+        if (full.includes("\x1b")) style = tailStyle(style, full);
+      }
+      rows = new Array<Row>(end - offset);
+      for (let i = offset; i < end; i += 1) {
+        const full = decorated[i]!;
+        const line = reflow ? trimTrailing(full) : full;
+        const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
+        // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
+        style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+        rows[i - offset] = row;
+        whole[i] = row;
+        wholeTexts[i] = row.text;
+      }
+      this.rows = rows.slice();
+    } else {
+      rows = decorated.map((full) => {
+        const line = reflow ? trimTrailing(full) : full;
+        const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
+        // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
+        style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+        return row;
+      });
+      this.rows = rows;
+      if (reflow || this.back > 0) {
+        let end = rows.length;
+        while (end > 1 && rows[end - 1]!.text.trim() === "") end -= 1;
+        if (end < rows.length) {
+          rows = rows.slice(0, end);
+          if (origins) origins = origins.slice(0, end);
+        }
+      }
+      whole = rows;
+      wholeTexts = rows.map((r) => r.text);
     }
+    let footerAt = reflow && this.fitFooter ? footerStart(wholeTexts) : -1;
+    // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
+    // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
+    const grids = reflow ? gridRanges(wholeTexts, footerAt >= 0 ? footerAt : whole.length) : [];
+    if (tail && footerAt >= 0) footerAt = Math.max(0, footerAt - offset);
     // 상태줄이 하한 크기에서도 넘쳐 끝이 잘리면(넓은 pane 을 좁은 곳에서 볼 때) 줄이지 않고 펴서 접는다.
     let unfolded = false;
     /** 앞줄에 이어 붙여 그리지 않을 줄. */
@@ -3060,9 +3142,10 @@ export class TermScreen {
         if (!lines) continue;
         if (rows === this.rows) rows = rows.slice();
         const dropCols = form.drop ?? undefined;
-        group.forEach((row, i) => {
+        group.forEach((_, i) => {
           const at = top + i - offset;
           if (at < 0) return;
+          const row = rows[at]!;
           const line = lines[i];
           if (line === null) {
             (gone ??= new Set()).add(at);
@@ -3984,7 +4067,7 @@ export class TermOverlay {
     this.keys.release();
     this.leave();
     this.root.hidden = true;
-    this.screen.stop();
+    this.screen.clear();
     this.onToggle?.(false);
   }
 

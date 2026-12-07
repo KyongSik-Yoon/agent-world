@@ -12,8 +12,11 @@ if (typeof globalThis.location === "undefined") {
 }
 if (typeof globalThis.document === "undefined") {
   (globalThis as unknown as Record<string, unknown>).document = {
+    hidden: false,
     documentElement: { lang: "ko" },
     head: { append: () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
     createElement: () => ({ textContent: "" }),
   };
 }
@@ -25,7 +28,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, stackPanes, undropCol } = await import("./term.ts");
+const { applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -179,5 +182,30 @@ describe("flow 클릭 좌표 역매핑", () => {
     expect(sideOrigins[1]).toEqual({ row: 2, col: 25 });
     expect(mapFlowCell(sideOrigins[1]!, 2)).toEqual({ col: 28, row: 2 });
     expect(sideOrigins[3]).toEqual({ row: 1, col: 0 });
+  });
+});
+
+describe("applySgr 와 plainText", () => {
+  test("applySgr 은 입력 스타일을 변형하지 않고 복합 SGR 파라미터를 정확히 적용한다", () => {
+    const base = { fg: "rgb(10,20,30)", dim: true };
+    const next = applySgr(base, [1, 38, 2, 255, 128, 64, 48, 5, 235, 4]);
+    expect(base).toEqual({ fg: "rgb(10,20,30)", dim: true });
+    expect(next).toEqual({
+      fg: "rgb(255,128,64)",
+      bg: "rgb(38,38,38)",
+      bold: true,
+      dim: true,
+      underline: true,
+    });
+    const reset = applySgr(next, [0, 3, 22]);
+    expect(reset).toEqual({ italic: true, bold: false, dim: false });
+    // 변경이 없는 파라미터는 입력 객체를 복사하지 않고 그대로 돌려준다.
+    expect(applySgr(base, [999])).toBe(base);
+  });
+
+  test("plainText 는 ANSI 코드·커서 표식·kitty 이미지 자리표시를 평문화한다", () => {
+    expect(plainText("\x1b[1;38;2;255;0;0mhello\x1b[0m\uFDD0")).toBe("hello");
+    expect(plainText("\u{10EEEE}\u0305\u0305\u{10EEEE}\u0305abc")).toBe("  abc");
+    expect(plainText("plain text")).toBe("plain text");
   });
 });

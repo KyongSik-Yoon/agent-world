@@ -50,6 +50,8 @@ function resetClock(at: number): string {
 export class UsageChip {
   private readonly btn = document.getElementById("btn-usage") as HTMLButtonElement;
   private views: UsageView[] = [];
+  /** 직전에 받은 배열 참조 — 스냅샷 패치에서 사용량이 그대로면 직렬화 없이 건너뛴다. */
+  private lastViews: UsageView[] | undefined;
   /** 단추에 그린 것. 같으면 다시 그리지 않는다. */
   private drawn = "";
   private dlg: HTMLDialogElement | undefined;
@@ -58,10 +60,15 @@ export class UsageChip {
   constructor() {
     this.btn.addEventListener("click", () => this.open());
     // 창을 열어 둔 동안 "3시간 뒤" 같은 말이 흐르게 한다.
-    setInterval(() => this.dlg && this.fill(), 30_000);
+    setInterval(() => {
+      if (document.hidden || !this.dlg) return;
+      this.fill();
+    }, 30_000);
   }
 
   update(views: UsageView[]): void {
+    if (views === this.lastViews) return;
+    this.lastViews = views;
     const stamp = JSON.stringify(views);
     if (stamp === this.drawn) return;
     this.drawn = stamp;

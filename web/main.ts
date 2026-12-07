@@ -432,7 +432,15 @@ notifyBtn.addEventListener("click", async () => {
 });
 // 켜 둔 브라우저는 열 때마다 구독을 다시 맞춘다(서버가 기록을 잃었거나 브라우저가 구독을 갈았을 수 있다). 화면이 뜬 뒤로 미룬다.
 if (notify && pushable) {
-  setTimeout(() => void subscribePush().then((ok) => (pushed = ok && notify)), 3000);
+  setTimeout(
+    () =>
+      void subscribePush().then((ok) => {
+        pushed = ok && notify;
+        // 구독이 끝나기 전에 이미 화면이 가려졌으면 이제 푸시가 대신 알리므로 연결을 닫는다.
+        if (pushed && document.visibilityState === "hidden") parkStream();
+      }),
+    3000,
+  );
   askOnFirstTouch();
 }
 
@@ -569,12 +577,16 @@ function announce(snapshot: WorldSnapshot): void {
 /** 다시 붙기를 직접 시도할 때의 간격(ms). 실패가 이어지면 조금씩 늘린다. */
 let retryMs = 1000;
 
-function show(snapshot: WorldSnapshot): void {
+/** 가장 최근에 받은 스냅샷. 화면이 가려진 동안 시각 반영을 미뤘다가 돌아올 때 쓴다. */
+let latest: WorldSnapshot | undefined;
+/** 화면이 가려진 동안 새 스냅샷이 와서 시각 반영이 밀려 있는지. */
+let pendingVisual = false;
+
+function applyVisual(snapshot: WorldSnapshot): void {
   // 이름 붙은 herdr 세션이면 그 이름을 함께 보여 준다 — 세션마다 띄운 화면이 여럿일 때 어느 것인지 알 수 있게.
   const session = snapshot.session ? ` (${snapshot.session})` : "";
   if (snapshot.herdr) hud.setConnection("live", t("herdr{session} 연결됨 · 에이전트 {n}", { session, n: snapshot.agents.length }), snapshot.session ? t("herdr 세션 {name}", { name: snapshot.session }) : "");
   else hud.setConnection("logs", t("herdr 없음 — 로그만으로 표시 · {n}", { n: snapshot.agents.length }), snapshot.herdrError?.[lang] ?? "");
-  announce(snapshot);
   scene.sync(snapshot);
   hud.update(snapshot);
   if (terminal.isOpen) {
@@ -589,6 +601,18 @@ function show(snapshot: WorldSnapshot): void {
   restoreView(snapshot);
   selectWanted(snapshot);
   buildBtn.hidden = !snapshot.herdr || !snapshot.control;
+}
+
+function show(snapshot: WorldSnapshot): void {
+  latest = snapshot;
+  announce(snapshot);
+  // 알림(비푸시)을 위해 연결을 열어 둔 백그라운드 탭에서는 알림만 내고 무거운 시각 동기화는 복귀 시 1회로 미룬다.
+  if (document.visibilityState === "hidden") {
+    pendingVisual = true;
+    return;
+  }
+  pendingVisual = false;
+  applyVisual(snapshot);
 }
 
 /** 이 문서를 받았을 때의 서버 화면 판. */
@@ -659,23 +683,37 @@ function connect(): void {
 /** 화면이 가려져 연결을 닫아 두었다. */
 let parked = false;
 
-// 닫아 둔 동안의 알림(푸시)을 켠 기기는 화면이 가려지면 연결을 닫는다. 열어 두면 주머니 속 휴대폰이 15초마다
-// 깨어나고, 서버는 보는 사람이 있는 줄 알고 1초마다 상태를 만든다. 푸시가 없는 탭은 이 연결로 알림을 띄우므로 둔다.
+/** 가려진 화면의 SSE 연결을 닫아 둔다. */
+function parkStream(): void {
+  if (!stream) return;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  stream.close();
+  stream = undefined;
+  parked = true;
+}
+
+// 알림을 껐거나 푸시 구독이 있는 탭은 화면이 가려지면 연결을 닫는다. 열어 두면 주머니 속 휴대폰이 15초마다 깨어나고,
+// 서버는 보는 사람이 있는 줄 알고 1초마다 상태를 만든다. 푸시 없이 알림만 켠 탭은 알림을 놓치지 않게 연결을 유지하되
+// 시각 동기화만 보류했다가 화면으로 돌아올 때 최신 스냅샷을 한 번에 반영한다.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
-    if (!pushed || !stream) return;
-    clearTimeout(retryTimer);
-    stream.close();
-    stream = undefined;
-    parked = true;
+    if (!notify || pushed) parkStream();
     return;
   }
-  if (!parked) return;
-  parked = false;
-  // 가려진 동안 바뀐 것은 푸시가 이미 알렸다 — 돌아와서 한꺼번에 다시 알리지 않는다. 서버가 그사이 새 판이 됐는지도 본다.
-  primed = false;
-  dropped = true;
-  connect();
+  if (parked) {
+    parked = false;
+    pendingVisual = false;
+    // 가려진 동안 바뀐 것은 푸시가 이미 알렸거나 알림이 꺼져 있었다 — 돌아와서 한꺼번에 알리지 않는다. 서버가 새 판이 됐는지도 본다.
+    primed = false;
+    dropped = true;
+    connect();
+    return;
+  }
+  if (pendingVisual && latest) {
+    pendingVisual = false;
+    applyVisual(latest);
+  }
 });
 
 // 전체 보기로: 서버에 전체 보기의 주소가 설정돼 있을 때만 보인다(이 서버가 중계를 겸하거나, AGENT_WORLD_ALL).
@@ -828,8 +866,54 @@ window.addEventListener("popstate", () => {
   topLayer()?.();
   syncBack();
 });
-// 대화상자는 여러 곳(집 짓기·이름 바꾸기 등)에서 열고 닫는다 — open 속성이 바뀔 때마다 맞춘다.
-new MutationObserver(() => syncBack()).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+/** 큰 읽기 대화상자(플랜·아티팩트·문서·리뷰)가 열려 있는지 장면에 알린다 — 작은 팝업(사용량 등)은 제외한다. */
+let dialogOpen = false;
+function syncDialog(): void {
+  const open = document.querySelector("dialog.plan-dlg[open], dialog.rv-dlg[open]") !== null;
+  if (open === dialogOpen) return;
+  dialogOpen = open;
+  scene.setDialogOpen(open);
+}
+
+function onDialogChange(): void {
+  syncBack();
+  syncDialog();
+}
+
+// 대화상자는 모두 document.body 직계 자식으로 열리고 닫힌다 — 문서 전체 subtree 감시(<details> 오탐 포함) 대신
+// body 직계 자식만 보고 각 <dialog> 에만 open 속성 옵저버를 붙였다가 제거 시 정리한다.
+const dialogWatchers = new Map<HTMLDialogElement, MutationObserver>();
+function watchDialog(node: Node): void {
+  if (!(node instanceof HTMLDialogElement) || dialogWatchers.has(node)) return;
+  const obs = new MutationObserver(onDialogChange);
+  obs.observe(node, { attributes: true, attributeFilter: ["open"] });
+  dialogWatchers.set(node, obs);
+}
+function unwatchDialog(node: Node): void {
+  if (!(node instanceof HTMLDialogElement)) return;
+  dialogWatchers.get(node)?.disconnect();
+  dialogWatchers.delete(node);
+}
+for (const child of document.body.children) watchDialog(child);
+new MutationObserver((records) => {
+  let changed = false;
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (node instanceof HTMLDialogElement) {
+        watchDialog(node);
+        changed = true;
+      }
+    }
+    for (const node of record.removedNodes) {
+      if (node instanceof HTMLDialogElement) {
+        unwatchDialog(node);
+        changed = true;
+      }
+    }
+  }
+  if (changed) onDialogChange();
+}).observe(document.body, { childList: true });
+syncDialog();
 // 새로 읽은 페이지가 지난번의 지킴 칸 위에서 시작하면 그 칸을 보통 칸으로 바꾼다. 뒤로 가서 걷으면 이전 칸의 문서를 새로 읽는다.
 if (onGuard()) history.replaceState(null, "");
 

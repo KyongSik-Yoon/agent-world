@@ -26,10 +26,27 @@ export interface Rig {
 }
 
 const DIM_TARGET = new THREE.Color("#7f8696");
+const DIM_TARGET_UNIFORM = { value: DIM_TARGET };
+
+/** 지오메트리의 모든 꼭짓점에 단일 선형 색 속성을 채운다(합친 메시에서 파츠별 색 구분용). */
+function fillVertexColor(geo: THREE.BufferGeometry, hex: string): THREE.BufferGeometry {
+  const c = new THREE.Color(hex);
+  const count = geo.getAttribute("position").count;
+  const colors = new Float32Array(count * 3);
+  for (let i = 0; i < count; i += 1) {
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  return geo;
+}
 
 /** 재질을 만들어 주고, 원래 색을 기억했다가 한꺼번에 가라앉히거나 되돌린다. */
 class Paint {
   private readonly entries: Array<{ mat: THREE.MeshStandardMaterial; base: THREE.Color }> = [];
+  /** 꼭짓점 색 합병 메시용 재질: mat.color 곱셈 대신 셰이더에서 DIM_TARGET 으로 선형 보간해 단일 재질과 1픽셀도 다르지 않게 한다. */
+  private readonly vertexMats: Array<{ mat: THREE.MeshStandardMaterial; uDim: { value: number } }> = [];
   /** 마지막으로 가라앉힌 정도 — 나중에 만든 재질(차림을 바꿀 때 생기는 것)도 같은 빛깔로 시작하게. */
   private amount = 0;
 
@@ -38,6 +55,21 @@ class Paint {
     const base = mat.color.clone();
     this.entries.push({ mat, base });
     if (this.amount) mat.color.copy(base).lerp(DIM_TARGET, this.amount * 0.62);
+    return mat;
+  }
+
+  vertexMat(opts: THREE.MeshStandardMaterialParameters = {}): THREE.MeshStandardMaterial {
+    const uDim = { value: this.amount * 0.62 };
+    const mat = new THREE.MeshStandardMaterial({ color: "#FFFFFF", vertexColors: true, roughness: 0.78, metalness: 0.02, flatShading: true, ...opts });
+    mat.customProgramCacheKey = () => "vertex-dim";
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uDim = uDim;
+      shader.uniforms.uDimTarget = DIM_TARGET_UNIFORM;
+      shader.fragmentShader =
+        "uniform float uDim;\nuniform vec3 uDimTarget;\n" +
+        shader.fragmentShader.replace("#include <color_fragment>", "#ifdef USE_COLOR\n\tdiffuseColor.rgb *= mix( vColor, uDimTarget, uDim );\n#endif");
+    };
+    this.vertexMats.push({ mat, uDim });
     return mat;
   }
 
@@ -51,11 +83,14 @@ class Paint {
 
   dim(amount: number): void {
     this.amount = amount;
-    for (const { mat, base } of this.entries) mat.color.copy(base).lerp(DIM_TARGET, amount * 0.62);
+    const k = amount * 0.62;
+    for (const { mat, base } of this.entries) mat.color.copy(base).lerp(DIM_TARGET, k);
+    for (const { uDim } of this.vertexMats) uDim.value = k;
   }
 
   dispose(): void {
     for (const { mat } of this.entries) mat.dispose();
+    for (const { mat } of this.vertexMats) mat.dispose();
   }
 }
 
@@ -76,8 +111,8 @@ const CLAWD_BODY_D = 0.86;
 const CLAWD_LEG_X = [-0.5875, -0.3875, 0.3875, 0.5875] as const;
 
 interface ClawdGeos {
+  /** 몸통과 윗면 하이라이트 띠(cap)를 꼭짓점 색으로 합친 공유 지오메트리. */
   torso: THREE.BufferGeometry;
-  cap: THREE.BufferGeometry;
   arm: THREE.BufferGeometry;
   legA: THREE.BufferGeometry;
   legB: THREE.BufferGeometry;
@@ -102,9 +137,11 @@ function clawdGeos(): ClawdGeos {
   // 다리 1·3 과 2·4 는 걷기·웅크리기 높이·비율이 항상 같아 쌍마다 한 덩어리로 합쳐 그린다.
   const pair = (indices: readonly [number, number], z: number): THREE.BufferGeometry =>
     mergeOwned(indices.map((idx) => new THREE.BoxGeometry(0.13, CLAWD_LEG_H + 0.04, 0.13).translate(CLAWD_LEG_X[idx]!, 0, z)));
+  // 몸통과 윗면의 밝은 베벨 띠(cap)는 항상 함께 움직이므로 꼭짓점 색으로 합쳐 그리기 호출을 절반으로 줄인다.
+  const torso = fillVertexColor(new THREE.BoxGeometry(CLAWD_BODY_W, CLAWD_BODY_H, CLAWD_BODY_D).translate(0, CLAWD_BODY_H / 2, 0), "#D77757");
+  const cap = fillVertexColor(new THREE.BoxGeometry(CLAWD_BODY_W - 0.14, 0.05, CLAWD_BODY_D - 0.14).translate(0, CLAWD_BODY_H + 0.012, 0), "#F09676");
   clawdGeosCache = {
-    torso: new THREE.BoxGeometry(CLAWD_BODY_W, CLAWD_BODY_H, CLAWD_BODY_D),
-    cap: new THREE.BoxGeometry(CLAWD_BODY_W - 0.14, 0.05, CLAWD_BODY_D - 0.14),
+    torso: mergeOwned([torso, cap]),
     arm: new THREE.BoxGeometry(0.22, 0.2, 0.32),
     legA: pair([0, 2], 0.2),
     legB: pair([1, 3], -0.2),
@@ -150,7 +187,7 @@ function clawd(seed: number): Rig {
   const BODY_H = CLAWD_BODY_H;
   const BODY_D = CLAWD_BODY_D;
 
-  const bodyMat = paint.mat("#D77757");
+  const bodyMat = paint.vertexMat();
   const armMat = paint.mat("#C4603F");
   const legMat = paint.mat("#9C4128");
   const eyeMat = paint.mat("#0B0B0E", { roughness: 0.35 });
@@ -160,15 +197,10 @@ function clawd(seed: number): Rig {
   body.position.y = LEG_H;
   root.add(body);
 
+  // 몸통과 윗면 베벨 띠(cap)가 합쳐진 단일 메시(원점은 body 기준).
   const torso = new THREE.Mesh(geos.torso, bodyMat);
   torso.castShadow = true;
-  torso.position.y = BODY_H / 2;
   body.add(torso);
-  // 윗면의 밝은 베벨 띠 — 로고의 하이라이트 면.
-  const cap = new THREE.Mesh(geos.cap, paint.mat("#F09676"));
-  cap.castShadow = true;
-  cap.position.y = BODY_H + 0.012;
-  body.add(cap);
 
   const arms: THREE.Group[] = [];
   for (const side of [-1, 1]) {
