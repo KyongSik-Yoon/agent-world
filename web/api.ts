@@ -99,6 +99,11 @@ export function sendInput(paneId: string, input: KeyInput): Promise<void> {
   return enqueue(paneId, () => post("/api/keys", { paneId, ...input }));
 }
 
+/** 마우스를 그 칸(1-based)으로 옮겼다고 pane 의 앱에 알린다(SGR 움직임). 앞서 보낸 키·클릭 뒤에 간다. */
+export function sendHover(paneId: string, col: number, row: number): Promise<void> {
+  return enqueue(paneId, () => post("/api/term/hover", { paneId, col, row }));
+}
+
 /**
  * 위로 넘겨 둔 앱 화면(스크롤백 없는 에이전트)을 맨 아래로 돌린다. 앞서 보낸 키 뒤에 간다. pages 는 이 화면이 넘긴 쪽 수 —
  * 화면에서 넘긴 정도를 읽을 수 없는 앱에만 쓴다.

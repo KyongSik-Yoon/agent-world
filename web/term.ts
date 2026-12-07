@@ -4,7 +4,7 @@
 // 터미널 에뮬레이터 없이 줄마다 span 으로 그리면 된다. 표와 테두리가 어긋나지 않도록 한글 같은
 // 전각 문자는 2칸, 글꼴에 없을 법한 기호는 1칸 너비의 상자에 넣는다.
 import { rideFrame } from "./beat.ts";
-import { get, post, sendInput, sendToBottom, headers } from "./api.ts";
+import { ApiError, get, post, sendHover, sendInput, sendToBottom, headers } from "./api.ts";
 import { withKey } from "./key.ts";
 import { tapOnPress } from "./haptic.ts";
 import { drawnClass } from "./cells.ts";
@@ -1999,6 +1999,62 @@ function matchRows(
   return { rows, end: style, same };
 }
 
+
+/** 고른 글의 한쪽 끝이 놓인 줄: 줄들이 담긴 요소, 그 안의 몇 번째 줄인지, 줄 글에서 몇 글자째인지, 그때의 줄 글. */
+interface HeldEnd {
+  box: Element;
+  index: number;
+  offset: number;
+  text: string;
+  node: Node;
+}
+
+function heldEnd(root: HTMLElement, node: Node | null, offset: number): HeldEnd | null {
+  if (!node || !root.contains(node)) return null;
+  let line: Node = node;
+  while (line.parentElement && line.parentElement !== root && !line.parentElement.classList.contains("term-pane")) line = line.parentElement;
+  const box = line.parentElement;
+  if (!box || !(line instanceof Element)) return null;
+  const range = document.createRange();
+  range.selectNodeContents(line);
+  range.setEnd(node, offset);
+  return { box, index: Array.prototype.indexOf.call(box.children, line), offset: range.toString().length, text: line.textContent ?? "", node };
+}
+
+function placeEnd(end: HeldEnd): { node: Node; offset: number } | null {
+  if (end.node.isConnected) return null;
+  const line = end.box.isConnected ? end.box.children[end.index] : undefined;
+  if (!line || line.textContent !== end.text) return null;
+  const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+  let left = end.offset;
+  let last: Text | null = null;
+  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    if (left <= n.data.length) return { node: n, offset: left };
+    left -= n.data.length;
+    last = n;
+  }
+  return last ? { node: last, offset: last.data.length } : { node: line, offset: 0 };
+}
+
+/**
+ * 화면을 다시 그리기 전에 부른다. 돌려준 함수를 그린 뒤에 부르면, 고른 글의 끝이 놓였던 줄이 **글은 그대로인 채** 새 요소로
+ * 갈렸을 때(색·강조만 바뀜 — 마우스를 올린 줄의 강조가 그렇다) 선택을 같은 자리에 되살린다. 글이 바뀐 줄은 건드리지 않는다.
+ * 고른 글이 없으면 아무 일도 하지 않는다.
+ */
+function holdSelection(root: HTMLElement): (() => void) | null {
+  const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const from = heldEnd(root, sel.anchorNode, sel.anchorOffset);
+  const to = heldEnd(root, sel.focusNode, sel.focusOffset);
+  if (!from || !to) return null;
+  return () => {
+    if (from.node.isConnected && to.node.isConnected) return;
+    const a = placeEnd(from) ?? (from.node.isConnected ? { node: sel.anchorNode ?? from.node, offset: sel.anchorOffset } : null);
+    const b = placeEnd(to) ?? (to.node.isConnected ? { node: sel.focusNode ?? to.node, offset: sel.focusOffset } : null);
+    if (a && b) sel.setBaseAndExtent(a.node, a.offset, b.node, b.offset);
+  };
+}
+
 /**
  * parent 의 자식을 nodes 로 맞춘다.
  * 기존 자식 중 상대 순서가 유지되는 가장 긴 부분 수열(LIS)은 그대로 두고,
@@ -2857,6 +2913,12 @@ export class TermScreen {
   }
 
   private draw(screen: readonly string[]): void {
+    const keep = holdSelection(this.el);
+    this.drawRows(screen);
+    keep?.();
+  }
+
+  private drawRows(screen: readonly string[]): void {
     let raw = screen;
     this.rawRows = raw.length;
     const tail = this.tailLimit();
@@ -3743,6 +3805,116 @@ export class TermKeys {
   }
 }
 
+/** 누름·뗌 하나. 글 선택 여부와 시각은 부르는 쪽이 DOM 에서 읽어 준다. */
+export interface PointerPress {
+  id: number;
+  x: number;
+  y: number;
+  button: number;
+  primary: boolean;
+  touch: boolean;
+  /** 지금 문서에 고른 글이 있는가. */
+  selected: boolean;
+}
+
+/** 빠른 두 번째 누름으로 치는 간격(ms)과 거리(px). 실제 터미널에서도 엔진이 이것을 더블클릭(낱말 복사)으로 받는다. */
+const DOUBLE_CLICK_MS = 350;
+const DOUBLE_CLICK_PX = 5;
+
+/**
+ * 크게 보기에서 누른 것을 앱에 보낼 클릭으로 칠지 가른다. 보내지 않는 것: 끌기(글 긁어 복사), 끌어 고른 글을 푸는 첫 누름,
+ * 빠른 두 번째 누름(앱의 더블클릭은 낱말을 PC 클립보드로 복사할 뿐이다).
+ *
+ * 더블·트리플 클릭으로 브라우저가 고른 낱말·줄은 다르게 다룬다: 그 다음 누름에서 지우고 그 누름은 보낸다. 끌어 고른 글처럼
+ * 다루던 판에는 버튼을 빠르게 두 번 누르면 브라우저가 그 낱말을 골라 두어, 다음 클릭이 "선택 풀기"로 말없이 버려졌다.
+ */
+export class ClickGate {
+  private down: { id: number; x: number; y: number; touch: boolean; hadSel: boolean } | null = null;
+  private last: { x: number; y: number; at: number } | null = null;
+  /** 지금 남은 선택이 여러 번 누르기(mousedown 의 detail ≥ 2)로 브라우저가 고른 것인가. */
+  private multiSel = false;
+
+  /** 누름(pointerdown). true 면 부르는 쪽이 남은 선택을 지운다 — 고른 낱말 위를 누르면 브라우저는 뗄 때까지 선택을 남긴다. */
+  press(p: PointerPress): boolean {
+    if (!p.primary || p.button !== 0) {
+      // 오른쪽 누름(복사 메뉴)은 고른 낱말을 건드리지 않는다.
+      this.down = null;
+      return false;
+    }
+    const clear = p.selected && this.multiSel;
+    this.down = { id: p.id, x: p.x, y: p.y, touch: p.touch, hadSel: p.selected && !this.multiSel };
+    this.multiSel = false;
+    return clear;
+  }
+
+  /** mousedown 의 detail(이어 누른 횟수). pointerdown 다음에 온다. 2 이상이면 브라우저가 낱말·줄을 고른다. */
+  count(detail: number): void {
+    if (detail >= 2) this.multiSel = true;
+  }
+
+  cancel(): void {
+    this.down = null;
+  }
+
+  /** 뗌(pointerup). 앱에 클릭을 보내야 하면 true. */
+  release(p: PointerPress, now: number): boolean {
+    const down = this.down;
+    this.down = null;
+    if (!down || !p.primary || p.id !== down.id || p.button !== 0 || down.hadSel) return false;
+    if (Math.hypot(p.x - down.x, p.y - down.y) >= (down.touch ? 10 : 5)) return false;
+    if (p.selected) return false;
+    if (!down.touch) {
+      const last = this.last;
+      this.last = { x: p.x, y: p.y, at: now };
+      if (last && now - last.at < DOUBLE_CLICK_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_CLICK_PX) return false;
+    }
+    return true;
+  }
+}
+
+/**
+ * 마우스 올리기(SGR 움직임)를 보낸다. 칸이 바뀔 때만 보내고, 앞서 보낸 것의 답을 기다리는 동안 움직인 것은 마지막 칸 하나로
+ * 모은다 — 포인터가 화면을 가로지르면 초당 수십 칸을 지나는데, 앱이 알아야 하는 것은 지금 있는 칸뿐이다.
+ */
+export class HoverSender {
+  private sent = "";
+  private want: { col: number; row: number } | null = null;
+  private busy = false;
+
+  constructor(private readonly send: (col: number, row: number) => Promise<unknown>) {}
+
+  move(col: number, row: number): void {
+    this.want = { col, row };
+    this.pump();
+  }
+
+  /** 포인터가 화면을 떠났거나 다른 pane 으로 옮겼다 — 다시 들어오면 같은 칸이라도 보낸다. */
+  reset(): void {
+    this.sent = "";
+    this.want = null;
+  }
+
+  private pump(): void {
+    const want = this.want;
+    if (this.busy || !want) return;
+    const at = `${want.col};${want.row}`;
+    if (at === this.sent) return;
+    this.sent = at;
+    this.busy = true;
+    void this.send(want.col, want.row)
+      .catch(() => {
+        // 못 보낸 칸은 버리고 다음 움직임에 다시 보낸다 — 곧바로 다시 보내면 pane 이 사라졌을 때 끝없이 되풀이한다.
+        // 알림은 띄우지 않는다 — 움직일 때마다 뜬다.
+        if (this.sent === at) this.sent = "";
+        if (this.want === want) this.want = null;
+      })
+      .finally(() => {
+        this.busy = false;
+        this.pump();
+      });
+  }
+}
+
 /**
  * 크게 보는 터미널. 화면 전체를 덮고, 열려 있는 동안 키 입력은 모두 pane 으로 간다.
  * 한글은 숨은 입력란으로 조합을 받아 완성된 글자만 보낸다. Shift+Esc 로 닫는다.
@@ -3786,6 +3958,15 @@ export class TermOverlay {
   private rollAt = "";
   private rollSide: "l" | "r" | "" = "";
   private rolling = false;
+  /** 마우스 올리기(SGR 움직임)를 보는 pane 으로. */
+  private readonly hover = new HoverSender((col, row) =>
+    sendHover(this.screen.pane, col, row).catch((e: unknown) => {
+      // 읽기 전용 월드(403)는 다시 열어도 받지 않는다 — 칸을 옮길 때마다 거절당할 요청을 보내지 않는다.
+      if (e instanceof ApiError && e.status === 403) this.hoverRefused = true;
+      throw e;
+    }),
+  );
+  private hoverRefused = false;
   onError: ((message: string) => void) | undefined;
   /** 보고 있던 pane 이 herdr 에서 사라져 창을 닫을 때 알린다. */
   onGone: ((title: string) => void) | undefined;
@@ -3933,46 +4114,50 @@ export class TermOverlay {
       this.ime.focus();
     });
     // 전체 화면 Claude Code(desk-look 등)의 버튼·오른쪽 패널 포커스를 위해, 드래그·선택이 아닌 좌클릭·모바일 탭을 SGR 마우스 클릭으로 보낸다.
-    let clickDown: { id: number; x: number; y: number; hadSel: boolean; touch: boolean } | null = null;
-    let lastMouseClick: { x: number; y: number; at: number } | null = null;
+    // 무엇을 보낼지는 ClickGate 가 가른다.
+    const clicks = new ClickGate();
+    const selected = (): boolean => Boolean(window.getSelection()?.toString());
+    const press = (e: PointerEvent): PointerPress => ({
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      button: e.button,
+      primary: e.isPrimary,
+      touch: e.pointerType === "touch",
+      selected: selected(),
+    });
     let touchClickSent = false;
     el.addEventListener("pointerdown", (e) => {
       touchClickSent = false;
-      if (e.isPrimary && e.button === 0) {
-        clickDown = {
-          id: e.pointerId,
-          x: e.clientX,
-          y: e.clientY,
-          hadSel: Boolean(window.getSelection()?.toString()),
-          touch: e.pointerType === "touch",
-        };
-      } else {
-        clickDown = null;
-      }
+      if (clicks.press(press(e))) window.getSelection()?.removeAllRanges();
     });
-    el.addEventListener("pointercancel", () => {
-      clickDown = null;
+    el.addEventListener("mousedown", (e) => {
+      if (e.button === 0) clicks.count(e.detail);
     });
+    el.addEventListener("pointercancel", () => clicks.cancel());
     el.addEventListener("pointerup", (e) => {
-      const down = clickDown;
-      clickDown = null;
-      if (!down || !e.isPrimary || e.pointerId !== down.id || e.button !== 0 || down.hadSel) return;
-      const slop = down.touch ? 10 : 5;
-      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= slop) return;
-      if (window.getSelection()?.toString()) return;
-      if (!down.touch) {
-        const now = performance.now();
-        const isDbl = lastMouseClick !== null && now - lastMouseClick.at < 350 && Math.hypot(e.clientX - lastMouseClick.x, e.clientY - lastMouseClick.y) < 5;
-        lastMouseClick = { x: e.clientX, y: e.clientY, at: now };
-        if (isDbl) return;
-      }
+      if (!clicks.release(press(e), performance.now())) return;
       if (!this.wheels || this.screen.scrollback > 0) return;
       const pos = this.screen.hitCell(e.clientX, e.clientY, this.cols, this.rows);
       if (!pos) return;
-      if (down.touch) touchClickSent = true;
+      if (e.pointerType === "touch") touchClickSent = true;
       this.keys.flush();
       this.keys.send({ text: `\x1b[<0;${pos.col};${pos.row}M\x1b[<0;${pos.col};${pos.row}m`, raw: true }, this.screen.pane, false);
     });
+    // 마우스 올리기: 실제 터미널처럼 포인터가 칸을 옮길 때마다 알린다(Claude Code 는 모든 움직임 추적 ?1003h 를 켠다) —
+    // desk-look 질문 카드의 선택지 미리보기, 패널 줄 강조가 이것으로 뜬다. 단추를 누른 채 움직이는 것(끌기)은 브라우저의 글 긁기로
+    // 두고 보내지 않는다. 손가락·펜은 올려 둘 수가 없다.
+    // 고른 글이 있는 동안에도 보내지 않는다 — 올리기로 강조가 바뀐 줄은 새 요소로 다시 그려지고, 선택의 끝이 그 줄에 걸려 있으면
+    // 복사하기 전에 선택이 사라진다. 다음 누름이 선택을 풀면 다시 보낸다.
+    el.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse" || e.buttons !== 0 || !this.wheels || this.screen.scrollback > 0) return;
+      // 줄 접기(좁은 창) 화면은 칸을 거꾸로 셈해야 한다 — 클릭은 그렇게 보내지만 움직일 때마다 하기엔 무겁고 아직 재지 않았다.
+      if (this.screen.flow || this.hoverRefused) return;
+      if (window.getSelection()?.isCollapsed === false) return;
+      const pos = this.screen.hitCell(e.clientX, e.clientY, this.cols, this.rows);
+      if (pos) this.hover.move(pos.col, pos.row);
+    });
+    el.addEventListener("pointerleave", () => this.hover.reset());
     this.body.addEventListener("mouseup", () => {
       // 모바일 탭으로 터미널 버튼을 눌렀으면 가상 자판을 강제로 띄우지 않는다.
       if (touchClickSent) {
@@ -4050,6 +4235,7 @@ export class TermOverlay {
     this.rollRest = 0;
     this.rollAt = "";
     this.rollSide = "";
+    this.hover.reset();
     void get<{ page: boolean; wheel?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
       .then((r) => {
         if (this.screen.pane !== paneId) return;

@@ -47,7 +47,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -354,5 +354,130 @@ describe("TermKeys 한글 IME 연속 코드 에코 차단", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("ClickGate", () => {
+  const at = (x: number, y: number, o: Partial<{ id: number; button: number; primary: boolean; touch: boolean; selected: boolean }> = {}) => ({
+    id: 1,
+    x,
+    y,
+    button: 0,
+    primary: true,
+    touch: false,
+    selected: false,
+    ...o,
+  });
+  /** 누르고 떼기 한 번. mousedown 의 detail 도 준다. */
+  const click = (g: InstanceType<typeof ClickGate>, x: number, y: number, now: number, detail = 1, sel: { down?: boolean; up?: boolean } = {}) => {
+    const clear = g.press(at(x, y, { selected: sel.down ?? false }));
+    g.count(detail);
+    return { clear, sent: g.release(at(x, y, { selected: sel.up ?? false }), now) };
+  };
+
+  test("한 번 누르면 보낸다, 끌면 보내지 않는다", () => {
+    const g = new ClickGate();
+    expect(click(g, 100, 100, 0).sent).toBe(true);
+    g.press(at(100, 100));
+    expect(g.release(at(120, 100), 1000)).toBe(false);
+  });
+
+  test("빠른 두 번째 누름은 버린다(앱의 더블클릭은 낱말 복사일 뿐)", () => {
+    const g = new ClickGate();
+    expect(click(g, 100, 100, 0).sent).toBe(true);
+    // 두 번째 누름: 브라우저가 낱말을 골라 둔다(detail 2, 뗄 때 선택이 있다).
+    expect(click(g, 100, 100, 120, 2, { up: true }).sent).toBe(false);
+  });
+
+  test("더블클릭이 고른 낱말은 다음 누름에서 지우고 그 누름은 보낸다", () => {
+    const g = new ClickGate();
+    click(g, 100, 100, 0);
+    click(g, 100, 100, 120, 2, { up: true });
+    // 다른 단추를 누른다 — 낱말이 아직 골라져 있다.
+    const next = click(g, 300, 100, 900, 1, { down: true });
+    expect(next.clear).toBe(true);
+    expect(next.sent).toBe(true);
+  });
+
+  test("끌어 고른 글을 푸는 첫 누름은 여전히 버린다", () => {
+    const g = new ClickGate();
+    // 끌어서 고른다(detail 1, 움직임).
+    g.press(at(100, 100));
+    g.count(1);
+    expect(g.release(at(200, 100, { selected: true }), 0)).toBe(false);
+    const next = click(g, 300, 100, 900, 1, { down: true });
+    expect(next.clear).toBe(false);
+    expect(next.sent).toBe(false);
+    // 그다음은 보낸다.
+    expect(click(g, 300, 100, 2000).sent).toBe(true);
+  });
+
+  test("오른쪽 누름(복사 메뉴)은 더블클릭이 고른 낱말을 남긴다", () => {
+    const g = new ClickGate();
+    click(g, 100, 100, 0);
+    click(g, 100, 100, 120, 2, { up: true });
+    expect(g.press(at(100, 100, { button: 2, selected: true }))).toBe(false);
+    g.release(at(100, 100, { button: 2, selected: true }), 500);
+    // 복사한 뒤의 왼쪽 누름은 여전히 낱말을 지우고 보낸다.
+    const next = click(g, 300, 100, 900, 1, { down: true });
+    expect(next).toEqual({ clear: true, sent: true });
+  });
+
+  test("손가락 두 번 두드리기는 둘 다 보낸다", () => {
+    const g = new ClickGate();
+    const tap = (now: number) => {
+      g.press(at(100, 100, { touch: true }));
+      return g.release(at(102, 101, { touch: true }), now);
+    };
+    expect(tap(0)).toBe(true);
+    expect(tap(150)).toBe(true);
+  });
+});
+
+describe("HoverSender", () => {
+  test("칸이 바뀔 때만 보내고, 보내는 동안 움직인 것은 마지막 칸 하나로 모은다", async () => {
+    const sent: string[] = [];
+    let finish: (() => void) | undefined;
+    const h = new HoverSender((col, row) => {
+      sent.push(`${col};${row}`);
+      return new Promise<void>((r) => (finish = r));
+    });
+    h.move(10, 5);
+    h.move(10, 5);
+    h.move(11, 5);
+    h.move(12, 5);
+    h.move(13, 6);
+    expect(sent).toEqual(["10;5"]);
+    finish!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toEqual(["10;5", "13;6"]);
+    finish!();
+    await Promise.resolve();
+    await Promise.resolve();
+    h.move(13, 6);
+    expect(sent).toEqual(["10;5", "13;6"]);
+  });
+
+  test("화면을 떠났다 들어오면 같은 칸도 다시 보내고, 못 보낸 칸은 다음 움직임에 다시 보낸다", async () => {
+    const sent: string[] = [];
+    let fail = false;
+    const h = new HoverSender((col, row) => {
+      sent.push(`${col};${row}`);
+      return fail ? Promise.reject(new Error("x")) : Promise.resolve();
+    });
+    h.move(1, 1);
+    await new Promise((r) => setTimeout(r, 0));
+    h.reset();
+    h.move(1, 1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toEqual(["1;1", "1;1"]);
+    fail = true;
+    h.move(2, 2);
+    await new Promise((r) => setTimeout(r, 0));
+    fail = false;
+    h.move(2, 2);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toEqual(["1;1", "1;1", "2;2", "2;2"]);
   });
 });

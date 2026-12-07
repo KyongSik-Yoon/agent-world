@@ -68,6 +68,8 @@ const WATCH_FRESH_MS = 1500;
 /** 키 입력이 이어지는 동안에는 월드 스냅샷을 다시 만들지 않고, 멎은 뒤에 한 번 만든다. */
 const KEYS_REFRESH_MS = 300;
 const MAX_BACK_LINES = 2000;
+/** 마우스 좌표(1-based 칸)의 상한 — SGR 마우스는 더 큰 값도 받지만 이보다 큰 터미널은 없다. */
+const MAX_CELL = 9999;
 const MAX_TEXT = 200_000;
 /** 완료 알림에 쓴 답장의 길이. */
 const MAX_REPLY = 4000;
@@ -186,6 +188,8 @@ async function isDir(path: string): Promise<boolean> {
 interface Watcher {
   /** 방금 입력이 들어갔다 — 기다리지 말고 지금 다시 읽는다. */
   poke(): void;
+  /** 화면이 곧 바뀔 것이다 — 바뀌는 동안의 간격으로 당긴다(친 글자만큼 서두르지는 않는다). */
+  wake(): void;
   /** 마지막으로 읽기에 성공한 시각. */
   okAt: number;
 }
@@ -264,6 +268,15 @@ class TermPoller implements Watcher {
     this.pokedAt = Date.now();
     if (this.reading) this.stale = true;
     else void this.loop();
+  }
+
+  /**
+   * 화면이 곧 바뀔 것이다(마우스 올리기) — 바뀌는 동안의 간격(TERM_LIVE_MS)으로 당긴다. poke 의 25ms 는 친 글자를 곧바로
+   * 보이게 하려는 것이라, 포인터가 움직이는 내내 그 간격으로 읽으면 herdr 를 쉬지 않고 두드린다.
+   */
+  wake(): void {
+    this.changedAt = Date.now();
+    this.reschedule();
   }
 
   private wait(now = Date.now()): number {
@@ -416,6 +429,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
   const poke = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.poke());
+  const wake = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.wake());
   const watched = (paneId: string): boolean => {
     const set = watchers.get(paneId);
     if (!set) return false;
@@ -793,6 +807,23 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         clearTimeout(keysRefresh);
         keysRefresh = setTimeout(refresh, KEYS_REFRESH_MS);
       },
+    ),
+    // 마우스 올리기 — 크게 보기에서 포인터가 칸을 옮길 때마다 SGR 움직임(버튼 없음, 35)을 보낸다. 실제 터미널(herdr 클라이언트)도
+    // 마우스 추적을 켠 앱(Claude Code: ?1003h)에는 움직일 때마다 이것을 넘긴다 — desk-look 질문 카드의 선택지 미리보기와 줄 강조가
+    // 이것으로 뜬다. 바이트는 여기서 만든다(좌표만 받는다). 월드 스냅샷은 다시 만들지 않는다 — 에이전트 상태와 상관없다.
+    "/api/term/hover": mutate(
+      async (body) => {
+        const paneId = text(body, "paneId");
+        if (!watched(paneId)) await need("pane", paneId);
+        const col = Number(body.col);
+        const row = Number(body.row);
+        if (!Number.isInteger(col) || !Number.isInteger(row) || col < 1 || row < 1 || col > MAX_CELL || row > MAX_CELL) {
+          throw new Reject(L("칸 좌표가 올바르지 않습니다.", "The cell position is not valid."), 400);
+        }
+        await herdrRaw(paneId, `\x1b[<35;${col};${row}M`);
+        wake(paneId);
+      },
+      () => {},
     ),
     // 위로 넘겨 둔 앱 화면(스크롤백 없는 에이전트)을 맨 아래로. agy 는 화면의 "↓ N lines" 가 사라질 때까지 내리고(agyscroll.ts),
     // 넘긴 정도를 화면에서 읽을 수 없는 앱은 화면이 넘긴 쪽 수(pages)보다 조금 더 PageDown 을 보낸다. wheel 은 Claude 의 Ctrl+End.
