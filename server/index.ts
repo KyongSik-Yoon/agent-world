@@ -23,6 +23,7 @@ import pkg from "../package.json";
 import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts";
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
+import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
 import { World } from "./world.ts";
 
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
@@ -52,7 +53,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.exit(1);
 }
 const TICK_MS = 1000;
-const HEARTBEAT_MS = 15_000;
+const HEARTBEAT_CHECK_MS = 5_000;
 const IDLE_TICK_MS = 15_000;
 /** 새로 붙은 브라우저에 바로 건네도 되는 스냅샷의 나이. 이보다 묵었으면 새로 만들어 보낸다. */
 const FRESH_MS = 2_500;
@@ -82,8 +83,16 @@ const ALL_URL = (() => {
 const encoder = new TextEncoder();
 const KEEPALIVE = encoder.encode(": keepalive\n\n");
 type Client = ReadableStreamDefaultController<Uint8Array>;
-/** 붙어 있는 화면들. 값은 전체 스냅샷을 한 번 받았는지 — 받은 화면에는 바뀐 것만 보낸다. */
-const clients = new Map<Client, boolean>();
+interface ClientState {
+  /** 전체 스냅샷을 한 번 받았는지 — 받은 화면에는 바뀐 것만 보낸다. */
+  primed: boolean;
+  /** 클라이언트가 요청한 keepalive 간격(ms). 기본 15초, 모바일 절전 클라이언트는 45~60초 등. */
+  keepaliveMs: number;
+  /** 마지막으로 프레임 또는 keepalive 를 보낸 시각(ms). */
+  lastSentAt: number;
+}
+/** 붙어 있는 화면들. */
+const clients = new Map<Client, ClientState>();
 let latest: WorldSnapshot | undefined;
 let ticking = false;
 /** 마지막으로 내보낸 상태: 에이전트별 직렬화와, 에이전트를 뺀 나머지의 직렬화. */
@@ -107,17 +116,24 @@ function frame(snapshot: WorldSnapshot): Uint8Array {
   return encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`);
 }
 
-function send(client: Client, bytes: Uint8Array): void {
+function send(client: Client, bytes: Uint8Array, now = Date.now()): void {
   try {
     client.enqueue(bytes);
+    const state = clients.get(client);
+    if (state) state.lastSentAt = now;
   } catch {
     removeClient(client);
   }
 }
 
-function broadcast(bytes: Uint8Array): void {
+function sendKeepalives(): void {
   if (clients.size === 0) return;
-  for (const client of clients.keys()) send(client, bytes);
+  const now = Date.now();
+  for (const [client, state] of clients) {
+    if (shouldSendKeepalive(state.lastSentAt, now, state.keepaliveMs)) {
+      send(client, KEEPALIVE, now);
+    }
+  }
 }
 
 /**
@@ -127,8 +143,8 @@ function broadcast(bytes: Uint8Array): void {
 function publish(snapshot: WorldSnapshot): boolean {
   if (clients.size === 0) return false;
   let hasPrimed = false;
-  for (const primed of clients.values()) {
-    if (primed) {
+  for (const state of clients.values()) {
+    if (state.primed) {
       hasPrimed = true;
       break;
     }
@@ -153,10 +169,10 @@ function publish(snapshot: WorldSnapshot): boolean {
 
   let full: Uint8Array | undefined;
   let patch: Uint8Array | undefined;
-  for (const [client, primed] of clients) {
-    if (!primed) {
+  for (const [client, state] of clients) {
+    if (!state.primed) {
       send(client, (full ??= frame(snapshot)));
-      if (clients.has(client)) clients.set(client, true);
+      if (clients.has(client)) state.primed = true;
     } else if (dirty) {
       if (!patch) {
         const body: SnapshotPatch = { at, order: agents.map((a) => a.id), agents: changed, ...(restChanged ? rest : {}) };
@@ -218,7 +234,7 @@ async function tick(force = false): Promise<void> {
 }
 
 setInterval(() => void tick(), TICK_MS);
-setInterval(() => broadcast(KEEPALIVE), HEARTBEAT_MS);
+setInterval(() => sendKeepalives(), HEARTBEAT_CHECK_MS);
 
 /**
  * 화면 문서에 붙이는 지킴 머리말.
@@ -575,17 +591,19 @@ const listen = (at: number) =>
     },
     "/api/events": {
       GET: guarded((req) => {
+        const keepaliveMs = parseKeepaliveMs(new URL(req.url).searchParams.get("keepalive"));
         let self: ReadableStreamDefaultController<Uint8Array> | undefined;
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             self = controller;
             const wasEmpty = clients.size === 0;
+            const now = Date.now();
             // 묵은 스냅샷을 먼저 보내면 화면이 옛 상태를 기준 삼아, 곧이어 오는 새 스냅샷의 차이를
             // 전부 "방금 바뀐 것"으로 알린다. 신선할 때만 건네고, 아니면 바로 새로 만들어 전체를 보낸다.
-            const fresh = latest !== undefined && Date.now() - latest.at < FRESH_MS;
-            clients.set(controller, fresh);
+            const fresh = latest !== undefined && now - latest.at < FRESH_MS;
+            clients.set(controller, { primed: fresh, keepaliveMs, lastSentAt: now });
             if (wasEmpty) world.wakeUsage();
-            if (fresh) controller.enqueue(frame(latest!));
+            if (fresh) send(controller, frame(latest!), now);
             void tick(true);
           },
           cancel() {
