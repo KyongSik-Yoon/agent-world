@@ -2739,6 +2739,8 @@ export class TermScreen {
   private rawCols = 0;
   /** 전체 화면 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
   private flowOrigins: FlowOrigin[] | undefined;
+  /** 아랫줄만 남긴 미리보기에서도 원본 칸 역매핑을 만든다(cellMap). */
+  private mapTail = false;
   /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
   private lastHeight = 0;
   private lastTail: number | undefined;
@@ -2905,11 +2907,24 @@ export class TermScreen {
     return this.splitView?.col ?? 0;
   }
 
+  /**
+   * 미리보기(아랫줄만 남긴 줄 접기 화면)에서도 누른 자리의 원본 칸을 알 수 있게 한다 — 가운데 무대가 입력을 받는 동안에만 켠다.
+   * 늘 켜 두면 종일 떠 있는 미리보기가 갱신마다 쓰지 않을 역매핑을 만든다.
+   */
+  set cellMap(on: boolean) {
+    if (on === this.mapTail) return;
+    this.mapTail = on;
+    if (on) this.redraw();
+    else if (this.options.tail !== undefined) this.flowOrigins = undefined;
+  }
+
   /** 화면 좌표(clientX, clientY)를 SGR 마우스 1-based 셀 좌표(col, row)로 바꾼다(휠용 — 여백은 끝 셀로 붙임). */
   cellAt(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } {
     const maxCols = Math.max(1, cols);
     const maxRows = Math.max(1, rows || 10);
     const fallback = { col: Math.max(1, Math.floor(maxCols / 2)), row: Math.max(1, Math.floor(maxRows / 2)) };
+    // 줄을 접은 미리보기(무대)는 쌓아 올린 옆 창을 굴릴 수 있게 가리킨 글자의 원본 칸을 쓴다. 글이 없는 자리면 가운데로.
+    if (this.mapTail && this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows) ?? fallback;
     const hit = this.rawCellAt(clientX, clientY, maxCols);
     if (!hit) return fallback;
     return {
@@ -3429,7 +3444,7 @@ export class TermScreen {
     }
     const pool = buildPool();
     let style: Style = {};
-    const trackFlow = reflow && !tail && live;
+    const trackFlow = reflow && live && (!tail || this.mapTail);
     let origins: FlowOrigin[] | undefined;
     let flowed: readonly string[];
     if (reflow) {
@@ -3450,6 +3465,8 @@ export class TermScreen {
       let end = decorated.length;
       while (end > 1 && plainText(decorated[end - 1]!).trim() === "") end -= 1;
       offset = Math.max(0, end - tail);
+      // 역매핑도 남긴 줄에 맞춘다 — 아래의 묶음 처리는 남긴 줄의 번호(at = 줄 번호 - offset)로 읽는다.
+      if (origins) origins = origins.slice(offset, end);
       whole = new Array<{ key: string; text: string; line: string }>(end);
       wholeTexts = new Array<string>(end);
       for (let i = 0; i < offset; i += 1) {
@@ -4305,7 +4322,17 @@ export interface TermMouseHost {
   /** 넘겨 둔 상태가 바뀌었다("지금 화면으로" 표시를 맞춘다). */
   changed(): void;
   error(message: string): void;
+  /** 지금 마우스를 pane 으로 보내도 되는가. 없으면 늘 보낸다(전체 화면). 무대는 입력을 받는 동안에만 보낸다. */
+  armed?(): boolean;
+  /** 줄을 접은 화면에서도 올리기를 보낸다 — 움직임마다 칸을 거꾸로 셈하므로 HOVER_FLOW_GAP_MS 에 한 번만. */
+  flowHover?: boolean;
 }
+
+/**
+ * 줄 접기 화면에서 올리기의 칸을 다시 셈하는 가장 짧은 간격(ms). 한 번에 1ms 남짓 든다(가리킨 글자를 찾아 그 줄의 칸을 거꾸로 센다) —
+ * 움직임마다(초당 60번) 하면 메인 스레드의 7% 를 쓴다. 미리보기는 서버가 60ms 보다 촘촘히 읽지도 않는다.
+ */
+const HOVER_FLOW_GAP_MS = 60;
 
 /**
  * pane 으로 가는 마우스: 누름(SGR 클릭), 올리기(SGR 움직임), 휠·끌기로 지난 출력 넘기기와 되돌리기.
@@ -4345,6 +4372,9 @@ export class TermMouse {
     }),
   );
   private hoverRefused = false;
+  private hoverAt = 0;
+  private hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  private hoverPoint: { x: number; y: number } | null = null;
   /** 손가락 탭을 클릭으로 보냈다 — 뒤따르는 mouseup 에서 화면 자판을 띄우지 않게 한 번 알린다. */
   private touchClick = false;
 
@@ -4368,7 +4398,7 @@ export class TermMouse {
       pullY = e.touches.length === 1 ? e.touches[0]!.clientY : undefined;
     }, { passive: true });
     el.addEventListener("touchmove", (e) => {
-      if (!this.pages || pullY === undefined) return;
+      if (!this.pages || pullY === undefined || !this.armed) return;
       const touch = e.touches[0]!;
       const y = touch.clientY;
       // 끝에 닿기 전에 끈 거리는 세지 않는다 — 끝에 닿은 뒤로 더 끈 만큼만.
@@ -4388,7 +4418,7 @@ export class TermMouse {
       }
     }, { passive: true });
     el.addEventListener("wheel", (e) => {
-      if (!this.pages || e.ctrlKey || !(e.deltaY < 0 ? atTop() : e.deltaY > 0 && atBottom())) return;
+      if (!this.pages || e.ctrlKey || !this.armed || !(e.deltaY < 0 ? atTop() : e.deltaY > 0 && atBottom())) return;
       if (!this.wheels) return this.page(e.deltaY < 0 ? 1 : -1);
       const { at, side } = targetAt(e.clientX, e.clientY);
       if (this.rollSide && this.rollSide !== side) {
@@ -4427,7 +4457,7 @@ export class TermMouse {
     el.addEventListener("pointercancel", () => clicks.cancel());
     el.addEventListener("pointerup", (e) => {
       if (!clicks.release(press(e), performance.now())) return;
-      if (!this.wheels || this.screen.scrollback > 0) return;
+      if (!this.wheels || this.screen.scrollback > 0 || !this.armed) return;
       const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows);
       if (!pos) return;
       if (e.pointerType === "touch") this.touchClick = true;
@@ -4440,14 +4470,42 @@ export class TermMouse {
     // 고른 글이 있는 동안에도 보내지 않는다 — 올리기로 강조가 바뀐 줄은 새 요소로 다시 그려지고, 선택의 끝이 그 줄에 걸려 있으면
     // 복사하기 전에 선택이 사라진다. 다음 누름이 선택을 풀면 다시 보낸다.
     el.addEventListener("pointermove", (e) => {
-      if (e.pointerType !== "mouse" || e.buttons !== 0 || !this.wheels || this.screen.scrollback > 0) return;
-      // 줄 접기(좁은 창) 화면은 칸을 거꾸로 셈해야 한다 — 클릭은 그렇게 보내지만 움직일 때마다 하기엔 무겁고 아직 재지 않았다.
-      if (this.screen.flow || this.hoverRefused) return;
+      if (e.pointerType !== "mouse" || e.buttons !== 0 || !this.wheels || this.screen.scrollback > 0 || !this.armed) return;
+      if (this.hoverRefused) return;
       if (window.getSelection()?.isCollapsed === false) return;
+      // 줄 접기 화면은 칸을 거꾸로 셈해야 한다. 무대만 하고(휴대폰 세로의 전체 화면은 손가락이라 올릴 수가 없다), 간격을 두고 센다 —
+      // 그 사이의 움직임은 마지막 자리 하나로 모아 간격이 차면 센다(멈춘 자리를 놓치지 않게).
+      if (this.screen.flow) {
+        if (!this.host.flowHover) return;
+        this.hoverPoint = { x: e.clientX, y: e.clientY };
+        const wait = HOVER_FLOW_GAP_MS - (performance.now() - this.hoverAt);
+        if (wait <= 0) this.hoverFlow();
+        else this.hoverTimer ??= setTimeout(() => this.hoverFlow(), wait);
+        return;
+      }
       const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows);
       if (pos) this.hover.move(pos.col, pos.row);
     });
-    el.addEventListener("pointerleave", () => this.hover.reset());
+    el.addEventListener("pointerleave", () => {
+      this.hoverPoint = null;
+      this.hover.reset();
+    });
+  }
+
+  /** 줄 접기 화면에서 모아 둔 마지막 자리의 칸을 세어 올리기를 보낸다. */
+  private hoverFlow(): void {
+    clearTimeout(this.hoverTimer);
+    this.hoverTimer = undefined;
+    const at = this.hoverPoint;
+    this.hoverPoint = null;
+    if (!at || !this.armed || !this.wheels || this.screen.scrollback > 0 || window.getSelection()?.isCollapsed === false) return;
+    this.hoverAt = performance.now();
+    const pos = this.screen.hitCell(at.x, at.y, this.host.size().cols, this.host.size().rows);
+    if (pos) this.hover.move(pos.col, pos.row);
+  }
+
+  private get armed(): boolean {
+    return this.host.armed?.() !== false;
   }
 
   /** 넘겨 둔 앱 화면이 있다(이 화면이 넘겼거나, 열 때 이미 넘겨져 있던 agy). */

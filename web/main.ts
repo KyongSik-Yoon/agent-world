@@ -644,8 +644,9 @@ async function reloadIfUpdated(): Promise<void> {
   if (!now || !loadedBuild || now === loadedBuild) return;
   const busy = (): boolean =>
     terminal.isOpen ||
-    // 가운데 화면에서 치는 중이다 — 그 입력란은 늘 비어 있어 아래의 글 검사에 걸리지 않는다.
-    document.querySelector("#stage.typing") !== null ||
+    // 가운데 화면에서 치는 중이다 — 그 입력란은 늘 비어 있어 아래의 글 검사에 걸리지 않는다. 다른 창에 가 있는 동안에는 입력을
+    // 걸어 둔 채여도 치는 중이 아니다(무대는 창을 떠나도 입력을 놓지 않는다 — 걸어 두고 떠난 창이 옛 화면에 머물면 안 된다).
+    (document.querySelector("#stage.typing") !== null && document.hasFocus()) ||
     document.querySelector("dialog[open]") !== null ||
     [...document.querySelectorAll("textarea")].some((el) => el.value.trim() !== "");
   const tryReload = (): void => {

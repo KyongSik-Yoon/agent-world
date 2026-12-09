@@ -12,7 +12,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { TermKeys, TermScreen } from "./term.ts";
+import { TermKeys, TermMouse, TermScreen } from "./term.ts";
 
 export type TargetKind = "workspace" | "tab" | "pane" | "agent";
 
@@ -239,6 +239,14 @@ export class DetailPanel {
   private readonly stageBody = h("div", { class: "body" });
   /** 무대의 화면을 누르면 자판이 그 pane 으로 간다 — 전체 화면과 같은 입력 길(TermKeys). */
   private readonly stageKeys = new TermKeys(() => this.preview.pane);
+  /** 무대에서 pane 으로 가는 마우스(클릭·올리기·휠) — 전체 화면과 같은 것. 무대가 입력을 받는 동안에만 보낸다. */
+  private stageMouse: TermMouse | undefined;
+  /** 입력을 받는 무대의 화면 안을 누르고 있다 — 이때 입력란이 초점을 잃는 것은 놓기가 아니다. */
+  private stagePress = false;
+  /** 입력을 받는 중인데 초점이 입력란 밖에 있다(화면의 글을 긁어 골랐다). 다음 키에 되받는다. */
+  private stageDrift = false;
+  /** 무대의 입력을 놓는다(초점이 입력란 밖에 있어도). */
+  private releaseStage: () => void = () => {};
   /** 무대를 놓을 자리가 화면에 있다(main 이 창 크기를 보고 알려 준다). */
   private stageRoom = false;
   /** 무대의 세로 최대를 켜고 끈다(무대가 있을 때만 채워진다). keep 이 false 면 저장하지 않는다. */
@@ -275,25 +283,107 @@ export class DetailPanel {
       };
       this.setStageTall(stored(STAGE_TALL_KEY) === "1", false);
       tall.addEventListener("click", () => this.setStageTall(!stage.classList.contains("tall")));
-      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, tall, big, fold), this.stageBody, this.stageGrip(stage));
-      // 입력란은 무대에 붙박아 둔다 — 미리보기는 상태 창과 무대를 오가며 옮겨 붙는다.
       const ime = this.stageKeys.ime;
+      const typing = (): boolean => stage.classList.contains("typing");
+      // 휠로 앱 화면을 위로 넘겨 둔 동안에만 보인다 — 전체 화면의 같은 단추.
+      const live = this.button(t("지금 화면으로"), () => {
+        mouse.unpage();
+        ime.focus({ preventScroll: true });
+      });
+      live.hidden = true;
+      const mouse = new TermMouse(this.preview, this.stageKeys, {
+        size: () => {
+          const pane = this.snapshot?.panes.find((p) => p.id === this.preview.pane);
+          return { cols: pane?.cols && pane.cols > 20 ? pane.cols : 120, rows: pane?.rows && pane.rows > 2 ? pane.rows : 0 };
+        },
+        active: () => this.onStage,
+        changed: () => {
+          live.hidden = !(typing() && mouse.away);
+        },
+        error: (message) => this.callbacks.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)"),
+        // 화면을 눌러 입력을 받는 동안에만 pane 으로 보낸다 — 종일 떠 있는 화면이라 지나가는 포인터가 앱을 건드리면 안 된다.
+        // 초점을 주는 첫 누름은 뗄 때 아직 입력 중이 아니라 가지 않는다.
+        armed: () => this.onStage && typing() && Boolean(this.snapshot?.control),
+        flowHover: true,
+      });
+      this.stageMouse = mouse;
+      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, live, tall, big, fold), this.stageBody, this.stageGrip(stage));
+      // 입력란은 무대에 붙박아 둔다 — 미리보기는 상태 창과 무대를 오가며 옮겨 붙는다.
       this.stageBody.append(ime);
       this.stageKeys.onError = (message) => this.callbacks.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)");
-      this.stageKeys.onLeave = () => ime.blur();
+      const release = (): void => {
+        this.stagePress = false;
+        this.stageDrift = false;
+        if (!typing()) return;
+        this.endTyping();
+        // 이 화면이 넘겨 둔 앱 화면은 돌려 두고 놓는다 — PC 에서 보는 화면도 같은 pane 이다.
+        mouse.leave();
+        stage.classList.remove("typing");
+        live.hidden = true;
+        this.stageKeys.release();
+        this.preview.cellMap = false;
+      };
+      this.releaseStage = () => {
+        release();
+        ime.blur();
+      };
+      this.stageKeys.onLeave = this.releaseStage;
       this.stageKeys.onCaret = (action) => this.preview.applyCaret(action);
       ime.addEventListener("input", () => this.noteTyping());
       ime.addEventListener("compositionstart", () => this.noteTyping());
       ime.addEventListener("compositionupdate", () => this.noteTyping());
-      ime.addEventListener("focus", () => stage.classList.add("typing"));
-      ime.addEventListener("blur", () => {
-        this.endTyping();
-        stage.classList.remove("typing");
-        this.stageKeys.release();
+      ime.addEventListener("focus", () => {
+        this.stageDrift = false;
+        // 화면 안을 누르거나 다른 창에 다녀와 초점이 돌아온 것이면 이어서 받는다.
+        if (typing()) return;
+        stage.classList.add("typing");
+        this.preview.cellMap = true;
+        mouse.attach(this.preview.pane);
       });
+      ime.addEventListener("blur", () => {
+        // 화면 안을 누르면(클릭·글 긁기) 입력란이 초점을 잃는다 — 놓은 것이 아니다. 떼면 되받고, 글을 골라 두었으면 다음 키에 되받는다.
+        // 다른 창으로 갔다 오는 것도 놓기가 아니다(돌아오면 브라우저가 초점을 입력란에 돌려준다).
+        if (typing() && (this.stagePress || !document.hasFocus())) this.stageDrift = true;
+        else release();
+      });
+      this.stageBody.addEventListener("pointerdown", () => {
+        if (typing()) this.stagePress = true;
+      }, true);
+      const lifted = (): void => {
+        if (!this.stagePress) return;
+        this.stagePress = false;
+        if (this.stageDrift && typing() && !window.getSelection()?.toString()) ime.focus({ preventScroll: true });
+      };
+      window.addEventListener("pointerup", lifted);
+      window.addEventListener("pointercancel", lifted);
+      // 초점이 입력란 밖에 있는 동안: 무대 밖을 누르거나 다른 곳에 초점이 가면 놓고, 키를 누르면 입력란으로 되받아 그 키부터 보낸다
+      // (전체 화면과 같다). 고른 글의 복사(Ctrl+C·Ctrl+Shift+C)는 브라우저에 둔다.
+      document.addEventListener("pointerdown", (e) => {
+        if (e.target instanceof Node && this.stageBody.contains(e.target)) return;
+        // 무대 밖을 눌렀다 — 뗌을 놓쳐 남은 누름 표시가 있으면 걷는다(남으면 이 누름의 blur 가 놓기로 읽히지 않는다).
+        this.stagePress = false;
+        if (this.stageDrift) release();
+      }, true);
+      // 오른쪽 누름의 메뉴는 뗌(pointerup)을 먹는다 — 누름 표시를 여기서 내린다. 놓지는 않는다(복사하려다 화면이 맨 아래로 튄다).
+      this.stageBody.addEventListener("contextmenu", () => {
+        this.stagePress = false;
+      });
+      document.addEventListener("focusin", (e) => {
+        if (this.stageDrift && e.target !== ime) release();
+      });
+      window.addEventListener("keydown", (e) => {
+        if (!this.stageDrift || !typing()) return;
+        if (document.querySelector("dialog[open]") || ["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+        if (e.ctrlKey && e.code === "KeyC" && window.getSelection()?.toString()) return;
+        ime.focus({ preventScroll: true });
+        this.stageKeys.handleKey(e, true);
+      }, true);
+      // 새로고침·탭 닫기·탭 가리기에서도 넘겨 둔 앱 화면은 돌려 둔다(전체 화면과 같다).
+      addEventListener("pagehide", () => mouse.pageHide());
     }
     document.addEventListener("visibilitychange", () => {
       this.asleep = document.hidden;
+      if (this.asleep) this.stageMouse?.pageHide();
       if (this.asleep) this.preview.stop();
       else this.rerender();
     });
@@ -612,7 +702,7 @@ export class DetailPanel {
     if (on !== this.onStage) {
       this.onStage = on;
       this.preview.el.title = on && this.snapshot?.control ? t("눌러서 입력") : t("눌러서 전체 화면");
-      if (!on) this.stageKeys.ime.blur();
+      if (!on) this.releaseStage();
       this.preview.refit();
     }
   }
@@ -828,7 +918,7 @@ export class DetailPanel {
       this.preview.redraw();
     }
     // 보는 pane 이 바뀌면 치던 것을 놓는다 — 다음 키가 방금 고른 다른 주민에게 가지 않게.
-    if (wantPreview !== this.preview.pane) this.stageKeys.ime.blur();
+    if (wantPreview !== this.preview.pane) this.releaseStage();
     if (wantPreview && !this.covered && !this.asleep) this.preview.start(wantPreview);
     else if (!wantPreview) this.preview.clear();
     else this.preview.stop();
