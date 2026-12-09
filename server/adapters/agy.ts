@@ -237,6 +237,13 @@ export const agyReader: LogReader<LogSummary> = {
 // AGY 는 입력창에서 Enter 를 받은 것을 모두 `history.jsonl` 에 곧바로(0.3초 안) 한 줄씩 적는다. 줄에는 글과 시각, 폴더가 있고
 // 대화가 이미 있으면 그 id 가 붙는다. 슬래시 명령은 `type: "slash_command"`, 셸 명령은 `"shell"`(글에 느낌표가 없다)인데,
 // `/compact` 처럼 프롬프트로 풀리는 명령은 type 없이 글만 `/` 로 시작한다.
+//
+// 대화가 아직 없을 때 친 것(새 대화의 첫 지시, 그 전의 명령)에는 id 가 없어 폴더밖에 단서가 없다. 폴더로만 맞추면 같은 폴더의
+// 다른 pane 이 친 것이 섞이므로 주인을 둘로 가른다:
+//   - 1.5.27 부터는 첫 지시를 id 없이 한 번, 새 대화의 id 를 붙여 한 번 더 적는다(같은 시각·같은 글, 바로 다음 줄). 그런
+//     쌍둥이가 있으면 id 없는 쪽을 버려 그 대화의 것으로만 친다.
+//   - 쌍둥이가 없는 것은 세션을 아직 모르는 pane 에만, 그 pane 이 나타난 뒤에 친 것만 붙인다. 세션이 있는 pane 이 친 것에는
+//     늘 id 가 붙는다.
 
 interface TypedRow {
   text: string;
@@ -251,6 +258,8 @@ const MAX_TYPED = 300;
 const MAX_TYPED_CHARS = 200;
 /** 줄에 선 것으로 치는 동안. 그보다 오래된 글은 로그가 지시로 적었거나(꼬리 창 밖) 사람이 줄에서 뺀 것이다. */
 const QUEUED_FOR_MS = 30 * 60_000;
+/** 쌍둥이 행을 찾아 거슬러 보는 줄 수. */
+const TWIN_LOOKBACK = 4;
 /** 한 스냅샷 안에서 pane 마다 파일 상태를 다시 묻지 않게 한다. */
 const TYPED_RECHECK_MS = 300;
 
@@ -263,14 +272,22 @@ const typedReader: LogReader<{ rows: TypedRow[] }> = {
     const at = num(row.timestamp);
     if (!display || at === undefined) return;
     const shell = row.type === "shell";
-    s.rows.push({
+    const typed: TypedRow = {
       // 붙여 넣은 긴 글도 한 줄로 남는다. 닿았는지는 앞머리로만 견주므로 스냅샷에 통째로 싣지 않는다.
       text: clip(shell ? `!${display}` : display, MAX_TYPED_CHARS),
       at,
       command: shell || row.type === "slash_command" || display.startsWith("/"),
       session: str(row.conversationId),
       cwd: str(row.workspace),
-    });
+    };
+    // 쌍둥이(같은 시각·글·폴더, 한쪽만 id 가 있다)는 id 있는 쪽만 남긴다. 다른 pane 의 줄이 사이에 낄 수 있어 몇 줄 앞까지 본다.
+    for (let i = s.rows.length - 1; i >= Math.max(0, s.rows.length - TWIN_LOOKBACK); i -= 1) {
+      const prev = s.rows[i]!;
+      if (prev.at !== typed.at || prev.text !== typed.text || prev.cwd !== typed.cwd || !prev.session === !typed.session) continue;
+      if (typed.session) s.rows[i] = typed;
+      return;
+    }
+    s.rows.push(typed);
     if (s.rows.length > MAX_TYPED) s.rows.splice(0, s.rows.length - MAX_TYPED);
   },
   ready: () => true,
@@ -301,11 +318,19 @@ const head = (text: string): string => text.replace(/\s+/g, " ").trim().slice(0,
 /** history.jsonl 의 스탬프와 (세션, 폴더, 마지막 지시)별 계산 결과를 캐싱해 변경 없을 때 재스캔을 생략한다. */
 const typedCache = new Map<string, { stamp: string; expiresAt: number; result: Typed | undefined }>();
 
-/** 이 대화(아직 대화가 없는 행은 이 폴더)의 마지막 명령과, 로그의 마지막 지시 뒤에 친 글들. */
-async function typedFor(sessionId: string | undefined, cwd: string, last: { prompt?: string; at?: string }): Promise<Typed | undefined> {
+/**
+ * 이 대화의 마지막 명령과, 로그의 마지막 지시 뒤에 친 글들. 세션을 아직 모르는 pane 은 대화 없이 친 행을 폴더로 찾되,
+ * 그 pane 이 나타난 뒤(paneSince)의 것만 본다.
+ */
+async function typedFor(
+  sessionId: string | undefined,
+  cwd: string,
+  last: { prompt?: string; at?: string },
+  paneSince = 0,
+): Promise<Typed | undefined> {
   const { rows, stamp } = await typedRows();
   const logged = last.prompt ? head(last.prompt) : undefined;
-  const cacheKey = `${sessionId ?? ""}\0${cwd}\0${last.at ?? ""}\0${logged ?? ""}`;
+  const cacheKey = `${sessionId ?? ""}\0${cwd}\0${last.at ?? ""}\0${logged ?? ""}\0${sessionId ? "" : paneSince}`;
   const now = Date.now();
   const cached = typedCache.get(cacheKey);
   if (cached && cached.stamp === stamp && now < cached.expiresAt) return cached.result;
@@ -329,7 +354,7 @@ async function typedFor(sessionId: string | undefined, cwd: string, last: { prom
       }
       seen.add(r.session);
       if (!mine.has(r.session)) continue;
-    } else if (r.cwd !== cwd) continue;
+    } else if (sessionId || r.cwd !== cwd || r.at < paneSince) continue;
     // 대화를 비웠다고 보는 것은 이 대화의 id 가 붙은 행뿐이다. id 없는 행은 폴더로만 맞춘 것이라, 그것으로 비우면 같은 폴더의
     // 다른 pane 이 친 `/clear` 가 이 pane 을 비운다.
     if (r.session && r.command && CLEARS.test(r.text)) {

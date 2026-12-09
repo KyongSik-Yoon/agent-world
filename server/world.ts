@@ -56,6 +56,8 @@ const EXTERNAL_WORKING_MS = 10 * 60_000;
 /** 턴이 닫힌 뒤 이만큼은 "방금 끝남"으로 보여 준다. */
 const EXTERNAL_DONE_MS = 10 * 60_000;
 
+/** pane 이 스냅샷에 처음 잡히기 직전에 친 글(띄우자마자 보낸 첫 지시)도 그 pane 의 것으로 치는 여유. */
+const PANE_SINCE_SLACK_MS = 5_000;
 /**
  * 월드가 첫 지시를 보낸 Claude 가 첫 응답을 로그에 적을 때까지 쉬는 것으로 보지 않는 최대 시간(firstPrompt 참고).
  * 모든 코어를 바쁘게 한 시험에서 턴이 시작하기까지 23초 걸렸다.
@@ -181,6 +183,8 @@ export class World {
   private doneSeq = new Map<string, number>();
   /** 마지막으로 쉬고 있을 때 확인하지 않은 완료가 있었는지(pane → 여부). 일하는 동안에는 그대로 둔다. */
   private unread = new Map<string, boolean>();
+  /** pane 이 월드에 처음 보인 시각. 세션을 아직 모르는 pane 의 입력 기록을 폴더로 찾을 때, 그 전에 친 남의 글을 거른다. */
+  private readonly paneSince = new Map<string, number>();
   /** 월드가 첫 지시를 보낸 pane 과 보낸 시각. 첫 응답이 로그에 적히면 지운다. */
   private readonly firstPrompt = new Map<string, number>();
   /** 월드에서 멈춘 pane 과 그때의 herdr 상태 번호·시각. 그 뒤의 완료는 사람이 멈춘 것이라 알리지 않는다. */
@@ -416,7 +420,9 @@ export class World {
       harnessTitle = await harness.title?.(view.sessionId ?? sessionId);
     }
     // 로그에 남지 않는 명령과, 줄에 서서 아직 지시로 적히지 않은 글(AGY). 세션이 아직 없는 pane 도 폴더로 찾는다.
-    const typed = await harness?.typed?.(view.sessionId, view.cwd, { prompt: summary?.lastPrompt, at: summary?.lastPromptAt });
+    let paneSince = this.paneSince.get(pane.pane_id);
+    if (paneSince === undefined) this.paneSince.set(pane.pane_id, (paneSince = Date.now() - PANE_SINCE_SLACK_MS));
+    const typed = await harness?.typed?.(view.sessionId, view.cwd, { prompt: summary?.lastPrompt, at: summary?.lastPromptAt }, paneSince);
     if (typed?.command) {
       view.lastCommand = typed.command.text;
       view.lastCommandAt = typed.command.at;
@@ -750,6 +756,7 @@ export class World {
       for (const id of this.doneSeq.keys()) if (!alive.has(id)) this.doneSeq.delete(id);
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
       for (const id of this.firstPrompt.keys()) if (!alive.has(id)) this.firstPrompt.delete(id);
+      for (const id of this.paneSince.keys()) if (!alive.has(id)) this.paneSince.delete(id);
       // 에이전트가 나간 pane 에 남기지 않는다 — 그 셸에서 손으로 다시 띄운 세션에 앞 세션의 모델이 붙는다.
       const pruneNow = Date.now();
       for (const [id, st] of this.started) if (!alive.has(id) || (st.seen && !hosts.has(id) && pruneNow - st.at > STARTED_GRACE_MS)) this.started.delete(id);

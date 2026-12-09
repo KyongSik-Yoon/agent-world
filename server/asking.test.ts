@@ -229,6 +229,42 @@ describe("AGY SQLite 핸들 재사용 및 typedFor 캐시", () => {
     const third = await agy.typed!(sid, cwd, {});
     expect(third?.queued).toEqual(["다음 작업해 줘"]);
   });
+
+  test("typedFor 가 같은 폴더의 다른 pane 이 대화 없이 친 첫 지시를 섞지 않는다", async () => {
+    const agyHome = await mkdtemp(join(tmpdir(), "agent-world-agy-typed-"));
+    dirs.push(agyHome);
+    process.env.AGY_HOME = agyHome;
+
+    const cwd = "/tmp/shared-repo";
+    const a = "aaaaaaaa-0000-0000-0000-000000000000";
+    const b = "bbbbbbbb-0000-0000-0000-000000000000";
+    const now = Date.now();
+    const tA = now - 12 * 60_000;
+    const tB = now - 2 * 60_000;
+    const tOld = now - 60_000;
+    const iso = (t: number) => new Date(t).toISOString();
+    const rows = [
+      // 1.5.27+: 첫 지시가 id 없이 한 번, 새 대화의 id 로 한 번 더 적힌다.
+      { display: "A 의 첫 지시", timestamp: tA, workspace: cwd },
+      { display: "A 의 첫 지시", timestamp: tA, workspace: cwd, conversationId: a },
+      { display: "B 의 첫 지시", timestamp: tB, workspace: cwd },
+      { display: "B 의 첫 지시", timestamp: tB, workspace: cwd, conversationId: b },
+      // 1.5.26 이하: 쌍둥이 없이 id 없는 행만 남는다.
+      { display: "옛 판의 첫 지시", timestamp: tOld, workspace: cwd },
+      { display: "/model", timestamp: tOld + 1, type: "slash_command", workspace: cwd },
+    ];
+    await writeFile(join(agyHome, "history.jsonl"), `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    // 방금 나타난 새 주민에게는 아무것도 붙지 않는다.
+    expect(await agy.typed!(undefined, cwd, {}, now)).toBeUndefined();
+    // 세션 없는 pane 이 그 전부터 있었으면 쌍둥이 없는 행만 그 pane 의 것이다.
+    const early = await agy.typed!(undefined, cwd, {}, tOld - 1000);
+    expect(early?.queued).toEqual(["옛 판의 첫 지시"]);
+    expect(early?.command?.text).toBe("/model");
+    // 세션이 있는 pane 은 자기 대화의 것만 본다 — 남의 첫 지시도, 자기 것 두 번도 없다.
+    expect(await agy.typed!(a, cwd, { prompt: "A 의 첫 지시", at: iso(tA) }, 0)).toBeUndefined();
+    expect((await agy.typed!(b, cwd, {}, 0))?.queued).toEqual(["B 의 첫 지시"]);
+  });
 });
 
 describe("models.ts JSON·Codex 모델 캐시 및 herdr·seen 최적화", () => {
