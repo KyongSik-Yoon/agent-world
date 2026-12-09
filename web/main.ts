@@ -126,7 +126,8 @@ reviewReader.onSend = async (a, text) => {
 window.addEventListener("click", (e) => {
   if (e.detail === 0) return;
   const btn = e.target instanceof Element ? e.target.closest("button") : null;
-  if (btn && btn === document.activeElement && btn.closest("dialog") === null) btn.blur();
+  // 질문 양식의 선택지는 예외다(data-keep-focus) — 고른 뒤의 Enter 가 답을 보내야 한다(askform.ts).
+  if (btn && btn === document.activeElement && btn.closest("dialog") === null && !btn.hasAttribute("data-keep-focus")) btn.blur();
 });
 
 // 응답 글 안 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.

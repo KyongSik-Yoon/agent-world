@@ -32,7 +32,7 @@ import {
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
-import { readAnswer } from "./ask.ts";
+import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, imagePath, saveImage } from "./images.ts";
@@ -425,6 +425,8 @@ class TermPoller implements Watcher {
   }
 }
 
+const ASK_GONE = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
+
 export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
@@ -486,6 +488,36 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
     }),
   });
+
+  /**
+   * 질문 카드의 파이프에 답을 한꺼번에 보내고, 카드가 내려가 Claude 가 그 답을 받는 것까지 본다. 알림의 답장과 화면의 양식이 함께 쓴다.
+   * first 는 닿았는지 로그에서 찾을 글(첫 질문).
+   */
+  const sendAnswers = async (paneId: string, card: number, answers: Record<string, string>, first: string): Promise<{ said: string }> => {
+    let sent: { log?: string; from: number } | false;
+    try {
+      sent = await world.answerAsk(paneId, card, answers);
+    } catch (e) {
+      if (!(e instanceof AnswerError)) throw e;
+      if (e.reason === "too_long") throw new Reject(L("답이 너무 깁니다.", "That is too long."), 400, "too_long");
+      if (e.reason === "short") throw new Reject(L("답을 다 보내지 못했습니다. 터미널 화면을 확인해 주세요.", "Could not send all of it. Check the terminal."), 504, "ask_unconfirmed");
+      throw new Reject(ASK_GONE, 409, "no_ask");
+    }
+    if (!sent) throw new Reject(ASK_GONE, 409, "no_ask");
+    poke(paneId);
+    for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
+      if (Date.now() > until) throw new Reject(L("답을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The answer was sent but the card is still up. Check the terminal."), 504, "ask_unconfirmed");
+    }
+    // desk-look 이 답을 알아보지 못하면 카드를 내리고 엔진의 질문 창을 띄운다 — 카드가 내려간 것만으로는 모른다.
+    const unknown = L("카드는 내려갔지만 Claude 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.", "The card closed, but it could not be confirmed that Claude got the answer. Check the terminal.");
+    if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
+    for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
+      const landed = await world.reviseLanded(sent.log, sent.from, first);
+      if (landed === "yes") return { said: Object.values(answers).join(" · ") };
+      if (landed === "no") throw new Reject(L("카드는 내려갔지만 답이 Claude 에 전해지지 않았습니다.", "The card closed, but Claude did not get the answer."), 502, "ask_lost");
+      if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");
+    }
+  };
 
   /**
    * 질문 카드(desk-look·desk-plan)가 답을 기다리면 지시를 막는다. herdr 는 그 pane 을 working 으로 알아 `agent_blocked` 로
@@ -942,9 +974,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const where = text(body, "where", 200);
       if (typeof card !== "number") throw new Reject(L("card 는 숫자여야 합니다.", "card must be a number."), 400);
       if (!Array.isArray(replies) || replies.length === 0 || !replies.every((r): r is string => typeof r === "string" && r.length <= MAX_REPLY)) throw new Reject(L("답이 없거나 너무 깁니다.", "The answer is missing or too long."), 400);
-      const gone = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
       const asked = await world.askCard(paneId);
-      if (!asked || asked.card !== card || replies.length > asked.questions.length) throw new Reject(gone, 409, "no_ask");
+      if (!asked || asked.card !== card || replies.length > asked.questions.length) throw new Reject(ASK_GONE, 409, "no_ask");
       const answers: Record<string, string> = {};
       for (const [i, reply] of replies.entries()) {
         const q = asked.questions[i]!;
@@ -953,29 +984,18 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         answers[q.question] = read.answer;
       }
       if (replies.length < asked.questions.length) return { next: askNotice(asked, replies, lang, where) };
-      let sent: { log?: string; from: number } | false;
-      try {
-        sent = await world.answerAsk(paneId, card, answers);
-      } catch (e) {
-        if (!(e instanceof AnswerError)) throw e;
-        if (e.reason === "too_long") throw new Reject(L("답이 너무 깁니다.", "That is too long."), 400, "too_long");
-        if (e.reason === "short") throw new Reject(L("답을 다 보내지 못했습니다. 터미널 화면을 확인해 주세요.", "Could not send all of it. Check the terminal."), 504, "ask_unconfirmed");
-        throw new Reject(gone, 409, "no_ask");
-      }
-      if (!sent) throw new Reject(gone, 409, "no_ask");
-      poke(paneId);
-      for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
-        if (Date.now() > until) throw new Reject(L("답을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The answer was sent but the card is still up. Check the terminal."), 504, "ask_unconfirmed");
-      }
-      // desk-look 이 답을 알아보지 못하면 카드를 내리고 엔진의 질문 창을 띄운다 — 카드가 내려간 것만으로는 모른다.
-      const unknown = L("카드는 내려갔지만 Claude 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.", "The card closed, but it could not be confirmed that Claude got the answer. Check the terminal.");
-      if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
-      for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
-        const landed = await world.reviseLanded(sent.log, sent.from, asked.questions[0]!.question);
-        if (landed === "yes") return { said: Object.values(answers).join(" · ") };
-        if (landed === "no") throw new Reject(L("카드는 내려갔지만 답이 Claude 에 전해지지 않았습니다.", "The card closed, but Claude did not get the answer."), 502, "ask_lost");
-        if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");
-      }
+      return sendAnswers(paneId, card, answers, asked.questions[0]!.question);
+    }),
+    // 화면의 질문 양식에서 답한다. 화면은 무엇을 골랐는지 알고 보내므로 글을 풀이하지 않고, 카드가 받는 모양인지만 본다.
+    "/api/ask/answer": mutate(async (body) => {
+      const paneId = await need("pane", text(body, "paneId"));
+      const card = body.card;
+      if (typeof card !== "number") throw new Reject(L("card 는 숫자여야 합니다.", "card must be a number."), 400);
+      const asked = await world.askCard(paneId);
+      if (!asked || asked.card !== card) throw new Reject(ASK_GONE, 409, "no_ask");
+      const answers = fitAnswers(asked.questions, body.answers);
+      if (!answers) throw new Reject(L("답하지 않은 질문이 있거나 답의 모양이 맞지 않습니다.", "A question is unanswered or an answer has the wrong shape."), 400, "bad_answer");
+      return sendAnswers(paneId, card, answers, asked.questions[0]!.question);
     }),
     "/api/seen": mutate(async (body) => {
       const paneId = await need("pane", text(body, "paneId"));

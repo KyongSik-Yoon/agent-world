@@ -3,18 +3,11 @@
 // 무엇을 묻는지는 카드의 표식에 있다(desk-look 0.83.1~, 표식 v1 의 약속). 알림에는 글 칸 하나만 달 수 있으므로 선택지에
 // 번호를 붙여 본문에 싣고, 번호나 직접 쓴 글을 받아 여기서 카드의 답으로 바꾼다. 질문이 여럿이면 한 알림에 하나씩 묻고,
 // 마지막에 한꺼번에 카드로 보낸다(파이프는 한 번에 모든 답을 받는다). 그사이의 답은 알림이 들고 있다 — 서버는 기억하지 않는다.
+import type { AskQuestion } from "../shared/types.ts";
 import { isRecord } from "./summary.ts";
 import { L, say, type Lang, type Text } from "./text.ts";
 
-export interface AskedQuestion {
-  question: string;
-  kind: "choice" | "text" | "number";
-  options: { label: string; description?: string }[];
-  multiSelect: boolean;
-  min?: number;
-  max?: number;
-  unit?: string;
-}
+export type AskedQuestion = AskQuestion;
 
 /** 표식의 questions 를 읽는다. 하나라도 알 수 없는 모양이면 undefined — 알림에서 답하지 않는다. */
 export function askedQuestions(value: unknown): AskedQuestion[] | undefined {
@@ -29,10 +22,31 @@ export function askedQuestions(value: unknown): AskedQuestion[] | undefined {
       options.push({ label: o.label, description: typeof o.description === "string" ? o.description : undefined });
     }
     const num = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
-    out.push({ question: q.question, kind: q.kind, options, multiSelect: q.multiSelect === true, min: num(q.min), max: num(q.max), unit: typeof q.unit === "string" ? q.unit : undefined });
+    const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+    out.push({ question: q.question, header: str(q.header), description: str(q.description), kind: q.kind, options, multiSelect: q.multiSelect === true, min: num(q.min), max: num(q.max), unit: str(q.unit) });
   }
   // 답은 질문 글로 묶여 간다. 같은 글이 둘이면 가릴 수 없다.
   return new Set(out.map((q) => q.question)).size === out.length ? out : undefined;
+}
+
+/**
+ * 화면에서 골라 보낸 답이 카드가 받는 모양인지: 질문마다 빈 글이 아닌 답 하나씩, 다른 열쇠는 없고, 숫자 질문은 범위 안의 숫자.
+ * 카드(desk-look 의 parseAskReply)는 알아볼 수 없는 답에 엔진의 질문 창을 띄운다 — 그리로 빠지지 않게 보내기 전에 거른다.
+ * 알림의 답(readAnswer)과 달리 글을 풀이하지 않는다. 화면은 무엇을 골랐는지 알고 보내므로 "2"는 2번이 아니라 쓴 글 그대로다.
+ */
+export function fitAnswers(questions: readonly AskedQuestion[], given: unknown): Record<string, string> | undefined {
+  if (!isRecord(given) || Object.keys(given).length !== questions.length) return undefined;
+  const out: Record<string, string> = {};
+  for (const q of questions) {
+    const answer = given[q.question];
+    if (typeof answer !== "string" || !answer.trim()) return undefined;
+    if (q.kind === "number") {
+      const value = Number(answer.trim());
+      if (!Number.isFinite(value) || (q.min !== undefined && value < q.min) || (q.max !== undefined && value > q.max)) return undefined;
+    }
+    out[q.question] = answer.trim();
+  }
+  return out;
 }
 
 const squash = (s: string): string => s.replace(/\s+/g, "").toLowerCase();

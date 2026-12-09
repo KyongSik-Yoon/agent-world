@@ -6,6 +6,7 @@
 import { type Activity, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type SkillView, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadImage } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
+import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
@@ -157,6 +158,10 @@ export class DetailPanel {
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
   /** 지어 둔 질문 카드와 그 내용(askCard). */
   private asked: { sig: string; el: HTMLElement } | undefined;
+  /** 질문 양식에서 고른 것과 쓴 글 — 카드(pane 과 뜬 시각)마다. 스냅샷이 다시 오거나 다른 주민을 보다 돌아와도 남는다. */
+  private readonly askDrafts = new Map<string, AskDraft>();
+  /** 지어 둔 질문 양식. 카드의 다른 것이 바뀌어 카드를 다시 지어도 글 칸의 초점과 커서를 잃지 않게 그대로 옮겨 붙인다. */
+  private askFormed: { key: string; el: HTMLElement } | undefined;
   /** 지어 둔 터미널 화면 칸(screenSection). */
   private screened: { sig: string; el: HTMLElement } | undefined;
   /** 터미널 전체 화면에 덮여 있다 — 같은 화면을 두 번 읽지 않도록 미리보기를 쉰다. */
@@ -1207,12 +1212,13 @@ export class DetailPanel {
       ["prompt", a.lastPrompt ? this.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
       ["queued", a.queued?.length ? this.queuedSection(a.queued) : null],
       ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply", a) : null],
-      ["screen", a.paneId && !blocked && !this.staged ? this.screenSection(a.paneId) : null],
+      // 질문을 양식으로 그렸으면 카드에 미리보기를 품지 않는다 — 터미널 화면은 평소처럼 접어 둔 줄로 둔다.
+      ["screen", a.paneId && (!blocked || a.ask) && !this.staged ? this.screenSection(a.paneId) : null],
       ["log", a.recent.length > 0 ? this.logSection(a) : null],
     ];
     for (const [k, el] of keyed) if (el && el.dataset.k !== k) el.dataset.k = k;
     this.setBody(...keyed.map(([, el]) => el));
-    return a.paneId && (blocked || this.open.screen || this.staged) ? a.paneId : null;
+    return a.paneId && ((blocked && !a.ask) || this.open.screen || this.staged) ? a.paneId : null;
   }
 
   private latestAgent(fallback: AgentView): AgentView {
@@ -1353,8 +1359,8 @@ export class DetailPanel {
     // 갔다 돌아오고, 요청 글(플랜) 칸은 굴려 둔 자리를 잃는다 — 휴대폰에서는 두 칸의 스크롤 막대가 그때마다 번쩍인다.
     // 내용이 같으면 지어 둔 카드를 그대로 둔다. 단추는 누르는 순간의 주민을 다시 찾아 쓴다.
     const staged = this.staged;
-    const sig = JSON.stringify([a.id, a.paneId, a.plan ?? null, a.pending ?? null, Boolean(this.snapshot?.control), staged]);
-    if (this.asked?.sig === sig && (staged || this.asked.el.contains(this.preview.el))) return this.asked.el;
+    const sig = JSON.stringify([a.id, a.paneId, a.plan ?? null, a.pending ?? null, a.ask ?? null, Boolean(this.snapshot?.control), staged]);
+    if (this.asked?.sig === sig && (staged || a.ask !== undefined || this.asked.el.contains(this.preview.el))) return this.asked.el;
     const now = (): AgentView => this.snapshot?.agents.find((x) => x.id === a.id) ?? a;
     const big = this.button(t("전체 화면"), () => this.callbacks.act({ type: "terminal", paneId: a.paneId! }), { cls: "", icon: "expand" });
     // 플랜 승인 카드면 플랜 글을 따로 읽는 창을 연다 — 터미널에는 옆 창에 잘려 보인다.
@@ -1365,16 +1371,49 @@ export class DetailPanel {
       const approve = this.button(t("승인하고 시작"), () => this.callbacks.act({ type: "approve-plan", agent: now() }), { cls: "btn primary", icon: "check", title: t("플랜 카드의 Approve and start 를 누릅니다 (1)") });
       card.append(h("div", { class: "plan-approve" }, approve, h("span", { class: "hint" }, t("고칠 점은 플랜 읽기에서 적습니다."))));
     }
-    if (a.pending) card.append(this.pendingBlock(a.pending));
+    // 질문 카드가 무엇을 묻는지 알면 여기서 골라 답한다. 로그에서 읽은 요청(pending)은 같은 질문이라 겹쳐 그리지 않는다.
+    if (a.ask) card.append(this.askFormFor(a, a.ask));
+    else if (a.pending) card.append(this.pendingBlock(a.pending));
     const how = !this.snapshot?.control
       ? t("보기 전용이라 여기서는 답할 수 없습니다. herdr 에서 열어 답해 주세요.")
-      : staged
+      : a.ask
+        ? t("고른 답은 터미널의 질문 카드에 그대로 전해집니다.")
+        : staged
         ? t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 가운데 화면을 눌러 직접 입력하세요.")
         : t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 전체 화면에서 직접 입력하세요.");
-    if (!staged) card.append(this.preview.el);
+    if (!staged && !a.ask) card.append(this.preview.el);
     card.append(h("p", { class: "hint" }, how));
     this.asked = { sig, el: card };
     return card;
+  }
+
+  /** 질문 카드의 양식. 같은 카드면 지어 둔 것을 그대로 쓴다. */
+  private askFormFor(a: AgentView, ask: NonNullable<AgentView["ask"]>): HTMLElement {
+    const paneId = a.paneId!;
+    const key = `${paneId}:${ask.card}`;
+    const can = Boolean(this.snapshot?.control);
+    // 내려간 카드의 초안은 버린다(보내는 중인 것은 답이 돌아올 때까지 둔다).
+    for (const [k, d] of this.askDrafts) {
+      const at = k.lastIndexOf(":");
+      const live = this.snapshot?.agents.some((x) => x.paneId === k.slice(0, at) && String(x.ask?.card) === k.slice(at + 1));
+      if (!live && !d.sending) this.askDrafts.delete(k);
+    }
+    const formKey = `${key}:${can}`;
+    if (this.askFormed?.key === formKey) return this.askFormed.el;
+    let draft = this.askDrafts.get(key);
+    if (!draft) this.askDrafts.set(key, (draft = emptyDraft(ask.questions)));
+    const el = askForm(ask.questions, draft, can, async (answers) => {
+      try {
+        const { said } = await post<{ said?: string }>("/api/ask/answer", { paneId, card: ask.card, answers });
+        this.askDrafts.delete(key);
+        this.callbacks.toast(t("답을 보냈습니다"), said ?? a.title, "var(--accent)");
+      } catch (e) {
+        // 초안은 지우지 않는다 — 카드가 아직 떠 있으면 고쳐 다시 보내고, 내려갔으면 스냅샷이 양식을 걷는다.
+        this.callbacks.toast(t("답을 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
+      }
+    });
+    this.askFormed = { key: formKey, el };
+    return el;
   }
 
   private pendingBlock(p: PendingRequest): HTMLElement {

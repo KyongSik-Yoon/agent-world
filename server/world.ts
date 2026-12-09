@@ -494,6 +494,7 @@ export class World {
       view.statusSource = "card";
     }
     if (card?.plan) view.plan = await this.planOf(pane.pane_id, card, view.sessionId);
+    if (card?.questions && card.since !== undefined) view.ask = { card: card.since, questions: card.questions };
     // 하나 더: agy 의 질문·권한 창은 상태줄에 밀려 herdr 의 규칙에 걸리지 않고, herdr 는 쉬는 것으로 본다(dialog.ts).
     // 화면에 그 창이 떠 있으면 확인 필요로 올린다 — "완료" 알림 대신 무엇을 묻는지가 간다.
     if (harness?.vendor === "agy" && (status === "done" || status === "idle")) {

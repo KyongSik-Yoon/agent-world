@@ -92,6 +92,9 @@ export function bubbleParts(a: AgentView, full = true): { icon?: IconName; text:
     case "blocked": {
       // 무엇을 기다리는지 로그에서 읽혔으면 그것을 말한다.
       const p = a.pending;
+      // 질문 카드는 답하기 전에는 로그에 남지 않는다 — 카드의 표식에 실린 질문을 말한다.
+      const asked = a.ask?.questions[0]?.question.split("\n").find((l) => l.trim()) ?? "";
+      if (!p && asked) return { icon: "question", text: asked.length > 60 ? `${asked.slice(0, 59)}…` : asked };
       if (!p) return { icon: "question", text: t("확인이 필요해요") };
       const what = (p.questions?.[0]?.question || p.detail).split("\n").find((l) => l.trim() && !l.startsWith("#")) ?? "";
       const line = what.length > 60 ? `${what.slice(0, 59)}…` : what;

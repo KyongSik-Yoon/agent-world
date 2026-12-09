@@ -29,6 +29,20 @@ export interface PendingRequest {
   at: string;
 }
 
+/** 질문 카드(desk-look)가 묻는 것 하나 — 카드의 표식에 실린 그대로다. */
+export interface AskQuestion {
+  question: string;
+  /** 질문 위의 짧은 꼬리표. */
+  header?: string;
+  description?: string;
+  kind: "choice" | "text" | "number";
+  options: Array<{ label: string; description?: string }>;
+  multiSelect: boolean;
+  min?: number;
+  max?: number;
+  unit?: string;
+}
+
 /** 입력창에서 빗금(`/이름`)으로 부를 수 있는 스킬 하나(/api/skills). */
 export interface SkillView {
   name: string;
@@ -71,6 +85,11 @@ export interface AgentView {
   compaction?: string;
   /** 아직 결과가 오지 않은 마지막 도구 호출. */
   pending?: PendingRequest;
+  /**
+   * 답을 기다리는 질문 카드(desk-look)가 묻는 것. card 는 카드가 뜬 시각(ms)으로, 답을 보낼 때 그 카드인지 가린다.
+   * 있으면 화면에서 골라 `/api/ask/answer` 로 답할 수 있다 — 엔진의 질문 창이나 다른 하네스의 질문에는 없다.
+   */
+  ask?: { card: number; questions: AskQuestion[] };
   /** 승인을 기다리는 플랜 파일이 마지막으로 고쳐진 시각(ms). 있으면 `/api/plan` 으로 그 글을 읽을 수 있다. */
   plan?: number;
   /** AGY 가 사람에게 읽으라고 남긴 글(아티팩트)이 고쳐진 시각(ms). 있으면 `/api/artifact` 로 그 글을 읽을 수 있다. */
