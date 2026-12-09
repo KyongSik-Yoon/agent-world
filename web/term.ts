@@ -2903,6 +2903,9 @@ export class TermScreen {
   /** 최근 그린 원문 줄 수·최대 칸 수 — cols/rows 메타데이터가 비어 있거나 지연돼도 클릭 좌표 경계를 놓치지 않게 한다. */
   private rawRows = 0;
   private rawCols = 0;
+  /** 원문 줄별 표시 칸 수와 그 최댓값 캐시 — hitFlowCell 이 호출될 때마다 전체 원문의 ANSI 를 벗기고 다시 세지 않는다. */
+  private rawLineCols: number[] = [];
+  private rawMaxCols = -1;
   /** 전체 화면 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
   private flowOrigins: FlowOrigin[] | undefined;
   /** 아랫줄만 남긴 미리보기에서도 원본 칸 역매핑을 만든다(cellMap). */
@@ -3085,12 +3088,12 @@ export class TermScreen {
   }
 
   /** 화면 좌표(clientX, clientY)를 SGR 마우스 1-based 셀 좌표(col, row)로 바꾼다(휠용 — 여백은 끝 셀로 붙임). */
-  cellAt(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } {
+  cellAt(clientX: number, clientY: number, cols: number, rows: number, target?: EventTarget | null): { col: number; row: number } {
     const maxCols = Math.max(1, cols);
     const maxRows = Math.max(1, rows || 10);
     const fallback = { col: Math.max(1, Math.floor(maxCols / 2)), row: Math.max(1, Math.floor(maxRows / 2)) };
     // 줄을 접은 미리보기(무대)는 쌓아 올린 옆 창을 굴릴 수 있게 가리킨 글자의 원본 칸을 쓴다. 글이 없는 자리면 가운데로.
-    if (this.mapTail && this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows) ?? fallback;
+    if (this.mapTail && this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows, target) ?? fallback;
     const hit = this.rawCellAt(clientX, clientY, maxCols);
     if (!hit) return fallback;
     return {
@@ -3100,8 +3103,8 @@ export class TermScreen {
   }
 
   /** 화면 좌표(clientX, clientY)가 실제 터미널 칸 안쪽일 때만 1-based 셀 좌표를 돌려준다(클릭용 — 바깥 여백은 null). */
-  hitCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
-    if (this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows);
+  hitCell(clientX: number, clientY: number, cols: number, rows: number, target?: EventTarget | null): { col: number; row: number } | null {
+    if (this.flowing) return this.hitFlowCell(clientX, clientY, cols, rows, target);
     const maxCols = Math.max(1, cols, this.rawCols);
     const maxRows = Math.max(1, rows || this.rawRows || 10);
     const hit = this.rawCellAt(clientX, clientY, maxCols);
@@ -3109,11 +3112,32 @@ export class TermScreen {
     return hit;
   }
 
-  /** 줄 접기(flow) 화면(휴대폰 세로 전체 화면)에서 탭한 글자의 원본 터미널 1-based 셀 좌표를 구한다. */
-  private hitFlowCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
+  /** 원문 줄들의 최대 표시 칸 수(줄별 캐시, 바뀐 줄만 다시 계산). */
+  private maxRawCols(): number {
+    if (this.rawMaxCols >= 0) return Math.max(this.rawCols, this.rawMaxCols);
+    const raw = this.raw;
+    if (!raw) return this.rawCols;
+    let max = 0;
+    const cols = this.rawLineCols;
+    if (cols.length !== raw.length) cols.length = raw.length;
+    for (let i = 0; i < raw.length; i += 1) {
+      let w = cols[i];
+      if (w === undefined || w < 0) cols[i] = w = displayCols(plain(raw[i]!));
+      if (w > max) max = w;
+    }
+    this.rawMaxCols = max;
+    return Math.max(this.rawCols, max);
+  }
+
+  /** 줄 접기(flow) 화면(휴대폰 세로 전체 화면·가운데 무대)에서 가리킨 글자의 원본 터미널 1-based 셀 좌표를 구한다. */
+  private hitFlowCell(clientX: number, clientY: number, cols: number, rows: number, target?: EventTarget | null): { col: number; row: number } | null {
     const origins = this.flowOrigins;
     if (!origins || origins.length === 0) return null;
-    const hitEl = document.elementFromPoint(clientX, clientY);
+    // 동기 입력 이벤트가 넘겨준 target 이 안쪽 요소면 그대로 써 문서 전체 elementFromPoint 히트테스트를 건너뛴다.
+    const hitEl =
+      target instanceof Element && target !== this.el && target.isConnected && this.el.contains(target)
+        ? target
+        : document.elementFromPoint(clientX, clientY);
     if (!hitEl || !this.el.contains(hitEl) || hitEl.closest(".edge") || hitEl.closest(".mascot")) return null;
     let rowEl: Element | null = hitEl;
     while (rowEl && rowEl.parentElement !== this.el) rowEl = rowEl.parentElement;
@@ -3142,11 +3166,7 @@ export class TermScreen {
     if (baseCol < 0) return null;
     const mapped = mapFlowCell(origin, baseCol + hit.extraCols, trailed);
     if (!mapped) return null;
-    let rawMaxCols = this.rawCols;
-    if (this.raw) {
-      for (const l of this.raw) rawMaxCols = Math.max(rawMaxCols, displayCols(plain(l)));
-    }
-    const maxCols = Math.max(1, cols, rawMaxCols);
+    const maxCols = Math.max(1, cols, this.maxRawCols());
     const maxRows = Math.max(1, rows || this.rawRows || 10);
     if (mapped.col < 1 || mapped.col > maxCols || mapped.row < 1 || mapped.row > maxRows) return null;
     return mapped;
@@ -3181,6 +3201,8 @@ export class TermScreen {
     // 같은 화면에 다시 붙는 것이면, 새 화면이 올 때까지 보던 것을 그대로 둔다.
     if (!same || !this.raw) {
       this.raw = undefined;
+      this.rawLineCols = [];
+      this.rawMaxCols = -1;
       this.resetMessage(t("화면을 읽는 중…"));
     }
     // 손가락으로 쓰는 기기(휴대폰·태블릿)는 흐르는 화면을 초당 4번까지만 받는다 — 배터리와 발열 때문이다(서버의 TERM_CALM_LIVE_MS).
@@ -3189,11 +3211,17 @@ export class TermScreen {
     this.source = source;
     source.addEventListener("screen", (e) => {
       this.raw = (JSON.parse((e as MessageEvent<string>).data) as { text: string }).text.split(/\r?\n/);
+      this.rawLineCols = [];
+      this.rawMaxCols = -1;
       this.redraw();
     });
     source.addEventListener("lines", (e) => {
       if (!this.raw) return;
-      for (const [i, line] of (JSON.parse((e as MessageEvent<string>).data) as { set: Array<[number, string]> }).set) this.raw[i] = line;
+      for (const [i, line] of (JSON.parse((e as MessageEvent<string>).data) as { set: Array<[number, string]> }).set) {
+        this.raw[i] = line;
+        this.rawLineCols[i] = -1;
+      }
+      this.rawMaxCols = -1;
       this.redraw();
     });
     // herdr 가 읽기에 답하지 않으면 서버가 알려 준다. 멈춘 화면을 살아 있는 것처럼 두지 않는다.
@@ -3274,6 +3302,8 @@ export class TermScreen {
     this.paneId = "";
     this.back = 0;
     this.raw = undefined;
+    this.rawLineCols = [];
+    this.rawMaxCols = -1;
     this.rows = [];
     this.rawRows = 0;
     this.rawCols = 0;
@@ -3292,6 +3322,8 @@ export class TermScreen {
     this.rows = [];
     this.rawRows = 0;
     this.rawCols = 0;
+    this.rawLineCols = [];
+    this.rawMaxCols = -1;
     this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
@@ -4585,6 +4617,8 @@ export class TermMouse {
   private hoverAt = 0;
   private hoverTimer: ReturnType<typeof setTimeout> | undefined;
   private hoverPoint: { x: number; y: number } | null = null;
+  /** 줄 접기 화면에서 같은 자리의 연속 휠마다 hitFlowCell 을 반복하지 않기 위한 직전 셀 캐시. */
+  private wheelCache: { x: number; y: number; at: string; side: "l" | "r"; time: number; pane: string } | null = null;
   /** 손가락 탭을 클릭으로 보냈다 — 뒤따르는 mouseup 에서 화면 자판을 띄우지 않게 한 번 알린다. */
   private touchClick = false;
 
@@ -4598,8 +4632,26 @@ export class TermMouse {
     const el = this.screen.el;
     const atTop = () => el.scrollTop < 2;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 2;
-    const targetAt = (clientX: number, clientY: number): { at: string; side: "l" | "r" } => {
-      const pos = this.screen.cellAt(clientX, clientY, this.host.size().cols, this.host.size().rows);
+    const targetAt = (clientX: number, clientY: number, target?: EventTarget | null, reuse = false): { at: string; side: "l" | "r" } => {
+      if (reuse && this.screen.flow) {
+        const cached = this.wheelCache;
+        const now = performance.now();
+        if (
+          cached &&
+          cached.pane === this.screen.pane &&
+          now - cached.time < HOVER_FLOW_GAP_MS &&
+          Math.abs(cached.x - clientX) <= 4 &&
+          Math.abs(cached.y - clientY) <= 4
+        ) {
+          return { at: cached.at, side: cached.side };
+        }
+        const pos = this.screen.cellAt(clientX, clientY, this.host.size().cols, this.host.size().rows, target);
+        const split = this.screen.splitCol;
+        const res = { at: `${pos.col};${pos.row}`, side: (split > 0 && pos.col > split ? "r" : "l") as "l" | "r" };
+        this.wheelCache = { x: clientX, y: clientY, ...res, time: now, pane: this.screen.pane };
+        return res;
+      }
+      const pos = this.screen.cellAt(clientX, clientY, this.host.size().cols, this.host.size().rows, target);
       const split = this.screen.splitCol;
       return { at: `${pos.col};${pos.row}`, side: split > 0 && pos.col > split ? "r" : "l" };
     };
@@ -4630,7 +4682,7 @@ export class TermMouse {
     el.addEventListener("wheel", (e) => {
       if (!this.pages || e.ctrlKey || !this.armed || !(e.deltaY < 0 ? atTop() : e.deltaY > 0 && atBottom())) return;
       if (!this.wheels) return this.page(e.deltaY < 0 ? 1 : -1);
-      const { at, side } = targetAt(e.clientX, e.clientY);
+      const { at, side } = targetAt(e.clientX, e.clientY, e.target, true);
       if (this.rollSide && this.rollSide !== side) {
         this.rollPending = 0;
         this.rollRest = 0;
@@ -4668,7 +4720,7 @@ export class TermMouse {
     el.addEventListener("pointerup", (e) => {
       if (!clicks.release(press(e), performance.now())) return;
       if (!this.wheels || this.screen.scrollback > 0 || !this.armed) return;
-      const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows);
+      const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows, e.target);
       if (!pos) return;
       if (e.pointerType === "touch") this.touchClick = true;
       this.keys.flush();
@@ -4684,33 +4736,38 @@ export class TermMouse {
       if (this.hoverRefused) return;
       if (window.getSelection()?.isCollapsed === false) return;
       // 줄 접기 화면은 칸을 거꾸로 셈해야 한다. 무대만 하고(휴대폰 세로의 전체 화면은 손가락이라 올릴 수가 없다), 간격을 두고 센다 —
-      // 그 사이의 움직임은 마지막 자리 하나로 모아 간격이 차면 센다(멈춘 자리를 놓치지 않게).
+      // 움직이는 동안은 pointermove 안에서 동기 실행해 e.target 을 재사용하고, 타이머는 멈춘 마지막 자리를 놓치지 않는 용도로만 둔다.
       if (this.screen.flow) {
         if (!this.host.flowHover) return;
         this.hoverPoint = { x: e.clientX, y: e.clientY };
         const wait = HOVER_FLOW_GAP_MS - (performance.now() - this.hoverAt);
-        if (wait <= 0) this.hoverFlow();
-        else this.hoverTimer ??= setTimeout(() => this.hoverFlow(), wait);
+        if (wait <= 0) this.hoverFlow(e.target);
+        else this.hoverTimer ??= setTimeout(() => this.hoverFlow(), wait + 20);
         return;
       }
-      const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows);
+      const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows, e.target);
       if (pos) this.hover.move(pos.col, pos.row);
     });
     el.addEventListener("pointerleave", () => {
-      this.hoverPoint = null;
+      this.clearHover();
       this.hover.reset();
     });
   }
 
-  /** 줄 접기 화면에서 모아 둔 마지막 자리의 칸을 세어 올리기를 보낸다. */
-  private hoverFlow(): void {
+  /** 예약된 올리기 타이머와 모아 둔 좌표를 비운다. */
+  private clearHover(): void {
     clearTimeout(this.hoverTimer);
     this.hoverTimer = undefined;
-    const at = this.hoverPoint;
     this.hoverPoint = null;
+  }
+
+  /** 줄 접기 화면에서 모아 둔 마지막 자리의 칸을 세어 올리기를 보낸다. */
+  private hoverFlow(target?: EventTarget | null): void {
+    const at = this.hoverPoint;
+    this.clearHover();
     if (!at || !this.armed || !this.wheels || this.screen.scrollback > 0 || window.getSelection()?.isCollapsed === false) return;
     this.hoverAt = performance.now();
-    const pos = this.screen.hitCell(at.x, at.y, this.host.size().cols, this.host.size().rows);
+    const pos = this.screen.hitCell(at.x, at.y, this.host.size().cols, this.host.size().rows, target);
     if (pos) this.hover.move(pos.col, pos.row);
   }
 
@@ -4740,6 +4797,8 @@ export class TermMouse {
     this.rollRest = 0;
     this.rollAt = "";
     this.rollSide = "";
+    this.wheelCache = null;
+    this.clearHover();
     this.hover.reset();
     void get<{ page: boolean; wheel?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
       .then((r) => {
@@ -4755,11 +4814,15 @@ export class TermMouse {
   /** 이 화면이 넘겨 둔 앱 화면은 지금 화면으로 돌려 두고 떠난다 — PC 에서 보는 화면도 같은 pane 이다. */
   leave(): void {
     this.stuck = false;
+    this.wheelCache = null;
+    this.clearHover();
     this.unpage();
   }
 
   /** 페이지가 닫히거나 가려진다 — 이 화면이 넘긴 것만, 닫히는 중에도 가는 요청으로 바로 돌린다. */
   pageHide(): void {
+    this.wheelCache = null;
+    this.clearHover();
     if (this.paged <= 0) return;
     void post("/api/term/bottom", this.wheels ? { paneId: this.screen.pane, wheel: true } : { paneId: this.screen.pane, pages: this.paged }, true).catch(() => {});
     this.paged = 0;
