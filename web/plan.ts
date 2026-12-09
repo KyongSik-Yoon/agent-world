@@ -8,6 +8,10 @@
 // 보낼 때 댓글마다 파일:줄과 그 줄 원문을 붙여 고칠 점 글 앞에 싣는다(desk-plan 의 reviseReason 과 같은 모양).
 // 적던 것은 창을 닫아도 그 카드가 떠 있는 동안 남는다.
 //
+// 그린 글에서도 바로 단다: prose 가 블록(문단·항목·표 행·코드)마다 원문 줄 범위를 적어 두므로, 블록을 고르면 그 줄들에 댓글이
+// 붙는다. 한 줄씩 고르려면 원문 줄 보기로 간다. 키로만 달 수 있다 — J/K 로 커서를 옮기고(Shift 로 범위), C 로 적고,
+// L 로 줄 보기를 오가고, I 로 아래 글 칸에 간다. 커서는 원문 줄로 기억해 두 보기가 같은 자리를 가리킨다.
+//
 // AGY 가 남긴 글(아티팩트, server/artifact.ts), desk-look 문서(server/doc.ts), 에이전트의 마지막 응답도 이 창으로 읽는다.
 // 승인을 바란 아티팩트는 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신
 // 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
@@ -16,6 +20,7 @@ import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
 import { t } from "./i18n.ts";
+import { type Range, composeNotes, lines, noteBlock, span, unitAt } from "./plan-text.ts";
 
 interface Plan {
   name: string;
@@ -85,6 +90,15 @@ export class PlanReader {
   private lines = false;
   /** 원문 줄 보기에서 댓글을 적으려고 고른 범위. */
   private pick: { from: number; to: number } | undefined;
+  /** 키로 옮기는 커서(원문 줄)와, Shift 로 넓힐 때의 반대쪽 끝. 커서는 그리지 않고 클래스만 옮긴다. */
+  private cur: number | undefined;
+  private anchor: number | undefined;
+  /** 지금 그린 글에서 줄 범위를 가진 것들(그린 글의 블록, 줄 보기의 줄)과 커서를 칠해 둔 것. */
+  private unitEls: HTMLElement[] = [];
+  private painted: HTMLElement[] = [];
+  /** 그린 글에서 마우스가 올라간 블록 옆에 뜨는 댓글 단추(하나를 옮겨 쓴다). */
+  private gut: HTMLButtonElement | undefined;
+  private hot: HTMLElement | undefined;
   private sending = false;
   /**
    * 답을 적던 AGY 의 승인 요청 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은
@@ -125,6 +139,9 @@ export class PlanReader {
     this.plan = undefined;
     this.lines = false;
     this.pick = undefined;
+    this.cur = this.anchor = this.hot = this.gut = undefined;
+    this.unitEls = [];
+    this.painted = [];
     this.sending = false;
     this.locked = false;
     const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
@@ -157,13 +174,31 @@ export class PlanReader {
           : kind === "reply"
             ? t("마지막 응답 — {title}", { title: a.title })
             : t("아티팩트 — {title}", { title: a.title });
-    const head = h("header", {}, icon(kind === "reply" ? "chat" : "file"), h("div", { class: "names" }, h("b", {}, name), file));
+    // 키 안내는 이름 아래 줄에 둔다 — 바닥 줄에 두면 단추가 둘인 창에서 글 칸이 좁아진다.
+    const keys = mode === "readonly" ? null : h("span", { class: "plan-keys" }, t("J K 이동 · C 댓글 · L 줄 보기 · I 글 칸"));
+    const head = h("header", {}, icon(kind === "reply" ? "chat" : "file"), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (mode !== "readonly") {
-      const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다") }, icon("chat"), h("span", {}, t("줄 댓글")));
+      const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다 (L)") }, icon("chat"), h("span", {}, t("줄 댓글")));
       lineBtn.addEventListener("click", () => this.toggleLines());
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
+      const gut = h("button", { class: "plan-gut", type: "button", hidden: "", title: t("이 대목에 댓글 (C)"), "aria-label": t("이 대목에 댓글") }, icon("chat"));
+      gut.addEventListener("click", () => {
+        if (this.hot && !this.locked) this.setPick(rangeOf(this.hot));
+      });
+      this.gut = gut;
+      // 마우스가 블록을 옮겨 탈 때만 온다(mouseover) — 단추 하나를 그 블록 높이로 옮긴다.
+      body.addEventListener("mouseover", (e) => {
+        if (this.lines || this.locked) return;
+        // 딸린 목록의 들여쓰기 칸은 윗 항목이 아니다 — 단추로 가는 길에 윗 항목으로 튀지 않게 건너뛴다.
+        const over = e.target as Element;
+        const el = over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
+        if (!el || el === this.hot || !gut.isConnected) return;
+        this.hot = el;
+        gut.style.top = `${el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop}px`;
+        gut.hidden = false;
+      });
     } else if (kind === "plan") {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다. 승인하거나 고치려면 닫고 터미널에서 답하세요.")));
     } else {
@@ -182,7 +217,10 @@ export class PlanReader {
       if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
     });
     // 이 안에서 누른 키는 월드의 단축키도, 터미널로 가는 입력도 아니다.
-    dlg.addEventListener("keydown", (e) => e.stopPropagation());
+    dlg.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      this.onKey(e, a);
+    });
     // 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
     dlg.addEventListener("cancel", (e) => {
       if (!this.pick) return;
@@ -310,12 +348,125 @@ export class PlanReader {
     );
   }
 
+  /** 보기를 바꿔도 읽던 자리를 지킨다 — 커서(없거나 화면 밖이면 맨 위에 보이는 것)의 원문 줄이 같은 높이에 오게 한다. */
   private toggleLines(): void {
+    const body = this.body;
+    const u = this.unitEls;
+    const seen = this.cur !== undefined ? u[this.index(this.cur)] : undefined;
+    const at = seen && this.visible(seen) ? seen : u[this.firstVisible()];
+    const line = at ? rangeOf(at).from : undefined;
+    const dy = at && body ? at.getBoundingClientRect().top - body.getBoundingClientRect().top : 0;
     this.lines = !this.lines;
     this.pick = undefined;
     this.ui?.lineBtn.setAttribute("aria-pressed", String(this.lines));
     this.render(false);
-    this.body?.focus();
+    const now = line !== undefined ? this.unitEls[this.index(line)] : undefined;
+    if (body && now) body.scrollTop += now.getBoundingClientRect().top - body.getBoundingClientRect().top - dy;
+    body?.focus({ preventScroll: true });
+  }
+
+  /** 글 칸 밖에서 누른 키: 커서 옮기기, 댓글 열기, 보기 바꾸기, 글 칸으로 가기, 보내기. */
+  private onKey(e: KeyboardEvent, a: AgentView): void {
+    const target = e.target as HTMLElement;
+    if (e.isComposing || target.matches("textarea, input, select")) return;
+    if (this.mode === "readonly" || !this.plan || !this.ui) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === "Enter" && mod) {
+      e.preventDefault();
+      void this.send(a);
+      return;
+    }
+    // Ctrl+C 같은 조합은 그대로 둔다. 글자는 자판 자리(code)로 받는다 — 한글 상태에서도 같은 키다.
+    if (mod || e.altKey || this.locked) return;
+    const button = target.matches("button");
+    switch (e.code) {
+      case "KeyJ":
+        this.move(1, e.shiftKey);
+        break;
+      case "KeyK":
+        this.move(-1, e.shiftKey);
+        break;
+      // 줄 보기에서는 화살표도 커서다. 그린 글에서는 굴리는 키로 둔다.
+      case "ArrowDown":
+      case "ArrowUp":
+        if (!this.lines) return;
+        this.move(e.code === "ArrowDown" ? 1 : -1, e.shiftKey);
+        break;
+      case "Enter":
+        // 단추 위의 Enter 는 그 단추의 것이다. 커서가 보일 때만 연다.
+        if (button || this.cur === undefined || !this.visible(this.unitEls[this.index(this.cur)])) return;
+        this.openAtCursor();
+        break;
+      case "KeyC":
+        this.openAtCursor();
+        break;
+      case "KeyL":
+        this.toggleLines();
+        break;
+      case "KeyI":
+      case "Slash":
+        this.ui.note.focus();
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
+
+  private index(line: number): number {
+    return unitAt(this.unitEls.map(rangeOf), line);
+  }
+
+  private visible(el: HTMLElement | undefined): boolean {
+    const body = this.body;
+    if (!el || !body) return false;
+    const box = body.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return r.bottom > box.top + 4 && r.top < box.bottom - 4;
+  }
+
+  private firstVisible(): number {
+    const i = this.unitEls.findIndex((el) => this.visible(el));
+    return Math.max(0, i);
+  }
+
+  /** 커서를 한 칸 옮긴다. 커서가 없거나 굴려서 화면 밖에 두었으면 지금 보이는 첫 칸에 놓는다. */
+  private move(dir: 1 | -1, extend: boolean): void {
+    const u = this.unitEls;
+    if (!u.length) return;
+    const at = this.cur !== undefined ? this.index(this.cur) : -1;
+    const fresh = at < 0 || !this.visible(u[at]);
+    const i = fresh ? this.firstVisible() : Math.min(u.length - 1, Math.max(0, at + dir));
+    if (!extend || fresh) this.anchor = undefined;
+    else this.anchor ??= this.cur;
+    this.cur = rangeOf(u[i]!).from;
+    this.paintCursor();
+    u[i]!.scrollIntoView({ block: "nearest" });
+  }
+
+  /** 커서(와 넓힌 범위)를 칠한다 — 다시 그리지 않고 클래스만 옮긴다. */
+  private paintCursor(): void {
+    for (const el of this.painted) el.classList.remove("cur");
+    this.painted = [];
+    if (this.cur === undefined || !this.unitEls.length) return;
+    const b = this.index(this.cur);
+    const a = this.anchor !== undefined ? this.index(this.anchor) : b;
+    this.painted = this.unitEls.slice(Math.min(a, b), Math.max(a, b) + 1);
+    for (const el of this.painted) el.classList.add("cur");
+  }
+
+  /** 커서 자리(넓혔으면 그 범위)에 댓글 칸을 연다. */
+  private openAtCursor(): void {
+    const u = this.unitEls;
+    if (!u.length) return;
+    if (this.cur === undefined || !this.visible(u[this.index(this.cur)])) {
+      this.anchor = undefined;
+      this.cur = rangeOf(u[this.firstVisible()]!).from;
+    }
+    this.paintCursor();
+    const rs = this.painted.map(rangeOf);
+    this.anchor = undefined;
+    this.setPick({ from: Math.min(...rs.map((r) => r.from)), to: Math.max(...rs.map((r) => r.to)) });
   }
 
   /** 받은 플랜을 지금 보기로 그린다. keep: 다시 그린 것이면 읽던 자리를 지킨다. */
@@ -325,8 +476,47 @@ export class PlanReader {
     const top = body.scrollTop;
     body.classList.toggle("plan-src", this.lines);
     if (this.lines) body.replaceChildren(this.sourceView(plan.text));
-    else body.replaceChildren(prose(plan.text));
+    else body.replaceChildren(prose(plan.text, 0));
+    this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];
+    this.painted = [];
+    this.hot = undefined;
+    if (!this.lines) {
+      this.decorate();
+      if (this.gut) {
+        this.gut.hidden = true;
+        body.append(this.gut);
+      }
+    }
+    this.paintCursor();
     body.scrollTop = keep ? top : 0;
+  }
+
+  /** 그린 글에 줄 댓글을 얹는다: 댓글이 걸린 블록을 칠하고, 댓글과 적는 칸을 그 범위의 끝 줄이 든 블록 아래에 붙인다. */
+  private decorate(): void {
+    const d = this.draft();
+    const pick = this.pick;
+    const u = this.unitEls;
+    if (!u.length || (!pick && !d.notes.length)) return;
+    const rs = u.map(rangeOf);
+    const hit = (r: Range, c: Range): boolean => r.from <= c.to && r.to >= c.from;
+    u.forEach((el, i) => {
+      if ((pick && hit(rs[i]!, pick)) || d.notes.some((c) => hit(rs[i]!, c))) el.classList.add("on");
+    });
+    // 표의 행 사이에는 끼울 수 없어 표 아래에, 항목은 그 안(딸린 목록 앞)에 둔다. 같은 자리의 것은 단 순서대로 잇는다.
+    const tail = new Map<Element, ChildNode>();
+    const put = (line: number, row: HTMLElement): void => {
+      const el = u[unitAt(rs, line)]!;
+      const host = el.tagName === "TR" ? (el.closest(".table") ?? el) : el;
+      const prev = tail.get(host);
+      const sub = el.tagName === "LI" ? el.querySelector(":scope > ul, :scope > ol") : null;
+      if (prev) prev.after(row);
+      else if (sub) sub.before(row);
+      else if (el.tagName === "LI") el.append(row);
+      else host.after(row);
+      tail.set(host, row);
+    };
+    d.notes.forEach((c, k) => put(c.to, this.noteRow(c, k)));
+    if (pick) put(pick.to, this.pickRow(pick));
   }
 
   /** 원문 줄 보기: 줄마다 번호 단추와 글. 단 댓글은 그 범위의 끝 줄 아래에 붙는다. */
@@ -340,7 +530,7 @@ export class PlanReader {
       const n = i + 1;
       const on = (pick && n >= pick.from && n <= pick.to) || d.notes.some((c) => n >= c.from && n <= c.to);
       const no = h("button", { class: "ln", type: "button", "data-n": String(n), title: t("이 줄에 댓글") }, String(n));
-      box.append(h("div", { class: on ? "pl-row on" : "pl-row" }, no, h("span", { class: "tx" }, line || " ")));
+      box.append(h("div", { class: on ? "pl-row on" : "pl-row", "data-l": String(n), "data-e": String(n) }, no, h("span", { class: "tx" }, line || " ")));
       d.notes.forEach((c, k) => {
         if (c.to === n) box.append(this.noteRow(c, k));
       });
@@ -388,8 +578,13 @@ export class PlanReader {
     ok.addEventListener("click", add);
     const cancel = h("button", { class: "btn", type: "button" }, t("취소"));
     cancel.addEventListener("click", () => this.setPick(undefined));
-    queueMicrotask(() => input.focus({ preventScroll: true }));
-    return h("div", { class: "plan-cmt edit" }, input, ok, cancel);
+    const row = h("div", { class: "plan-cmt edit" }, input, ok, cancel);
+    // 키로 열면 커서가 화면 끝에 있을 수 있다 — 칸이 잘리지 않게 보이는 데까지만 굴린다.
+    queueMicrotask(() => {
+      input.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    });
+    return row;
   }
 
   private setPick(pick: { from: number; to: number } | undefined): void {
@@ -607,36 +802,6 @@ export class PlanReader {
   }
 }
 
-/** 줄 댓글과 덧붙인 말을 보낼 글로 합친다. 마지막 응답은 파일명 없이 줄 번호(`L12–14`)로 인용한다. */
-export function composeNotes(kind: Kind, name: string, text: string, notes: readonly Pick<LineNote, "from" | "to" | "body">[], extra: string): string {
-  const wish = extra.trim();
-  if (notes.length === 0) return wish;
-  const src = lines(text);
-  const blocks = notes.map((c) => noteBlock(kind === "reply" ? "" : name, c, src.slice(c.from - 1, c.to)));
-  const header =
-    kind === "reply"
-      ? "Comments on lines of your last reply (each quoting the lines as they were):"
-      : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
-  const body = [header, ...blocks].join("\n\n");
-  return wish ? `${body}\n\nAlso:\n\n${wish}` : body;
-}
-
-function lines(text: string): string[] {
-  return text.replace(/\r\n?/g, "\n").split("\n");
-}
-
-/** 줄 댓글 하나: 파일:줄(또는 L줄), 울타리 친 원문(줄 번호 붙임), 댓글. */
-export function noteBlock(name: string, c: Pick<LineNote, "from" | "to" | "body">, quote: string[]): string {
-  const width = String(c.to).length;
-  const quoted = quote.map((line, i) => `${String(c.from + i).padStart(width)} ${line}`);
-  // 원문에 ``` 가 있어도 닫히지 않게 그보다 긴 울타리를 쓴다.
-  const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((r) => r.length)));
-  const fence = "`".repeat(Math.max(3, longest + 1));
-  const loc = name ? `${name}:${span(c)}` : `L${span(c)}`;
-  return `${loc}\n${fence}\n${quoted.join("\n")}\n${fence}\n${c.body}`;
-}
-
-/** 줄 범위를 글로: 12, 12–14. */
-function span(r: { from: number; to: number }): string {
-  return r.from === r.to ? String(r.from) : `${r.from}–${r.to}`;
+function rangeOf(el: HTMLElement): Range {
+  return { from: Number(el.dataset.l), to: Number(el.dataset.e) };
 }

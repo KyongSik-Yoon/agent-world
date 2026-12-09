@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composeNotes, noteBlock } from "./plan.ts";
+import { composeNotes, noteBlock, unitAt } from "./plan-text.ts";
 
 describe("마지막 응답 줄 댓글 조합", () => {
   const reply = [
@@ -31,5 +31,25 @@ describe("마지막 응답 줄 댓글 조합", () => {
     const out = noteBlock("", { from: 1, to: 2, body: "코드 확인" }, ["```ts", "const x = 1;"]);
     expect(out).toStartWith("L1–2\n````\n");
     expect(out).toContain("\n````\n코드 확인");
+  });
+});
+
+describe("줄이 든 칸 찾기", () => {
+  const units = [
+    { from: 1, to: 1 },
+    { from: 3, to: 5 },
+    { from: 4, to: 4 },
+    { from: 8, to: 9 },
+  ];
+  test("그 줄 이전에 시작한 마지막 칸을 고른다(겹치면 안쪽)", () => {
+    expect(unitAt(units, 1)).toBe(0);
+    expect(unitAt(units, 3)).toBe(1);
+    expect(unitAt(units, 4)).toBe(2);
+    expect(unitAt(units, 9)).toBe(3);
+  });
+  test("칸 사이 빈 줄은 앞 칸, 범위 밖은 양 끝 칸", () => {
+    expect(unitAt(units, 2)).toBe(0);
+    expect(unitAt(units, 0)).toBe(0);
+    expect(unitAt(units, 99)).toBe(3);
   });
 });

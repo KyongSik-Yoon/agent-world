@@ -192,10 +192,18 @@ const FENCE = /^\s*(```|~~~)/;
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄.
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
-export function prose(text: string): DocumentFragment {
+export function prose(text: string, base?: number): DocumentFragment {
   const frag = document.createDocumentFragment();
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
+  // base 를 주면 블록마다 원문 줄 범위(1부터, 끝 포함)를 data-l·data-e 로 적는다 — 읽기 창이 그린 글에서 바로 줄 댓글을 단다.
+  const tag = <T extends HTMLElement>(el: T, from: number, to: number): T => {
+    if (base !== undefined) {
+      el.dataset.l = String(base + from + 1);
+      el.dataset.e = String(base + Math.min(to, lines.length - 1) + 1);
+    }
+    return el;
+  };
   const startsBlock = (line: string, next: string | undefined): boolean =>
     FENCE.test(line) || /^#{1,6}\s/.test(line) || LIST_ITEM.test(line) || /^\s*>/.test(line) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line) || (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next));
 
@@ -209,12 +217,13 @@ export function prose(text: string): DocumentFragment {
     const fence = FENCE.exec(line);
     if (fence) {
       const body: string[] = [];
+      const start = i;
       i += 1;
       while (i < lines.length && !lines[i]!.trim().startsWith(fence[1]!)) body.push(lines[i++]!);
       i += 1;
       // 복사 단추는 pre 옆 제 칸에 둔다 — 긴 줄을 옆으로 밀어도 단추는 제자리에 있고 글을 가리지 않는다. 누르는 일은 main.ts 가 한 곳에서 받는다.
       const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사") }, icon("copy"));
-      frag.append(h("div", { class: "code" }, h("pre", {}, h("code", {}, body.join("\n"))), copy));
+      frag.append(tag(h("div", { class: "code" }, h("pre", {}, h("code", {}, body.join("\n"))), copy), start, i - 1));
       continue;
     }
 
@@ -222,7 +231,7 @@ export function prose(text: string): DocumentFragment {
     if (heading) {
       const el = h("div", { class: `h h${Math.min(heading[1]!.length, 3)}` });
       inline(el, heading[2]!);
-      frag.append(el);
+      frag.append(tag(el, i, i));
       i += 1;
       continue;
     }
@@ -246,9 +255,12 @@ export function prose(text: string): DocumentFragment {
         return tr;
       };
       const body = h("tbody");
-      const table = h("table", {}, h("thead", {}, row(cells(line), "th")), body);
+      const table = h("table", {}, h("thead", {}, tag(row(cells(line), "th"), i, i)), body);
       i += 2;
-      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) body.append(row(cells(lines[i++]!), "td"));
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) {
+        body.append(tag(row(cells(lines[i]!), "td"), i, i));
+        i += 1;
+      }
       frag.append(h("div", { class: "table" }, table));
       continue;
     }
@@ -264,6 +276,7 @@ export function prose(text: string): DocumentFragment {
           if (!cur.trim() || !top?.item || !/^\s/.test(cur) || startsBlock(cur, lines[i + 1])) break;
           top.item.append("\n");
           inline(top.item, cur.trim());
+          tag(top.item, Number(top.item.dataset.l) - (base ?? 0) - 1, i);
           i += 1;
           continue;
         }
@@ -278,7 +291,7 @@ export function prose(text: string): DocumentFragment {
           stack.push((top = { indent, list }));
         }
         const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]!);
-        top.item = h("li", task ? { class: "task" } : {});
+        top.item = tag(h("li", task ? { class: "task" } : {}), i, i);
         if (task) top.item.append(h("input", { type: "checkbox", tabindex: "-1", "aria-readonly": "true", ...(task[1] === " " ? {} : { checked: "" }) }));
         inline(top.item, task ? task[2]! : m[3]!);
         top.list.append(top.item);
@@ -289,17 +302,19 @@ export function prose(text: string): DocumentFragment {
 
     if (/^\s*>/.test(line)) {
       const body: string[] = [];
+      const start = i;
       while (i < lines.length && /^\s*>/.test(lines[i]!)) body.push(lines[i++]!.replace(/^\s*>\s?/, ""));
-      frag.append(h("blockquote", {}, prose(body.join("\n"))));
+      frag.append(h("blockquote", {}, prose(body.join("\n"), base === undefined ? undefined : base + start)));
       continue;
     }
 
     const para: string[] = [line];
+    const start = i;
     i += 1;
     while (i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!, lines[i + 1])) para.push(lines[i++]!);
     const p = h("p");
     inline(p, para.join("\n"));
-    frag.append(p);
+    frag.append(tag(p, start, i - 1));
   }
   return frag;
 }

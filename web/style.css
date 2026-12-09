@@ -2816,6 +2816,87 @@ dialog.dlg p.plan-note {
   }
 }
 
+/* 키로 옮기는 커서. 그린 글에서는 블록을, 줄 보기에서는 줄을 칠한다. */
+.plan-body [data-l].on {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.plan-body [data-l].cur {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 딸린 목록은 제 항목들의 것이다 — 윗 항목을 칠할 때 같이 칠하지 않는다. */
+.plan-body li.on > :is(ul, ol),
+.plan-body li.cur > :is(ul, ol) {
+  background: var(--panel-solid);
+}
+
+.plan-body tr.cur {
+  box-shadow: none;
+}
+
+.plan-body tr.cur > :first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 그린 글에 붙은 댓글은 줄 번호 칸만큼 들여 쓰지 않는다. */
+.prose.plan-body:not(.plan-src) {
+  position: relative;
+}
+
+.plan-body:not(.plan-src) .plan-cmt {
+  margin: 6px 0 10px;
+}
+
+.plan-gut {
+  position: absolute;
+  left: 3px;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.plan-gut[hidden] {
+  display: none;
+}
+
+.plan-gut svg {
+  width: 14px;
+  height: 14px;
+}
+
+.plan-dlg .names .sub {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+
+.plan-dlg .names .plan-keys {
+  flex: none;
+  font-family: var(--font);
+  opacity: 0.8;
+}
+
+@media (hover: hover) {
+  .plan-gut:hover {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 760px) {
+  .plan-gut,
+  .plan-dlg .names .plan-keys {
+    display: none;
+  }
+}
+
 /* 손가락으로 줄 번호를 누르기 쉽게 줄 간격을 넓힌다. */
 @media (pointer: coarse) {
   .plan-lines {
