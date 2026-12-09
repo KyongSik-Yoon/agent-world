@@ -257,6 +257,8 @@ const WIDE = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF
 /** 두 칸 글자 가운데 그림 글자. 한글·한자와 달리 이미 두 칸쯤 넓어 키우지 않는다. */
 const EMOJI = /[\u{1F300}-\u{1FAFF}\p{Emoji_Presentation}\uFE0F]/u;
 const SAFE = /[ -\u024F\u2800-\u28FF]/;
+/** cells() 가 특수 span 없이 텍스트 노드 하나로만 그리는 안전한 조각(ASCII·라틴·점자). */
+const PLAIN_SAFE = /^[ -\u024F\u2800-\u28FF]+$/;
 /** 한 덩어리로 긋는 가로줄·가로 반블록 글자. */
 const RUNS = new Set(["\u2500", "\u2501", "\u2550", "\u2580", "\u2584", "\u2581", "\u2594"]);
 
@@ -299,7 +301,7 @@ export function plainText(raw: string): string {
 }
 
 /** 한 줄 안의 글을 칸에 맞춰 노드로 만든다. */
-function cells(text: string, into: HTMLElement): void {
+function cells(text: string, into: HTMLElement | DocumentFragment): void {
   let plain = "";
   const flush = () => {
     if (plain) into.append(plain);
@@ -398,6 +400,18 @@ function tailStyle(style: Style, tail: string): Style {
   return s;
 }
 
+/** SGR 조각 하나의 스타일·원문 사양. */
+interface RunSpec {
+  chunk: string;
+  rule: string;
+  ownBg: boolean;
+}
+
+/** SGR 조각 하나와 그것이 .tl 요소에 붙인 직속 자식 노드들. */
+interface RenderedRun extends RunSpec {
+  nodes: ChildNode[];
+}
+
 /** 그려 둔 줄 하나. 같은 글이 같은 스타일로 다시 오면 요소를 그대로 다시 쓴다. */
 interface Row {
   /** 줄이 시작할 때의 스타일 + 줄의 글. 이것이 같으면 그림도 같다. */
@@ -412,6 +426,8 @@ interface Row {
   /** 그린 줄의 원문(SGR 포함)과 시작 스타일 — 상태줄을 펼쳐 다시 그릴 때 쓴다. */
   line: string;
   start: Style;
+  /** 일반 renderLine 줄의 SGR 조각들 — 같은 자리의 줄이 일부만 바뀔 때 제자리 갱신(patchLine)에 쓴다. */
+  runs?: RenderedRun[];
   /** 다음 값들은 처음 쓸 때 재 두고 다시 쓴다 — 같은 줄은 그리기마다 같은 Row 로 돌아온다. */
   cols?: number;
   gapCols?: number;
@@ -492,14 +508,9 @@ function styleKey(s: Style): string {
 /** 제 칸에 배경까지 직접 칠하는 글자(블록 문자, cells.ts 의 BLOCKS)로만 된 조각. */
 const OWN_BG = /^[\u2580-\u259F]+$/;
 
-/**
- * SGR 이 섞인 줄 하나를 요소로 바꾼다. style 은 앞줄에서 이어받은 스타일이다.
- * reflow 면 좁은 곳에서 읽기 좋게 줄 끝 공백을 걷어 낸 줄이 온다(줄은 CSS 가 접는다).
- */
-function renderLine(raw: string, start: Style, reflow: boolean): Row {
+function parseLineRuns(raw: string, start: Style): { runs: RunSpec[]; end: Style; bgLogo: boolean } {
   let style = start;
-  const line = document.createElement("div");
-  line.className = "tl";
+  const runs: RunSpec[] = [];
   let last = 0;
   let col = 0;
   let bgRuns = 0;
@@ -511,14 +522,10 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
     prevBg = style.bg;
     col += chunk.length;
     const rule = css(style);
-    if (!rule) return cells(chunk, line);
-    const span = document.createElement("span");
-    span.style.cssText = rule;
     // 블록 문자뿐인 조각은 칸마다 제 배경을 칠하므로(--tbg) 띠를 깔지 않는다 — 어긋난 띠가 칸 위로 비어져 나와 캐릭터 머리 위에
     // 눈 색의 실금이 섰다(배율 1.5).
-    if (OWN_BG.test(chunk) && rule.includes("--tbg")) span.style.background = "none";
-    cells(chunk, span);
-    line.append(span);
+    const ownBg = rule !== "" && OWN_BG.test(chunk) && rule.includes("--tbg");
+    runs.push({ chunk, rule, ownBg });
   };
   for (const m of raw.matchAll(ESCAPE)) {
     emit(raw.slice(last, m.index));
@@ -526,12 +533,147 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
     if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
   }
   emit(raw.slice(last));
-  const text = line.textContent ?? "";
+  return { runs, end: style, bgLogo: bgRuns >= 2 };
+}
+
+function buildRunNodes(spec: RunSpec): ChildNode[] {
+  if (spec.rule) {
+    const span = document.createElement("span");
+    span.style.cssText = spec.rule;
+    if (spec.ownBg) span.style.background = "none";
+    cells(spec.chunk, span);
+    return [span];
+  }
+  if (PLAIN_SAFE.test(spec.chunk)) return [document.createTextNode(spec.chunk)];
+  const frag = document.createDocumentFragment();
+  cells(spec.chunk, frag);
+  return [...frag.childNodes];
+}
+
+function sameRunSpec(a: RunSpec, b: RunSpec): boolean {
+  return a.chunk === b.chunk && a.rule === b.rule && a.ownBg === b.ownBg;
+}
+
+/**
+ * SGR 이 섞인 줄 하나를 요소로 바꾼다. style 은 앞줄에서 이어받은 스타일이다.
+ * reflow 면 좁은 곳에서 읽기 좋게 줄 끝 공백을 걷어 낸 줄이 온다(줄은 CSS 가 접는다).
+ */
+export function renderLine(raw: string, start: Style, reflow: boolean): Row {
+  const { runs: specs, end, bgLogo } = parseLineRuns(raw, start);
+  const line = document.createElement("div");
+  line.className = "tl";
+  const runs: RenderedRun[] = new Array(specs.length);
+  for (let i = 0; i < specs.length; i += 1) {
+    const spec = specs[i]!;
+    const nodes = buildRunNodes(spec);
+    for (const n of nodes) line.append(n);
+    runs[i] = { ...spec, nodes };
+  }
+  const text = specs.length === 0 ? "" : plainText(raw);
   if (!line.hasChildNodes()) line.append("\u200b");
   // 가로줄뿐인 줄(이름표가 낀 것도)은 접히면 여러 줄을 차지하므로 한 줄로 잘라 보여 준다.
   else if (reflow && RULE_LINE.test(text)) line.classList.add("rule");
   else if (reflow && BLOCK_RULE.test(text)) line.classList.add("bar");
-  return { key: styleKey(start) + raw, node: line, text, bgLogo: bgRuns >= 2, end: style, line: raw, start };
+  return { key: styleKey(start) + raw, node: line, text, bgLogo, end, line: raw, start, runs };
+}
+
+/**
+ * 같은 자리의 기존 줄 요소(.tl)를 지우지 않고 바뀐 SGR 조각·텍스트 노드만 제자리에서 고친다.
+ * 1초마다 경과 시간만 바뀌는 진행 띠·스피너 줄에서 앞쪽 한글(.w2.cjk)과 줄 컨테이너 전체를 삭제·재생성하면
+ * 모바일 브라우저에서 글자가 번쩍이고 레이아웃·합성 비용이 커진다.
+ */
+export function patchLine(row: Row, raw: string, start: Style, reflow: boolean): Row {
+  const prev = row.runs;
+  if (!prev) return renderLine(raw, start, reflow);
+  const { runs: specs, end, bgLogo } = parseLineRuns(raw, start);
+  const line = row.node;
+  let nextRuns: RenderedRun[];
+  if (specs.length === 0) {
+    if (prev.length > 0 || line.textContent !== "\u200b") line.replaceChildren("\u200b");
+    nextRuns = [];
+  } else if (prev.length === 0) {
+    line.replaceChildren();
+    nextRuns = new Array(specs.length);
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]!;
+      const nodes = buildRunNodes(spec);
+      for (const n of nodes) line.append(n);
+      nextRuns[i] = { ...spec, nodes };
+    }
+  } else {
+    let head = 0;
+    const minLen = Math.min(prev.length, specs.length);
+    while (head < minLen && sameRunSpec(prev[head]!, specs[head]!)) head += 1;
+    let tail = 0;
+    while (head + tail < minLen && sameRunSpec(prev[prev.length - 1 - tail]!, specs[specs.length - 1 - tail]!)) tail += 1;
+
+    nextRuns = new Array(specs.length);
+    for (let i = 0; i < head; i += 1) nextRuns[i] = prev[i]!;
+    for (let i = 0; i < tail; i += 1) nextRuns[specs.length - 1 - i] = prev[prev.length - 1 - i]!;
+
+    const prevMidLen = prev.length - head - tail;
+    const nextMidLen = specs.length - head - tail;
+    const common = Math.min(prevMidLen, nextMidLen);
+    for (let k = 0; k < common; k += 1) {
+      const p = prev[head + k]!;
+      const s = specs[head + k]!;
+      if (p.rule !== "" && s.rule !== "" && p.nodes.length === 1) {
+        const span = p.nodes[0] as HTMLSpanElement;
+        if (p.rule !== s.rule || p.ownBg !== s.ownBg) {
+          span.style.cssText = s.rule;
+          if (s.ownBg) span.style.background = "none";
+        }
+        if (p.chunk !== s.chunk) {
+          if (span.childNodes.length === 1 && span.firstChild!.nodeType === 3 && PLAIN_SAFE.test(s.chunk)) {
+            (span.firstChild as Text).data = s.chunk;
+          } else {
+            span.replaceChildren();
+            cells(s.chunk, span);
+          }
+        }
+        nextRuns[head + k] = { ...s, nodes: p.nodes };
+      } else if (p.rule === "" && s.rule === "" && p.nodes.length === 1 && p.nodes[0]!.nodeType === 3 && PLAIN_SAFE.test(s.chunk)) {
+        (p.nodes[0] as Text).data = s.chunk;
+        nextRuns[head + k] = { ...s, nodes: p.nodes };
+      } else {
+        const anchor = p.nodes[0] ?? null;
+        const nodes = buildRunNodes(s);
+        for (const n of nodes) line.insertBefore(n, anchor);
+        for (const n of p.nodes) n.remove();
+        nextRuns[head + k] = { ...s, nodes };
+      }
+    }
+    if (prevMidLen > common) {
+      for (let k = common; k < prevMidLen; k += 1) {
+        for (const n of prev[head + k]!.nodes) n.remove();
+      }
+    } else if (nextMidLen > common) {
+      const anchor = tail > 0 ? (prev[prev.length - tail]!.nodes[0] ?? null) : null;
+      for (let k = common; k < nextMidLen; k += 1) {
+        const s = specs[head + k]!;
+        const nodes = buildRunNodes(s);
+        for (const n of nodes) line.insertBefore(n, anchor);
+        nextRuns[head + k] = { ...s, nodes };
+      }
+    }
+  }
+  const text = specs.length === 0 ? "" : plainText(raw);
+  const isRule = reflow && specs.length > 0 && RULE_LINE.test(text);
+  const isBar = reflow && specs.length > 0 && !isRule && BLOCK_RULE.test(text);
+  line.classList.toggle("rule", isRule);
+  line.classList.toggle("bar", isBar);
+  row.key = styleKey(start) + raw;
+  row.text = text;
+  row.bgLogo = bgLogo;
+  row.end = end;
+  row.line = raw;
+  row.start = start;
+  row.runs = nextRuns;
+  row.cols = undefined;
+  row.gapCols = undefined;
+  row.logo = undefined;
+  row.unfold = undefined;
+  return row;
 }
 
 export interface ScreenOptions {
@@ -2368,13 +2510,13 @@ function mascotBand(): MascotBand {
  *
  * 반환값 same 이 true 면 prev 와 노드 순서가 완전히 같아 syncChildren 을 건너뛸 수 있다.
  */
-function matchRows(
+export function matchRows(
   prev: readonly Row[],
   lines: readonly string[],
   startStyle: Style,
   reflow: boolean,
   resetEach = false,
-): { rows: Row[]; end: Style; same: boolean } {
+): { rows: Row[]; end: Style; same: boolean; patched: boolean } {
   const n = lines.length;
   const pn = prev.length;
   // 1. 고유한 줄로 스크롤 시프트(i - prevIdx) 추정
@@ -2415,6 +2557,9 @@ function matchRows(
     if (bucket) bucket.push(row);
     else pool.set(row.key, [row]);
   }
+  // 4. Pass 1: 키가 완전히 일치하는 줄을 먼저 짝지어, 다른 줄이 재사용할 기존 노드를 확정한다.
+  const used = new Set<Row>();
+  const pending: Array<{ i: number; line: string; start: Style }> = [];
   let style = startStyle;
   let same = n === pn;
   const rows: Row[] = new Array(n);
@@ -2431,12 +2576,33 @@ function matchRows(
     } else {
       row = pool.get(key)?.pop();
     }
-    if (!row) row = renderLine(line, s, reflow);
-    if (same && row !== prev[i]) same = false;
-    rows[i] = row;
-    style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+    if (row) {
+      used.add(row);
+      if (same && row !== prev[i]) same = false;
+      rows[i] = row;
+      style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+    } else {
+      pending.push({ i, line, start: s });
+      style = full.includes("\x1b") ? tailStyle(s, full) : s;
+    }
   }
-  return { rows, end: style, same };
+  // 5. Pass 2: 달라진 줄은 같은 자리의 미사용 기존 노드가 있으면 제자리 갱신(patchLine)해 DOM 삭제·재삽입을 피한다.
+  let patched = false;
+  for (const p of pending) {
+    const j = p.i - shift;
+    const reuse = j >= 0 && j < pn ? prev[j] : undefined;
+    let row: Row;
+    if (reuse && reuse.runs !== undefined && !used.has(reuse)) {
+      used.add(reuse);
+      row = patchLine(reuse, p.line, p.start, reflow);
+      patched = true;
+    } else {
+      row = renderLine(p.line, p.start, reflow);
+    }
+    if (same && row !== prev[p.i]) same = false;
+    rows[p.i] = row;
+  }
+  return { rows, end: style, same, patched };
 }
 
 
@@ -3442,7 +3608,10 @@ export class TermScreen {
       if (this.pinned && changed) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
+    const prevRows = this.rows;
     const pool = buildPool();
+    const used = new Set<Row>();
+    let patched = false;
     let style: Style = {};
     const trackFlow = reflow && live && (!tail || this.mapTail);
     let origins: FlowOrigin[] | undefined;
@@ -3460,6 +3629,7 @@ export class TermScreen {
     let whole: Array<{ key: string; text: string; line: string }>;
     let wholeTexts: string[];
     let offset = 0;
+    const pending: Array<{ k: number; wholeIdx: number; line: string; start: Style; cardBg: string | undefined }> = [];
     if (tail) {
       // 미리보기(tail)에서는 오프스크린 상단 줄의 DOM 을 만들지 않고, 표·박스·상태줄 판별과 SGR 전파에 필요한 최소 평문만 계산한다.
       let end = decorated.length;
@@ -3483,24 +3653,62 @@ export class TermScreen {
         const line = reflow ? trimTrailing(full) : full;
         const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
         const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
-        const row = pool.get(key)?.pop() ?? (cardBg ? renderCardLine(line, style, cardBg) : renderLine(line, style, reflow));
-        // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
-        style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
-        rows[i - offset] = row;
-        whole[i] = row;
-        wholeTexts[i] = row.text;
+        const row = pool.get(key)?.pop();
+        if (row) {
+          used.add(row);
+          style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+          rows[i - offset] = row;
+          whole[i] = row;
+          wholeTexts[i] = row.text;
+        } else {
+          pending.push({ k: i - offset, wholeIdx: i, line, start: style, cardBg });
+          style = full.includes("\x1b") ? tailStyle(style, full) : style;
+        }
+      }
+      for (const p of pending) {
+        const prev = prevRows[p.k];
+        let row: Row;
+        if (!p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
+          used.add(prev);
+          row = patchLine(prev, p.line, p.start, reflow);
+          patched = true;
+        } else {
+          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow);
+        }
+        rows[p.k] = row;
+        whole[p.wholeIdx] = row;
+        wholeTexts[p.wholeIdx] = row.text;
       }
       this.rows = rows.slice();
     } else {
-      rows = decorated.map((full) => {
+      rows = new Array<Row>(decorated.length);
+      for (let i = 0; i < decorated.length; i += 1) {
+        const full = decorated[i]!;
         const line = reflow ? trimTrailing(full) : full;
         const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
         const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
-        const row = pool.get(key)?.pop() ?? (cardBg ? renderCardLine(line, style, cardBg) : renderLine(line, style, reflow));
-        // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
-        style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
-        return row;
-      });
+        const row = pool.get(key)?.pop();
+        if (row) {
+          used.add(row);
+          style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
+          rows[i] = row;
+        } else {
+          pending.push({ k: i, wholeIdx: i, line, start: style, cardBg });
+          style = full.includes("\x1b") ? tailStyle(style, full) : style;
+        }
+      }
+      for (const p of pending) {
+        const prev = prevRows[p.k];
+        let row: Row;
+        if (!p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
+          used.add(prev);
+          row = patchLine(prev, p.line, p.start, reflow);
+          patched = true;
+        } else {
+          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow);
+        }
+        rows[p.k] = row;
+      }
       this.rows = rows;
       if (reflow || this.back > 0) {
         let end = rows.length;
@@ -3682,8 +3890,10 @@ export class TermScreen {
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
     const changed = syncChildren(this.el, rows.map((r) => r.node));
-    // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없으면 scrollHeight 강제 리플로우를 생략한다.
-    if (changed && (tail || this.back === 0 ? this.pinned : stick)) this.el.scrollTop = this.el.scrollHeight;
+    // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없거나 이미 맨 아래면 scrollTop 쓰기를 생략한다.
+    if ((changed || patched) && (tail || this.back === 0 ? this.pinned : stick)) {
+      if (this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop > 1) this.el.scrollTop = this.el.scrollHeight;
+    }
   }
 }
 

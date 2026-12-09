@@ -11,32 +11,128 @@ if (typeof globalThis.location === "undefined") {
   (globalThis as unknown as Record<string, unknown>).location = { hash: "", pathname: "/", search: "" };
 }
 if (typeof globalThis.document === "undefined") {
+  class FakeNode {
+    nodeType: number;
+    parentNode: FakeContainer | null = null;
+    data = "";
+    constructor(nodeType: number, data = "") {
+      this.nodeType = nodeType;
+      this.data = data;
+    }
+    get textContent(): string {
+      return this.data;
+    }
+    set textContent(v: string) {
+      this.data = v;
+    }
+    remove(): void {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+  }
+  class FakeContainer extends FakeNode {
+    childNodes: FakeNode[] = [];
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null;
+    }
+    hasChildNodes(): boolean {
+      return this.childNodes.length > 0;
+    }
+    override get textContent(): string {
+      return this.childNodes.map((n) => n.textContent).join("");
+    }
+    override set textContent(v: string) {
+      this.replaceChildren(...(v ? [new FakeNode(3, v)] : []));
+    }
+    append(...items: Array<FakeNode | string>): void {
+      for (const item of items) {
+        if (typeof item === "string") {
+          const t = new FakeNode(3, item);
+          t.parentNode = this;
+          this.childNodes.push(t);
+        } else if (item.nodeType === 11) {
+          for (const child of [...(item as FakeContainer).childNodes]) this.append(child);
+        } else {
+          item.remove();
+          item.parentNode = this;
+          this.childNodes.push(item);
+        }
+      }
+    }
+    insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
+      if (node.nodeType === 11) {
+        for (const child of [...(node as FakeContainer).childNodes]) this.insertBefore(child, ref);
+        return node;
+      }
+      node.remove();
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      node.parentNode = this;
+      if (idx >= 0) this.childNodes.splice(idx, 0, node);
+      else this.childNodes.push(node);
+      return node;
+    }
+    replaceChildren(...items: Array<FakeNode | string>): void {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this.append(...items);
+    }
+  }
+  class FakeElement extends FakeContainer {
+    tagName: string;
+    value = "";
+    rows = 1;
+    autocapitalize = "";
+    spellcheck = false;
+    style: Record<string, string> = { cssText: "" };
+    private readonly classes = new Set<string>();
+    private readonly listeners = new Map<string, Array<(e: unknown) => void>>();
+    constructor(tag: string) {
+      super(1);
+      this.tagName = tag.toUpperCase();
+    }
+    get className(): string {
+      return [...this.classes].join(" ");
+    }
+    set className(v: string) {
+      this.classes.clear();
+      for (const c of v.split(/\s+/)) if (c) this.classes.add(c);
+    }
+    classList = {
+      add: (...names: string[]) => {
+        for (const n of names) if (n) this.classes.add(n);
+      },
+      remove: (...names: string[]) => {
+        for (const n of names) this.classes.delete(n);
+      },
+      contains: (name: string) => this.classes.has(name),
+      toggle: (name: string, force?: boolean) => {
+        const on = force ?? !this.classes.has(name);
+        if (on) this.classes.add(name);
+        else this.classes.delete(name);
+        return on;
+      },
+    };
+    setAttribute(): void {}
+    addEventListener(type: string, fn: (e: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    dispatch(type: string, event: Record<string, unknown>): void {
+      for (const fn of this.listeners.get(type) ?? []) fn(event);
+    }
+  }
   (globalThis as unknown as Record<string, unknown>).document = {
     hidden: false,
     documentElement: { lang: "ko" },
     head: { append: () => {} },
     addEventListener: () => {},
     removeEventListener: () => {},
-    createElement: () => {
-      const listeners = new Map<string, Array<(e: unknown) => void>>();
-      return {
-        textContent: "",
-        value: "",
-        className: "",
-        rows: 1,
-        autocapitalize: "",
-        spellcheck: false,
-        setAttribute: () => {},
-        addEventListener: (type: string, fn: (e: unknown) => void) => {
-          const list = listeners.get(type) ?? [];
-          list.push(fn);
-          listeners.set(type, list);
-        },
-        dispatch: (type: string, event: Record<string, unknown>) => {
-          for (const fn of listeners.get(type) ?? []) fn(event);
-        },
-      };
-    },
+    createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (data: string) => new FakeNode(3, data),
+    createDocumentFragment: () => new FakeContainer(11),
   };
 }
 if (typeof globalThis.matchMedia !== "function") {
@@ -47,7 +143,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, renderLine, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -660,5 +756,103 @@ describe("OpenCode 화면 분류", () => {
     ];
     expect(bannerRanges(input.map((text) => ({ text, bgLogo: false })), input.length)).toEqual([]);
     expect(footerStart(input)).toBe(5);
+  });
+});
+
+describe("제자리 줄 갱신(patchLine·matchRows)", () => {
+  test("진행 띠 경과 시간만 1초 바뀔 때 줄 요소와 앞쪽 한글 조각은 건드리지 않고 끝 텍스트 노드만 갱신한다", () => {
+    const line1 = " \x1b[0m\x1b[38;2;50;100;235m▶ \x1b[0m\x1b[38;2;33;33;33m스킬 문서 보강, 커밋 갱신, 프레임 검사 비교\x1b[0m\x1b[38;2;120;120;120m · 1m 7s\x1b[0m";
+    const line2 = " \x1b[0m\x1b[38;2;50;100;235m▶ \x1b[0m\x1b[38;2;33;33;33m스킬 문서 보강, 커밋 갱신, 프레임 검사 비교\x1b[0m\x1b[38;2;120;120;120m · 1m 8s\x1b[0m";
+    const row = renderLine(line1, {}, true);
+    const divBefore = row.node;
+    const spaceNode = divBefore.childNodes[0];
+    const arrowSpan = divBefore.childNodes[1];
+    const koreanSpan = divBefore.childNodes[2];
+    const koreanFirstGlyph = koreanSpan?.firstChild;
+    const timerSpan = divBefore.childNodes[3];
+    const timerTextNode = timerSpan?.firstChild;
+
+    const patched = patchLine(row, line2, {}, true);
+    expect(patched).toBe(row);
+    expect(patched.node).toBe(divBefore);
+    expect(patched.node.childNodes[0]).toBe(spaceNode);
+    expect(patched.node.childNodes[1]).toBe(arrowSpan);
+    expect(patched.node.childNodes[2]).toBe(koreanSpan);
+    expect(patched.node.childNodes[2]?.firstChild).toBe(koreanFirstGlyph);
+    expect(patched.node.childNodes[3]).toBe(timerSpan);
+    expect(patched.node.childNodes[3]?.firstChild).toBe(timerTextNode);
+    expect(patched.text).toBe(" ▶ 스킬 문서 보강, 커밋 갱신, 프레임 검사 비교 · 1m 8s");
+    expect(patched.node.textContent).toBe(" ▶ 스킬 문서 보강, 커밋 갱신, 프레임 검사 비교 · 1m 8s");
+  });
+
+  test("스피너 줄의 점과 시간이 함께 바뀌어도 중간 조각은 유지되고, 뒤에 조각이 붙었다 떨어져도 앞 조각이 보존된다", () => {
+    const s1 = "\x1b[0m\x1b[38;2;50;100;235m●··\x1b[0m\x1b[38;2;33;33;33m Running…\x1b[0m\x1b[38;2;120;120;120m  39m 41s · low\x1b[0m";
+    const s2 = "\x1b[0m\x1b[38;2;50;100;235m·●·\x1b[0m\x1b[38;2;33;33;33m Running…\x1b[0m\x1b[38;2;120;120;120m  39m 42s · low\x1b[0m";
+    const s3 = `${s2}\x1b[38;2;120;120;120m · bun 14%\x1b[0m`;
+    const row = renderLine(s1, {}, true);
+    const dotsSpan = row.node.childNodes[0];
+    const runningSpan = row.node.childNodes[1];
+    const timeSpan = row.node.childNodes[2];
+    const timeText = timeSpan?.firstChild;
+
+    patchLine(row, s2, {}, true);
+    expect(row.node.childNodes[0]).toBe(dotsSpan);
+    expect(row.node.childNodes[1]).toBe(runningSpan);
+    expect(row.node.childNodes[2]).toBe(timeSpan);
+    expect(row.node.childNodes[2]?.firstChild).toBe(timeText);
+    expect(row.node.textContent).toBe("·●· Running…  39m 42s · low");
+
+    patchLine(row, s3, {}, true);
+    expect(row.node.childNodes[0]).toBe(dotsSpan);
+    expect(row.node.childNodes[1]).toBe(runningSpan);
+    expect(row.node.childNodes[2]).toBe(timeSpan);
+    expect(row.node.childNodes.length).toBe(4);
+    expect(row.node.textContent).toBe("·●· Running…  39m 42s · low · bun 14%");
+
+    patchLine(row, s2, {}, true);
+    expect(row.node.childNodes[0]).toBe(dotsSpan);
+    expect(row.node.childNodes[1]).toBe(runningSpan);
+    expect(row.node.childNodes.length).toBe(3);
+    expect(row.node.textContent).toBe("·●· Running…  39m 42s · low");
+  });
+
+  test("빈 줄·가로선(.rule) 전환과 matchRows 의 같은 자리 패치·스크롤 시프트 보호가 정확히 동작한다", () => {
+    const empty = renderLine("", {}, true);
+    expect(empty.node.textContent).toBe("\u200b");
+    expect(empty.text).toBe("");
+
+    patchLine(empty, "──────────", {}, true);
+    expect(empty.node.classList.contains("rule")).toBe(true);
+    expect(empty.text).toBe("──────────");
+
+    patchLine(empty, "", {}, true);
+    expect(empty.node.classList.contains("rule")).toBe(false);
+    expect(empty.node.textContent).toBe("\u200b");
+    expect(empty.text).toBe("");
+
+    const initial = [
+      "\x1b[38;2;33;33;33m고정 줄 A\x1b[0m",
+      "\x1b[38;2;33;33;33m진행 줄\x1b[0m\x1b[38;2;120;120;120m · 1m 7s\x1b[0m",
+      "\x1b[38;2;33;33;33m고정 줄 B\x1b[0m",
+    ];
+    const first = matchRows([], initial, {}, false);
+    const fixedA = first.rows[0]!.node;
+    const progressDiv = first.rows[1]!.node;
+    const progressLabel = progressDiv.childNodes[0];
+    const fixedB = first.rows[2]!.node;
+
+    const tick = [
+      initial[0]!,
+      "\x1b[38;2;33;33;33m진행 줄\x1b[0m\x1b[38;2;120;120;120m · 1m 8s\x1b[0m",
+      initial[2]!,
+    ];
+    const second = matchRows(first.rows, tick, {}, false);
+    expect(second.same).toBe(true);
+    expect(second.patched).toBe(true);
+    expect(second.rows[0]!.node).toBe(fixedA);
+    expect(second.rows[1]!.node).toBe(progressDiv);
+    expect(second.rows[1]!.node.childNodes[0]).toBe(progressLabel);
+    expect(second.rows[2]!.node).toBe(fixedB);
+    expect(second.rows[1]!.node.textContent).toBe("진행 줄 · 1m 8s");
   });
 });
