@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composeNotes, noteBlock, unitAt } from "./plan-text.ts";
+import { composeNotes, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 
 describe("마지막 응답 줄 댓글 조합", () => {
   const reply = [
@@ -51,5 +51,45 @@ describe("줄이 든 칸 찾기", () => {
     expect(unitAt(units, 2)).toBe(0);
     expect(unitAt(units, 0)).toBe(0);
     expect(unitAt(units, 99)).toBe(3);
+  });
+  test("이진 탐색이 빈 배열·중복 시작 줄·대용량 목록에서 선형 탐색과 동일하다", () => {
+    expect(unitAt([], 5)).toBe(0);
+    const dup = [
+      { from: 2, to: 10 },
+      { from: 2, to: 4 },
+      { from: 2, to: 2 },
+      { from: 5, to: 8 },
+      { from: 5, to: 6 },
+    ];
+    expect(unitAt(dup, 1)).toBe(0);
+    expect(unitAt(dup, 2)).toBe(2);
+    expect(unitAt(dup, 4)).toBe(2);
+    expect(unitAt(dup, 5)).toBe(4);
+    expect(unitAt(dup, 9)).toBe(4);
+
+    const large = Array.from({ length: 500 }, (_, i) => ({ from: i * 2 + 1, to: i * 2 + 2 }));
+    const linear = (line: number) => {
+      let at = 0;
+      for (let i = 0; i < large.length; i += 1) if (large[i]!.from <= line) at = i;
+      return at;
+    };
+    for (let line = 0; line <= 1005; line += 1) {
+      expect(unitAt(large, line)).toBe(linear(line));
+    }
+  });
+});
+
+describe("마지막 응답 경량 지문", () => {
+  test("긴 응답 원문을 짧은 길이:해시 문자열로 요약하고 내용 변화를 구분한다", () => {
+    const base = "응답 본문 줄입니다.\n".repeat(400);
+    const fp1 = replyFingerprint(base);
+    const fp2 = replyFingerprint(base);
+    const edited = `${base.slice(0, -2)}!\n`;
+    const grown = `${base}추가 줄`;
+    expect(fp1).toBe(fp2);
+    expect(fp1.startsWith(`${base.length}:`)).toBe(true);
+    expect(fp1.length).toBeLessThan(32);
+    expect(replyFingerprint(edited)).not.toBe(fp1);
+    expect(replyFingerprint(grown)).not.toBe(fp1);
   });
 });

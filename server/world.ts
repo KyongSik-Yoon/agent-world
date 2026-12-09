@@ -10,7 +10,7 @@ import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
-import { agyAnswerLanded, submitAgyAsk } from "./agyask.ts";
+import { agyAnswerLandedStep, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
 import { AskingPanes, answerCard, type Card } from "./asking.ts";
 import { checkedOutBranch } from "./branch.ts";
@@ -153,6 +153,58 @@ function cardStamp(entry: Tracked, kind: CardKind): string | undefined {
   return mark ? `${mark.path}@${mark.at}:${mark.asked}` : undefined;
 }
 
+/** 두 값이 JSON 직렬화 관점에서 같은지 비교한다(참조 동일이면 즉시 통과). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  const keysA = Object.keys(ra);
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!sameValue(ra[k], rb[k])) return false;
+  }
+  const keysB = Object.keys(rb);
+  for (let i = 0; i < keysB.length; i += 1) {
+    const k = keysB[i]!;
+    if (!(k in ra) && rb[k] !== undefined) return false;
+  }
+  return true;
+}
+
+/**
+ * 두 AgentView 가 `logUpdatedAt` 을 제외한 모든 필드에서 동일한지 판별한다.
+ * `Object.keys` 로 전체 필드를 순회하므로 향후 AgentView 에 새 필드가 추가돼도 누락되지 않는다.
+ */
+export function sameAgentView(a: AgentView, b: AgentView): boolean {
+  if (a === b) return true;
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  const keysA = Object.keys(ra);
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (k === "logUpdatedAt") continue;
+    const va = ra[k];
+    const vb = rb[k];
+    if (va !== vb && !sameValue(va, vb)) return false;
+  }
+  const keysB = Object.keys(rb);
+  for (let i = 0; i < keysB.length; i += 1) {
+    const k = keysB[i]!;
+    if (k === "logUpdatedAt") continue;
+    if (!(k in ra) && rb[k] !== undefined) return false;
+  }
+  return true;
+}
+
 export class World {
   private readonly tracked = new Map<string, Tracked>();
   /** 에이전트 id → 그 에이전트의 로그(tracked 의 키). 활동의 원문을 찾을 때 쓴다. */
@@ -175,6 +227,8 @@ export class World {
   private readonly asking = new AskingPanes();
   /** herdr 는 쉰다고 하지만 화면에 확인 창을 띄워 답을 기다리는 agy pane 들. */
   private readonly dialogs = new AgyDialogs();
+  /** 터미널 폴러가 최근 읽어 둔 ANSI 제거 화면을 조회하는 선택적 콜백(중복 herdrScreen IPC 생략용). */
+  private screenReader?: (paneId: string) => string | undefined;
   /** 플랜 승인 카드가 떠 있는 pane 의 플랜 파일. 카드(세션·뜬 시각)마다 한 번 로그에서 찾고, 못 찾은 것도 적어 다시 찾지 않는다. */
   private readonly plans = new Map<string, { card: string; since: number | undefined; path: string | undefined }>();
   /** herdr pane 안에서 돌던 세션을 마지막으로 본 시각. pane 을 닫은 세션이 "herdr 밖 세션"으로 되살아나지 않게 한다. */
@@ -210,6 +264,11 @@ export class World {
     private readonly control: boolean,
     private readonly outside = false,
   ) {}
+
+  /** 터미널 폴러가 최근 읽은 화면을 AgyDialogs 가 재사용할 수 있도록 리더를 연결한다. */
+  setScreenReader(reader: ((paneId: string) => string | undefined) | undefined): void {
+    this.screenReader = reader;
+  }
 
   /** eager: 못 찾은 로그를 기다리지 않고 지금 다시 찾는다 — 새 세션의 로그는 첫 지시가 적힐 때 생긴다. */
   private async track(harness: Harness, sessionId: string, knownPath?: string, eager = false): Promise<Tracked | undefined> {
@@ -507,7 +566,8 @@ export class World {
     // 상태줄을 꺼 둔 agy 는 herdr 가 처음부터 blocked 로 올리므로, ask_question 대기 중이면 그때도 질문 창인지 본다.
     const checkAgyDialog = harness?.vendor === "agy" && (status === "done" || status === "idle" || (status === "blocked" && Boolean(summary?.agyAsk)));
     if (checkAgyDialog) {
-      const dialogKind = await this.dialogs.check(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`);
+      const cachedScreen = this.screenReader?.(pane.pane_id);
+      const dialogKind = await this.dialogs.check(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`, cachedScreen);
       if (dialogKind !== "none" && (status === "done" || status === "idle")) {
         status = "blocked";
         view.statusSource = "dialog";
@@ -1000,8 +1060,9 @@ export class World {
   }
 
   /** 보낸 질문 답이 에이전트에 닿았는지(Claude 는 tool_result 의 첫 질문 글, AGY 는 GENERIC 의 A1 답). */
-  answerLanded(kind: "claude" | "agy", log: string, from: number, marker: string): Promise<"yes" | "no" | undefined> {
-    return kind === "agy" ? agyAnswerLanded(log, from, marker) : reviseLanded(log, from, marker);
+  async answerLanded(kind: "claude" | "agy", log: string, from: number, marker: string): Promise<{ status: "yes" | "no" | undefined; next: number }> {
+    if (kind === "agy") return agyAnswerLandedStep(log, from, marker);
+    return { status: await reviseLanded(log, from, marker), next: from };
   }
 
   /** 그 카드(표식 시각)가 아직 떠 있는지. */

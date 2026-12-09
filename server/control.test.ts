@@ -48,7 +48,7 @@ async function startMockHerdr(
   return { calls, socketPath };
 }
 
-function makeRoutes(worldOverrides: Partial<World> = {}) {
+function makeRoutes(worldOverrides: Partial<World> = {}, extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void } = {}) {
   const world = {
     hasPane: async () => true,
     has: async () => true,
@@ -68,6 +68,7 @@ function makeRoutes(worldOverrides: Partial<World> = {}) {
     refresh: () => {},
     fresh: async () => undefined,
     stillDone: () => true,
+    registerScreenReader: extra.registerScreenReader,
   });
 }
 
@@ -202,5 +203,62 @@ describe("controlRoutes 터미널 공유 폴러 및 스냅샷 중복 제거", ()
     expect(calls.filter((c) => c.method === "session.snapshot").length).toBe(1);
     const wtCall = calls.find((c) => c.method === "worktree.create");
     expect(wtCall?.params.workspace_id).toBe("ws-main");
+  });
+
+  test("TermPoller 가 읽은 최신 화면(back=0)을 ANSI 제거 평문으로 registerScreenReader 에 노출한다", async () => {
+    const ansiScreen = "\x1b[1mQuestion 1/1: Q?\x1b[0m\n> 1. Alpha\n  \x1b[2m↑/↓ Navigate · enter Select · esc Skip\x1b[0m";
+    await startMockHerdr((method) => {
+      if (method === "pane.read") return { result: { read: { text: ansiScreen } } };
+      return { result: { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1" }], agents: [] } } };
+    });
+
+    let readCached: ((paneId: string) => string | undefined) | undefined;
+    const routes = makeRoutes({}, { registerScreenReader: (r) => (readCached = r) });
+    expect(readCached).toBeDefined();
+    expect(readCached!("p1")).toBeUndefined();
+
+    const ac = new AbortController();
+    const res = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1", { signal: ac.signal }));
+    const reader = res.body!.getReader();
+    await readEvent(reader);
+
+    expect(readCached!("p1")).toBe("Question 1/1: Q?\n> 1. Alpha\n  ↑/↓ Navigate · enter Select · esc Skip");
+    expect(readCached!("p-other")).toBeUndefined();
+
+    // 구독이 닫혀 폴러가 정리되면 undefined 로 돌아간다.
+    ac.abort();
+    await reader.cancel();
+    await Bun.sleep(30);
+    expect(readCached!("p1")).toBeUndefined();
+  });
+
+  test("/api/ask/answer 는 AGY 답 확인 폴링에서 answerLanded 의 next 커서를 전진시킨다", async () => {
+    await startMockHerdr(() => ({
+      result: { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1" }], agents: [] } },
+    }));
+
+    const seenFroms: number[] = [];
+    const routes = makeRoutes({
+      askCard: async () => ({
+        card: 10,
+        questions: [{ question: "Q1?", kind: "choice", options: [{ label: "Alpha" }], multiSelect: false }],
+      }),
+      answerAsk: async () => ({ kind: "agy", log: "/tmp/fake.jsonl", from: 100 }),
+      answerLanded: async (_kind, _log, from) => {
+        seenFroms.push(from);
+        if (seenFroms.length === 1) return { status: undefined, next: 240 };
+        if (seenFroms.length === 2) return { status: undefined, next: 380 };
+        return { status: "yes", next: 450 };
+      },
+    });
+
+    const res = await routes["/api/ask/answer"]!.POST!(
+      new Request("http://localhost/api/ask/answer", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p1", card: 10, answers: { "Q1?": "Alpha" } }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(seenFroms).toEqual([100, 240, 380]);
   });
 });

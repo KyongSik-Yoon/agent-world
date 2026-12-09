@@ -34,9 +34,31 @@ export function noteBlock(name: string, c: Note, quote: string[]): string {
 
 /** 그 줄이 든 칸: 그 줄 이전에 시작한 마지막 칸(겹친 항목이면 가장 안쪽). 첫 칸보다 앞이면 0. */
 export function unitAt(units: readonly Range[], line: number): number {
+  let lo = 0;
+  let hi = units.length - 1;
   let at = 0;
-  for (let i = 0; i < units.length; i += 1) if (units[i]!.from <= line) at = i;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (units[mid]!.from <= line) {
+      at = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
   return at;
+}
+
+/** 긴 마지막 응답 원문 전체 대신 초안 판(Draft.rev)에 보관할 경량 지문(`길이:해시`). */
+export function replyFingerprint(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `${text.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 /** 줄 범위를 글로: 12, 12–14. */

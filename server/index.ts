@@ -9,7 +9,7 @@ import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 
 import index from "../web/index.html";
 import allIndex from "../web/all.html";
-import type { SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import type { AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
 import { controlRoutes } from "./control.ts";
 import { fontRoutes } from "./fonts.ts";
 import { termFontRoutes } from "./termfont.ts";
@@ -24,7 +24,7 @@ import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
 import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
-import { World } from "./world.ts";
+import { World, sameAgentView } from "./world.ts";
 
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
 const NO_REVIEW = L("마지막 턴에 남은 리뷰 보고가 없습니다.", "There is no review report from the last turn.");
@@ -95,12 +95,22 @@ interface ClientState {
 const clients = new Map<Client, ClientState>();
 let latest: WorldSnapshot | undefined;
 let ticking = false;
-/** 마지막으로 내보낸 상태: 에이전트별 직렬화와, 에이전트를 뺀 나머지의 직렬화. */
-let sentAgents = new Map<string, string>();
+/** 마지막으로 내보낸 상태: 에이전트별 직전 뷰·직렬화와, 에이전트를 뺀 나머지의 직렬화. */
+let sentAgents = new Map<string, { view: AgentView; body: string }>();
 let sentOrder = "";
 let sentRest = "";
 /** 중계(전체 보기)에 최소 한 번 스냅샷을 넘겼는지. */
 let relayPrimed = false;
+
+/** TailedLog 가 `recent` 배열과 활동 `error` 필드를 제자리에서 갱신하므로 캐시 보관 시 얕게 복제해 분리한다. */
+function cloneAgentForCache(agent: AgentView): AgentView {
+  return {
+    ...agent,
+    recent: agent.recent.map((a) => ({ ...a })),
+    activity: agent.activity ? { ...agent.activity } : undefined,
+    queued: agent.queued ? [...agent.queued] : undefined,
+  };
+}
 
 function clearSent(): void {
   sentAgents.clear();
@@ -151,13 +161,18 @@ function publish(snapshot: WorldSnapshot): boolean {
   }
 
   const { agents, at, ...rest } = snapshot;
-  const now = new Map<string, string>();
+  const now = new Map<string, { view: AgentView; body: string }>();
   const changed: WorldSnapshot["agents"] = [];
   for (const agent of agents) {
+    const prev = sentAgents.get(agent.id);
+    if (prev && sameAgentView(prev.view, agent)) {
+      now.set(agent.id, prev);
+      continue;
+    }
     // 로그 파일의 수정 시각은 화면이 쓰지 않는다. 그것만 바뀐 것은 변화로 치지 않는다.
     const body = JSON.stringify({ ...agent, logUpdatedAt: undefined });
-    now.set(agent.id, body);
-    if (hasPrimed && sentAgents.get(agent.id) !== body) changed.push(agent);
+    now.set(agent.id, { view: cloneAgentForCache(agent), body });
+    if (hasPrimed && prev?.body !== body) changed.push(agent);
   }
   const order = agents.map((a) => a.id).join("\n");
   const restBody = JSON.stringify(rest);
@@ -749,7 +764,16 @@ const listen = (at: number) =>
         return json({ ok: true });
       }),
     },
-    ...controlRoutes({ world, readonly: READONLY, guarded, json, refresh: () => void tick(true), fresh: freshSnapshot, stillDone: (a, ticket) => pusher.stillDone(a, ticket) }),
+    ...controlRoutes({
+      world,
+      readonly: READONLY,
+      guarded,
+      json,
+      refresh: () => void tick(true),
+      fresh: freshSnapshot,
+      stillDone: (a, ticket) => pusher.stillDone(a, ticket),
+      registerScreenReader: (reader) => world.setScreenReader(reader),
+    }),
   },
   fetch: () => new Response("not found", { status: 404 }),
 });

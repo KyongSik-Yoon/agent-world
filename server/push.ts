@@ -396,7 +396,9 @@ export class Pusher {
     for (const [id, h] of this.held) {
       if (status.get(id) !== h.status || now - h.at > HOLD_MS) this.held.delete(id);
       else if (away) {
-        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) void this.notice(h.agent, target.lang).then((m) => this.send(target, m));
+        const rest: PushTarget[] = [];
+        for (const target of this.targets.values()) if (!h.sentTo.has(target.endpoint)) rest.push(target);
+        this.sendNotice(h.agent, rest);
         this.held.delete(id);
       }
     }
@@ -448,7 +450,7 @@ export class Pusher {
       }
       if (before === a.status || (a.status !== "blocked" && a.status !== "done") || a.compacted) continue;
       to ??= this.recipients(at);
-      for (const target of to) void this.notice(a, target.lang).then((m) => this.send(target, m));
+      this.sendNotice(a, to);
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });
       else this.held.delete(a.id);
     }
@@ -476,18 +478,46 @@ export class Pusher {
     return run === this.run ? Number(turn) === (this.turns.get(a.id) ?? 0) : mark !== "";
   }
 
+  /**
+   * 같은 에이전트의 알림을 여러 구독자에게 보낸다.
+   * `planText` / `askCard` 조회는 에이전트 1건당 최대 1회만 수행하고, 같은 언어 구독자들은 페이로드 Promise 를 공유한다.
+   */
+  private sendNotice(a: AgentView, targets: readonly PushTarget[]): void {
+    if (targets.length === 0) return;
+    let planPromise: Promise<{ text: string; at: number; card?: number } | undefined> | undefined;
+    let askPromise: Promise<{ card: number; questions: AskedQuestion[] } | undefined> | undefined;
+    const getPlan = (): Promise<{ text: string; at: number; card?: number } | undefined> =>
+      (planPromise ??= this.planText(a.id).catch(() => undefined));
+    const getAsk = (paneId: string): Promise<{ card: number; questions: AskedQuestion[] } | undefined> =>
+      (askPromise ??= this.askCard(paneId).catch(() => undefined));
+    const byLang = new Map<Lang, Promise<unknown>>();
+    for (const target of targets) {
+      let payload = byLang.get(target.lang);
+      if (!payload) {
+        payload = this.notice(a, target.lang, getPlan, getAsk);
+        byLang.set(target.lang, payload);
+      }
+      void payload.then((m) => this.send(target, m));
+    }
+  }
+
   /** 알림 한 장. 조작할 수 있는 서버의 완료 알림에만 답장을 싣는다. */
-  private async notice(a: AgentView, lang: Lang): Promise<unknown> {
+  private async notice(
+    a: AgentView,
+    lang: Lang,
+    getPlan: () => Promise<{ text: string; at: number; card?: number } | undefined>,
+    getAsk: (paneId: string) => Promise<{ card: number; questions: AskedQuestion[] } | undefined>,
+  ): Promise<unknown> {
     const base = message(a, lang);
     if (a.status === "blocked" && a.plan !== undefined && a.paneId && !this.readonly) {
-      const plan = await this.planText(a.id).catch(() => undefined);
+      const plan = await getPlan();
       if (plan?.card === undefined) return base;
       const part = { ...base, plan: planPart(plan.card, plan.at, lang) };
       const body = planBody(plan.text, MAX_PAYLOAD - bytesOf(part));
       return { ...part, body: [base.body, body].filter(Boolean).join("\n") };
     }
     if (a.status === "blocked" && a.paneId && !this.readonly) {
-      const asked = await this.askCard(a.paneId).catch(() => undefined);
+      const asked = await getAsk(a.paneId);
       if (asked) return { ...base, ...askNotice(asked, [], lang, whereLine(a)) };
     }
     if (a.status !== "done") return base;

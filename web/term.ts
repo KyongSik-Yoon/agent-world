@@ -508,9 +508,10 @@ function styleKey(s: Style): string {
 /** 제 칸에 배경까지 직접 칠하는 글자(블록 문자, cells.ts 의 BLOCKS)로만 된 조각. */
 const OWN_BG = /^[\u2580-\u259F]+$/;
 
-function parseLineRuns(raw: string, start: Style): { runs: RunSpec[]; end: Style; bgLogo: boolean } {
+function parseLineRuns(raw: string, start: Style): { runs: RunSpec[]; end: Style; bgLogo: boolean; text: string } {
   let style = start;
   const runs: RunSpec[] = [];
+  let text = "";
   let last = 0;
   let col = 0;
   let bgRuns = 0;
@@ -526,14 +527,21 @@ function parseLineRuns(raw: string, start: Style): { runs: RunSpec[]; end: Style
     // 눈 색의 실금이 섰다(배율 1.5).
     const ownBg = rule !== "" && OWN_BG.test(chunk) && rule.includes("--tbg");
     runs.push({ chunk, rule, ownBg });
+    text += chunk;
   };
-  for (const m of raw.matchAll(ESCAPE)) {
-    emit(raw.slice(last, m.index));
-    last = m.index + m[0].length;
-    if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+  if (raw.includes("\x1b")) {
+    for (const m of raw.matchAll(ESCAPE)) {
+      emit(raw.slice(last, m.index));
+      last = m.index + m[0].length;
+      if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+    }
+    emit(raw.slice(last));
+  } else {
+    emit(raw);
   }
-  emit(raw.slice(last));
-  return { runs, end: style, bgLogo: bgRuns >= 2 };
+  if (text.includes(CARET_MARK)) text = text.replaceAll(CARET_MARK, "");
+  if (text.includes(IMAGE_CELL)) text = text.replace(IMAGE_CELL_RE, " ");
+  return { runs, end: style, bgLogo: bgRuns >= 2, text };
 }
 
 function buildRunNodes(spec: RunSpec): ChildNode[] {
@@ -558,18 +566,17 @@ function sameRunSpec(a: RunSpec, b: RunSpec): boolean {
  * SGR 이 섞인 줄 하나를 요소로 바꾼다. style 은 앞줄에서 이어받은 스타일이다.
  * reflow 면 좁은 곳에서 읽기 좋게 줄 끝 공백을 걷어 낸 줄이 온다(줄은 CSS 가 접는다).
  */
-export function renderLine(raw: string, start: Style, reflow: boolean): Row {
-  const { runs: specs, end, bgLogo } = parseLineRuns(raw, start);
+export function renderLine(raw: string, start: Style, reflow: boolean, keepRuns = true): Row {
+  const { runs: specs, end, bgLogo, text } = parseLineRuns(raw, start);
   const line = document.createElement("div");
   line.className = "tl";
-  const runs: RenderedRun[] = new Array(specs.length);
+  const runs: RenderedRun[] | undefined = keepRuns ? new Array(specs.length) : undefined;
   for (let i = 0; i < specs.length; i += 1) {
     const spec = specs[i]!;
     const nodes = buildRunNodes(spec);
     for (const n of nodes) line.append(n);
-    runs[i] = { ...spec, nodes };
+    if (runs) runs[i] = { ...spec, nodes };
   }
-  const text = specs.length === 0 ? "" : plainText(raw);
   if (!line.hasChildNodes()) line.append("\u200b");
   // 가로줄뿐인 줄(이름표가 낀 것도)은 접히면 여러 줄을 차지하므로 한 줄로 잘라 보여 준다.
   else if (reflow && RULE_LINE.test(text)) line.classList.add("rule");
@@ -585,7 +592,7 @@ export function renderLine(raw: string, start: Style, reflow: boolean): Row {
 export function patchLine(row: Row, raw: string, start: Style, reflow: boolean): Row {
   const prev = row.runs;
   if (!prev) return renderLine(raw, start, reflow);
-  const { runs: specs, end, bgLogo } = parseLineRuns(raw, start);
+  const { runs: specs, end, bgLogo, text } = parseLineRuns(raw, start);
   const line = row.node;
   let nextRuns: RenderedRun[];
   if (specs.length === 0) {
@@ -657,7 +664,6 @@ export function patchLine(row: Row, raw: string, start: Style, reflow: boolean):
       }
     }
   }
-  const text = specs.length === 0 ? "" : plainText(raw);
   const isRule = reflow && specs.length > 0 && RULE_LINE.test(text);
   const isBar = reflow && specs.length > 0 && !isRule && BLOCK_RULE.test(text);
   line.classList.toggle("rule", isRule);
@@ -1238,11 +1244,29 @@ export function displayCols(text: string, trimRightGap = false): number {
 }
 
 /** 끝 공백을 유지한 채 표시 칸 수를 센다(클릭 칸 위치 역산용). 빈 줄 표식(\u200b)은 0칸. */
-function rawDisplayCols(text: string): number {
+export function rawDisplayCols(text: string): number {
   let cols = 0;
   let prev = 0;
-  for (const ch of text) {
-    if (ch === "\u200b") continue;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code < 0x7f) {
+      cols += 1;
+      prev = 1;
+      continue;
+    }
+    if (code === 0x200b) continue;
+    let ch: string;
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        ch = text.slice(i, i + 2);
+        i += 1;
+      } else {
+        ch = text[i]!;
+      }
+    } else {
+      ch = text[i]!;
+    }
     cols += prev = charCols(ch, prev);
   }
   return cols;
@@ -1948,8 +1972,15 @@ interface PaneLine {
   cut?: PaneCut;
 }
 
-/** 지난번 stackPanes 가 본 줄들. 이번에 본 줄만 남긴다. */
-let paneLines = new Map<string, PaneLine>();
+/** stackPanes / stackBgSidebar 가 TermScreen 인스턴스별로 유지하는 줄 분석 캐시. */
+export interface StackPaneCaches {
+  paneLines: Map<string, PaneLine>;
+  bgPaneLines: Map<string, BgPaneLine>;
+}
+
+export function createStackPaneCaches(): StackPaneCaches {
+  return { paneLines: new Map(), bgPaneLines: new Map() };
+}
 
 function cutPane(line: string, info: PaneLine, col: number, width: number): PaneCut {
   const [head, rest] = splitColumns(line, col);
@@ -1993,8 +2024,69 @@ interface BgPaneLine {
   cut?: { col: number; left: string; right: string; bgs: string[]; blank: boolean; bare?: { surface: string | undefined; line: string } };
 }
 
-/** 지난번 stackBgSidebar 가 본 줄들. 이번에 본 줄만 남긴다. */
-let bgPaneLines = new Map<string, BgPaneLine>();
+/**
+ * 줄 끝(꼬리 SGR 코드 제외)에 24비트/256색 배경(`\x1b[48;`)이 남아 있고,
+ * 그 앞쪽에도 최소 왼쪽 창 분량의 표시 글자가 있는지 빠르게 가른다.
+ * diff·코드블록·인라인 강조처럼 `\x1b[48;` 가 많아도 오른쪽 끝 사이드바가 아닌 화면에서
+ * 매 프레임 전체 줄에 `scanBgEdge()` 를 돌리지 않게 한다.
+ */
+function hasTrailingBg(line: string): boolean {
+  let end = line.length;
+  while (end > 0 && line.charCodeAt(end - 1) === 109) {
+    const at = line.lastIndexOf("\x1b[", end - 1);
+    if (at < 0 || !SGR_TAIL.test(line.slice(at, end))) break;
+    end = at;
+  }
+  if (end === 0) return false;
+  const bgIdx = line.lastIndexOf("\x1b[48;", end - 1);
+  if (bgIdx < SPLIT_MIN_SIDE / 2) return false;
+  const bgEnd = line.indexOf("m", bgIdx + 5);
+  if (bgEnd < 0 || bgEnd + 1 >= end) return false;
+  for (let p = line.indexOf("\x1b[", bgEnd + 1); p >= 0 && p < end; p = line.indexOf("\x1b[", p + 2)) {
+    const c2 = line.charCodeAt(p + 2);
+    if (c2 === 109) return false; // \x1b[m
+    if (c2 === 48) {
+      const c3 = line.charCodeAt(p + 3);
+      if (c3 === 109) return false; // \x1b[0m
+      if (c3 === 59) {
+        const m = line.indexOf("m", p + 4);
+        if (m > 0 && m < end && !line.slice(p + 3, m).includes(";48;")) return false;
+      }
+    } else if (c2 === 52 && line.charCodeAt(p + 3) === 57 && line.charCodeAt(p + 4) === 109) {
+      return false; // \x1b[49m
+    }
+  }
+  let visible = 0;
+  for (let i = 0; i < bgIdx; i += 1) {
+    if (line.charCodeAt(i) === 27) {
+      const next = line.charCodeAt(i + 1);
+      if (next === 91) {
+        i += 2;
+        while (i < bgIdx) {
+          const c = line.charCodeAt(i);
+          if (c >= 0x40 && c <= 0x7e) break;
+          i += 1;
+        }
+      } else if (next === 93) {
+        i += 2;
+        while (i < bgIdx) {
+          const c = line.charCodeAt(i);
+          if (c === 7) break;
+          if (c === 27 && line.charCodeAt(i + 1) === 92) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (++visible >= SPLIT_MIN_SIDE / 2) return true;
+  }
+  return false;
+}
 
 function scanBgEdge(line: string): BgPaneLine {
   let style: Style = {};
@@ -2030,19 +2122,23 @@ function scanBgEdge(line: string): BgPaneLine {
  * 세로 구분선 문자 없이 배경색만으로 오른쪽 사이드바를 구분하는 화면(OpenCode 등)을 위아래로 쌓는다.
  * 모든 줄의 같은 열(SPLIT_MIN_SIDE 이상)부터 오른쪽 끝까지 동일한 배경색이 화면 높이의 SPLIT_SHARE 넘게 이어지면 사이드바로 본다.
  */
-function stackBgSidebar(lines: readonly string[], outOrigins?: FlowOrigin[]): string[] | null {
+function stackBgSidebar(lines: readonly string[], outOrigins?: FlowOrigin[], caches?: StackPaneCaches): string[] | null {
   const minRows = Math.max(SPLIT_MIN_ROWS, Math.ceil(lines.length * SPLIT_SHARE));
   let withBg = 0;
-  for (let i = 0; i < lines.length; i += 1) if (lines[i]!.includes("\x1b[48;")) withBg += 1;
-  if (withBg < minRows) return null;
+  for (let i = 0; i < lines.length; i += 1) if (hasTrailingBg(lines[i]!)) withBg += 1;
+  if (withBg < minRows) {
+    caches?.bgPaneLines.clear();
+    return null;
+  }
+  const prevBgLines = caches?.bgPaneLines;
   const seen = new Map<string, BgPaneLine>();
   const infos = lines.map((line) => {
-    let info = seen.get(line) ?? bgPaneLines.get(line);
+    let info = seen.get(line) ?? prevBgLines?.get(line);
     if (!info) info = scanBgEdge(line);
     seen.set(line, info);
     return info;
   });
-  bgPaneLines = seen;
+  if (caches) caches.bgPaneLines = seen;
   let width = 0;
   for (const info of infos) if (info.cols > width) width = info.cols;
   if (width < SPLIT_MIN_SIDE * 2) return null;
@@ -2115,13 +2211,15 @@ function stackBgSidebar(lines: readonly string[], outOrigins?: FlowOrigin[]): st
   return [...lines.slice(0, start), ...right, ...sep, ...cuts.map((cut) => cut.left), ...lines.slice(end)];
 }
 
-export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]): string[] | null {
+export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[], caches?: StackPaneCaches): string[] | null {
   if (lines.filter((l) => l.includes("│") || l.includes("┃") || l.includes("║")).length < SPLIT_MIN_ROWS) {
-    return stackBgSidebar(lines, outOrigins);
+    caches?.paneLines.clear();
+    return stackBgSidebar(lines, outOrigins, caches);
   }
+  const prevPaneLines = caches?.paneLines;
   const seen = new Map<string, PaneLine>();
   const infos = lines.map((line) => {
-    let info = seen.get(line) ?? paneLines.get(line);
+    let info = seen.get(line) ?? prevPaneLines?.get(line);
     if (!info) {
       const text = plain(line);
       const [at, cols] = dividerCols(text);
@@ -2130,7 +2228,7 @@ export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]):
     seen.set(line, info);
     return info;
   });
-  paneLines = seen;
+  if (caches) caches.paneLines = seen;
   const width = Math.max(0, ...infos.map((info) => info.cols));
   // 칸마다 지금 이어지는 줄 수를 세며 가장 긴 구간을 찾는다.
   const runs = new Map<number, number>();
@@ -2146,11 +2244,11 @@ export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]):
   });
   const { col, start, end } = best;
   if (col < 0 || end - start < Math.max(SPLIT_MIN_ROWS, lines.length * SPLIT_SHARE)) {
-    return stackBgSidebar(lines, outOrigins);
+    return stackBgSidebar(lines, outOrigins, caches);
   }
   // 세로선의 위나 아래가 상자의 모서리·이음매(┬ ┼ ┴ ╮ ╯)면 표나 상자의 선이다. 창을 가르는 선은 화면 끝이나 가로줄에서 끝난다.
   if ([start - 1, end].some((i) => TABLE_JOINT.test(charAt(infos[i]?.text ?? "", col)))) {
-    return stackBgSidebar(lines, outOrigins);
+    return stackBgSidebar(lines, outOrigins, caches);
   }
   const cuts: PaneCut[] = [];
   for (let i = start; i < end; i += 1) {
@@ -2160,7 +2258,7 @@ export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]):
   }
   // 상자에 든 큰 표의 안쪽 세로선이다 — 줄마다 테두리로 시작한다.
   if (cuts.filter((c) => c.boxed).length * 2 > end - start) {
-    return stackBgSidebar(lines, outOrigins);
+    return stackBgSidebar(lines, outOrigins, caches);
   }
   // 오른쪽 창의 바탕색(가장 많이 쓰인 바탕)은 걷어 낸다. 줄마다 바탕이 깔리면 배너로 잘못 읽혀 끝이 잘리고, 접힌 줄은
   // 줄무늬가 된다. 인라인 코드처럼 그 위에 다른 바탕을 깐 글은 남는다.
@@ -2289,7 +2387,7 @@ function renderPanel(raw: string, start: Style): Row {
     // 상자 밖의 글은 제 줄로 올려 오른쪽에 붙이고(넓은 창에서 있던 자리), 테두리 줄은 다른 테두리 줄처럼 화면 폭에 맞춰 닫는다.
     const [box, rest] = splitColumns(raw, displayCols(trailed[1]!));
     const main = renderPanel(box, start);
-    const extra = renderLine(rest.replace(/^((?:\x1b\[[0-9;:]*m)*) +/, "$1"), main.end, true);
+    const extra = renderLine(rest.replace(/^((?:\x1b\[[0-9;:]*m)*) +/, "$1"), main.end, true, false);
     const node = document.createElement("div");
     node.className = "tl trailed";
     node.append(extra.node, main.node);
@@ -2305,8 +2403,8 @@ function renderPanel(raw: string, start: Style): Row {
   }
   const [lead, rest] = splitColumns(raw, hangCols);
   const [mid, side] = edged ? splitColumns(rest, cols - hangCols - 1) : [rest, ""];
-  const left = renderLine(lead, start, true);
-  const right = renderLine(mid, left.end, true);
+  const left = renderLine(lead, start, true, false);
+  const right = renderLine(mid, left.end, true, false);
   const node = document.createElement("div");
   node.className = "tl panel";
   if (hangCols) node.append(column("hang", left.node));
@@ -2316,7 +2414,7 @@ function renderPanel(raw: string, start: Style): Row {
   node.append(body);
   let tail = right;
   if (edged) {
-    tail = renderLine(side.replace(/ /g, ""), right.end, true);
+    tail = renderLine(side.replace(/ /g, ""), right.end, true, false);
     const edge = column("edge", tail.node);
     // 글 줄은 테두리 앞에 한 칸을 띄운다 — 접힌 글이 세로선에 붙지 않게.
     if (!frame) {
@@ -2396,8 +2494,8 @@ function renderCardLine(raw: string, start: Style, cardBg: string): Row {
   const hangCols = head ? head[0].length : 0;
   if (!hangCols) return renderLine(raw, start, true);
   const [lead, rest] = splitColumns(raw, hangCols);
-  const left = renderLine(lead, start, false);
-  const right = renderLine(rest, left.end, true);
+  const left = renderLine(lead, start, false, false);
+  const right = renderLine(rest, left.end, true, false);
   const node = document.createElement("div");
   node.className = "tl panel card";
   node.append(column("hang", left.node));
@@ -2741,15 +2839,22 @@ function lastTextNode(root: Node): Text | null {
   return last;
 }
 
+let measureRange: Range | undefined;
+
 function charRect(node: Text, idx: number): { rect: DOMRect; len: number } | null {
   const data = node.data;
   if (idx < 0 || idx >= data.length) return null;
   const code = data.charCodeAt(idx);
   const len = code >= 0xd800 && code <= 0xdbff && idx + 1 < data.length ? 2 : 1;
-  const range = document.createRange();
+  const range = (measureRange ??= document.createRange());
   range.setStart(node, idx);
   range.setEnd(node, idx + len);
   const rect = range.getBoundingClientRect();
+  // 떼어진 텍스트 노드를 모듈 Range 가 붙들지 않도록 기준 노드를 놓는다.
+  if (typeof Node !== "undefined" && document.documentElement instanceof Node) {
+    range.setStart(document.documentElement, 0);
+    range.collapse(true);
+  }
   return rect.width > 0 || rect.height > 0 ? { rect, len } : null;
 }
 
@@ -2890,6 +2995,8 @@ export class TermScreen {
   private band: MascotBand | undefined;
   /** 지난 그리기의 상자 묶음 결과(묶음 줄들의 key → 결과). 이번에 쓴 것만 남긴다. */
   private boxForms = new Map<string, BoxForm>();
+  /** stackPanes / stackBgSidebar 의 인스턴스별 줄 분석 캐시. */
+  private readonly stackCaches: StackPaneCaches = createStackPaneCaches();
   /** 전체 화면이 정해 준 글자 크기(px)와 칸을 기기 픽셀에 맞출지. 없으면 스타일시트의 크기를 쓴다. */
   private font: { px: number; snap: boolean; min: number } | undefined;
   /** cellFit 이 맞춘 1칸 폭(px)과 현재 줄 높이 배수 — 휠 좌표·줄 수 계산에서 getComputedStyle 호출을 피한다. */
@@ -3311,6 +3418,8 @@ export class TermScreen {
     this.splitView = undefined;
     this.splitHint = 0;
     this.boxForms.clear();
+    this.stackCaches.paneLines.clear();
+    this.stackCaches.bgPaneLines.clear();
     this.band = undefined;
     this.gridded = false;
     this.footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
@@ -3328,6 +3437,8 @@ export class TermScreen {
     this.splitView = undefined;
     this.splitHint = 0;
     this.boxForms.clear();
+    this.stackCaches.paneLines.clear();
+    this.stackCaches.bgPaneLines.clear();
     this.band = undefined;
     this.gridded = false;
     this.el.textContent = message;
@@ -3450,12 +3561,12 @@ export class TermScreen {
       for (const r of band) {
         const style = styleKey(r.start);
         const art = splitColumns(r.line, cut)[0];
-        artNodes.push(take(held.arts, arts, style + art, () => renderLine(art, r.start, false).node));
+        artNodes.push(take(held.arts, arts, style + art, () => renderLine(art, r.start, false, false).node));
         // 글 앞에는 로고 칸의 색상 코드가 딸려 온다(로고 뒤 공백의 색). 글이 초기화 코드로 시작하면 그 앞의 코드는 아무것도
         // 칠하지 않으므로 뗀다 — 두면 로고의 컷마다 코드가 달라 같은 글 줄을 다른 줄로 알고 새로 만든다.
         const text = unfoldLine(r.line, cut).replace(/^((?:\x1b\[[0-9;:]*m)*) +/, "$1").replace(/^(?:\x1b\[[0-9;:]*m)*(?=\x1b\[0m)/, "");
         const fresh = text.startsWith("\x1b[0m");
-        if (plain(text).trim() !== "") textNodes.push(take(held.texts, texts, (fresh ? "" : style) + text, () => renderLine(text, fresh ? {} : r.start, true).node));
+        if (plain(text).trim() !== "") textNodes.push(take(held.texts, texts, (fresh ? "" : style) + text, () => renderLine(text, fresh ? {} : r.start, true, false).node));
       }
       held.arts = arts;
       held.texts = texts;
@@ -3470,7 +3581,7 @@ export class TermScreen {
   /** 고쳐 쓴 줄을 그린다. 그려 둔 같은 줄이 있으면 그 요소를 쓰고, 새로 그린 줄은 다음 그리기에서 쓰도록 rows 에 넣는다. */
   private reline(row: Row, line: string, pool: Map<string, Row[]>, panel = false): Row {
     const key = (panel ? PANEL_KEY : "") + styleKey(row.start) + line;
-    const next = key === row.key ? row : (pool.get(key)?.pop() ?? (panel ? renderPanel(line, row.start) : renderLine(line, row.start, true)));
+    const next = key === row.key ? row : (pool.get(key)?.pop() ?? (panel ? renderPanel(line, row.start) : renderLine(line, row.start, true, this.back === 0)));
     if (next !== row) this.rows.push(next);
     return next;
   }
@@ -3650,7 +3761,7 @@ export class TermScreen {
     let flowed: readonly string[];
     if (reflow) {
       const stackedOrig: FlowOrigin[] | undefined = trackFlow ? [] : undefined;
-      const stacked = stackPanes(raw, stackedOrig);
+      const stacked = stackPanes(raw, stackedOrig, this.stackCaches);
       if (trackFlow) origins = stacked ? stackedOrig! : raw.map((_, i) => ({ row: i + 1, col: 0 }));
       flowed = liftSideBoxes(stacked ?? raw, origins);
     } else {
@@ -3705,7 +3816,7 @@ export class TermScreen {
           row = patchLine(prev, p.line, p.start, reflow);
           patched = true;
         } else {
-          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow);
+          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow, live);
         }
         rows[p.k] = row;
         whole[p.wholeIdx] = row;
@@ -3732,12 +3843,12 @@ export class TermScreen {
       for (const p of pending) {
         const prev = prevRows[p.k];
         let row: Row;
-        if (!p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
+        if (live && !p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
           used.add(prev);
           row = patchLine(prev, p.line, p.start, reflow);
           patched = true;
         } else {
-          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow);
+          row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow, live);
         }
         rows[p.k] = row;
       }
@@ -4616,7 +4727,9 @@ export class TermMouse {
   private hoverRefused = false;
   private hoverAt = 0;
   private hoverTimer: ReturnType<typeof setTimeout> | undefined;
-  private hoverPoint: { x: number; y: number } | null = null;
+  private hoverPoint: { x: number; y: number; target?: EventTarget | null } | null = null;
+  /** 줄 접기 화면에서 같은 요소 위 2px 이내 미세 이동은 hitCell 을 건너뛴다. */
+  private hoverCache: { pane: string; target: EventTarget | null; x: number; y: number } | null = null;
   /** 줄 접기 화면에서 같은 자리의 연속 휠마다 hitFlowCell 을 반복하지 않기 위한 직전 셀 캐시. */
   private wheelCache: { x: number; y: number; at: string; side: "l" | "r"; time: number; pane: string } | null = null;
   /** 손가락 탭을 클릭으로 보냈다 — 뒤따르는 mouseup 에서 화면 자판을 띄우지 않게 한 번 알린다. */
@@ -4739,7 +4852,7 @@ export class TermMouse {
       // 움직이는 동안은 pointermove 안에서 동기 실행해 e.target 을 재사용하고, 타이머는 멈춘 마지막 자리를 놓치지 않는 용도로만 둔다.
       if (this.screen.flow) {
         if (!this.host.flowHover) return;
-        this.hoverPoint = { x: e.clientX, y: e.clientY };
+        this.hoverPoint = { x: e.clientX, y: e.clientY, target: e.target };
         const wait = HOVER_FLOW_GAP_MS - (performance.now() - this.hoverAt);
         if (wait <= 0) this.hoverFlow(e.target);
         else this.hoverTimer ??= setTimeout(() => this.hoverFlow(), wait + 20);
@@ -4754,20 +4867,33 @@ export class TermMouse {
     });
   }
 
-  /** 예약된 올리기 타이머와 모아 둔 좌표를 비운다. */
-  private clearHover(): void {
+  /** 예약된 올리기 타이머와 모아 둔 좌표·미세 이동 캐시를 비운다. */
+  private clearHover(keepCache = false): void {
     clearTimeout(this.hoverTimer);
     this.hoverTimer = undefined;
     this.hoverPoint = null;
+    if (!keepCache) this.hoverCache = null;
   }
 
   /** 줄 접기 화면에서 모아 둔 마지막 자리의 칸을 세어 올리기를 보낸다. */
   private hoverFlow(target?: EventTarget | null): void {
     const at = this.hoverPoint;
-    this.clearHover();
-    if (!at || !this.armed || !this.wheels || this.screen.scrollback > 0 || window.getSelection()?.isCollapsed === false) return;
+    this.clearHover(true);
+    if (!at || !this.armed || !this.wheels || this.screen.scrollback > 0 || window.getSelection()?.isCollapsed === false) {
+      this.hoverCache = null;
+      return;
+    }
+    const rawTarget = target ?? at.target ?? null;
+    const hitTarget = (rawTarget as { isConnected?: boolean } | null)?.isConnected === false ? null : rawTarget;
+    const pane = this.screen.pane;
+    const cached = this.hoverCache;
+    if (hitTarget && cached && cached.pane === pane && cached.target === hitTarget && Math.abs(cached.x - at.x) <= 2 && Math.abs(cached.y - at.y) <= 2) {
+      this.hoverAt = performance.now();
+      return;
+    }
     this.hoverAt = performance.now();
-    const pos = this.screen.hitCell(at.x, at.y, this.host.size().cols, this.host.size().rows, target);
+    const pos = this.screen.hitCell(at.x, at.y, this.host.size().cols, this.host.size().rows, hitTarget);
+    this.hoverCache = hitTarget ? { pane, target: hitTarget, x: at.x, y: at.y } : null;
     if (pos) this.hover.move(pos.col, pos.row);
   }
 

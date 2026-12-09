@@ -157,7 +157,7 @@ export class DetailPanel {
   private shots: Array<{ id?: string; url: string; el: HTMLElement }> = [];
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
   /** 지어 둔 질문 카드와 그 내용(askCard). */
-  private asked: { sig: string; el: HTMLElement } | undefined;
+  private asked: { sig: string; pending: PendingRequest | undefined; el: HTMLElement } | undefined;
   /** 질문 양식에서 고른 것과 쓴 글 — 카드(pane 과 뜬 시각)마다. 스냅샷이 다시 오거나 다른 주민을 보다 돌아와도 남는다. */
   private readonly askDrafts = new Map<string, AskDraft>();
   /** 지어 둔 질문 양식. 카드의 다른 것이 바뀌어 카드를 다시 지어도 글 칸의 초점과 커서를 잃지 않게 그대로 옮겨 붙인다. */
@@ -787,6 +787,17 @@ export class DetailPanel {
         if (!snapshot.agents.some((a) => a.id === id)) this.skillCache.delete(id);
       }
     }
+    // 내려간 질문 카드의 초안은 즉시 정리한다(보내는 중인 것은 답이 돌아올 때까지 둔다).
+    if (this.askDrafts.size > 0) {
+      for (const [k, d] of this.askDrafts) {
+        if (d.sending) continue;
+        const at = k.lastIndexOf(":");
+        const paneId = k.slice(0, at);
+        const card = k.slice(at + 1);
+        const live = snapshot.agents.some((x) => x.paneId === paneId && String(x.ask?.card) === card);
+        if (!live) this.askDrafts.delete(k);
+      }
+    }
 
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
     const pane = !agent && selectedId ? snapshot.panes.find((p) => p.id === selectedId) : undefined;
@@ -846,6 +857,9 @@ export class DetailPanel {
         this.docCache =
         this.logCache =
         this.asked =
+        this.askFormed =
+        this.commandCache =
+        this.queuedCache =
         this.screened =
         this.shellCache =
         this.houseCache =
@@ -1287,6 +1301,10 @@ export class DetailPanel {
 
     const statusLine = this.statusLineEl(a);
     const blocked = a.status === "blocked" && a.paneId !== undefined;
+    if (!blocked) this.asked = undefined;
+    if (!blocked || !a.ask) this.askFormed = undefined;
+    if (!a.lastCommand || !a.lastCommandOutput) this.commandCache = undefined;
+    if (!a.queued?.length) this.queuedCache = undefined;
     const nowEl = this.nowEl(a);
     // 열쇠(data-k)는 다시 지은 본문에서 보던 덩어리를 다시 찾는 데 쓴다(pinPoint).
     const keyed: Array<[string, HTMLElement | null]> = [
@@ -1449,8 +1467,16 @@ export class DetailPanel {
     // 갔다 돌아오고, 요청 글(플랜) 칸은 굴려 둔 자리를 잃는다 — 휴대폰에서는 두 칸의 스크롤 막대가 그때마다 번쩍인다.
     // 내용이 같으면 지어 둔 카드를 그대로 둔다. 단추는 누르는 순간의 주민을 다시 찾아 쓴다.
     const staged = this.staged;
-    const sig = JSON.stringify([a.id, a.paneId, a.plan ?? null, a.pending ?? null, a.ask ?? null, Boolean(this.snapshot?.control), staged]);
-    if (this.asked?.sig === sig && (staged || a.ask !== undefined || this.asked.el.contains(this.preview.el))) return this.asked.el;
+    const pending = a.ask ? undefined : a.pending;
+    const askKey = a.ask ? `${a.ask.card}:${a.ask.questions.length}` : "";
+    const pendingKey = pending ? `${pending.at}|${pending.tool}|${pending.questions?.length ?? 0}|${pending.detail.length}` : "";
+    const sig = `${a.id}|${a.paneId ?? ""}|${a.vendor}|${a.plan ?? ""}|${askKey}|${pendingKey}|${this.snapshot?.control ? 1 : 0}|${staged ? 1 : 0}`;
+    const samePending =
+      pending === this.asked?.pending ||
+      (pending !== undefined && this.asked?.pending !== undefined && pending.detail === this.asked.pending.detail);
+    if (this.asked?.sig === sig && samePending && (staged || a.ask !== undefined || this.asked.el.contains(this.preview.el))) {
+      return this.asked.el;
+    }
     const now = (): AgentView => this.snapshot?.agents.find((x) => x.id === a.id) ?? a;
     const big = this.button(t("전체 화면"), () => this.callbacks.act({ type: "terminal", paneId: a.paneId! }), { cls: "", icon: "expand" });
     // 플랜 승인 카드면 플랜 글을 따로 읽는 창을 연다 — 터미널에는 옆 창에 잘려 보인다.
@@ -1475,7 +1501,7 @@ export class DetailPanel {
         : t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 전체 화면에서 직접 입력하세요.");
     if (!staged && !a.ask) card.append(this.preview.el);
     card.append(h("p", { class: "hint" }, how));
-    this.asked = { sig, el: card };
+    this.asked = { sig, pending, el: card };
     return card;
   }
 
@@ -1484,12 +1510,6 @@ export class DetailPanel {
     const paneId = a.paneId!;
     const key = `${paneId}:${ask.card}`;
     const can = Boolean(this.snapshot?.control);
-    // 내려간 카드의 초안은 버린다(보내는 중인 것은 답이 돌아올 때까지 둔다).
-    for (const [k, d] of this.askDrafts) {
-      const at = k.lastIndexOf(":");
-      const live = this.snapshot?.agents.some((x) => x.paneId === k.slice(0, at) && String(x.ask?.card) === k.slice(at + 1));
-      if (!live && !d.sending) this.askDrafts.delete(k);
-    }
     const formKey = `${key}:${can}`;
     if (this.askFormed?.key === formKey) return this.askFormed.el;
     let draft = this.askDrafts.get(key);

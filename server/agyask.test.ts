@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { agyReader } from "./adapters/agy.ts";
-import { type AgyAskIO, agyAnswerLanded, agyQuestions, decomposeAgyAnswer, parseAgyQuestion, submitAgyAsk } from "./agyask.ts";
+import { type AgyAskIO, agyAnswerLanded, agyAnswerLandedStep, agyQuestions, decomposeAgyAnswer, parseAgyQuestion, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { agyDialogKind, agyDialogOpen } from "./dialog.ts";
@@ -324,6 +324,41 @@ describe("agyAnswerLanded", () => {
 
       await writeFile(log, `${head}${JSON.stringify({ type: "GENERIC", content: "Created At: ...\nA1: User Skipped" })}\n`);
       expect(await agyAnswerLanded(log, from, "Alpha")).toBe("no");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("agyAnswerLandedStep 은 새 구간만 증분 스캔하고 마지막 개행 뒤까지 커서를 전진시킨다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agyask-step-"));
+    try {
+      const log = join(dir, "transcript_full.jsonl");
+      const head = `${JSON.stringify({ type: "PLANNER_RESPONSE", content: "" })}\n`;
+      await writeFile(log, head);
+      let cursor = Buffer.byteLength(head);
+
+      // 크기 변화 없으면 커서 그대로 undefined.
+      expect(await agyAnswerLandedStep(log, cursor, "한글 답")).toEqual({ status: undefined, next: cursor });
+
+      // 관련 없는 완전한 줄 1개 + 개행 없는 미완성 GENERIC 줄 앞부분.
+      const otherLine = `${JSON.stringify({ type: "OTHER", content: "진행 중" })}\n`;
+      const partialHead = '{"type":"GENERIC","content":"Created At: ...\\nA1: 한글 ';
+      await appendFile(log, otherLine + partialHead);
+
+      const step1 = await agyAnswerLandedStep(log, cursor, "한글 답");
+      expect(step1.status).toBeUndefined();
+      // 완전한 otherLine 뒤까지만 전진하고 미완성 partialHead 는 다음 스텝에 남겨 둔다.
+      expect(step1.next).toBe(cursor + Buffer.byteLength(otherLine));
+      cursor = step1.next;
+
+      // 같은 크기에서 다시 호출해도 커서 유지.
+      expect(await agyAnswerLandedStep(log, cursor, "한글 답")).toEqual({ status: undefined, next: cursor });
+
+      // 미완성 줄의 꼬리가 붙으면 커서 위치부터 이어 읽어 즉시 "yes" 를 찾는다.
+      await appendFile(log, '답"}\n');
+      const step2 = await agyAnswerLandedStep(log, cursor, "한글 답");
+      expect(step2.status).toBe("yes");
+      expect(step2.next).toBeGreaterThan(cursor);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

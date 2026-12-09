@@ -143,7 +143,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, renderLine, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -854,5 +854,71 @@ describe("제자리 줄 갱신(patchLine·matchRows)", () => {
     expect(second.rows[1]!.node.childNodes[0]).toBe(progressLabel);
     expect(second.rows[2]!.node).toBe(fixedB);
     expect(second.rows[1]!.node.textContent).toBe("진행 줄 · 1m 8s");
+  });
+});
+
+describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
+  test("stackBgSidebar 사전 필터는 diff·코드블록·인라인 강조 화면에서 scanBgEdge 없이 조기 탈출한다", () => {
+    const caches = createStackPaneCaches();
+    // 1) 줄 맨 앞부터 배경색이 깔린 diff 줄 12줄
+    const fullDiff = Array.from({ length: 12 }, (_, i) => `\x1b[0m\x1b[38;2;150;255;150m\x1b[48;2;20;60;20m+ const value${i} = ${i};            \x1b[0m`);
+    expect(stackPanes(fullDiff, undefined, caches)).toBeNull();
+    expect(caches.bgPaneLines.size).toBe(0);
+
+    // 2) 줄 중간에 배경 강조 후 \x1b[0m·\x1b[49m 으로 닫히고 뒤에 글자·공백이 이어지는 줄 12줄
+    const inlineBg = Array.from(
+      { length: 12 },
+      (_, i) => `${`  const item${i} = `.padEnd(28)}\x1b[48;2;80;40;40mchanged\x1b[${i % 2 === 0 ? "0" : "49"}m  trailing ${i}`,
+    );
+    expect(stackPanes(inlineBg, undefined, caches)).toBeNull();
+    expect(caches.bgPaneLines.size).toBe(0);
+
+    // 3) 실제 OpenCode 배경 사이드바(내부 전경색 변경 및 꼬리 SGR 없음 혼재)는 정상 분리하고 캐시에 기록한다
+    const padLeft = (text: string) => text + " ".repeat(Math.max(0, 40 - text.length));
+    const sidebar = Array.from({ length: 12 }, (_, i) => {
+      const left = i === 1 ? "  ┃  hello" : "";
+      const label = `  Side ${i}`;
+      const pad = " ".repeat(Math.max(0, 24 - label.length));
+      const right = i % 2 === 0
+        ? `\x1b[48;2;238;238;238m\x1b[38;2;60;60;60m${label}\x1b[39m${pad}\x1b[0m`
+        : `\x1b[48;2;238;238;238m${label}${pad}`;
+      return `\x1b[0m${padLeft(left)}${right}`;
+    });
+    const otherCaches = createStackPaneCaches();
+    const stacked = stackPanes(sidebar, undefined, caches);
+    expect(stacked).not.toBeNull();
+    expect(caches.bgPaneLines.size).toBeGreaterThan(0);
+    // 인스턴스별 캐시는 서로 격리된다.
+    expect(otherCaches.bgPaneLines.size).toBe(0);
+  });
+
+  test("renderLine·patchLine 평문 누적이 plainText 와 일치하고 keepRuns=false 면 runs 를 보관하지 않는다", () => {
+    const cases = [
+      "plain ascii line 12345",
+      "\x1b[1;38;2;255;0;0mhello\x1b[0m\uFDD0 world",
+      "\x1b[38;2;10;20;30m\u{10EEEE}\u0305\u0305\u{10EEEE}\u0305이미지 뒤 글\x1b[0m",
+      "",
+    ];
+    for (const raw of cases) {
+      const kept = renderLine(raw, {}, false);
+      expect(kept.text).toBe(plainText(raw));
+      expect(kept.runs).toBeDefined();
+
+      const lean = renderLine(raw, {}, false, false);
+      expect(lean.text).toBe(plainText(raw));
+      expect(lean.runs).toBeUndefined();
+
+      const patched = patchLine(kept, `${raw}!`, {}, false);
+      expect(patched.text).toBe(plainText(`${raw}!`));
+    }
+  });
+
+  test("rawDisplayCols ASCII 빠른 경로가 한글·이모지·VS16·결합문자·ZWSP 를 정확히 센다", () => {
+    expect(rawDisplayCols("hello world   ")).toBe(14);
+    expect(rawDisplayCols("a\u200bb")).toBe(2);
+    expect(rawDisplayCols("한글ab")).toBe(6);
+    expect(rawDisplayCols("⚠️ ok ✅")).toBe(8);
+    expect(rawDisplayCols("e\u0301x")).toBe(2);
+    expect(rawDisplayCols("🚀1")).toBe(3);
   });
 });

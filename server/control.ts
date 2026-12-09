@@ -122,6 +122,15 @@ export interface ControlDeps {
   fresh(): Promise<WorldSnapshot | undefined>;
   /** 완료 알림의 표(push.ts)를 받은 뒤로 그 에이전트가 쉬고 있었는지. */
   stillDone(agent: AgentView, ticket: string): boolean;
+  /** 터미널 폴러가 최근 읽어 둔 ANSI 제거 화면을 외부(World)에서 조회할 수 있도록 리더를 등록한다. */
+  registerScreenReader?(reader: (paneId: string) => string | undefined): void;
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+function stripAnsi(s: string): string {
+  return s.includes("\x1b") ? s.replace(ANSI_RE, "") : s;
 }
 
 class Reject extends Error {
@@ -217,6 +226,7 @@ class TermPoller implements Watcher {
   okAt = 0;
   lastRaw: string | undefined;
   lastScreen: string[] | undefined;
+  private lastPlain: string | undefined;
   stalledError: string | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private nextAt = 0;
@@ -262,6 +272,12 @@ class TermPoller implements Watcher {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.onDispose(this);
+  }
+
+  /** 마지막으로 읽은 화면에서 ANSI 제어 코드를 걷어 낸 평문(lazy 캐시). */
+  plainScreen(): string | undefined {
+    if (this.lastRaw === undefined) return undefined;
+    return (this.lastPlain ??= stripAnsi(this.lastRaw));
   }
 
   poke(): void {
@@ -390,6 +406,7 @@ class TermPoller implements Watcher {
         }
         this.lastRaw = rawText;
         this.lastScreen = screen;
+        this.lastPlain = undefined;
       }
     } catch (e) {
       if (this.clients.size === 0) return;
@@ -427,9 +444,14 @@ class TermPoller implements Watcher {
 
 const ASK_GONE = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
 
-export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone }: ControlDeps): Record<string, Record<string, Handler>> {
+export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
+  registerScreenReader?.((paneId) => {
+    const poller = pollers.get(`${paneId}:0`);
+    if (!poller || poller.lastRaw === undefined || Date.now() - poller.okAt > WATCH_FRESH_MS) return undefined;
+    return poller.plainScreen();
+  });
   const poke = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.poke());
   const wake = (paneId: string): void => watchers.get(paneId)?.forEach((w) => w.wake());
   const watched = (paneId: string): boolean => {
@@ -519,8 +541,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const unknown = L(`창은 내려갔지만 ${who} 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.`, `The prompt closed, but it could not be confirmed that ${who} got the answer. Check the terminal.`);
       if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
       const marker = sent.kind === "agy" ? (answers[first] ?? "") : first;
+      let cursor = sent.from;
       for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
-        const landed = await world.answerLanded(sent.kind, sent.log, sent.from, marker);
+        const { status: landed, next } = await world.answerLanded(sent.kind, sent.log, cursor, marker);
+        cursor = next;
         if (landed === "yes") return { said: Object.values(answers).join(" · ") };
         if (landed === "no") throw new Reject(L(`창은 내려갔지만 답이 ${who} 에 전해지지 않았습니다.`, `The prompt closed, but ${who} did not get the answer.`), 502, "ask_lost");
         if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");

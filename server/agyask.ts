@@ -351,26 +351,41 @@ export async function submitAgyAsk(
 }
 
 const MAX_LANDED_SCAN = 4 * 1024 * 1024;
+const NEWLINE = 0x0a;
 
 /**
- * agy 질문 창에 보낸 답이 실제로 `transcript_full.jsonl` 에 기록됐는지 from 바이트 이후 행으로 확인한다.
+ * agy 질문 창에 보낸 답이 실제로 `transcript_full.jsonl` 에 기록됐는지 from 바이트 이후 늘어난 구간만 읽어 확인한다.
+ * 답이 아직 안 나왔으면 마지막 개행(`\n`) 뒤 바이트 위치까지 `next` 를 전진시켜 다음 폴링에서 이미 읽은 줄을 중복 파싱하지 않는다.
  * agy 는 답을 받으면 `type: "GENERIC"` 행의 content 에 `A1: <답>\nA2: <답>` 을 적고, 취소(Esc)하면 `A1: User Skipped` 를 적는다.
  */
-export async function agyAnswerLanded(logPath: string, from: number, firstAnswer: string): Promise<"yes" | "no" | undefined> {
+export async function agyAnswerLandedStep(
+  logPath: string,
+  from: number,
+  firstAnswer: string,
+): Promise<{ status: "yes" | "no" | undefined; next: number }> {
   let file;
   try {
     file = await open(logPath, "r");
   } catch {
-    return undefined;
+    return { status: undefined, next: from };
   }
   try {
     const size = (await file.stat()).size;
-    if (size <= from || size - from > MAX_LANDED_SCAN) return undefined;
-    const buf = Buffer.alloc(size - from);
-    await file.read(buf, 0, buf.length, from);
+    if (size <= from || size - from > MAX_LANDED_SCAN) return { status: undefined, next: from };
+    const length = size - from;
+    const buf = Buffer.allocUnsafe(length);
+    let got = 0;
+    while (got < length) {
+      const { bytesRead } = await file.read(buf, got, length - got, from + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    const slice = got === length ? buf : buf.subarray(0, got);
+    const lastNl = slice.lastIndexOf(NEWLINE);
+    const next = lastNl >= 0 ? from + lastNl + 1 : from;
     const expected = flattenWriteIn(firstAnswer);
     const probe = expected.slice(0, 64);
-    for (const line of buf.toString("utf8").split("\n")) {
+    for (const line of slice.toString("utf8").split("\n")) {
       if (!line.includes('"GENERIC"')) continue;
       let row: unknown;
       try {
@@ -381,15 +396,23 @@ export async function agyAnswerLanded(logPath: string, from: number, firstAnswer
       if (!isRecord(row) || row.type !== "GENERIC" || typeof row.content !== "string") continue;
       const m = /^A1:\s*(.+)$/m.exec(row.content);
       if (!m) continue;
-      const got = m[1]!.trim();
-      if (got === "User Skipped") return "no";
-      if (!probe || got.includes(probe)) return "yes";
-      return "no";
+      const answer = m[1]!.trim();
+      if (answer === "User Skipped") return { status: "no", next: from + slice.length };
+      if (!probe || answer.includes(probe)) return { status: "yes", next: from + slice.length };
+      return { status: "no", next: from + slice.length };
     }
-    return undefined;
+    return { status: undefined, next };
   } catch {
-    return undefined;
+    return { status: undefined, next: from };
   } finally {
     await file.close();
   }
+}
+
+/**
+ * agy 질문 창에 보낸 답이 실제로 `transcript_full.jsonl` 에 기록됐는지 from 바이트 이후 행으로 확인한다.
+ * agy 는 답을 받으면 `type: "GENERIC"` 행의 content 에 `A1: <답>\nA2: <답>` 을 적고, 취소(Esc)하면 `A1: User Skipped` 를 적는다.
+ */
+export async function agyAnswerLanded(logPath: string, from: number, firstAnswer: string): Promise<"yes" | "no" | undefined> {
+  return (await agyAnswerLandedStep(logPath, from, firstAnswer)).status;
 }

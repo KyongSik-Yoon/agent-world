@@ -20,7 +20,7 @@ import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { type Range, composeNotes, lines, noteBlock, span, unitAt } from "./plan-text.ts";
+import { type Range, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
 
 interface Plan {
   name: string;
@@ -43,7 +43,7 @@ interface LineNote {
 interface Draft {
   agentId: string;
   kind: Kind;
-  /** 이 초안이 속한 판 — 플랜은 카드 번호, 아티팩트·문서는 고쳐진 시각, 마지막 응답은 원문 글. */
+  /** 이 초안이 속한 판 — 플랜은 카드 번호, 아티팩트·문서는 고쳐진 시각, 마지막 응답은 경량 지문(`길이:해시`). */
   rev: number | string | undefined;
   text: string;
   notes: LineNote[];
@@ -71,6 +71,8 @@ function stampOf(a: AgentView, kind: Kind): number | string | undefined {
 
 /** 서버가 받는 길이(control.ts MAX_REVISE). */
 const MAX_REVISE = 16_000;
+/** 열린 마지막 응답 창에 스트리밍으로 글이 이어 붙을 때 다시 그리기를 모으는 간격(ms). */
+const REPLY_THROTTLE_MS = 350;
 
 export class PlanReader {
   private dlg: HTMLDialogElement | undefined;
@@ -93,12 +95,20 @@ export class PlanReader {
   /** 키로 옮기는 커서(원문 줄)와, Shift 로 넓힐 때의 반대쪽 끝. 커서는 그리지 않고 클래스만 옮긴다. */
   private cur: number | undefined;
   private anchor: number | undefined;
-  /** 지금 그린 글에서 줄 범위를 가진 것들(그린 글의 블록, 줄 보기의 줄)과 커서를 칠해 둔 것. */
+  /** 지금 그린 글에서 줄 범위를 가진 것들(그린 글의 블록, 줄 보기의 줄)과 그 줄 범위·강조·댓글 요소. */
   private unitEls: HTMLElement[] = [];
+  private unitRanges: Range[] = [];
   private painted: HTMLElement[] = [];
+  private onEls: HTMLElement[] = [];
+  private cmtEls: HTMLElement[] = [];
   /** 그린 글에서 마우스가 올라간 블록 옆에 뜨는 댓글 단추(하나를 옮겨 쓴다). */
   private gut: HTMLButtonElement | undefined;
   private hot: HTMLElement | undefined;
+  private gutRaf = 0;
+  /** 마지막 응답 스트리밍 병합 타이머와 대기 중인 최신 원문·마지막 렌더 시각. */
+  private replyTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingReply: string | undefined;
+  private replyRenderedAt = 0;
   private sending = false;
   /**
    * 답을 적던 AGY 의 승인 요청 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은
@@ -141,7 +151,12 @@ export class PlanReader {
     this.pick = undefined;
     this.cur = this.anchor = this.hot = this.gut = undefined;
     this.unitEls = [];
+    this.unitRanges = [];
     this.painted = [];
+    this.onEls = [];
+    this.cmtEls = [];
+    this.clearReplyTimer();
+    this.replyRenderedAt = 0;
     this.sending = false;
     this.locked = false;
     const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
@@ -196,8 +211,16 @@ export class PlanReader {
         const el = over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
         if (!el || el === this.hot || !gut.isConnected) return;
         this.hot = el;
-        gut.style.top = `${el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop}px`;
-        gut.hidden = false;
+        if (this.gutRaf) return;
+        // perf-ok: 마우스가 블록을 옮겨 탄 때 한 번 — 도는 것이 아니다
+        this.gutRaf = requestAnimationFrame(() => {
+          this.gutRaf = 0;
+          const hot = this.hot;
+          if (!hot || !hot.isConnected || !gut.isConnected || this.lines || this.locked) return;
+          const y = hot.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+          gut.style.transform = `translateY(${y}px)`;
+          gut.hidden = false;
+        });
       });
     } else if (kind === "plan") {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다. 승인하거나 고치려면 닫고 터미널에서 답하세요.")));
@@ -230,11 +253,25 @@ export class PlanReader {
     dlg.addEventListener("close", () => {
       dlg.remove();
       if (this.dlg !== dlg) return;
-      // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다.
-      if (this.locked) this.drafts.delete(this.draftKey());
+      const key = this.draftKey();
+      const d = this.drafts.get(key);
+      // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다. 아무것도 적지 않은 빈 초안도 즉시 정리한다.
+      if (this.locked || (d && !d.text && d.notes.length === 0 && !d.unsent)) this.drafts.delete(key);
       this.locked = false;
       clearTimeout(this.copyTimer);
       this.copyTimer = undefined;
+      if (this.gutRaf) {
+        cancelAnimationFrame(this.gutRaf);
+        this.gutRaf = 0;
+      }
+      this.clearReplyTimer();
+      this.replyRenderedAt = 0;
+      this.unitEls = [];
+      this.unitRanges = [];
+      this.painted = [];
+      this.onEls = [];
+      this.cmtEls = [];
+      this.hot = this.gut = undefined;
       this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
       this.onClose?.();
     });
@@ -295,7 +332,7 @@ export class PlanReader {
   /** 현재 글의 판 식별자. */
   private revOf(plan: Plan | undefined): number | string | undefined {
     if (!plan) return undefined;
-    return this.kind === "plan" ? plan.card : this.kind === "reply" ? plan.text : plan.at;
+    return this.kind === "plan" ? plan.card : this.kind === "reply" ? replyFingerprint(plan.text) : plan.at;
   }
 
   /** 이 에이전트·글 종류에 적던 것. 지금 카드(또는 글 판)와 다른 판에 적은 줄 댓글은 버린다. */
@@ -352,10 +389,20 @@ export class PlanReader {
   private toggleLines(): void {
     const body = this.body;
     const u = this.unitEls;
-    const seen = this.cur !== undefined ? u[this.index(this.cur)] : undefined;
-    const at = seen && this.visible(seen) ? seen : u[this.firstVisible()];
-    const line = at ? rangeOf(at).from : undefined;
+    const curIdx = this.cur !== undefined ? this.index(this.cur) : -1;
+    const seen = curIdx >= 0 ? u[curIdx] : undefined;
+    const atIdx = seen && this.visible(seen) ? curIdx : this.firstVisible();
+    const at = u[atIdx];
+    const line = at ? this.unitRanges[atIdx]?.from : undefined;
     const dy = at && body ? at.getBoundingClientRect().top - body.getBoundingClientRect().top : 0;
+    if (this.pendingReply !== undefined) {
+      const pending = this.pendingReply;
+      this.clearReplyTimer();
+      this.stageReply(pending);
+      this.replyRenderedAt = performance.now();
+    } else {
+      this.clearReplyTimer();
+    }
     this.lines = !this.lines;
     this.pick = undefined;
     this.ui?.lineBtn.setAttribute("aria-pressed", String(this.lines));
@@ -414,7 +461,7 @@ export class PlanReader {
   }
 
   private index(line: number): number {
-    return unitAt(this.unitEls.map(rangeOf), line);
+    return unitAt(this.unitRanges, line);
   }
 
   private visible(el: HTMLElement | undefined): boolean {
@@ -426,8 +473,26 @@ export class PlanReader {
   }
 
   private firstVisible(): number {
-    const i = this.unitEls.findIndex((el) => this.visible(el));
-    return Math.max(0, i);
+    const body = this.body;
+    const u = this.unitEls;
+    if (!body || !u.length) return 0;
+    const box = body.getBoundingClientRect();
+    const top = box.top + 4;
+    const bottom = box.bottom - 4;
+    let lo = 0;
+    let hi = u.length;
+    let hitTop = Infinity;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const r = u[mid]!.getBoundingClientRect();
+      if (r.bottom > top) {
+        hi = mid;
+        hitTop = r.top;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return lo < u.length && hitTop < bottom ? lo : 0;
   }
 
   /** 커서를 한 칸 옮긴다. 커서가 없거나 굴려서 화면 밖에 두었으면 지금 보이는 첫 칸에 놓는다. */
@@ -439,7 +504,7 @@ export class PlanReader {
     const i = fresh ? this.firstVisible() : Math.min(u.length - 1, Math.max(0, at + dir));
     if (!extend || fresh) this.anchor = undefined;
     else this.anchor ??= this.cur;
-    this.cur = rangeOf(u[i]!).from;
+    this.cur = this.unitRanges[i]!.from;
     this.paintCursor();
     u[i]!.scrollIntoView({ block: "nearest" });
   }
@@ -461,7 +526,7 @@ export class PlanReader {
     if (!u.length) return;
     if (this.cur === undefined || !this.visible(u[this.index(this.cur)])) {
       this.anchor = undefined;
-      this.cur = rangeOf(u[this.firstVisible()]!).from;
+      this.cur = this.unitRanges[this.firstVisible()]!.from;
     }
     this.paintCursor();
     const rs = this.painted.map(rangeOf);
@@ -473,35 +538,52 @@ export class PlanReader {
   private render(keep: boolean): void {
     const { body, plan } = this;
     if (!body || !plan) return;
+    if (this.gutRaf) {
+      cancelAnimationFrame(this.gutRaf);
+      this.gutRaf = 0;
+    }
     const top = body.scrollTop;
     body.classList.toggle("plan-src", this.lines);
     if (this.lines) body.replaceChildren(this.sourceView(plan.text));
     else body.replaceChildren(prose(plan.text, 0));
     this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];
+    this.unitRanges = this.unitEls.map(rangeOf);
     this.painted = [];
+    this.onEls = [];
+    this.cmtEls = [];
     this.hot = undefined;
-    if (!this.lines) {
-      this.decorate();
-      if (this.gut) {
-        this.gut.hidden = true;
-        body.append(this.gut);
-      }
+    this.decorate();
+    if (!this.lines && this.gut) {
+      this.gut.hidden = true;
+      body.append(this.gut);
     }
     this.paintCursor();
     body.scrollTop = keep ? top : 0;
   }
 
-  /** 그린 글에 줄 댓글을 얹는다: 댓글이 걸린 블록을 칠하고, 댓글과 적는 칸을 그 범위의 끝 줄이 든 블록 아래에 붙인다. */
+  /** 그린 글·줄 보기에 줄 댓글을 증분 반영한다: 기존 `.plan-cmt` 와 `.on` 만 갱신해 본문 DOM 전체 재구축을 피한다. */
   private decorate(): void {
+    for (const el of this.cmtEls) el.remove();
+    this.cmtEls = [];
+    for (const el of this.onEls) el.classList.remove("on");
+    this.onEls = [];
+    if (this.gut) this.gut.hidden = true;
+    this.hot = undefined;
+    if (this.mode === "readonly") return;
     const d = this.draft();
     const pick = this.pick;
     const u = this.unitEls;
+    const rs = this.unitRanges;
     if (!u.length || (!pick && !d.notes.length)) return;
-    const rs = u.map(rangeOf);
     const hit = (r: Range, c: Range): boolean => r.from <= c.to && r.to >= c.from;
-    u.forEach((el, i) => {
-      if ((pick && hit(rs[i]!, pick)) || d.notes.some((c) => hit(rs[i]!, c))) el.classList.add("on");
-    });
+    for (let i = 0; i < u.length; i += 1) {
+      const r = rs[i]!;
+      if ((pick && hit(r, pick)) || d.notes.some((c) => hit(r, c))) {
+        const el = u[i]!;
+        el.classList.add("on");
+        this.onEls.push(el);
+      }
+    }
     // 표의 행 사이에는 끼울 수 없어 표 아래에, 항목은 그 안(딸린 목록 앞)에 둔다. 같은 자리의 것은 단 순서대로 잇는다.
     const tail = new Map<Element, ChildNode>();
     const put = (line: number, row: HTMLElement): void => {
@@ -514,31 +596,26 @@ export class PlanReader {
       else if (el.tagName === "LI") el.append(row);
       else host.after(row);
       tail.set(host, row);
+      this.cmtEls.push(row);
     };
-    d.notes.forEach((c, k) => put(c.to, this.noteRow(c, k)));
+    d.notes.forEach((c) => put(c.to, this.noteRow(c)));
     if (pick) put(pick.to, this.pickRow(pick));
   }
 
-  /** 원문 줄 보기: 줄마다 번호 단추와 글. 단 댓글은 그 범위의 끝 줄 아래에 붙는다. */
+  /** 원문 줄 보기: 줄마다 번호 단추와 글. 단 댓글과 강조(.on)는 decorate() 가 증분 반영한다. */
   private sourceView(text: string): HTMLElement {
     const src = text.replace(/\r\n?/g, "\n").split("\n");
     if (src.at(-1) === "") src.pop();
-    const d = this.draft();
-    const pick = this.pick;
     const box = h("div", { class: "plan-lines" });
     src.forEach((line, i) => {
       const n = i + 1;
-      const on = (pick && n >= pick.from && n <= pick.to) || d.notes.some((c) => n >= c.from && n <= c.to);
       const no = h("button", { class: "ln", type: "button", "data-n": String(n), title: t("이 줄에 댓글") }, String(n));
-      box.append(h("div", { class: on ? "pl-row on" : "pl-row", "data-l": String(n), "data-e": String(n) }, no, h("span", { class: "tx" }, line || " ")));
-      d.notes.forEach((c, k) => {
-        if (c.to === n) box.append(this.noteRow(c, k));
-      });
-      if (pick?.to === n) box.append(this.pickRow(pick));
+      box.append(h("div", { class: "pl-row", "data-l": String(n), "data-e": String(n) }, no, h("span", { class: "tx" }, line || " ")));
     });
     box.addEventListener("click", (e) => {
       const n = Number((e.target as Element).closest<HTMLElement>(".ln")?.dataset.n);
       if (!n || this.locked) return;
+      const pick = this.pick;
       // 고른 범위가 있으면 다른 줄을 눌러 넓힌다. 하나만 고른 줄을 다시 누르면 접는다.
       if (!pick) this.setPick({ from: n, to: n });
       else if (pick.from === n && pick.to === n) this.setPick(undefined);
@@ -547,11 +624,13 @@ export class PlanReader {
     return box;
   }
 
-  private noteRow(c: LineNote, k: number): HTMLElement {
+  private noteRow(c: LineNote): HTMLElement {
     const del = h("button", { class: "btn icon", type: "button", title: t("댓글 지우기"), "aria-label": t("댓글 지우기") }, icon("trash"));
     del.addEventListener("click", () => {
-      this.draft().notes.splice(k, 1);
-      this.render(true);
+      const notes = this.draft().notes;
+      const idx = notes.indexOf(c);
+      if (idx >= 0) notes.splice(idx, 1);
+      this.decorate();
       this.updateFoot();
     });
     return h("div", { class: "plan-cmt" }, h("span", { class: "where" }, span(c)), h("span", { class: "say" }, c.body), del);
@@ -589,7 +668,7 @@ export class PlanReader {
 
   private setPick(pick: { from: number; to: number } | undefined): void {
     this.pick = pick;
-    this.render(true);
+    this.decorate();
     if (!pick) this.body?.focus({ preventScroll: true });
   }
 
@@ -739,28 +818,66 @@ export class PlanReader {
     }
   }
 
-  /** 스냅샷에 실린 마지막 응답을 창에 반영한다. 스트리밍으로 뒤에 이어 붙는 중이면 앞줄에 단 댓글과 선택을 그대로 둔다. */
-  private applyReply(text: string): void {
-    const { dlg, body, file } = this;
-    if (!dlg || !body || !file) return;
+  private clearReplyTimer(): void {
+    clearTimeout(this.replyTimer);
+    this.replyTimer = undefined;
+    this.pendingReply = undefined;
+  }
+
+  /** 마지막 응답 원문과 초안 판 지문·줄 수 표시를 최신 텍스트로 맞춘다. */
+  private stageReply(text: string): boolean {
     const prev = this.plan?.text;
     const again = prev !== undefined;
     const grew = prev !== undefined && text.startsWith(prev);
     if (grew) {
       const existing = this.drafts.get(this.draftKey());
-      if (existing && existing.rev === prev) existing.rev = text;
+      if (existing && existing.rev === replyFingerprint(prev)) existing.rev = replyFingerprint(text);
     } else if (again) {
       this.pick = undefined;
     }
     this.at = text;
     this.plan = { name: "", text, at: Date.now() };
-    const src = lines(text);
-    if (src.at(-1) === "") src.pop();
-    const n = src.length;
-    file.textContent = n === 1 ? t("1줄") : t("{n}줄", { n });
+    if (this.file) {
+      const src = lines(text);
+      if (src.at(-1) === "") src.pop();
+      const n = src.length;
+      this.file.textContent = n === 1 ? t("1줄") : t("{n}줄", { n });
+    }
     if (this.copyBtn) this.copyBtn.disabled = false;
+    return again;
+  }
+
+  /** 스냅샷에 실린 마지막 응답을 창에 반영한다. 스트리밍으로 뒤에 이어 붙는 중이면 앞줄에 단 댓글과 선택을 그대로 두고, 350ms 이내 갱신은 한 번으로 병합한다. */
+  private applyReply(text: string): void {
+    const { dlg, body, file } = this;
+    if (!dlg || !body || !file) return;
+    const base = this.pendingReply ?? this.plan?.text;
+    const again = this.plan !== undefined;
+    const grew = base !== undefined && text.startsWith(base);
+    if (again && grew) {
+      const wait = REPLY_THROTTLE_MS - (performance.now() - this.replyRenderedAt);
+      if (wait > 0) {
+        this.at = text;
+        this.pendingReply = text;
+        if (this.replyTimer === undefined) {
+          this.replyTimer = setTimeout(() => {
+            const next = this.pendingReply;
+            this.clearReplyTimer();
+            if (next !== undefined && this.dlg === dlg) this.commitReply(next);
+          }, wait);
+        }
+        return;
+      }
+    }
+    this.clearReplyTimer();
+    this.commitReply(text);
+  }
+
+  private commitReply(text: string): void {
+    const again = this.stageReply(text);
     this.render(again);
     this.updateFoot();
+    this.replyRenderedAt = performance.now();
   }
 
   /** 답을 적던 글이 다른 곳에서 답해졌다: 단추와 글 칸을 잠그고 그렇다고 적는다. 읽던 글과 적던 것은 남긴다. */
