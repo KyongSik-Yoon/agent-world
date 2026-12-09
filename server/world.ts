@@ -10,6 +10,7 @@ import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
+import { agyAnswerLanded, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
 import { AskingPanes, answerCard, type Card } from "./asking.ts";
 import { checkedOutBranch } from "./branch.ts";
@@ -503,10 +504,16 @@ export class World {
     if (card?.questions && card.since !== undefined) view.ask = { card: card.since, questions: card.questions };
     // 하나 더: agy 의 질문·권한 창은 상태줄에 밀려 herdr 의 규칙에 걸리지 않고, herdr 는 쉬는 것으로 본다(dialog.ts).
     // 화면에 그 창이 떠 있으면 확인 필요로 올린다 — "완료" 알림 대신 무엇을 묻는지가 간다.
-    if (harness?.vendor === "agy" && (status === "done" || status === "idle")) {
-      if (await this.dialogs.check(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`)) {
+    // 상태줄을 꺼 둔 agy 는 herdr 가 처음부터 blocked 로 올리므로, ask_question 대기 중이면 그때도 질문 창인지 본다.
+    const checkAgyDialog = harness?.vendor === "agy" && (status === "done" || status === "idle" || (status === "blocked" && Boolean(summary?.agyAsk)));
+    if (checkAgyDialog) {
+      const dialogKind = await this.dialogs.check(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`);
+      if (dialogKind !== "none" && (status === "done" || status === "idle")) {
         status = "blocked";
         view.statusSource = "dialog";
+      }
+      if (!view.ask && dialogKind === "question" && summary?.agyAsk) {
+        view.ask = { card: summary.agyAsk.card, questions: summary.agyAsk.questions };
       }
     } else this.dialogs.forget(pane.pane_id);
     // 갓 띄운 Claude 의 첫 턴은 PC 가 바쁘면 Enter 뒤 몇 초에서 수십 초가 지나서야 시작한다(SessionStart 훅 등). 그동안
@@ -952,25 +959,49 @@ export class World {
     return true;
   }
 
-  /** 알림에서 답할 수 있는 질문 카드. 카드가 없거나 무엇을 묻는지 표식에 없으면 undefined. */
+  /** 알림과 화면에서 답할 수 있는 질문 카드(Claude desk-look 또는 AGY ask_question). */
   async askCard(paneId: string): Promise<{ card: number; questions: AskedQuestion[] } | undefined> {
     const now = (await this.asking.check()).get(paneId);
-    return now?.questions && now.since !== undefined ? { card: now.since, questions: now.questions } : undefined;
+    if (now?.questions && now.since !== undefined) return { card: now.since, questions: now.questions };
+    const key = this.logOf.get(paneId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    if (!entry || entry.harness.vendor !== "agy") return undefined;
+    await entry.tail.refresh().catch(() => false);
+    const ask = entry.tail.state.agyAsk;
+    if (!ask) return undefined;
+    const kind = await this.dialogs.nowKind(paneId).catch(() => "none" as const);
+    return kind === "question" ? { card: ask.card, questions: ask.questions } : undefined;
   }
 
-  /** 질문 카드에 답한다. 그 카드(표식 시각)가 떠 있지 않으면 보내지 않는다(false). */
-  async answerAsk(paneId: string, card: number, answers: Record<string, string>): Promise<{ log?: string; from: number } | false> {
+  /** 질문 카드·질문 창에 답한다. 그 질문(card 식별자)이 떠 있지 않으면 보내지 않는다(false). */
+  async answerAsk(paneId: string, card: number, answers: Record<string, string>): Promise<{ kind: "claude" | "agy"; log?: string; from: number } | false> {
     const now = (await this.asking.check()).get(paneId);
-    if (!now?.questions || now.since !== card) return false;
-    const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
-    const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
-    await answerCard(now, { kind: "answer", answers });
-    return { log, from };
+    if (now?.questions && now.since === card) {
+      const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
+      const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
+      await answerCard(now, { kind: "answer", answers });
+      return { kind: "claude", log, from };
+    }
+    const key = this.logOf.get(paneId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    if (!entry || entry.harness.vendor !== "agy") return false;
+    await entry.tail.refresh().catch(() => false);
+    const ask = entry.tail.state.agyAsk;
+    if (!ask || ask.card !== card) return false;
+    const from = await stat(entry.path).then((s) => s.size, () => 0);
+    await submitAgyAsk(paneId, ask.questions, answers);
+    this.dialogs.forget(paneId);
+    return { kind: "agy", log: entry.path, from };
   }
 
-  /** 보낸 고칠 점이나 답이 Claude 에 닿았는지(server/plan.ts reviseLanded). */
+  /** 보낸 고칠 점이 Claude 에 닿았는지(server/plan.ts reviseLanded). */
   reviseLanded(log: string, from: number, text: string): Promise<"yes" | "no" | undefined> {
     return reviseLanded(log, from, text);
+  }
+
+  /** 보낸 질문 답이 에이전트에 닿았는지(Claude 는 tool_result 의 첫 질문 글, AGY 는 GENERIC 의 A1 답). */
+  answerLanded(kind: "claude" | "agy", log: string, from: number, marker: string): Promise<"yes" | "no" | undefined> {
+    return kind === "agy" ? agyAnswerLanded(log, from, marker) : reviseLanded(log, from, marker);
   }
 
   /** 그 카드(표식 시각)가 아직 떠 있는지. */

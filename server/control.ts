@@ -441,6 +441,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   };
   /** pane 마다 마지막으로 답장에 쓴 알림의 표 — 같은 알림의 답이 두 번 들어가지 않게. */
   const replied = new Map<string, string>();
+  /** 지금 질문 답을 보내고 있는 pane 들 — 같은 pane 에 키 시퀀스나 파이프 쓰기가 겹치지 않게. */
+  const answering = new Set<string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
 
   const needSnap = async (kind: Kind, id: string): Promise<HerdrSnapshot> => {
@@ -490,32 +492,41 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   });
 
   /**
-   * 질문 카드의 파이프에 답을 한꺼번에 보내고, 카드가 내려가 Claude 가 그 답을 받는 것까지 본다. 알림의 답장과 화면의 양식이 함께 쓴다.
-   * first 는 닿았는지 로그에서 찾을 글(첫 질문).
+   * 질문 카드(Claude desk-look)나 질문 창(Antigravity ask_question)에 답을 한꺼번에 보내고, 에이전트가 그 답을 받는 것까지 본다.
+   * 알림의 답장과 화면의 양식이 함께 쓴다. first 는 첫 질문 글.
    */
   const sendAnswers = async (paneId: string, card: number, answers: Record<string, string>, first: string): Promise<{ said: string }> => {
-    let sent: { log?: string; from: number } | false;
+    if (answering.has(paneId)) throw new Reject(L("이미 답을 보내고 있습니다.", "Already sending an answer."), 409, "ask_busy");
+    answering.add(paneId);
     try {
-      sent = await world.answerAsk(paneId, card, answers);
-    } catch (e) {
-      if (!(e instanceof AnswerError)) throw e;
-      if (e.reason === "too_long") throw new Reject(L("답이 너무 깁니다.", "That is too long."), 400, "too_long");
-      if (e.reason === "short") throw new Reject(L("답을 다 보내지 못했습니다. 터미널 화면을 확인해 주세요.", "Could not send all of it. Check the terminal."), 504, "ask_unconfirmed");
-      throw new Reject(ASK_GONE, 409, "no_ask");
-    }
-    if (!sent) throw new Reject(ASK_GONE, 409, "no_ask");
-    poke(paneId);
-    for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
-      if (Date.now() > until) throw new Reject(L("답을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The answer was sent but the card is still up. Check the terminal."), 504, "ask_unconfirmed");
-    }
-    // desk-look 이 답을 알아보지 못하면 카드를 내리고 엔진의 질문 창을 띄운다 — 카드가 내려간 것만으로는 모른다.
-    const unknown = L("카드는 내려갔지만 Claude 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.", "The card closed, but it could not be confirmed that Claude got the answer. Check the terminal.");
-    if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
-    for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
-      const landed = await world.reviseLanded(sent.log, sent.from, first);
-      if (landed === "yes") return { said: Object.values(answers).join(" · ") };
-      if (landed === "no") throw new Reject(L("카드는 내려갔지만 답이 Claude 에 전해지지 않았습니다.", "The card closed, but Claude did not get the answer."), 502, "ask_lost");
-      if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");
+      let sent: { kind: "claude" | "agy"; log?: string; from: number } | false;
+      try {
+        sent = await world.answerAsk(paneId, card, answers);
+      } catch (e) {
+        if (!(e instanceof AnswerError)) throw e;
+        if (e.reason === "too_long") throw new Reject(L("답이 너무 깁니다.", "That is too long."), 400, "too_long");
+        if (e.reason === "short") throw new Reject(L("답을 다 보내지 못했습니다. 터미널 화면을 확인해 주세요.", "Could not send all of it. Check the terminal."), 504, "ask_unconfirmed");
+        throw new Reject(ASK_GONE, 409, "no_ask");
+      }
+      if (!sent) throw new Reject(ASK_GONE, 409, "no_ask");
+      poke(paneId);
+      if (sent.kind === "claude") {
+        for (const until = Date.now() + PLAN_APPROVE_MS; await world.planCardUp(paneId, card); await Bun.sleep(SUBMIT_POLL_MS)) {
+          if (Date.now() > until) throw new Reject(L("답을 보냈지만 카드가 그대로입니다. 터미널 화면을 확인해 주세요.", "The answer was sent but the card is still up. Check the terminal."), 504, "ask_unconfirmed");
+        }
+      }
+      const who = sent.kind === "agy" ? "Antigravity" : "Claude";
+      const unknown = L(`창은 내려갔지만 ${who} 가 답을 받았는지 확인하지 못했습니다. 터미널 화면을 확인해 주세요.`, `The prompt closed, but it could not be confirmed that ${who} got the answer. Check the terminal.`);
+      if (!sent.log) throw new Reject(unknown, 504, "ask_unconfirmed");
+      const marker = sent.kind === "agy" ? (answers[first] ?? "") : first;
+      for (const until = Date.now() + REVISE_LANDED_MS; ; await Bun.sleep(SUBMIT_POLL_MS)) {
+        const landed = await world.answerLanded(sent.kind, sent.log, sent.from, marker);
+        if (landed === "yes") return { said: Object.values(answers).join(" · ") };
+        if (landed === "no") throw new Reject(L(`창은 내려갔지만 답이 ${who} 에 전해지지 않았습니다.`, `The prompt closed, but ${who} did not get the answer.`), 502, "ask_lost");
+        if (Date.now() > until) throw new Reject(unknown, 504, "ask_unconfirmed");
+      }
+    } finally {
+      answering.delete(paneId);
     }
   };
 

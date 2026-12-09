@@ -1,7 +1,7 @@
 // 어댑터들이 공통으로 채우는 로그 요약과, 그 요약을 다루는 작은 도구들.
 import { basename } from "node:path";
 
-import type { Activity, ActivityKind, PendingRequest } from "../shared/types.ts";
+import type { Activity, ActivityKind, AskQuestion, PendingRequest } from "../shared/types.ts";
 import type { DocMark } from "./doc.ts";
 import type { ReviewMark } from "./review.ts";
 import { type LogReader, readLineAt } from "./tail.ts";
@@ -55,6 +55,8 @@ export interface LogSummary {
   queued?: string[];
   /** 결과를 기다리는 도구 호출들(호출 id → 요청). 결과 행이 오면 지운다. */
   open: Map<string, PendingRequest>;
+  /** AGY 가 `ask_question` 으로 띄운 질문 목록과 로그 행 위치(card 식별자). 다음 응답·결과가 오면 비운다. */
+  agyAsk?: { card: number; questions: AskQuestion[] };
   /**
    * 이 세션에서 desk-review 가 마지막으로 남긴 리뷰 보고의 자리. 새 보고가 오면 바뀌고, 그 사이의 지시로는 지우지 않는다 —
    * 보고 뒤에 "한글로 요약" 같은 되묻기를 하고 나서 무엇을 고칠지 정하는 일이 흔하다.

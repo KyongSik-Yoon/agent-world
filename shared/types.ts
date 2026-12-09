@@ -29,7 +29,7 @@ export interface PendingRequest {
   at: string;
 }
 
-/** 질문 카드(desk-look)가 묻는 것 하나 — 카드의 표식에 실린 그대로다. */
+/** 질문 카드(desk-look) 또는 Antigravity `ask_question` 이 묻는 것 하나. */
 export interface AskQuestion {
   question: string;
   /** 질문 위의 짧은 꼬리표. */
@@ -86,8 +86,9 @@ export interface AgentView {
   /** 아직 결과가 오지 않은 마지막 도구 호출. */
   pending?: PendingRequest;
   /**
-   * 답을 기다리는 질문 카드(desk-look)가 묻는 것. card 는 카드가 뜬 시각(ms)으로, 답을 보낼 때 그 카드인지 가린다.
-   * 있으면 화면에서 골라 `/api/ask/answer` 로 답할 수 있다 — 엔진의 질문 창이나 다른 하네스의 질문에는 없다.
+   * 답을 기다리는 질문(Claude desk-look 질문 카드 또는 Antigravity `ask_question`)이 묻는 것.
+   * card 는 그 질문의 식별자(표식 시각 또는 로그 위치)로, 답을 보낼 때 같은 질문인지 가린다.
+   * 있으면 화면에서 골라 `/api/ask/answer` 로 답할 수 있다.
    */
   ask?: { card: number; questions: AskQuestion[] };
   /** 승인을 기다리는 플랜 파일이 마지막으로 고쳐진 시각(ms). 있으면 `/api/plan` 으로 그 글을 읽을 수 있다. */

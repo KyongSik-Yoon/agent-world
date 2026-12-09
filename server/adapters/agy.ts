@@ -11,6 +11,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { agyQuestions } from "../agyask.ts";
 import { type LogReader, TailedLog } from "../tail.ts";
 import { beginRow, clip, emptySummary, isRecord, num, pendingRequest, pushActivity, setPrompt, setReply, str, summarizeToolInput, type LogSummary } from "../summary.ts";
 import { agyStatusPayload } from "../usage.ts";
@@ -167,6 +168,7 @@ export const agyReader: LogReader<LogSummary> = {
         pushActivity(s, "user", "", text, at);
         s.turnOpen = true;
         s.open.clear();
+        s.agyAsk = undefined;
         s.replyHead = undefined;
         break;
       }
@@ -180,6 +182,7 @@ export const agyReader: LogReader<LogSummary> = {
           s.compaction = String(pos);
           s.turnOpen = false;
           s.open.clear();
+          s.agyAsk = undefined;
         }
         break;
       case "PLANNER_RESPONSE": {
@@ -201,6 +204,7 @@ export const agyReader: LogReader<LogSummary> = {
         s.replyHead = calls.length > 0 && calls.every((call) => isRecord(call) && call.name === BOOKKEEPING) ? reply : undefined;
         // 결과 행을 호출과 짝지을 id 가 없어서, 가장 최근 응답이 부른 도구들을 "지금 기다리는 것"으로 둔다.
         s.open.clear();
+        s.agyAsk = undefined;
         calls.forEach((call, i) => {
           if (!isRecord(call)) return;
           const args = decodeArgs(call.args);
@@ -208,11 +212,17 @@ export const agyReader: LogReader<LogSummary> = {
           const name = str(call.name) ?? "tool";
           pushActivity(s, "tool", name, summary, at, args);
           s.open.set(String(i), pendingRequest(name, args, at));
+          if (name === "ask_question") {
+            const questions = agyQuestions(args);
+            if (questions) s.agyAsk = { card: pos, questions };
+          }
         });
         s.turnOpen = calls.length > 0;
         break;
       }
       case "GENERIC":
+        if (/^A1:\s*/m.test(content)) s.agyAsk = undefined;
+        // falls through
       case "ERROR_MESSAGE":
         if (row.status === "ERROR") {
           for (let i = s.recent.length - 1; i >= 0; i -= 1) {

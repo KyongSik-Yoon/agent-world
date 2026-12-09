@@ -118,6 +118,7 @@ export const en: Record<string, string> = {
   "그 밖에 더할 것을 직접 적기": "Add something of your own",
   "직접 적어 답하기": "Or write your own answer",
   "고른 답은 터미널의 질문 카드에 그대로 전해집니다.": "Your answer goes straight to the question card in the terminal.",
+  "고른 답은 터미널의 질문 창에 그대로 전해집니다.": "Your answer goes straight to the question dialog in the terminal.",
   "고칠 점은 플랜 읽기에서 적습니다.": "To ask for changes, write them in Read plan.",
   "원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다 (L)": "Show the source with line numbers; click a number to comment on that line (L)",
   "줄 댓글": "Line comments",
