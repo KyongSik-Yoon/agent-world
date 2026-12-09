@@ -2840,6 +2840,38 @@ dialog.dlg p.plan-note {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* 그린 글에서는 칠을 좌우로 10px 내민다 — 세로선이 글자에 닿지 않게. 글 자리는 그대로 두고 칠만 ::before 로 옮긴다.
+   표의 줄과 코드 블록은 제 여백이 있어 그대로 둔다(코드 블록은 옆으로 넘치는 칸이라 내밀면 스크롤이 생긴다). */
+.plan-body:not(.plan-src) [data-l]:is(.on, .cur):not(tr, pre, .code) {
+  position: relative;
+  isolation: isolate;
+  background: none;
+  box-shadow: none;
+}
+
+.plan-body:not(.plan-src) [data-l]:is(.on, .cur):not(tr, pre, .code)::before {
+  content: "";
+  position: absolute;
+  inset: 0 -10px;
+  z-index: -1;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  pointer-events: none;
+}
+
+.plan-body:not(.plan-src) [data-l].cur:not(tr, pre, .code)::before {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 목록 항목은 글머리표까지 덮는다 — 세로선이 글머리표 왼쪽에 선다. */
+.plan-body:not(.plan-src) li[data-l]:is(.on, .cur):not(.task)::before {
+  left: calc(-1.35em - 4px);
+}
+
+.plan-body:not(.plan-src) li:is(.on, .cur) > :is(ul, ol) {
+  box-shadow: calc(-1.35em - 5px) 0 0 var(--panel-solid), 10px 0 0 var(--panel-solid);
+}
+
 /* 그린 글에 붙은 댓글은 줄 번호 칸만큼 들여 쓰지 않는다. */
 .prose.plan-body:not(.plan-src) {
   position: relative;
