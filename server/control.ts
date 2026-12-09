@@ -46,10 +46,10 @@ import type { World } from "./world.ts";
 // 늘 느리게 읽으면 친 글자가 한참 뒤에 보이므로, 화면이 움직이는 동안과 입력 직후에만 촘촘히 읽는다.
 /** 조용한 화면을 읽는 간격. */
 const TERM_POLL_MS = 400;
-/** 크게 보는 화면이 바뀌고 있는 동안의 간격과, 마지막으로 바뀐 뒤 그 간격을 지키는 시간. 미리보기는 해당 없다. */
+/** 전체 화면이 바뀌고 있는 동안의 간격과, 마지막으로 바뀐 뒤 그 간격을 지키는 시간. 미리보기는 해당 없다. */
 const TERM_LIVE_MS = 60;
 const TERM_LIVE_FOR_MS = 2000;
-/** 휴대폰에서 크게 보는 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
+/** 휴대폰에서 전체 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
     화면을 여는 내내 초당 10번 넘게 받고 그리느라 무선과 GPU 가 쉬지 못한다. 친 글자는 TERM_ECHO_MS 가 따로 챙긴다. */
 const TERM_CALM_LIVE_MS = 250;
 /** 입력을 보낸 직후의 간격과 그 시간 — 친 글자가 곧바로 보이게. */
@@ -592,7 +592,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         const url = new URL(req.url);
         const paneId = url.searchParams.get("pane") ?? "";
         const back = Math.min(MAX_BACK_LINES, Math.max(0, Number(url.searchParams.get("back")) || 0));
-        // 크게 보는 화면만 흐르는 출력을 촘촘히 따라간다. 종일 열려 있는 미리보기까지 그러면 herdr 를 쉬지 않고 읽게 된다.
+        // 전체 화면만 흐르는 출력을 촘촘히 따라간다. 종일 열려 있는 미리보기까지 그러면 herdr 를 쉬지 않고 읽게 된다.
         const live = url.searchParams.get("live") === "1";
         const liveMs = url.searchParams.get("calm") === "1" ? TERM_CALM_LIVE_MS : TERM_LIVE_MS;
         try {
@@ -808,7 +808,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         keysRefresh = setTimeout(refresh, KEYS_REFRESH_MS);
       },
     ),
-    // 마우스 올리기 — 크게 보기에서 포인터가 칸을 옮길 때마다 SGR 움직임(버튼 없음, 35)을 보낸다. 실제 터미널(herdr 클라이언트)도
+    // 마우스 올리기 — 전체 화면에서 포인터가 칸을 옮길 때마다 SGR 움직임(버튼 없음, 35)을 보낸다. 실제 터미널(herdr 클라이언트)도
     // 마우스 추적을 켠 앱(Claude Code: ?1003h)에는 움직일 때마다 이것을 넘긴다 — desk-look 질문 카드의 선택지 미리보기와 줄 강조가
     // 이것으로 뜬다. 바이트는 여기서 만든다(좌표만 받는다). 월드 스냅샷은 다시 만들지 않는다 — 에이전트 상태와 상관없다.
     "/api/term/hover": mutate(

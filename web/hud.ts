@@ -206,7 +206,7 @@ export class Hud {
     this.panel.setStageRoom(room);
   }
 
-  /** 터미널 크게 보기가 열려 상태 창이 덮였다. */
+  /** 터미널 전체 화면이 열려 상태 창이 덮였다. */
   setCovered(covered: boolean): void {
     this.panel.setCovered(covered);
     if (this.toasts.childElementCount > 0) this.placeToasts();

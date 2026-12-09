@@ -73,6 +73,8 @@ const SKILLS_TTL_MS = 30_000;
 const STAGE_OFF_KEY = "agent-world.stage-off";
 /** 끌어서 맞춘 무대 높이를 적어 두는 자리. */
 const STAGE_HEIGHT_KEY = "agent-world.stage-height";
+/** 무대를 세로로 끝까지 늘여 두었는지. 손으로 맞춘 높이(STAGE_HEIGHT_KEY)는 그대로 두어, 풀면 그 높이로 돌아온다. */
+const STAGE_TALL_KEY = "agent-world.stage-tall";
 /** 미리보기가 이만큼(px) 넘게 보이면 다시 그릴 때 그것을 제자리에 붙든다(pinPoint). 상자 높이의 절반쯤이다. */
 const PIN_SCREEN_PX = 160;
 /** 원문을 펼쳐 볼 수 있는 활동 — 생각은 원문이 로그에 남지 않는다. */
@@ -157,7 +159,7 @@ export class DetailPanel {
   private asked: { sig: string; el: HTMLElement } | undefined;
   /** 지어 둔 터미널 화면 칸(screenSection). */
   private screened: { sig: string; el: HTMLElement } | undefined;
-  /** 터미널 크게 보기에 덮여 있다 — 같은 화면을 두 번 읽지 않도록 미리보기를 쉰다. */
+  /** 터미널 전체 화면에 덮여 있다 — 같은 화면을 두 번 읽지 않도록 미리보기를 쉰다. */
   private covered = false;
   private snapshot: WorldSnapshot | undefined;
   private selectedId: string | null = null;
@@ -230,10 +232,12 @@ export class DetailPanel {
   private readonly stageTitle = h("b", {});
   private readonly stageSub = h("span", {});
   private readonly stageBody = h("div", { class: "body" });
-  /** 무대의 화면을 누르면 자판이 그 pane 으로 간다 — 크게 보기와 같은 입력 길(TermKeys). */
+  /** 무대의 화면을 누르면 자판이 그 pane 으로 간다 — 전체 화면과 같은 입력 길(TermKeys). */
   private readonly stageKeys = new TermKeys(() => this.preview.pane);
   /** 무대를 놓을 자리가 화면에 있다(main 이 창 크기를 보고 알려 준다). */
   private stageRoom = false;
+  /** 무대의 세로 최대를 켜고 끈다(무대가 있을 때만 채워진다). keep 이 false 면 저장하지 않는다. */
+  private setStageTall: (on: boolean, keep?: boolean) => void = () => {};
   /** 사용자가 무대를 접어 두었다 — 이 브라우저에 기억한다. */
   private stageOff = stored(STAGE_OFF_KEY) === "1";
   /** 탭이 가려져 있다 — 보이지 않는 화면을 읽지 않는다. */
@@ -251,9 +255,22 @@ export class DetailPanel {
         this.open.screen = true;
         this.setStageOff(true);
       });
-      const big = this.button(t("크게 보기"), () => this.preview.pane && this.callbacks.act({ type: "terminal", paneId: this.preview.pane }), { cls: "btn", icon: "expand" });
+      const big = this.button(t("전체 화면"), () => this.preview.pane && this.callbacks.act({ type: "terminal", paneId: this.preview.pane }), { cls: "btn", icon: "expand" });
       const hint = h("span", { class: "hint" }, t("입력은 그대로 터미널로 갑니다 · Shift+Esc 놓기"));
-      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, big, fold), this.stageBody, this.stageGrip(stage));
+      // 세로로 끝까지 늘이기 — 위 막대 아래까지 채운다. 다시 누르면 손으로 맞춰 둔 높이(없으면 처음 높이)로 돌아온다.
+      const tall = h("button", { class: "btn icon", type: "button" });
+      this.setStageTall = (on, keep = true) => {
+        stage.classList.toggle("tall", on);
+        const label = on ? t("원래 높이로") : t("세로로 끝까지 늘이기");
+        tall.title = label;
+        tall.setAttribute("aria-label", label);
+        tall.setAttribute("aria-pressed", String(on));
+        tall.replaceChildren(icon(on ? "short" : "tall"));
+        if (keep) store(STAGE_TALL_KEY, on ? "1" : null);
+      };
+      this.setStageTall(stored(STAGE_TALL_KEY) === "1", false);
+      tall.addEventListener("click", () => this.setStageTall(!stage.classList.contains("tall")));
+      stage.replaceChildren(h("header", {}, icon("terminal"), h("div", { class: "names" }, this.stageTitle, this.stageSub), hint, tall, big, fold), this.stageBody, this.stageGrip(stage));
       // 입력란은 무대에 붙박아 둔다 — 미리보기는 상태 창과 무대를 오가며 옮겨 붙는다.
       const ime = this.stageKeys.ime;
       this.stageBody.append(ime);
@@ -290,7 +307,7 @@ export class DetailPanel {
       });
       keys.append(btn);
     }
-    const term = h("button", { type: "button", class: "wide", title: t("터미널 크게 보기 (`)") }, icon("expand"), h("span", {}, t("터미널")));
+    const term = h("button", { type: "button", class: "wide", title: t("터미널 전체 화면 (`)") }, icon("expand"), h("span", {}, t("터미널")));
     term.addEventListener("click", () => this.docked && this.callbacks.act({ type: "terminal", paneId: this.docked.paneId }));
     this.quick.append(keys, term);
 
@@ -356,10 +373,10 @@ export class DetailPanel {
     this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
     this.root.replaceChildren(this.head, this.body, this.dock, this.grip());
     this.preview.el.classList.add("preview");
-    this.preview.el.title = t("눌러서 크게 보기");
+    this.preview.el.title = t("눌러서 전체 화면");
     this.preview.el.addEventListener("click", () => {
       if (!this.preview.pane || window.getSelection()?.toString()) return;
-      // 무대에서는 눌러서 바로 친다(크게 보기는 머리줄 단추). 상태 창 안에서는 크게 보기를 연다.
+      // 무대에서는 눌러서 바로 친다(전체 화면은 머리줄 단추). 상태 창 안에서는 전체 화면을 연다.
       if (this.onStage && this.snapshot?.control) this.stageKeys.ime.focus();
       else this.callbacks.act({ type: "terminal", paneId: this.preview.pane });
     });
@@ -487,6 +504,11 @@ export class DetailPanel {
     });
     grip.addEventListener("pointermove", (e) => {
       if (!drag) return;
+      // 끝까지 늘여 둔 채로 끌면 그 높이에서 이어 끈다 — 늘이기는 풀리고 끈 높이가 새 높이가 된다.
+      if (!drag.moved && stage.classList.contains("tall")) {
+        stage.style.setProperty("--stage-h", `${Math.round(drag.height)}px`);
+        this.setStageTall(false);
+      }
       drag.moved = true;
       // 무대는 아래에 붙어 있으니 위로 끈 만큼 높아진다.
       next = Math.round(drag.height + drag.y - e.clientY);
@@ -521,6 +543,7 @@ export class DetailPanel {
     grip.addEventListener("dblclick", () => {
       stage.style.removeProperty("--stage-h");
       store(STAGE_HEIGHT_KEY, null);
+      this.setStageTall(false);
     });
     return grip;
   }
@@ -578,12 +601,12 @@ export class DetailPanel {
     if (on && !was) this.stageBody.append(this.preview.el);
     else if (!on && was) this.preview.el.remove();
     if (this.stage.hidden === on) this.stage.hidden = !on;
-    // 보기 전용이면 무대에서도 눌러서 크게 보기다 — 커서 모양도 그대로 둔다.
+    // 보기 전용이면 무대에서도 눌러서 전체 화면이다 — 커서 모양도 그대로 둔다.
     this.stage.classList.toggle("typable", Boolean(this.snapshot?.control));
     this.stage.classList.toggle("blocked", on && attention);
     if (on !== this.onStage) {
       this.onStage = on;
-      this.preview.el.title = on && this.snapshot?.control ? t("눌러서 입력") : t("눌러서 크게 보기");
+      this.preview.el.title = on && this.snapshot?.control ? t("눌러서 입력") : t("눌러서 전체 화면");
       if (!on) this.stageKeys.ime.blur();
       this.preview.refit();
     }
@@ -1332,7 +1355,7 @@ export class DetailPanel {
     const sig = JSON.stringify([a.id, a.paneId, a.plan ?? null, a.pending ?? null, Boolean(this.snapshot?.control), staged]);
     if (this.asked?.sig === sig && (staged || this.asked.el.contains(this.preview.el))) return this.asked.el;
     const now = (): AgentView => this.snapshot?.agents.find((x) => x.id === a.id) ?? a;
-    const big = this.button(t("크게 보기"), () => this.callbacks.act({ type: "terminal", paneId: a.paneId! }), { cls: "", icon: "expand" });
+    const big = this.button(t("전체 화면"), () => this.callbacks.act({ type: "terminal", paneId: a.paneId! }), { cls: "", icon: "expand" });
     // 플랜 승인 카드면 플랜 글을 따로 읽는 창을 연다 — 터미널에는 옆 창에 잘려 보인다.
     const plan = a.plan ? this.button(t("플랜 읽기"), () => this.callbacks.act({ type: "plan", agent: now() }), { cls: "", icon: "file" }) : null;
     const card = h("section", { class: "ask" }, h("h3", {}, t("답을 기다리고 있어요"), plan, big));
@@ -1346,7 +1369,7 @@ export class DetailPanel {
       ? t("보기 전용이라 여기서는 답할 수 없습니다. herdr 에서 열어 답해 주세요.")
       : staged
         ? t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 가운데 화면을 눌러 직접 입력하세요.")
-        : t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 크게 보기에서 직접 입력하세요.");
+        : t("대화상자에 적힌 번호·키를 아래 버튼으로 누르거나, 전체 화면에서 직접 입력하세요.");
     if (!staged) card.append(this.preview.el);
     card.append(h("p", { class: "hint" }, how));
     this.asked = { sig, el: card };
@@ -1806,7 +1829,7 @@ export class DetailPanel {
         this.open.screen = false;
         this.rerender();
       }, { cls: "" }),
-      this.button(t("크게 보기"), () => this.callbacks.act({ type: "terminal", paneId }), { cls: "", icon: "expand" }),
+      this.button(t("전체 화면"), () => this.callbacks.act({ type: "terminal", paneId }), { cls: "", icon: "expand" }),
     );
     const el = h("section", {}, head, this.preview.el);
     this.screened = { sig, el };
@@ -1858,7 +1881,7 @@ export class DetailPanel {
             "div",
             { class: "actions" },
             this.button(t("여기서 에이전트 시작"), () => this.callbacks.act({ type: "new-agent", workspaceId: p.workspaceId, paneId: p.id }), { cls: "btn primary", icon: "play" }),
-            this.button(t("터미널 크게 보기"), () => this.callbacks.act({ type: "terminal", paneId: p.id }), { icon: "expand" }),
+            this.button(t("터미널 전체 화면"), () => this.callbacks.act({ type: "terminal", paneId: p.id }), { icon: "expand" }),
           ),
           h(
             "div",

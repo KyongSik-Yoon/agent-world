@@ -108,7 +108,7 @@ export class PlanReader {
   /** 에이전트·글 종류마다 적던 것 — 창을 닫았다 열어도 남는다. 다른 카드나 새 판이면 줄 댓글은 버린다(줄 번호가 옛 글의 것이다). */
   private readonly drafts = new Map<string, Draft>();
   private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve?: HTMLButtonElement; count: HTMLElement; error: HTMLElement } | undefined;
-  /** 닫힌 뒤에 부른다 — 크게 보기가 열려 있으면 입력을 다시 그리로 돌린다. */
+  /** 닫힌 뒤에 부른다 — 전체 화면이 열려 있으면 입력을 다시 그리로 돌린다. */
   onClose: (() => void) | undefined;
   /** 이 월드가 pane 을 조작할 수 있는지(보기 전용이 아닌지). */
   canApprove: () => boolean = () => false;

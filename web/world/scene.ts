@@ -178,7 +178,7 @@ export class WorldScene {
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** 예약된 requestAnimationFrame 핸들 — 중복 tick 루프를 막는다. */
   private raf = 0;
-  /** 다른 화면(터미널 크게 보기)에 덮여 보이지 않는다 — 그리지 않는다. */
+  /** 다른 화면(터미널 전체 화면)에 덮여 보이지 않는다 — 그리지 않는다. */
   private covered = false;
   /** 큰 모달 대화상자(플랜·리뷰·빌더 등)가 열려 있다 — 장면은 곁눈질(초당 3장)으로 낮춘다. */
   private dialogOpen = false;

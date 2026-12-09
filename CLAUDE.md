@@ -26,7 +26,7 @@
 
 ## 터미널 화면
 
-- 미리보기·크게 보기(`web/term.ts`, `.term` 스타일)를 고칠 때는 먼저 `.claude/skills/term-view/SKILL.md` 를 읽는다. 줄을 가르는 순서와
+- 미리보기·전체 화면(`web/term.ts`, `.term` 스타일)를 고칠 때는 먼저 `.claude/skills/term-view/SKILL.md` 를 읽는다. 줄을 가르는 순서와
   그간 정한 규칙·기각한 안이 거기 있다. 새로 정한 것은 그 파일에 보탠다.
 
 ## 버전과 릴리스

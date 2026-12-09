@@ -68,7 +68,7 @@ const hud = new Hud({
 });
 
 const terminal = new TermOverlay();
-// 새로고침·탭 닫기로 크게 보기가 끝나거나, 휴대폰에서 앱을 내리고 화면을 꺼도 넘겨 둔 앱 화면은 돌려 둔다.
+// 새로고침·탭 닫기로 전체 화면이 끝나거나, 휴대폰에서 앱을 내리고 화면을 꺼도 넘겨 둔 앱 화면은 돌려 둔다.
 addEventListener("pagehide", () => terminal.pageHide());
 document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && terminal.pageHide());
 terminal.onError = (message) => hud.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)");
@@ -81,7 +81,7 @@ terminal.onToggle = (open) => {
   syncBack();
 };
 
-// 승인을 기다리는 플랜을 읽는 창. 크게 보기 위에 뜨고, 닫히면 입력을 다시 터미널로 돌린다.
+// 승인을 기다리는 플랜을 읽는 창. 전체 화면 위에 뜨고, 닫히면 입력을 다시 터미널로 돌린다.
 const planReader = new PlanReader();
 planReader.onClose = () => terminal.focus();
 planReader.canApprove = () => hud.latest?.control === true;
@@ -215,7 +215,7 @@ function openTerminal(paneId: string): void {
   terminal.setPlan(agent !== undefined && hasReading(agent));
 }
 
-/** 크게 보기의 플랜 읽기 단추를 둘 글: 승인 카드의 플랜, 또는 아직 답하지 않은(보고서면 다음 지시가 가지 않은) AGY 의 글. */
+/** 전체 화면의 플랜 읽기 단추를 둘 글: 승인 카드의 플랜, 또는 아직 답하지 않은(보고서면 다음 지시가 가지 않은) AGY 의 글. */
 function hasReading(a: AgentView): boolean {
   return a.plan !== undefined || (a.artifact !== undefined && !a.artifactAnswered);
 }
@@ -799,7 +799,7 @@ document.getElementById("detail")!.addEventListener("click", (e) => {
 });
 
 // ── 뒤로 가기 ──────────────────────────────────────────────────────────────────────────────
-// 휴대폰의 뒤로 가기(몸짓·단추)는 앱을 벗어나는 대신 맨 위에 열린 것 하나를 닫는다: 대화상자 → 크게 보기 → 목록 서랍 →
+// 휴대폰의 뒤로 가기(몸짓·단추)는 앱을 벗어나는 대신 맨 위에 열린 것 하나를 닫는다: 대화상자 → 전체 화면 → 목록 서랍 →
 // 상태 창. 열린 것이 하나라도 있는 동안 방문 기록에 지킴 칸을 하나 얹어 두고, 뒤로 가기가 그 칸을 빼면 하나를 닫은 뒤
 // 남은 것이 있으면 다시 얹는다. 단추로 다 닫았으면 얹어 둔 칸을 스스로 걷어, 다음 뒤로 가기가 헛돌지 않게 한다.
 // 닫을 수 없는 대화상자(열쇠 묻기, data-stay)는 세지 않는다 — 뒤로 가기에 갇히지 않고 앱을 떠날 수 있게.
@@ -809,7 +809,7 @@ const BACK_GUARD = "agent-world.back";
 const STAGE_MIN_WIDTH = 520;
 const STAGE_MIN_HEIGHT = 680;
 
-// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 크게 보기, 그리고 휴대폰에서 화면 전체를 쓰는 상태 창.
+// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 전체 화면, 그리고 휴대폰에서 화면 전체를 쓰는 상태 창.
 // 상태 창은 휴대폰에서 가장 오래 보는 화면인데, 그 뒤에서 장면이 초당 30장(창을 만질 때마다 2.5초씩 60장)을 그리고 있었다.
 function syncCovered(): void {
   const sheet = phoneLayout.matches && !document.getElementById("detail")!.hidden && !terminal.isOpen;

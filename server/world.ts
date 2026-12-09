@@ -131,7 +131,7 @@ interface Tracked {
 
 /**
  * pane 화면의 칸·줄 수. layouts 의 rect 는 herdr 가 그리는 테두리(pane_borders 설정)까지 친 크기라, 화면 줄 수(viewport_rows)와의
- * 차이로 테두리 폭을 알아 칸 수에서도 뺀다 — 그대로 쓰면 크게 보기가 없는 두 칸·두 줄까지 넣으려고 글자를 맞춘다.
+ * 차이로 테두리 폭을 알아 칸 수에서도 뺀다 — 그대로 쓰면 전체 화면이 없는 두 칸·두 줄까지 넣으려고 글자를 맞춘다.
  */
 function innerSize(rect: { width: number; height: number } | undefined, viewportRows: number | undefined): { cols?: number; rows?: number } {
   if (!rect) return viewportRows ? { rows: viewportRows } : {};

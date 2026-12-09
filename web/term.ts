@@ -118,7 +118,7 @@ function advanceAt(sizePx: number): number {
 
 /**
  * 이 글자 크기의 칸 눈금. snap 이면 글자 크기를 조금 줄여(하한 아래로는 키워) 칸을 기기 픽셀의 정수배로 만든다 — 세로선이
- * 칸마다 같은 굵기로 그어진다. 글자 크기를 우리가 정하는 크게 보기에서 쓴다.
+ * 칸마다 같은 굵기로 그어진다. 글자 크기를 우리가 정하는 전체 화면에서 쓴다.
  */
 function cellFit(sizePx: number, snap: boolean, minPx = 0): CellFit | undefined {
   const dpr = devicePixelRatio || 1;
@@ -537,7 +537,7 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
 export interface ScreenOptions {
   /** 아래에서부터 비지 않은 줄 몇 개만 보여 준다(미리보기). 없으면 화면 전체. */
   tail?: number;
-  /** 흐르는 출력을 촘촘히 따라간다(크게 보기). 없으면 조용할 때의 간격으로 읽고, 입력 직후에만 서두른다. */
+  /** 흐르는 출력을 촘촘히 따라간다(전체 화면). 없으면 조용할 때의 간격으로 읽고, 입력 직후에만 서두른다. */
   live?: boolean;
   /** 장면이 그리는 프레임에 얹어 그린다(beat.ts 의 rideFrame) — 장면 곁에 늘 떠 있는 미리보기가 화면 출력을 따로 늘리지 않게. */
   ride?: boolean;
@@ -1838,7 +1838,7 @@ function cutPane(line: string, info: PaneLine, col: number, width: number): Pane
  * 세로로 나뉜 화면(Claude Code 가 오른쪽에 플랜 보기 창을 띄운 것 등)을 줄 접는 화면에서 볼 수 있게 위아래로 쌓는다.
  * 그대로 접으면 왼쪽 창 줄 뒤에 오른쪽 창 줄이 이어 붙어 접혀, 두 창의 글이 한 줄씩 엇갈려 섞인다. 같은 칸의 세로선이
  * 화면의 SPLIT_SHARE 넘게 이어지는 구간을 찾아, 오른쪽 창을 위에, 왼쪽 창을 아래에 둔다 — 아래에 붙여 보는 미리보기와
- * 크게 보기의 끝이 왼쪽 창(대화)의 끝과 그 밑의 입력창으로 이어진다. 나뉜 화면이 아니면 null.
+ * 전체 화면의 끝이 왼쪽 창(대화)의 끝과 그 밑의 입력창으로 이어진다. 나뉜 화면이 아니면 null.
  *
  * 그리기마다 불린다. 줄마다 재는 것(색상 코드를 뺀 글, 구분선 칸, 가른 양쪽)은 줄에 적어 두고 다시 쓴다 — 스피너 한 줄만
  * 바뀐 화면에서 모든 줄을 다시 재면 넓은 pane(302칸 × 85줄)에 6ms 가 들었다.
@@ -2316,14 +2316,14 @@ const DRAW_REST = 4;
 /** 아무리 무거워도 이보다 오래 쉬지는 않는다 — 초당 네 번은 그린다. */
 const DRAW_REST_MAX_MS = 250;
 
-/** 크게 보기에서 글자가 커질 수 있는 한도(px). 80칸짜리 pane 을 넓은 창에 띄워도 구석에 작게 몰리지 않게 한다. */
+/** 전체 화면에서 글자가 커질 수 있는 한도(px). 80칸짜리 pane 을 넓은 창에 띄워도 구석에 작게 몰리지 않게 한다. */
 const MAX_FONT_PX = 17;
 /**
- * 크게 보기에서 글자가 작아질 수 있는 한도(px). 칸을 다 넣으려고 이보다 줄이면 배율 1 화면에서 읽을 수 없다(304칸 pane 을
+ * 전체 화면에서 글자가 작아질 수 있는 한도(px). 칸을 다 넣으려고 이보다 줄이면 배율 1 화면에서 읽을 수 없다(304칸 pane 을
  * 1440 폭에 넣으면 7.5px). 그보다 넓은 화면은 이 크기로 두고 가로로 민다. 창 폭이나 기기와 상관없이 같다.
  */
 const MIN_FONT_PX = 10;
-/** 휴대폰 세로의 크게 보기는 칸에 맞추지 않고 줄을 접는다 — 304칸 pane 을 10px 로 두면 줄마다 옆으로 네다섯 화면을 밀어야 한다. */
+/** 휴대폰 세로의 전체 화면은 칸에 맞추지 않고 줄을 접는다 — 304칸 pane 을 10px 로 두면 줄마다 옆으로 네다섯 화면을 밀어야 한다. */
 const FLOW_MEDIA = "(max-width: 760px) and (orientation: portrait)";
 /**
  * 줄을 접을 때의 글자 크기(px). 작게 보기와 같은 하한으로 둔다 — 12px 은 360px 폭에서 한 줄이 46칸이고 한글을 두 칸에
@@ -2333,7 +2333,7 @@ const FLOW_FONT_PX = MIN_FONT_PX;
 /** 줄 높이(글자 크기의 배수). 스타일시트의 .term 의 --term-line 과 같다. */
 const LINE_EM = 1.22;
 /**
- * 크게 보기가 pane 의 줄을 창 높이에 맞추려고 줄 높이를 고칠 수 있는 범위. 칸의 가로세로 비율이 창과 어긋나는 만큼을 자간이
+ * 전체 화면이 pane 의 줄을 창 높이에 맞추려고 줄 높이를 고칠 수 있는 범위. 칸의 가로세로 비율이 창과 어긋나는 만큼을 자간이
  * 아니라 줄 간격으로 받는다 — 폭에 맞춘 글자 크기를 그대로 두고도 줄이 다 들어간다. 302×85 pane 을 2536×1390 창에 8px 칸으로
  * 넣는 데 1.13 이 든다(1.15 로 두었더니 그 창에서 칸이 한 눈금 작아져 양옆이 150px 씩 비었다). 1.1 아래는 글자의 위아래가
  * 이웃 줄에 닿고, 1.3 을 넘기면 줄 사이가 성겨 보인다. 두 칸에 맞춰 키운 한글은 줄 높이를 넘지 않게 스타일시트가 누른다.
@@ -2700,7 +2700,7 @@ export class TermScreen {
   onGone: (() => void) | undefined;
   /** 미리보기에서 입력창 아래의 상태줄·안내줄을 접지 않고 한 줄씩 보여 준다. */
   fitFooter = false;
-  /** 칸에 맞춰 그리지 않고 창 폭에서 줄을 접는다. 미리보기는 늘, 크게 보기는 휴대폰 세로에서. */
+  /** 칸에 맞춰 그리지 않고 창 폭에서 줄을 접는다. 미리보기는 늘, 전체 화면은 휴대폰 세로에서. */
   private flowing = false;
   /** 받아 둔 화면의 줄들(SGR 포함). 서버는 처음에 통째로, 그 뒤로는 달라진 줄만 보낸다. */
   private raw: string[] | undefined;
@@ -2724,7 +2724,7 @@ export class TermScreen {
   private band: MascotBand | undefined;
   /** 지난 그리기의 상자 묶음 결과(묶음 줄들의 key → 결과). 이번에 쓴 것만 남긴다. */
   private boxForms = new Map<string, BoxForm>();
-  /** 크게 보기가 정해 준 글자 크기(px)와 칸을 기기 픽셀에 맞출지. 없으면 스타일시트의 크기를 쓴다. */
+  /** 전체 화면이 정해 준 글자 크기(px)와 칸을 기기 픽셀에 맞출지. 없으면 스타일시트의 크기를 쓴다. */
   private font: { px: number; snap: boolean; min: number } | undefined;
   /** cellFit 이 맞춘 1칸 폭(px)과 현재 줄 높이 배수 — 휠 좌표·줄 수 계산에서 getComputedStyle 호출을 피한다. */
   private cellPx = 0;
@@ -2737,7 +2737,7 @@ export class TermScreen {
   /** 최근 그린 원문 줄 수·최대 칸 수 — cols/rows 메타데이터가 비어 있거나 지연돼도 클릭 좌표 경계를 놓치지 않게 한다. */
   private rawRows = 0;
   private rawCols = 0;
-  /** 크게 보기 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
+  /** 전체 화면 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
   private flowOrigins: FlowOrigin[] | undefined;
   /** ResizeObserver 가 기록한 안쪽 높이(px)와 마지막으로 그린 tail 줄 수 — 무대를 높게 늘렸을 때 위쪽이 비지 않게. */
   private lastHeight = 0;
@@ -2830,13 +2830,13 @@ export class TermScreen {
     this.redraw();
   }
 
-  /** 글자 크기를 정한다(크게 보기). snap 이면 칸이 기기 픽셀의 정수배가 되게 조금 고친다 — min 아래로는 내리지 않는다. */
+  /** 글자 크기를 정한다(전체 화면). snap 이면 칸이 기기 픽셀의 정수배가 되게 조금 고친다 — min 아래로는 내리지 않는다. */
   setFont(px: number, snap: boolean, min = 0): void {
     this.font = { px, snap, min };
     this.tune();
   }
 
-  /** 크게 보기가 정한 줄 높이 배수(--term-line)를 기록한다. */
+  /** 전체 화면이 정한 줄 높이 배수(--term-line)를 기록한다. */
   setLine(em: number): void {
     this.lineEm = em > 0 ? em : LINE_EM;
   }
@@ -2928,7 +2928,7 @@ export class TermScreen {
     return hit;
   }
 
-  /** 줄 접기(flow) 화면(휴대폰 세로 크게 보기)에서 탭한 글자의 원본 터미널 1-based 셀 좌표를 구한다. */
+  /** 줄 접기(flow) 화면(휴대폰 세로 전체 화면)에서 탭한 글자의 원본 터미널 1-based 셀 좌표를 구한다. */
   private hitFlowCell(clientX: number, clientY: number, cols: number, rows: number): { col: number; row: number } | null {
     const origins = this.flowOrigins;
     if (!origins || origins.length === 0) return null;
@@ -3143,7 +3143,7 @@ export class TermScreen {
       if (!this.raw) return;
       const began = performance.now();
       this.draw(this.raw);
-      // 크게 보기는 배치까지 여기서 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
+      // 전체 화면은 배치까지 여기서 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
       // rAF 한복판에서 문서 전체의 강제 리플로우를 유발하므로 생략한다.
       if (!this.options.ride) void this.el.offsetHeight;
       const now = performance.now();
@@ -3152,7 +3152,7 @@ export class TermScreen {
     if (this.options.ride) {
       this.frame = 1;
       this.unride = rideFrame(draw);
-    // perf-ok: 크게 보기는 장면이 덮여 멈춘 동안이라 얹을 장면 프레임이 없다
+    // perf-ok: 전체 화면은 장면이 덮여 멈춘 동안이라 얹을 장면 프레임이 없다
     } else this.frame = requestAnimationFrame(draw);
   }
 
@@ -3214,7 +3214,7 @@ export class TermScreen {
    * 로고가 걸친 상태줄들을 한 줄로 묶는다: 왼쪽은 줄마다의 로고 칸(접지 않음), 오른쪽은 줄마다의 글(접음).
    *
    * 묶음의 요소는 하나를 계속 쓰고, 그 안에서 바뀐 줄만 간다. 로고는 초에도 몇 번씩 동작 컷이 바뀌는데, 그때마다 묶음을 통째로
-   * 새로 만들면 그대로인 글 줄까지 다시 칠해져 휴대폰의 크게 보기에서 화면 아래가 깜빡였다.
+   * 새로 만들면 그대로인 글 줄까지 다시 칠해져 휴대폰의 전체 화면에서 화면 아래가 깜빡였다.
    */
   private mascot(band: Row[], cut: number, pool: Map<string, Row[]>): Row {
     const key = `${MASCOT_KEY}${cut}\n${band.map((r) => r.key).join("\n")}`;
@@ -3665,7 +3665,7 @@ export class TermScreen {
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
     const changed = syncChildren(this.el, rows.map((r) => r.node));
-    // 지금 화면(크게 보기)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없으면 scrollHeight 강제 리플로우를 생략한다.
+    // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없으면 scrollHeight 강제 리플로우를 생략한다.
     if (changed && (tail || this.back === 0 ? this.pinned : stick)) this.el.scrollTop = this.el.scrollHeight;
   }
 }
@@ -3872,7 +3872,7 @@ const CTRL_END = "\x1b[1;5F";
  */
 const ROLL_MAX = 5;
 
-/** 화면 자판에 없는 키들 — 크게 보기 위쪽에 단추로 둔다(터치 기기에서만 보인다). */
+/** 화면 자판에 없는 키들 — 전체 화면 위쪽에 단추로 둔다(터치 기기에서만 보인다). */
 /** 글자 기호(← ⏎ ⌫ ⇧)는 기기의 글꼴마다 굵기와 높이가 달라 선 아이콘으로 그린다. label 은 읽어 주는 이름이 된다. */
 /** latch 는 누를 때 보내지 않고 걸어 두었다가 다음 키 하나에 붙이는 조합 키다. */
 const SOFT_KEYS: Array<{ label: string; icon?: IconName; caption?: string; keys?: string[]; text?: string; latch?: "ctrl" | "alt" }> = [
@@ -3893,7 +3893,7 @@ const SOFT_KEYS: Array<{ label: string; icon?: IconName; caption?: string; keys?
 ];
 
 /**
- * pane 으로 가는 자판 입력. 숨은 입력란 하나로 키와 한글 조합을 받아 완성된 글자만 보낸다 — 크게 보기와, 넓은 화면
+ * pane 으로 가는 자판 입력. 숨은 입력란 하나로 키와 한글 조합을 받아 완성된 글자만 보낸다 — 전체 화면과, 넓은 화면
  * 가운데의 무대(detail.ts)가 함께 쓴다. 화면을 어떻게 그리는지와는 상관없다: 키는 바이트 그대로 pane 으로 가고,
  * 커서는 pane 의 앱이 제 화면에 그린 것이다.
  */
@@ -4127,7 +4127,7 @@ export class TermKeys {
   }
 
   /**
-   * 키 이벤트 하나를 처리한다. `direct` 가 true 면(크게 보기에서 초점이 ime 밖에 있을 때 복구 전달)
+   * 키 이벤트 하나를 처리한다. `direct` 가 true 면(전체 화면에서 초점이 ime 밖에 있을 때 복구 전달)
    * 일반 1글자도 input 이벤트를 기다리지 않고 여기서 바로 보낸다.
    */
   handleKey(e: KeyboardEvent, direct = false): void {
@@ -4203,7 +4203,7 @@ const DOUBLE_CLICK_MS = 350;
 const DOUBLE_CLICK_PX = 5;
 
 /**
- * 크게 보기에서 누른 것을 앱에 보낼 클릭으로 칠지 가른다. 보내지 않는 것: 끌기(글 긁어 복사), 끌어 고른 글을 푸는 첫 누름,
+ * 전체 화면에서 누른 것을 앱에 보낼 클릭으로 칠지 가른다. 보내지 않는 것: 끌기(글 긁어 복사), 끌어 고른 글을 푸는 첫 누름,
  * 빠른 두 번째 누름(앱의 더블클릭은 낱말을 PC 클립보드로 복사할 뿐이다).
  *
  * 더블·트리플 클릭으로 브라우저가 고른 낱말·줄은 다르게 다룬다: 그 다음 누름에서 지우고 그 누름은 보낸다. 끌어 고른 글처럼
@@ -4297,7 +4297,7 @@ export class HoverSender {
 }
 
 /**
- * 크게 보는 터미널. 화면 전체를 덮고, 열려 있는 동안 키 입력은 모두 pane 으로 간다.
+ * 전체 화면 터미널. 화면 전체를 덮고, 열려 있는 동안 키 입력은 모두 pane 으로 간다.
  * 한글은 숨은 입력란으로 조합을 받아 완성된 글자만 보낸다. Shift+Esc 로 닫는다.
  */
 export class TermOverlay {
@@ -4548,7 +4548,7 @@ export class TermOverlay {
       // 글을 긁어 복사하는 중이면 초점을 빼앗지 않는다.
       if (!window.getSelection()?.toString()) this.ime.focus({ preventScroll: true });
     });
-    // 크게 보기가 열린 동안 초점이 ime 밖(문서 본문·머리줄 등)으로 흘러도 키와 단축키가 증발하지 않게 되받아 준다.
+    // 전체 화면이 열린 동안 초점이 ime 밖(문서 본문·머리줄 등)으로 흘러도 키와 단축키가 증발하지 않게 되받아 준다.
     window.addEventListener("keydown", (e) => {
       if (this.root.hidden || document.querySelector("dialog[open]")) return;
       if (e.target === this.ime) return;
