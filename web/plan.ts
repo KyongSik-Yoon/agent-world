@@ -8,10 +8,10 @@
 // 보낼 때 댓글마다 파일:줄과 그 줄 원문을 붙여 고칠 점 글 앞에 싣는다(desk-plan 의 reviseReason 과 같은 모양).
 // 적던 것은 창을 닫아도 그 카드가 떠 있는 동안 남는다.
 //
-// AGY 가 남긴 글(아티팩트, server/artifact.ts)과 desk-look 문서(server/doc.ts)도 이 창으로 읽는다. 승인을 바란 아티팩트는
-// 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신 지시로 보낸다(/api/prompt,
-// 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해 진행하라고 함께 싣는다.
-// 보고서·답한 아티팩트·desk-look 문서는 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
+// AGY 가 남긴 글(아티팩트, server/artifact.ts), desk-look 문서(server/doc.ts), 에이전트의 마지막 응답도 이 창으로 읽는다.
+// 승인을 바란 아티팩트는 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신
+// 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
+// 진행하라고 함께 싣는다. 보고서·답한 아티팩트·desk-look 문서·마지막 응답은 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
@@ -34,11 +34,12 @@ interface LineNote {
   sent?: { name: string; lines: string[] };
 }
 
-/** 한 카드(또는 문서)에 적던 것. */
+/** 한 카드(또는 문서·응답)에 적던 것. */
 interface Draft {
   agentId: string;
   kind: Kind;
-  card: number | undefined;
+  /** 이 초안이 속한 판 — 플랜은 카드 번호, 아티팩트·문서는 고쳐진 시각, 마지막 응답은 원문 글. */
+  rev: number | string | undefined;
   text: string;
   notes: LineNote[];
   /**
@@ -48,18 +49,19 @@ interface Draft {
   unsent?: boolean;
 }
 
-/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 남긴 아티팩트, desk-look 이 옆 패널에 띄운 문서(server/doc.ts). */
-type Kind = "plan" | "artifact" | "doc";
+/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 남긴 아티팩트, desk-look 문서(server/doc.ts), 마지막 응답. */
+export type PlanKind = "plan" | "artifact" | "doc" | "reply";
+type Kind = PlanKind;
 
-/** 창의 조작 방식: Claude 플랜 카드, AGY 승인 요청, 줄 댓글·코멘트 전용(보고서·답한 아티팩트·문서), 읽기 전용. */
+/** 창의 조작 방식: Claude 플랜 카드, AGY 승인 요청, 줄 댓글·코멘트 전용(보고서·답한 아티팩트·문서·마지막 응답), 읽기 전용. */
 type Mode = "plan" | "approve" | "comment" | "readonly";
 
-/** 아티팩트·문서에서 보내는 지시의 성격. */
+/** 아티팩트·문서·마지막 응답에서 보내는 지시의 성격. */
 export type PromptReply = "approve" | "revise" | "comment";
 
-/** 그 글이 고쳐진 시각 — 없으면 읽을 것이 없다. */
-function stampOf(a: AgentView, kind: Kind): number | undefined {
-  return kind === "plan" ? a.plan : kind === "doc" ? a.doc : a.artifact;
+/** 그 글의 판 표식 — 없으면 읽을 것이 없다. */
+function stampOf(a: AgentView, kind: Kind): number | string | undefined {
+  return kind === "plan" ? a.plan : kind === "doc" ? a.doc : kind === "reply" ? a.lastReply || undefined : a.artifact;
 }
 
 /** 서버가 받는 길이(control.ts MAX_REVISE). */
@@ -72,10 +74,13 @@ export class PlanReader {
   private agentId = "";
   private kind: Kind = "plan";
   private mode: Mode = "readonly";
-  /** 지금 보여 주는(또는 받아 오는 중인) 글이 고쳐진 시각. */
-  private at = 0;
+  /** 지금 보여 주는(또는 받아 오는 중인) 글의 판 표식. */
+  private at: number | string = 0;
   /** 받아 온 플랜. */
   private plan: Plan | undefined;
+  /** 원문 복사 단추와 성공 표시 타이머. */
+  private copyBtn: HTMLButtonElement | undefined;
+  private copyTimer: ReturnType<typeof setTimeout> | undefined;
   /** 원문 줄 보기인지. */
   private lines = false;
   /** 원문 줄 보기에서 댓글을 적으려고 고른 범위. */
@@ -128,7 +133,7 @@ export class PlanReader {
         ? this.canApprove() && this.onApprove !== undefined && this.onRevise !== undefined
           ? "plan"
           : "readonly"
-        : kind === "doc"
+        : kind === "doc" || kind === "reply"
           ? canSend
             ? "comment"
             : "readonly"
@@ -139,10 +144,20 @@ export class PlanReader {
             : "readonly";
     this.mode = mode;
     const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
+    const copyBtn = h("button", { class: "btn icon", type: "button", title: t("이 글을 클립보드에 복사합니다"), "aria-label": t("복사"), "aria-pressed": "false" }, icon("copy"));
+    copyBtn.disabled = kind !== "reply";
+    copyBtn.addEventListener("click", () => this.copyText());
     const file = h("span", {});
     const body = h("div", { class: "prose plan-body", tabindex: "-1" }, h("p", { class: "plan-wait" }, kind === "plan" ? t("플랜을 읽는 중…") : t("글을 읽는 중…")));
-    const name = kind === "plan" ? t("플랜 — {title}", { title: a.title }) : kind === "doc" ? t("문서 — {title}", { title: a.title }) : t("아티팩트 — {title}", { title: a.title });
-    const head = h("header", {}, icon("file"), h("div", { class: "names" }, h("b", {}, name), file));
+    const name =
+      kind === "plan"
+        ? t("플랜 — {title}", { title: a.title })
+        : kind === "doc"
+          ? t("문서 — {title}", { title: a.title })
+          : kind === "reply"
+            ? t("마지막 응답 — {title}", { title: a.title })
+            : t("아티팩트 — {title}", { title: a.title });
+    const head = h("header", {}, icon(kind === "reply" ? "chat" : "file"), h("div", { class: "names" }, h("b", {}, name), file));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (mode !== "readonly") {
       const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다") }, icon("chat"), h("span", {}, t("줄 댓글")));
@@ -154,10 +169,11 @@ export class PlanReader {
     } else {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
     }
-    head.append(close);
+    head.append(copyBtn, close);
     this.dlg = dlg;
     this.body = body;
     this.file = file;
+    this.copyBtn = copyBtn;
     close.addEventListener("click", () => dlg.close());
     // 창 밖(뒤 배경)을 누르면 닫는다.
     dlg.addEventListener("click", (e) => {
@@ -179,14 +195,17 @@ export class PlanReader {
       // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다.
       if (this.locked) this.drafts.delete(this.draftKey());
       this.locked = false;
-      this.dlg = this.body = this.file = this.ui = this.plan = undefined;
+      clearTimeout(this.copyTimer);
+      this.copyTimer = undefined;
+      this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
       this.onClose?.();
     });
     document.body.append(dlg);
     dlg.showModal();
     // 글에 초점을 둔다 — 화살표·PageDown·Space 로 바로 굴릴 수 있다.
     body.focus();
-    this.load(stamp);
+    if (kind === "reply" && typeof stamp === "string") this.applyReply(stamp);
+    else if (typeof stamp === "number") this.load(stamp);
   }
 
   private footer(a: AgentView, lineBtn: HTMLButtonElement): HTMLElement {
@@ -235,16 +254,22 @@ export class PlanReader {
     return h("footer", { class: "plan-foot rv-foot" }, error, note, h("div", { class: "plan-acts" }, count, send, approve ?? null));
   }
 
+  /** 현재 글의 판 식별자. */
+  private revOf(plan: Plan | undefined): number | string | undefined {
+    if (!plan) return undefined;
+    return this.kind === "plan" ? plan.card : this.kind === "reply" ? plan.text : plan.at;
+  }
+
   /** 이 에이전트·글 종류에 적던 것. 지금 카드(또는 글 판)와 다른 판에 적은 줄 댓글은 버린다. */
   private draft(): Draft {
-    const card = this.plan?.card;
+    const rev = this.revOf(this.plan);
     const key = this.draftKey();
     let d = this.drafts.get(key);
-    if (!d) this.drafts.set(key, (d = { agentId: this.agentId, kind: this.kind, card, text: "", notes: [] }));
-    if (card !== undefined && d.card !== card) {
-      if (d.card !== undefined && !d.unsent) d.notes = [];
+    if (!d) this.drafts.set(key, (d = { agentId: this.agentId, kind: this.kind, rev, text: "", notes: [] }));
+    if (rev !== undefined && d.rev !== rev) {
+      if (d.rev !== undefined && !d.unsent) d.notes = [];
       else if (d.unsent && this.plan) this.carry(d, this.plan);
-      d.card = card;
+      d.rev = rev;
       d.unsent = false;
     }
     return d;
@@ -255,12 +280,34 @@ export class PlanReader {
     if (!ui) return;
     const d = this.draft();
     const n = d.notes.length;
+    const ready = this.mode === "plan" ? this.plan?.card !== undefined : this.plan !== undefined;
     ui.count.hidden = n === 0;
     ui.count.textContent = t("줄 댓글 {n}개", { n });
-    ui.send.disabled = this.locked || this.sending || this.plan?.card === undefined || (!d.text.trim() && n === 0);
+    ui.send.disabled = this.locked || this.sending || !ready || (!d.text.trim() && n === 0);
     ui.send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : this.mode === "comment" ? t("코멘트 보내기") : t("고쳐 달라고 하기");
     // 승인 카드의 승인은 키 하나라 글을 기다리지 않는다. AGY 의 승인은 지시라 받은 글이 있어야 무엇을 승인하는지 안다.
     if (this.mode === "approve" && ui.approve) ui.approve.disabled = this.locked || this.sending || this.plan === undefined;
+  }
+
+  /** 원문 전체를 클립보드에 복사하고 모달 헤더 단추에 짧은 확인 표시를 띄운다(토스트는 모달 뒤에 깔려 보이지 않는다). */
+  private copyText(): void {
+    const text = this.plan?.text;
+    const btn = this.copyBtn;
+    if (!text || !btn) return;
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        if (this.copyBtn !== btn) return;
+        btn.replaceChildren(icon("check"));
+        btn.setAttribute("aria-pressed", "true");
+        clearTimeout(this.copyTimer);
+        this.copyTimer = setTimeout(() => {
+          if (this.copyBtn !== btn) return;
+          btn.replaceChildren(icon("copy"));
+          btn.setAttribute("aria-pressed", "false");
+        }, 1400);
+      },
+      () => this.showError(t("복사하지 못했습니다")),
+    );
   }
 
   private toggleLines(): void {
@@ -355,13 +402,8 @@ export class PlanReader {
   private compose(): string {
     const plan = this.plan;
     const d = this.draft();
-    const wish = d.text.trim();
-    if (!plan || d.notes.length === 0) return wish;
-    const src = lines(plan.text);
-    const blocks = d.notes.map((c) => noteBlock(plan.name, c, src.slice(c.from - 1, c.to)));
-    const what = this.kind === "plan" ? "the plan file" : plan.name;
-    const notes = [`Comments on lines of ${what} (line numbers are the file's, each quoting the lines as they were):`, ...blocks].join("\n\n");
-    return wish ? `${notes}\n\nAlso:\n\n${wish}` : notes;
+    if (!plan) return d.text.trim();
+    return composeNotes(this.kind, plan.name, plan.text, d.notes, d.text);
   }
 
   /**
@@ -423,7 +465,7 @@ export class PlanReader {
   }
 
   /**
-   * 아티팩트·문서에 대한 답(승인·고칠 점·코멘트)을 지시로 보낸다. 지시는 받음 확인까지 기다린다.
+   * 아티팩트·문서·마지막 응답에 대한 답(승인·고칠 점·코멘트)을 지시로 보낸다. 지시는 받음 확인까지 기다린다.
    * 닿으면 적던 것을 버리고 창을 닫는다.
    */
   private async sendArtifact(a: AgentView, approve: boolean): Promise<void> {
@@ -432,14 +474,20 @@ export class PlanReader {
     const comment = this.mode === "comment";
     if (!ui || !plan || !this.onArtifactSend || this.sending || (approve ? ui.approve?.disabled !== false : ui.send.disabled)) return;
     const body = this.compose();
-    const head = comment
-      ? t("{name} 에 대한 코멘트입니다.", { name: plan.name })
-      : approve
+    const text =
+      this.kind === "reply"
         ? body
-          ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
-          : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
-        : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
-    const text = body ? `${head}\n\n${body}` : head;
+        : (() => {
+            const head = comment
+              ? t("{name} 에 대한 코멘트입니다.", { name: plan.name })
+              : approve
+                ? body
+                  ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
+                  : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
+                : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
+            return body ? `${head}\n\n${body}` : head;
+          })();
+    if (!text) return;
     if (text.length > MAX_REVISE) {
       this.showError(t("고칠 점이 너무 깁니다."));
       return;
@@ -490,7 +538,34 @@ export class PlanReader {
       // 잠긴 창은 읽던 글을 그대로 둔다 — 뒤에 쓰인 보고서로 바꾸면 적어 둔 줄 댓글이 엉뚱한 글에 붙는다.
       if (this.locked) return;
     }
-    if (stamp !== this.at) this.load(stamp);
+    if (stamp !== this.at) {
+      if (this.kind === "reply" && typeof stamp === "string") this.applyReply(stamp);
+      else if (typeof stamp === "number") this.load(stamp);
+    }
+  }
+
+  /** 스냅샷에 실린 마지막 응답을 창에 반영한다. 스트리밍으로 뒤에 이어 붙는 중이면 앞줄에 단 댓글과 선택을 그대로 둔다. */
+  private applyReply(text: string): void {
+    const { dlg, body, file } = this;
+    if (!dlg || !body || !file) return;
+    const prev = this.plan?.text;
+    const again = prev !== undefined;
+    const grew = prev !== undefined && text.startsWith(prev);
+    if (grew) {
+      const existing = this.drafts.get(this.draftKey());
+      if (existing && existing.rev === prev) existing.rev = text;
+    } else if (again) {
+      this.pick = undefined;
+    }
+    this.at = text;
+    this.plan = { name: "", text, at: Date.now() };
+    const src = lines(text);
+    if (src.at(-1) === "") src.pop();
+    const n = src.length;
+    file.textContent = n === 1 ? t("1줄") : t("{n}줄", { n });
+    if (this.copyBtn) this.copyBtn.disabled = false;
+    this.render(again);
+    this.updateFoot();
   }
 
   /** 답을 적던 글이 다른 곳에서 답해졌다: 단추와 글 칸을 잠그고 그렇다고 적는다. 읽던 글과 적던 것은 남긴다. */
@@ -520,6 +595,7 @@ export class PlanReader {
         if (this.plan?.card !== plan.card) this.pick = undefined;
         this.plan = plan;
         file.textContent = plan.name;
+        if (this.copyBtn) this.copyBtn.disabled = false;
         this.render(again);
         this.updateFoot();
       })
@@ -531,18 +607,33 @@ export class PlanReader {
   }
 }
 
+/** 줄 댓글과 덧붙인 말을 보낼 글로 합친다. 마지막 응답은 파일명 없이 줄 번호(`L12–14`)로 인용한다. */
+export function composeNotes(kind: Kind, name: string, text: string, notes: readonly Pick<LineNote, "from" | "to" | "body">[], extra: string): string {
+  const wish = extra.trim();
+  if (notes.length === 0) return wish;
+  const src = lines(text);
+  const blocks = notes.map((c) => noteBlock(kind === "reply" ? "" : name, c, src.slice(c.from - 1, c.to)));
+  const header =
+    kind === "reply"
+      ? "Comments on lines of your last reply (each quoting the lines as they were):"
+      : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
+  const body = [header, ...blocks].join("\n\n");
+  return wish ? `${body}\n\nAlso:\n\n${wish}` : body;
+}
+
 function lines(text: string): string[] {
   return text.replace(/\r\n?/g, "\n").split("\n");
 }
 
-/** 줄 댓글 하나: 파일:줄, 울타리 친 원문(줄 번호 붙임), 댓글. */
-function noteBlock(name: string, c: LineNote, quote: string[]): string {
+/** 줄 댓글 하나: 파일:줄(또는 L줄), 울타리 친 원문(줄 번호 붙임), 댓글. */
+export function noteBlock(name: string, c: Pick<LineNote, "from" | "to" | "body">, quote: string[]): string {
   const width = String(c.to).length;
   const quoted = quote.map((line, i) => `${String(c.from + i).padStart(width)} ${line}`);
   // 원문에 ``` 가 있어도 닫히지 않게 그보다 긴 울타리를 쓴다.
   const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((r) => r.length)));
   const fence = "`".repeat(Math.max(3, longest + 1));
-  return `${name}:${span(c)}\n${fence}\n${quoted.join("\n")}\n${fence}\n${c.body}`;
+  const loc = name ? `${name}:${span(c)}` : `L${span(c)}`;
+  return `${loc}\n${fence}\n${quoted.join("\n")}\n${fence}\n${c.body}`;
 }
 
 /** 줄 범위를 글로: 12, 12–14. */

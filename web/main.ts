@@ -235,6 +235,9 @@ function act(action: Action): void {
     case "doc":
       planReader.open(action.agent, "doc");
       break;
+    case "reply":
+      planReader.open(action.agent, "reply");
+      break;
     case "approve-plan":
       approvePlan(action.agent);
       break;

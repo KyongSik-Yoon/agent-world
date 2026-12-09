@@ -23,6 +23,7 @@ export type Action =
   | { type: "artifact"; agent: AgentView }
   | { type: "review"; agent: AgentView }
   | { type: "doc"; agent: AgentView }
+  | { type: "reply"; agent: AgentView }
   | { type: "approve-plan"; agent: AgentView }
   | { type: "new-agent"; workspaceId: string; paneId?: string }
   | { type: "new-tab"; workspaceId: string }
@@ -1181,7 +1182,7 @@ export class DetailPanel {
       ["actions", this.actions(a)],
       ["prompt", a.lastPrompt ? this.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
       ["queued", a.queued?.length ? this.queuedSection(a.queued) : null],
-      ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply") : null],
+      ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply", a) : null],
       ["screen", a.paneId && !blocked && !this.staged ? this.screenSection(a.paneId) : null],
       ["log", a.recent.length > 0 ? this.logSection(a) : null],
     ];
@@ -1539,15 +1540,25 @@ export class DetailPanel {
     );
   }
 
-  private textSection(title: string, text: string, key: "prompt" | "reply"): HTMLElement {
+  private textSection(title: string, text: string, key: "prompt" | "reply", agent?: AgentView): HTMLElement {
     const long = text.length > 420 || text.split("\n").length > 8;
     // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 섹션을 통째로 다시 쓴다 — setBody 가 그 노드를
     // 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const stamp = `${title}\n${this.open[key]}\n${text}`;
+    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${text}`;
     const made = this.sectionOf[key];
     if (made?.stamp === stamp) return made.el;
     const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text));
-    const head = h("h3", {}, title, this.button(t("복사"), () => this.copy(text, title), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }));
+    const head = h("h3", {}, title);
+    if (key === "reply" && agent) {
+      head.append(
+        this.button(t("크게 보기"), () => this.callbacks.act({ type: "reply", agent: this.latestAgent(agent) }), {
+          cls: "",
+          icon: "expand",
+          title: t("마지막 응답을 큰 창으로 읽고 코멘트를 보냅니다"),
+        }),
+      );
+    }
+    head.append(this.button(t("복사"), () => this.copy(text, title), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }));
     if (long) {
       head.append(
         this.button(this.open[key] ? t("접기") : t("펼치기"), () => {
