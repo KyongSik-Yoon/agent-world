@@ -47,7 +47,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, blankColumns, classifyInput, codeToKey, dropColumns, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, panelLinesMapped, plainText, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -618,5 +618,47 @@ describe("HoverSender", () => {
     h.move(2, 2);
     await new Promise((r) => setTimeout(r, 0));
     expect(sent).toEqual(["1;1", "1;1", "2;2", "2;2"]);
+  });
+});
+
+describe("OpenCode 화면 분류", () => {
+  test("배경색으로만 구분된 오른쪽 사이드바를 stackPanes 가 위아래로 쌓고 배경을 걷는다", () => {
+    const padLeft = (text: string) => text + " ".repeat(Math.max(0, 40 - text.length));
+    const padRight = (text: string) => `\x1b[0m\x1b[48;2;238;238;238m${text}${" ".repeat(Math.max(0, 24 - text.length))}\x1b[0m`;
+    const lines: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const left = i === 1 ? "  ┃  hi" : i === 10 ? "  ~/repo   ctrl+p commands" : "";
+      const right = i === 1 ? "  Greeting" : i === 2 ? "  Context" : i === 10 ? "  ~/repo" : "";
+      lines.push(`\x1b[0m${padLeft(left)}${padRight(right)}`);
+    }
+    const origins: Array<{ row: number; col: number }> = [];
+    const stacked = stackPanes(lines, origins);
+    expect(stacked).not.toBeNull();
+    const texts = stacked!.map((l) => plainText(l).trim());
+    // 오른쪽 사이드바 내용이 위에 오고, 구분선 아래에 왼쪽 메인 창이 이어진다.
+    const sepIdx = texts.findIndex((t) => t.startsWith("───"));
+    expect(sepIdx).toBeGreaterThan(0);
+    expect(texts.slice(0, sepIdx).join("\n")).toContain("Greeting");
+    expect(texts.slice(0, sepIdx).join("\n")).toContain("Context");
+    // 오른쪽 사이드바의 배경색이 걷혔는지 확인한다.
+    expect(stacked![0]).not.toContain("\x1b[48;2;238;238;238m");
+    // 왼쪽 하단 상태줄에 오른쪽 사이드바 경로가 섞이지 않는다.
+    const bottomLeft = texts[texts.length - 2]!;
+    expect(bottomLeft).toBe("~/repo   ctrl+p commands");
+    // 오른쪽 사이드바 첫 줄의 원본 열 오프셋이 40 으로 보존된다.
+    expect(origins[0]).toEqual({ row: 2, col: 40 });
+  });
+
+  test("OpenCode 입력창의 반블록 바닥(╹▀▀▀…)은 배너로 오인되지 않고 하단 상태줄 시작을 잡는다", () => {
+    const input = [
+      "  ┃",
+      "  ┃  이거 입력창은 왜 이러냐..",
+      "  ┃",
+      "  ┃  Build auto · Muse Ember 1.1 (free) OpenRouter · max",
+      `  ╹${"▀".repeat(60)}`,
+      "  ~/dev/git-repo/aladin-ebook            15.8K (2%) · $0.00  ctrl+p commands",
+    ];
+    expect(bannerRanges(input.map((text) => ({ text, bgLogo: false })), input.length)).toEqual([]);
+    expect(footerStart(input)).toBe(5);
   });
 });

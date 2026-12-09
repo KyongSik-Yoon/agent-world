@@ -2052,8 +2052,26 @@ kbd {
 
 .term.flow .tl.rule {
   overflow: hidden;
-  white-space: nowrap;
+  white-space: pre;
   opacity: 0.5;
+}
+
+/* 반블록으로 그은 가로 띠(OpenCode 입력창 하단 `╹▀▀▀…` 등): 접히지 않고 위 카드 배경 끝까지 정확히 맞춘다. */
+.term.flow .tl.bar {
+  display: flex;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.term.flow .tl.bar > :last-child {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.term.flow .tl.bar > :last-child > .blk:last-child {
+  flex: 1;
+  width: auto !important;
 }
 
 /* 표(상자로 그린 줄 묶음): 접으면 세로선이 흩어지므로 접지 않고, 묶음째 같은 크기로 폭에 맞춰 줄인다. 8px 에서도 넘치면

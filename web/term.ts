@@ -257,8 +257,8 @@ const WIDE = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF
 /** 두 칸 글자 가운데 그림 글자. 한글·한자와 달리 이미 두 칸쯤 넓어 키우지 않는다. */
 const EMOJI = /[\u{1F300}-\u{1FAFF}\p{Emoji_Presentation}\uFE0F]/u;
 const SAFE = /[ -\u024F\u2800-\u28FF]/;
-/** 한 덩어리로 긋는 가로줄 글자. */
-const RUNS = new Set(["\u2500", "\u2501", "\u2550"]);
+/** 한 덩어리로 긋는 가로줄·가로 반블록 글자. */
+const RUNS = new Set(["\u2500", "\u2501", "\u2550", "\u2580", "\u2584", "\u2581", "\u2594"]);
 
 
 /** 칸을 차지하지 않고 앞 글자에 얹히는 글자: 결합 문자, 이음 문자, 한글 자모의 가운뎃·끝소리. */
@@ -503,9 +503,12 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
   let last = 0;
   let col = 0;
   let bgRuns = 0;
+  let prevBg: string | undefined;
   const emit = (chunk: string) => {
     if (!chunk) return;
-    if (style.bg && col < 30 && chunk.trim() === "") bgRuns += 1;
+    // 같은 배경색이 글자·공백에 이어지는 카드/입력창 줄을 픽셀 로고로 오인하지 않도록 배경이 새로 켜지거나 바뀐 공백 덩어리만 센다.
+    if (style.bg && col < 30 && chunk.trim() === "" && style.bg !== prevBg) bgRuns += 1;
+    prevBg = style.bg;
     col += chunk.length;
     const rule = css(style);
     if (!rule) return cells(chunk, line);
@@ -527,6 +530,7 @@ function renderLine(raw: string, start: Style, reflow: boolean): Row {
   if (!line.hasChildNodes()) line.append("\u200b");
   // 가로줄뿐인 줄(이름표가 낀 것도)은 접히면 여러 줄을 차지하므로 한 줄로 잘라 보여 준다.
   else if (reflow && RULE_LINE.test(text)) line.classList.add("rule");
+  else if (reflow && BLOCK_RULE.test(text)) line.classList.add("bar");
   return { key: styleKey(start) + raw, node: line, text, bgLogo: bgRuns >= 2, end: style, line: raw, start };
 }
 
@@ -540,10 +544,16 @@ export interface ScreenOptions {
 }
 
 /**
- * 선 글자로만 된 줄. 가운데 짧은 이름표 하나는 낄 수 있다 — 지난 입력을 ↑ 로 불러오면 Claude Code 가 입력창 위
- * 테두리에 `─── History 76/77 ───` 처럼 적는다.
+ * 선 글자로만 된 가로 구분선 줄(세로선 1~2칸 단독 줄 `  ┃` 는 제외). 가운데 짧은 이름표 하나는 낄 수 있다 —
+ * 지난 입력을 ↑ 로 불러오면 Claude Code 가 입력창 위 테두리에 `─── History 76/77 ───` 처럼 적는다.
  */
-const RULE_LINE = /^\s*[\u2500-\u257F]+(?: [^\u2500-\u257F]{1,40} [\u2500-\u257F]+)?(?:\s+\S{1,8})?\s*$/;
+const RULE_LINE = /^\s*[\u2500-\u257F]{3,}(?: [^\u2500-\u257F]{1,40} [\u2500-\u257F]{3,})?(?:\s+\S{1,8})?\s*$/;
+/** 반블록(▀▄▔▁)으로 그은 가로 띠(OpenCode 입력창 하단 테두리 `  ╹▀▀▀▀▀…` 등). 로고로 오인되지 않고 한 줄로 잘린다. */
+const BLOCK_RULE = /^\s*[\u2500-\u257F]?[\u2580\u2584\u2594\u2581]{15,}\s*$/;
+/** OpenCode 입력창의 아랫테두리(`  ╹▀▀▀▀▀…`)와 왼쪽 세로 막대(`  ┃`). */
+const OPENCODE_INPUT_BOTTOM = /^\s*[\u2579\u257B\u2502\u2503\u2514\u2570]\u2580{20,}\s*$/;
+const ACCENT_HEAD = /^ {0,6}[\u2502\u2503\u2551]/;
+const CARD_KEY = "card\n";
 /** 입력창 테두리로 볼 가로줄: ─ 가 스무 개 넘는 줄(이름표는 낄 수 있다). 표의 테두리(┼ ┬ 가 섞인 줄)는 아니다. */
 const INPUT_RULE = /^\u2500+(?: [^\u2500-\u257F]{1,40} \u2500+)?$/;
 function isInputRule(line: string): boolean {
@@ -602,6 +612,15 @@ function statusFooterStart(lines: readonly string[]): number {
  * 데스크톱 폭에 맞춰 그린 상태줄은 좁은 미리보기에서 줄이 접혀 그림이 깨진다. 이 줄들은 접지 않고 한 줄씩,
  * 폭에 맞춰 줄여 넣고 넘치면 가로로 민다. 입력창이 없는 대화상자 화면이라도 맨 아래에 상태줄이 붙어 있으면 함께 잡는다.
  */
+/** OpenCode 입력창 아랫테두리(`  ╹▀▀▀▀…`) 아래의 상태줄 시작 줄. 아니면 -1. */
+function openCodeFooterStart(lines: readonly string[]): number {
+  const from = Math.max(0, lines.length - FOOTER_REACH);
+  for (let i = lines.length - 1; i > from; i -= 1) {
+    if (OPENCODE_INPUT_BOTTOM.test(lines[i]!) && ACCENT_HEAD.test(lines[i - 1]!)) return i + 1;
+  }
+  return -1;
+}
+
 export function footerStart(lines: readonly string[]): number {
   const rules: number[] = [];
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - FOOTER_REACH) && rules.length < 2; i -= 1) {
@@ -612,6 +631,8 @@ export function footerStart(lines: readonly string[]): number {
     const first = lines.slice(top + 1, bottom).find((l) => l.trim() !== "");
     if (first !== undefined && PROMPT_LINE.test(first)) return bottom + 1;
   }
+  const oc = openCodeFooterStart(lines);
+  if (oc >= 0) return oc;
   return statusFooterStart(lines);
 }
 
@@ -1822,8 +1843,140 @@ function cutPane(line: string, info: PaneLine, col: number, width: number): Pane
  * 그리기마다 불린다. 줄마다 재는 것(색상 코드를 뺀 글, 구분선 칸, 가른 양쪽)은 줄에 적어 두고 다시 쓴다 — 스피너 한 줄만
  * 바뀐 화면에서 모든 줄을 다시 재면 넓은 pane(302칸 × 85줄)에 6ms 가 들었다.
  */
+/** 배경색으로 구분된 오른쪽 사이드바(OpenCode 등)에서 한 줄의 오른쪽 끝 배경 정보. */
+interface BgPaneLine {
+  cols: number;
+  endBg?: string;
+  bgStart: number;
+  cut?: { col: number; left: string; right: string; bgs: string[]; blank: boolean; bare?: { surface: string | undefined; line: string } };
+}
+
+/** 지난번 stackBgSidebar 가 본 줄들. 이번에 본 줄만 남긴다. */
+let bgPaneLines = new Map<string, BgPaneLine>();
+
+function scanBgEdge(line: string): BgPaneLine {
+  let style: Style = {};
+  let col = 0;
+  let lastBg: string | undefined;
+  let bgStart = -1;
+  let last = 0;
+  const walk = (chunk: string) => {
+    if (!chunk) return;
+    let prev = 0;
+    let w = 0;
+    for (const ch of chunk) {
+      const cw = (prev = charCols(ch, prev));
+      w += cw;
+    }
+    if (!w) return;
+    if (style.bg !== lastBg) {
+      bgStart = style.bg ? col : -1;
+      lastBg = style.bg;
+    }
+    col += w;
+  };
+  for (const m of line.matchAll(ESCAPE)) {
+    walk(line.slice(last, m.index));
+    last = m.index + m[0].length;
+    if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+  }
+  walk(line.slice(last));
+  return { cols: col, endBg: lastBg, bgStart };
+}
+
+/**
+ * 세로 구분선 문자 없이 배경색만으로 오른쪽 사이드바를 구분하는 화면(OpenCode 등)을 위아래로 쌓는다.
+ * 모든 줄의 같은 열(SPLIT_MIN_SIDE 이상)부터 오른쪽 끝까지 동일한 배경색이 화면 높이의 SPLIT_SHARE 넘게 이어지면 사이드바로 본다.
+ */
+function stackBgSidebar(lines: readonly string[], outOrigins?: FlowOrigin[]): string[] | null {
+  const minRows = Math.max(SPLIT_MIN_ROWS, Math.ceil(lines.length * SPLIT_SHARE));
+  let withBg = 0;
+  for (let i = 0; i < lines.length; i += 1) if (lines[i]!.includes("\x1b[48;")) withBg += 1;
+  if (withBg < minRows) return null;
+  const seen = new Map<string, BgPaneLine>();
+  const infos = lines.map((line) => {
+    let info = seen.get(line) ?? bgPaneLines.get(line);
+    if (!info) info = scanBgEdge(line);
+    seen.set(line, info);
+    return info;
+  });
+  bgPaneLines = seen;
+  let width = 0;
+  for (const info of infos) if (info.cols > width) width = info.cols;
+  if (width < SPLIT_MIN_SIDE * 2) return null;
+
+  const counts = new Map<string, number>();
+  let bestCol = -1;
+  let bestBg = "";
+  let bestCount = 0;
+  for (const info of infos) {
+    if (info.cols !== width || !info.endBg || info.bgStart < SPLIT_MIN_SIDE || width - info.bgStart < SPLIT_MIN_SIDE) continue;
+    const key = `${info.bgStart}|${info.endBg}`;
+    const n = (counts.get(key) ?? 0) + 1;
+    counts.set(key, n);
+    if (n > bestCount) {
+      bestCount = n;
+      bestCol = info.bgStart;
+      bestBg = info.endBg;
+    }
+  }
+  if (bestCol < 0 || bestCount < minRows) return null;
+
+  // 후보 열(bestCol)에서 오른쪽 창이 연속되는 가장 긴 구간을 찾는다.
+  let runStart = -1;
+  let start = 0;
+  let end = 0;
+  for (let i = 0; i < infos.length; i += 1) {
+    const info = infos[i]!;
+    const ok = info.cols === width && info.endBg === bestBg && info.bgStart >= bestCol;
+    if (ok) {
+      if (runStart < 0) runStart = i;
+      if (i + 1 - runStart > end - start) {
+        start = runStart;
+        end = i + 1;
+      }
+    } else {
+      runStart = -1;
+    }
+  }
+  if (end - start < minRows) return null;
+
+  const cuts: NonNullable<BgPaneLine["cut"]>[] = [];
+  for (let i = start; i < end; i += 1) {
+    const info = infos[i]!;
+    if (info.cut?.col !== bestCol) {
+      const [head, tail] = splitColumns(lines[i]!, bestCol);
+      const right = startsWithReset(tail) ? tail : `\x1b[0m${head.match(SGR_ONLY)?.join("") ?? ""}${tail}`;
+      info.cut = { col: bestCol, left: head, right, bgs: right.match(BG_CODE) ?? [], blank: plain(right).trim() === "" };
+    }
+    cuts.push(info.cut);
+  }
+  const bgs = new Map<string, number>();
+  for (const cut of cuts) for (const code of cut.bgs) bgs.set(code, (bgs.get(code) ?? 0) + 1);
+  const surface = [...bgs].sort((a, b) => b[1] - a[1])[0]?.[0];
+  let from = 0;
+  let to = cuts.length;
+  while (to > from && cuts[to - 1]!.blank) to -= 1;
+  while (from < to && cuts[from]!.blank) from += 1;
+  const right = cuts.slice(from, to).map((cut) => {
+    if (cut.bare?.surface !== surface || !cut.bare) cut.bare = { surface, line: surface ? cut.right.split(surface).join("\x1b[49m") : cut.right };
+    return cut.bare.line;
+  });
+  if (outOrigins) {
+    for (let i = 0; i < start; i += 1) outOrigins.push({ row: i + 1, col: 0 });
+    for (let k = from; k < to; k += 1) outOrigins.push({ row: start + k + 1, col: bestCol });
+    if (right.length) outOrigins.push({ row: 0, col: 0 });
+    for (let k = 0; k < cuts.length; k += 1) outOrigins.push({ row: start + k + 1, col: 0 });
+    for (let i = end; i < lines.length; i += 1) outOrigins.push({ row: i + 1, col: 0 });
+  }
+  const sep = right.length ? [`\x1b[0m\x1b[2m${"─".repeat(24)}\x1b[0m`] : [];
+  return [...lines.slice(0, start), ...right, ...sep, ...cuts.map((cut) => cut.left), ...lines.slice(end)];
+}
+
 export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]): string[] | null {
-  if (lines.filter((l) => l.includes("│") || l.includes("┃") || l.includes("║")).length < SPLIT_MIN_ROWS) return null;
+  if (lines.filter((l) => l.includes("│") || l.includes("┃") || l.includes("║")).length < SPLIT_MIN_ROWS) {
+    return stackBgSidebar(lines, outOrigins);
+  }
   const seen = new Map<string, PaneLine>();
   const infos = lines.map((line) => {
     let info = seen.get(line) ?? paneLines.get(line);
@@ -1850,9 +2003,13 @@ export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]):
     }
   });
   const { col, start, end } = best;
-  if (col < 0 || end - start < Math.max(SPLIT_MIN_ROWS, lines.length * SPLIT_SHARE)) return null;
+  if (col < 0 || end - start < Math.max(SPLIT_MIN_ROWS, lines.length * SPLIT_SHARE)) {
+    return stackBgSidebar(lines, outOrigins);
+  }
   // 세로선의 위나 아래가 상자의 모서리·이음매(┬ ┼ ┴ ╮ ╯)면 표나 상자의 선이다. 창을 가르는 선은 화면 끝이나 가로줄에서 끝난다.
-  if ([start - 1, end].some((i) => TABLE_JOINT.test(charAt(infos[i]?.text ?? "", col)))) return null;
+  if ([start - 1, end].some((i) => TABLE_JOINT.test(charAt(infos[i]?.text ?? "", col)))) {
+    return stackBgSidebar(lines, outOrigins);
+  }
   const cuts: PaneCut[] = [];
   for (let i = start; i < end; i += 1) {
     const info = infos[i]!;
@@ -1860,7 +2017,9 @@ export function stackPanes(lines: readonly string[], outOrigins?: FlowOrigin[]):
     cuts.push(info.cut);
   }
   // 상자에 든 큰 표의 안쪽 세로선이다 — 줄마다 테두리로 시작한다.
-  if (cuts.filter((c) => c.boxed).length * 2 > end - start) return null;
+  if (cuts.filter((c) => c.boxed).length * 2 > end - start) {
+    return stackBgSidebar(lines, outOrigins);
+  }
   // 오른쪽 창의 바탕색(가장 많이 쓰인 바탕)은 걷어 낸다. 줄마다 바탕이 깔리면 배너로 잘못 읽혀 끝이 잘리고, 접힌 줄은
   // 줄무늬가 된다. 인라인 코드처럼 그 위에 다른 바탕을 깐 글은 남는다.
   const bgs = new Map<string, number>();
@@ -2048,11 +2207,70 @@ export function dropColumns(line: string, drop: readonly boolean[]): string {
   return out;
 }
 
+/**
+ * 왼쪽 세로 막대(`  ┃`) 뒤에 배경색 공백이 RIGHT_GAP 이상 깔려 있던 카드·입력창 줄(OpenCode 등)에서,
+ * trimTrailing 이 떼어 낸 꼬리의 채움 배경색을 돌려준다. 해당하지 않으면 undefined.
+ */
+function trailingCardBg(trimmed: string, tail: string, start: Style): string | undefined {
+  if (tail.length < RIGHT_GAP) return undefined;
+  if (!trimmed.includes("\u2503") && !trimmed.includes("\u2502") && !trimmed.includes("\u2551")) return undefined;
+  const plainTrimmed = plainText(trimmed);
+  const head = ACCENT_HEAD.exec(plainTrimmed);
+  if (!head) return undefined;
+  // 오른쪽도 상자 테두리로 닫힌 표·대화상자 줄은 제외한다.
+  const endTrimmed = plainTrimmed.trimEnd();
+  if (endTrimmed.length > head[0].length && RIGHT_BORDER.test(endTrimmed)) return undefined;
+  let style = trimmed.includes("\x1b") ? tailStyle(start, trimmed) : start;
+  let run = 0;
+  let bg: string | undefined;
+  let last = 0;
+  const step = (chunk: string): string | undefined => {
+    if (!chunk) return undefined;
+    if (style.bg && chunk.trim() === "") {
+      if (style.bg === bg) run += chunk.length;
+      else {
+        bg = style.bg;
+        run = chunk.length;
+      }
+      if (run >= RIGHT_GAP) return bg;
+    } else {
+      bg = undefined;
+      run = 0;
+    }
+    return undefined;
+  };
+  for (const m of tail.matchAll(ESCAPE)) {
+    const hit = step(tail.slice(last, m.index));
+    if (hit) return hit;
+    last = m.index + m[0].length;
+    if (m[2] === "m") style = applySgr(style, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+  }
+  return step(tail.slice(last));
+}
+
+/** 왼쪽 세로 막대(`  ┃`) + 배경 채움 카드 줄을 `.tl.panel` 로 그려, 접혀도 세로 막대가 이어지고 배경이 화면 끝까지 채워지게 한다. */
+function renderCardLine(raw: string, start: Style, cardBg: string): Row {
+  const head = ACCENT_HEAD.exec(plainText(raw));
+  const hangCols = head ? head[0].length : 0;
+  if (!hangCols) return renderLine(raw, start, true);
+  const [lead, rest] = splitColumns(raw, hangCols);
+  const left = renderLine(lead, start, false);
+  const right = renderLine(rest, left.end, true);
+  const node = document.createElement("div");
+  node.className = "tl panel card";
+  node.append(column("hang", left.node));
+  const body = column("flowed", right.node);
+  body.style.background = cardBg;
+  node.append(body);
+  return { key: `${CARD_KEY}${cardBg}\n${styleKey(start)}${raw}`, node, text: left.text + right.text, bgLogo: false, end: right.end, line: raw, start };
+}
+
 /** 왼쪽에 블록·배경 로고를 두고 오른쪽에 소개 글을 나란히 배치한 시작 배너 구간들 `[start, end)` 을 찾는다. */
 export function bannerRanges(lines: ReadonlyArray<{ text: string; bgLogo?: boolean }>, limit: number): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   const kind = (row: { text: string; bgLogo?: boolean }): "none" | "logo" | "banner" => {
     const t = row.text;
+    if (BLOCK_RULE.test(t)) return "none";
     const head = t.slice(0, 30);
     const blockCount = head.match(LOGO_CHARS)?.length ?? 0;
     const hasLogo = blockCount >= 2 || row.bgLogo === true;
@@ -2943,13 +3161,13 @@ export class TermScreen {
    * 줄여 한 줄에 넣으면 컨텍스트 비율처럼 뒤쪽 값이 잘린다. 줄마다 접으면 여러 줄짜리 로고가 흩어지므로, 로고가 걸친 줄들은
    * 한 덩이로 묶어 로고 칸을 왼쪽에 그대로 세우고 글만 그 오른쪽에서 접는다.
    */
-  private unfoldFooter(footer: Row[], pool: Map<string, Row[]>): Row[] | null {
+  private unfoldFooter(footer: Row[], pool: Map<string, Row[]>, forceUnfold = false): Row[] | null {
     const width = (this.lastWidth || this.el.clientWidth) - 24;
     // 넘치는지는 이 pane·이 폭에서 본 가장 넓은 상태줄로 가린다. 그때그때의 폭으로 가리면 경계에 걸린 상태줄이 숫자 한 자리
     // (컨텍스트 3% ↔ 13%)에 한 줄로 줄였다 펴서 접었다를 오가며 높이가 바뀐다.
     if (this.footerSeen.pane !== this.paneId || this.footerSeen.width !== width) this.footerSeen = { pane: this.paneId, width, cols: 0, cut: 0 };
-    const cols = (this.footerSeen.cols = Math.max(this.footerSeen.cols, ...footer.map((r) => rowCols(r, true))));
-    if (width <= 0 || cols * FIT_MIN_PX * 0.62 <= width) return null;
+    const cols = (this.footerSeen.cols = Math.max(this.footerSeen.cols, ...footer.map((r) => rowCols(r, !forceUnfold))));
+    if (!forceUnfold && (width <= 0 || cols * FIT_MIN_PX * 0.62 <= width)) return null;
     const logos = footer.map((r) => (r.logo ??= logoCols(r.text)));
     let from = logos.findIndex((n) => n > 0);
     // 그림이 화면 밖으로 나간 컷(로고 칸이 통째로 빈다)에서도 같은 자리에 묶어, 글이 한 컷 동안 넓어졌다 돌아오지 않게 한다.
@@ -3246,7 +3464,9 @@ export class TermScreen {
       for (let i = offset; i < end; i += 1) {
         const full = decorated[i]!;
         const line = reflow ? trimTrailing(full) : full;
-        const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
+        const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
+        const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
+        const row = pool.get(key)?.pop() ?? (cardBg ? renderCardLine(line, style, cardBg) : renderLine(line, style, reflow));
         // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
         style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
         rows[i - offset] = row;
@@ -3257,7 +3477,9 @@ export class TermScreen {
     } else {
       rows = decorated.map((full) => {
         const line = reflow ? trimTrailing(full) : full;
-        const row = pool.get(styleKey(style) + line)?.pop() ?? renderLine(line, style, reflow);
+        const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
+        const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
+        const row = pool.get(key)?.pop() ?? (cardBg ? renderCardLine(line, style, cardBg) : renderLine(line, style, reflow));
         // 다음 줄은 다듬기 전 줄의 끝 스타일을 이어받는다. 뗀 꼬리의 \e[0m 을 빼면 선택지 커서 줄의 색·굵기가 아래 줄로 번졌다.
         style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
         return row;
@@ -3275,6 +3497,7 @@ export class TermScreen {
       wholeTexts = rows.map((r) => r.text);
     }
     let footerAt = reflow && this.fitFooter ? footerStart(wholeTexts) : -1;
+    const forceUnfoldFooter = footerAt >= 0 && footerAt === openCodeFooterStart(wholeTexts);
     // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
     // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
     const grids = reflow ? gridRanges(wholeTexts, footerAt >= 0 ? footerAt : whole.length) : [];
@@ -3284,7 +3507,7 @@ export class TermScreen {
     /** 앞줄에 이어 붙여 그리지 않을 줄. */
     let gone: Set<number> | undefined;
     if (reflow && footerAt >= 0 && footerAt < rows.length) {
-      const open = this.unfoldFooter(rows.slice(footerAt), pool);
+      const open = this.unfoldFooter(rows.slice(footerAt), pool, forceUnfoldFooter);
       if (open) {
         rows = [...rows.slice(0, footerAt), ...open];
         if (origins) origins = [...origins.slice(0, footerAt), ...open.map(() => ({ row: 0, col: 0 }))];
