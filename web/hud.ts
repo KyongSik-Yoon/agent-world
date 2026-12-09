@@ -238,6 +238,9 @@ export class Hud {
 
   select(id: string | null): void {
     this.selectedId = id;
+    // 눌러서 고른 줄에는 초점이 남는다. 키로(J/K·Alt+숫자·N) 다른 주민으로 옮기면 그 줄에 초점 테두리가 잔영처럼 남으므로 거둔다.
+    const held = document.activeElement;
+    if (held instanceof HTMLElement && held.classList.contains("row") && held !== (id === null ? undefined : this.rows.get(id)?.el)) held.blur();
     this.render();
   }
 
