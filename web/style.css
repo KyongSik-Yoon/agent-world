@@ -80,6 +80,18 @@ input {
   color: inherit;
 }
 
+/* 키보드 초점 테두리. 정하지 않으면 브라우저 기본(흰 줄)이 떠서 화면 색과 따로 논다 — 강조색으로 맞춘다. 스크롤 영역에 잘리지 않게
+   안쪽으로 들이고, 따로 표시를 정한 곳(입력 칸·터미널 등)이 이기도록 :where 로 무게를 0 으로 둔다. */
+:where(button, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* 강조색으로 칠한 단추는 안쪽 테두리가 묻히므로 바깥에 띄운다. */
+:where(.btn.primary, .btn.accent):focus-visible {
+  outline-offset: 2px;
+}
+
 #world,
 #world canvas,
 .labels {
@@ -882,12 +894,6 @@ kbd {
 .row.selected {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   border-color: color-mix(in srgb, var(--accent) 50%, transparent);
-}
-
-/* 누른 뒤 키를 쓰면 브라우저 기본 초점 테두리(흰 줄)가 뜬다 — 고른 줄과 같은 색으로 맞춘다. */
-.row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
 }
 
 .row .brand-tile {

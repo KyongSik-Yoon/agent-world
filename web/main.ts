@@ -120,6 +120,15 @@ reviewReader.onSend = async (a, text) => {
   hud.toast(t("고칠 항목을 보냈습니다"), a.title, "var(--accent)");
 };
 
+// 마우스·손가락으로 누른 단추에는 초점을 남기지 않는다. 첫 화면은 단축키로 쓰는 화면이라, 초점이 남으면 다음 키에 그 단추에
+// 초점 테두리가 잔영처럼 뜨고 Enter 가 그 단추를 다시 누른다. Tab 으로 옮긴 초점과 키로 누른 것(detail 0)은 그대로 두고,
+// 대화상자 안은 단축키를 듣지 않으니 건드리지 않는다. 눌러서 초점을 다른 데로 옮긴 단추(말 걸기 등)도 해당 없다.
+window.addEventListener("click", (e) => {
+  if (e.detail === 0) return;
+  const btn = e.target instanceof Element ? e.target.closest("button") : null;
+  if (btn && btn === document.activeElement && btn.closest("dialog") === null) btn.blur();
+});
+
 // 응답 글 안 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
 document.addEventListener("click", (e) => {
   const btn = e.target instanceof Element ? e.target.closest(".code-copy") : null;

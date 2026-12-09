@@ -53,6 +53,7 @@ header h1 { font: 700 16px var(--body); margin: 0 8px 0 0; }
 /* 섬들 — 화면에 다 들어오게 main.ts 가 칸 수(--cols)를 정한다. */
 #grid { flex: 1; min-height: 0; display: grid; gap: 4px 12px; padding: 0 16px calc(14px + env(safe-area-inset-bottom)); grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); }
 .world { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; color: inherit; text-decoration: none; -webkit-tap-highlight-color: transparent; container-type: size; }
+:where(button, a, summary, [tabindex]):focus-visible { outline: 2px solid #3b6ef5; outline-offset: 2px; }
 .world:focus-visible { outline: 3px solid #3b6ef5; outline-offset: -3px; border-radius: 18px; }
 /* 칸의 폭과 높이 중 모자란 쪽에 맞춘다. isolation 은 캐릭터의 z-index 가 섬 밖(덮개 위)으로 새지 않게 한다. */
 .isle { position: relative; width: min(100cqw, 100cqh * 720 / 520); aspect-ratio: 720 / 520; container-type: inline-size; transform-origin: 50% 48%; isolation: isolate; }
