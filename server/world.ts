@@ -335,6 +335,7 @@ export class World {
     view.lastPrompt = s.lastPrompt;
     view.lastCommand = s.lastCommand?.text;
     view.lastCommandAt = s.lastCommand?.at;
+    view.lastCommandOutput = s.lastCommand?.output;
     // 줄에는 꼬리표 달린 알림(<task-notification> 등)도 선다 — 사람이 친 것만 싣는다.
     const queued = s.queued?.filter((q) => q.trim() && !q.trimStart().startsWith("<"));
     view.queued = queued?.length ? queued : undefined;
@@ -419,6 +420,7 @@ export class World {
     if (typed?.command) {
       view.lastCommand = typed.command.text;
       view.lastCommandAt = typed.command.at;
+      view.lastCommandOutput = undefined;
     }
     // 대화를 비운 뒤로 로그가 움직이지 않았으면 그 로그는 지나간 대화다 — 새 지시가 가서 새 대화의 로그가 생길 때까지 빈 세션으로
     // 보인다. herdr 는 그동안 비우기 전의 세션을 그대로 알려 준다.
@@ -426,7 +428,7 @@ export class World {
       summary = undefined;
       harnessTitle = undefined;
       view.recent = [];
-      view.activity = view.lastPrompt = view.lastReply = view.pending = undefined;
+      view.activity = view.lastPrompt = view.lastReply = view.lastCommandOutput = view.pending = undefined;
       view.contextTokens = view.review = view.reviewSent = view.doc = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
       view.docName = undefined;
     }

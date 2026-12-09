@@ -360,6 +360,7 @@ export const en: Record<string, string> = {
   "이 하네스의 로그는 아직 읽지 못합니다. herdr 가 알려 준 제목과 상태만 보여 줍니다.": "Logs from this harness can't be read yet. Only the title and status from herdr are shown.",
   "마지막 지시": "Last prompt",
   "줄 선 지시": "Queued prompts",
+  "명령 결과": "Command output",
   "하던 일이 끊기는 대로 읽습니다": "Read at the next pause in the current work",
   "마지막 응답": "Last reply",
   "전체 화면": "Full screen",

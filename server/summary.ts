@@ -10,6 +10,7 @@ export const MAX_RECENT = 16;
 const MAX_ACTIVITY_CHARS = 220;
 const MAX_PROMPT_CHARS = 4000;
 const MAX_REPLY_CHARS = 8000;
+const MAX_COMMAND_OUTPUT_CHARS = 4000;
 /** 활동 하나의 원문을 보여 줄 때의 상한. */
 const MAX_DETAIL_CHARS = 64 * 1024;
 
@@ -32,8 +33,10 @@ export interface LogSummary {
   /**
    * 사람이 친 마지막 내장 명령(`/clear`, `/model sonnet`)이나 셸 명령(`!git pull`)과 그 행의 시각. 이런 명령은 지시가 아니라 lastPrompt 를 바꾸지 않으므로,
    * 월드에서 보낸 명령이 닿았는지는 이것으로 확인한다. `/clear` 는 새 로그의 첫 행으로 남는다.
+   * output 은 그 명령이 터미널에 찍은 결과다 — 모델의 응답이 아니라서 lastReply 에 넣지 않고(알림·제목·읽기 창이 그것을 쓴다)
+   * 명령에 달아 둔다. 그 뒤에 지시나 응답이 오면 지운다. 그래서 output 이 있으면 이 명령이 로그의 가장 새 일이다.
    */
-  lastCommand?: { text: string; at: string };
+  lastCommand?: { text: string; at: string; output?: string };
   lastReply?: string;
   /** 아직 끝나지 않은 응답의 앞부분(AGY). 다음 응답 글이 여기에 이어 붙는다. */
   replyHead?: string;
@@ -213,6 +216,21 @@ export function setPrompt(s: LogSummary, text: string): void {
 
 export function setReply(s: LogSummary, text: string): void {
   s.lastReply = clip(text.trim(), MAX_REPLY_CHARS);
+}
+
+// 터미널의 색·굵기 표시(`/context` 의 결과에 섞여 온다).
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/** 방금 친 명령이 찍은 결과를 그 명령에 단다. 색 표시는 걷어내고, 빈 결과는 달지 않는다. */
+export function setCommandOutput(s: LogSummary, raw: string): void {
+  if (!s.lastCommand) return;
+  const text = raw.replace(ANSI, "").replace(/[ \t]+$/gm, "").replace(/^\n+|\s+$/g, "");
+  if (text && text !== "(no content)") s.lastCommand.output = clip(text, MAX_COMMAND_OUTPUT_CHARS);
+}
+
+/** 명령 뒤에 지시나 응답이 왔다 — 그 명령의 결과는 더는 가장 새 일이 아니다. */
+export function dropCommandOutput(s: LogSummary): void {
+  if (s.lastCommand?.output !== undefined) s.lastCommand = { text: s.lastCommand.text, at: s.lastCommand.at };
 }
 
 const FILE_KEYS = ["file_path", "path", "notebook_path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath"];

@@ -114,6 +114,8 @@ export interface AgentView {
   /** 사람이 친 마지막 내장 명령(`/clear` 등)이나 셸 명령(`!git pull`, Claude Code)과 그 행의 시각. 지시가 아니어서 lastPrompt 로는 닿았는지 알 수 없다. */
   lastCommand?: string;
   lastCommandAt?: string;
+  /** 그 명령이 터미널에 찍은 결과(Claude Code). 명령 뒤로 지시도 응답도 없을 때만 있다 — 모델에게 가지 않는 명령의 유일한 답이다. */
+  lastCommandOutput?: string;
   /** 일하는 중에 보내 줄에 선 것들(Claude Code). 아직 들어가지 않아 마지막 지시가 아니지만, 보낸 지시가 닿았다는 표시다. */
   queued?: string[];
   lastReply?: string;

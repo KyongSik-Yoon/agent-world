@@ -11,11 +11,13 @@ import { join } from "node:path";
 import type { LogReader } from "../tail.ts";
 import {
   beginRow,
+  dropCommandOutput,
   emptySummary,
   isRecord,
   num,
   pendingRequest,
   pushActivity,
+  setCommandOutput,
   setPrompt,
   setReply,
   str,
@@ -114,6 +116,20 @@ function bashCommand(raw: string): string | undefined {
 }
 
 /**
+ * 명령의 결과 행에서 터미널에 찍힌 글을 꺼낸다. 결과 행이 아니면 undefined.
+ *   <local-command-stdout>…</local-command-stdout>            빗금 명령(실패하면 stderr)
+ *   <bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>  느낌표 셸 명령
+ * 내장 명령(`/model`)의 결과는 사용자 행으로, 모델에게 가지 않는 명령(`/context`, 플러그인 명령)의 결과는 system 행으로 남는다.
+ */
+function commandResult(raw: string): string | undefined {
+  const text = raw.trim();
+  const local = /^<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/.exec(text)?.[2];
+  if (local !== undefined) return local;
+  const bash = /^<bash-stdout>([\s\S]*)<\/bash-stdout>\s*<bash-stderr>([\s\S]*)<\/bash-stderr>$/.exec(text);
+  return bash ? [bash[1]!, bash[2]!].filter((v) => v.trim()).join("\n") : undefined;
+}
+
+/**
  * 여는 꼬리표와 닫는 꼬리표 사이를 걷어낸다. 닫는 꼬리표가 없으면 그대로 둔다.
  * 정규식의 게으른 되짚기로 하면 닫히지 않은 꼬리표가 많은 긴 글에서 걸리는 시간이 길이의 제곱으로 는다.
  */
@@ -140,8 +156,13 @@ export function claudeModelId(name: string): string {
  *   Set model to `Sonnet 5.5` for this session only with `low` effort
  *   Set model to `Opus 5.5` and saved as your default for new sessions
  *   Set effort level to low (saved as your default for new sessions): …
+ *
+ * 결과는 방금 친 명령(lastCommand)에도 단다 — `/context` 나 플러그인 명령(`/kickoff status`)처럼 모델에게 가지 않는 명령은
+ * 응답 행이 없어, 이것이 화면에 보일 유일한 답이다.
  */
 function feedCommandOutput(s: LogSummary, raw: string): void {
+  const result = commandResult(raw);
+  if (result !== undefined) setCommandOutput(s, result);
   // 결과 행은 이 꼬리표로 시작한다. 지시나 응답 안에 인용된 같은 글이 모델을 바꾸지 않게 맨 앞만 본다.
   const out = /^\s*<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/.exec(raw)?.[1];
   if (!out) return;
@@ -180,6 +201,7 @@ function feedAssistant(s: LogSummary, row: Record<string, unknown>, at: string):
       const text = str(part.text);
       if (text?.trim()) {
         setReply(s, text);
+        dropCommandOutput(s);
         pushActivity(s, "text", "", text, at);
       }
     } else if (part.type === "thinking") {
@@ -236,6 +258,7 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
     const text = userText(content);
     if (text) {
       setPrompt(s, text);
+      dropCommandOutput(s);
       s.promptQueued = false;
       noteReviewReply(s, text);
       s.sawPromptRow = true;
@@ -279,6 +302,7 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
   if (texts.length > 0 && human) {
     const text = texts.join("\n\n");
     setPrompt(s, text);
+    dropCommandOutput(s);
     s.promptQueued = false;
     noteReviewReply(s, text);
     s.sawPromptRow = true;
@@ -321,6 +345,7 @@ export const claudeReader: LogReader<LogSummary> = {
         const content = row.subtype === "local_command" && row.isSidechain !== true ? str(row.content) : undefined;
         const command = content && builtinCommand(content);
         if (command) s.lastCommand = { text: command, at };
+        else if (content) feedCommandOutput(s, content);
         break;
       }
       case "ai-title":

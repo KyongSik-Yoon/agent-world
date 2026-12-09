@@ -1203,6 +1203,7 @@ export class DetailPanel {
       ["now", nowEl],
       ["facts", this.facts(a)],
       ["actions", this.actions(a)],
+      ["command", a.lastCommand && a.lastCommandOutput ? this.commandSection(a.lastCommand, a.lastCommandOutput) : null],
       ["prompt", a.lastPrompt ? this.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
       ["queued", a.queued?.length ? this.queuedSection(a.queued) : null],
       ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply", a) : null],
@@ -1592,6 +1593,23 @@ export class DetailPanel {
     }
     const el = h("section", {}, head, box);
     this.sectionOf[key] = { stamp, el };
+    return el;
+  }
+
+  /**
+   * 방금 친 명령과 그 결과(`/context`, `/kickoff status`). 모델의 응답이 아니라서 "마지막 응답"을 바꾸지 않고 그 위에 따로 둔다 —
+   * 지시나 응답이 새로 오면 사라진다. 터미널에 찍힌 글이라 고정폭으로 보이고, 줄은 창 폭에서 접는다. 칸을 맞춘 결과(`/context` 의
+   * 표 — 줄 안에 빈칸이 셋 넘게 이어지거나 깊이 들여 쓴 줄이 있다)만 접지 않고 옆으로 민다. 접으면 칸이 무너진다.
+   */
+  private commandCache?: { stamp: string; el: HTMLElement };
+
+  private commandSection(command: string, output: string): HTMLElement {
+    const stamp = `${command}\u0000${output}`;
+    if (this.commandCache?.stamp === stamp) return this.commandCache.el;
+    const head = h("h3", {}, t("명령 결과"), h("span", { class: "hint", title: command }, command));
+    head.append(this.button(t("복사"), () => this.copy(output, t("명령 결과")), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }));
+    const el = h("section", { class: "command" }, head, h("pre", { class: /\S {3,}\S|^ {4,}\S/m.test(output) ? "prose grid" : "prose" }, output));
+    this.commandCache = { stamp, el };
     return el;
   }
 

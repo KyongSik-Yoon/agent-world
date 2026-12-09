@@ -1483,6 +1483,29 @@ kbd {
   border-left: 3px solid var(--accent);
 }
 
+/* 명령 결과의 머리 — 친 명령을 곁에 적는다. 긴 셸 명령은 한 줄에서 자른다. */
+.command h3 .hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+}
+
+/* 명령 결과 — 터미널에 찍힌 글이라 고정폭으로. 줄은 접고, 칸을 맞춘 결과(.grid)만 접지 않고 옆으로 민다. */
+.command pre.prose {
+  margin: 0;
+  max-height: 22em;
+  overflow: auto;
+  white-space: pre-wrap;
+  font: 12px/1.5 var(--mono);
+}
+
+.command pre.prose.grid {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
 .queued .prose + .prose {
   margin-top: 6px;
 }

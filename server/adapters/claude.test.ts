@@ -29,3 +29,74 @@ describe("claudeReader continued-in", () => {
     expect(claudeReader.ready(state)).toBe(false);
   });
 });
+
+describe("claudeReader 명령 결과", () => {
+  // 실제 로그에서 뽑은 행(쓰지 않는 칸만 뺐다). want 를 거쳐 넣는다 — 부기 행으로 걸러지면 feed 까지 오지 않는다.
+  const KICKOFF = `{"parentUuid": null, "isSidechain": false, "type": "system", "subtype": "local_command", "content": "<command-name>/kickoff</command-name>\\n            <command-message>kickoff</command-message>\\n            <command-args>status</command-args>", "level": "info", "timestamp": "2026-12-09T13:25:48.581Z", "isMeta": false}`;
+  const KICKOFF_OUT = `{"parentUuid": "a51b47d8-f121-4c3e-9dd3-ee8db68d383f", "isSidechain": false, "type": "system", "subtype": "local_command", "content": "<local-command-stdout>skill-knobs: /kickoff: model fable (SKILL.md 기본) · effort high (SKILL.md 기본)</local-command-stdout>", "level": "info", "timestamp": "2026-12-09T13:25:48.581Z", "isMeta": false}`;
+  const MODEL = `{"parentUuid": "078e3573-ddef-4706-b508-80f8ce011b84", "isSidechain": false, "type": "user", "message": {"role": "user", "content": "<command-name>/model</command-name>\\n            <command-message>model</command-message>\\n            <command-args></command-args>"}, "timestamp": "2026-12-05T05:56:51.575Z"}`;
+  const MODEL_OUT = `{"parentUuid": "8d84fdd9-ea91-4a2f-8900-def4df60b786", "isSidechain": false, "type": "user", "message": {"role": "user", "content": "<local-command-stdout>Set model to \`Fable 5.2\` for this session only with \`medium\` effort</local-command-stdout>"}, "timestamp": "2026-12-05T05:56:51.575Z"}`;
+  const row = (v: unknown) => JSON.stringify(v);
+  const prompt = (text: string) => row({ parentUuid: null, type: "user", message: { role: "user", content: text }, timestamp: "2026-12-09T13:20:00.000Z" });
+  const reply = (text: string) =>
+    row({ parentUuid: "p", type: "assistant", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text }], stop_reason: "end_turn" }, timestamp: "2026-12-09T13:21:00.000Z" });
+  const system = (content: string) => row({ parentUuid: "p", isSidechain: false, type: "system", subtype: "local_command", content, timestamp: "2026-12-09T13:26:00.000Z" });
+
+  function read(...lines: string[]) {
+    const state = claudeReader.init();
+    lines.forEach((line, i) => {
+      expect(claudeReader.want?.(line)).toBe(true);
+      claudeReader.feed(state, JSON.parse(line), i);
+    });
+    return state;
+  }
+
+  test("모델에게 가지 않는 명령(system 행)의 결과를 그 명령에 단다 — 지시·응답·일하는 중 표시는 그대로다", () => {
+    const s = read(prompt("고쳐 줘"), reply("고쳤습니다"), KICKOFF, KICKOFF_OUT);
+    expect(s.lastCommand).toEqual({ text: "/kickoff status", at: "2026-12-09T13:25:48.581Z", output: "skill-knobs: /kickoff: model fable (SKILL.md 기본) · effort high (SKILL.md 기본)" });
+    expect(s.lastPrompt).toBe("고쳐 줘");
+    expect(s.lastReply).toBe("고쳤습니다");
+    expect(s.turnOpen).toBe(false);
+  });
+
+  test("내장 명령(사용자 행)의 결과도 명령에 달고, 모델·effort 는 전처럼 읽으며 마지막 응답은 건드리지 않는다", () => {
+    const s = read(prompt("고쳐 줘"), reply("고쳤습니다"), MODEL, MODEL_OUT);
+    expect(s.lastCommand?.text).toBe("/model");
+    expect(s.lastCommand?.output).toBe("Set model to `Fable 5.2` for this session only with `medium` effort");
+    expect(s.model).toBe("claude-fable-5-2");
+    expect(s.effort).toBe("medium");
+    expect(s.lastReply).toBe("고쳤습니다");
+    expect(s.turnOpen).toBe(false);
+  });
+
+  test("명령 뒤에 지시나 응답이 오면 결과를 지운다 — 명령은 받음 확인에 쓰이므로 남긴다", () => {
+    const afterPrompt = read(KICKOFF, KICKOFF_OUT, prompt("다음 일"));
+    expect(afterPrompt.lastCommand).toEqual({ text: "/kickoff status", at: "2026-12-09T13:25:48.581Z" });
+    const afterReply = read(prompt("일"), KICKOFF, KICKOFF_OUT, reply("끝"));
+    expect(afterReply.lastCommand?.output).toBeUndefined();
+  });
+
+  test("색 표시를 걷어내고 칸을 맞춘 줄은 그대로 둔다. 빈 결과는 달지 않는다", () => {
+    const context = system("<local-command-stdout> \u001b[1mContext usage\u001b[22m\n\u001b[38;2;50;100;235m⛁ \u001b[38;2;120;120;120m⛶ \u001b[39m  Haiku 5.5\n</local-command-stdout>");
+    expect(read(system("<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>"), context).lastCommand?.output).toBe(
+      " Context usage\n⛁ ⛶   Haiku 5.5",
+    );
+    for (const empty of ["<local-command-stdout></local-command-stdout>", "<local-command-stdout>(no content)</local-command-stdout>"]) {
+      expect(read(KICKOFF, system(empty)).lastCommand?.output).toBeUndefined();
+    }
+  });
+
+  test("느낌표 셸 명령은 stdout 과 stderr 를 함께 단다. 실패한 빗금 명령은 stderr 를 단다", () => {
+    const bash = read(prompt("<bash-input>git pull</bash-input>"), prompt("<bash-stdout>Already up to date.</bash-stdout><bash-stderr>warning: x</bash-stderr>"));
+    expect(bash.lastCommand?.text).toBe("!git pull");
+    expect(bash.lastCommand?.output).toBe("Already up to date.\nwarning: x");
+    expect(read(KICKOFF, system("<local-command-stderr>Unknown skill</local-command-stderr>")).lastCommand?.output).toBe("Unknown skill");
+  });
+
+  test("명령 없이 온 결과 행과, 지시 안에 인용된 결과 꼬리표는 아무것도 달지 않는다", () => {
+    expect(read(KICKOFF_OUT).lastCommand).toBeUndefined();
+    const quoted = read(KICKOFF, prompt("이 출력 봐: <local-command-stdout>x</local-command-stdout>"));
+    expect(quoted.lastCommand?.output).toBeUndefined();
+    expect(quoted.lastPrompt).toContain("이 출력 봐");
+  });
+});
