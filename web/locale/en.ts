@@ -280,6 +280,7 @@ export const en: Record<string, string> = {
   "처음 화면": "Home",
   "다음 확인": "Next up",
   "주민 고르기": "Pick agent",
+  "아래·위 주민": "Next / previous agent",
   "말 걸기": "Talk",
   "터미널": "Terminal",
   "확인 완료": "Mark as seen",

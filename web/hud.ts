@@ -335,6 +335,19 @@ export class Hud {
   /** 목록에 지금 보이는 줄의 순서(위에서 아래로). Alt+숫자가 이 순서로 고른다. */
   rosterOrder: string[] = [];
 
+  /** 목록에서 지금 고른 줄의 아래(1)·위(-1) 줄. 고른 것이 목록에 없으면 맨 위(아래로)나 맨 아래(위로)에서 시작하고, 끝에서는 멈춘다. */
+  rosterStep(dir: 1 | -1): string | undefined {
+    const order = this.rosterOrder;
+    const at = this.selectedId === null ? -1 : order.indexOf(this.selectedId);
+    if (at < 0) return dir > 0 ? order[0] : order.at(-1);
+    return order[Math.min(order.length - 1, Math.max(0, at + dir))];
+  }
+
+  /** 키로 고른 줄이 목록 밖에 있으면 보이는 데까지만 굴린다. */
+  revealRow(id: string): void {
+    this.rows.get(id)?.el.scrollIntoView({ block: "nearest" });
+  }
+
   private renderRoster(): void {
     const all = this.snapshot!.agents;
     const agents = all.filter((a) => this.pass(a));

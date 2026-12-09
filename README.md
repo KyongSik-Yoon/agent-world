@@ -120,6 +120,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 | `R` | Read `desk-review` report | `T` | Cycle Day / Night theme |
 | `M` | Read `desk-look` document | `Esc` | Close active window / panel |
 | `A` | Read the last reply in a large view | `Alt`+`1`–`9` | Select the Nth agent in the roster, top to bottom |
+| `J` / `K` | Select the next / previous agent in the roster | | |
 
 Shortcuts are disabled while typing in an input or terminal.
 

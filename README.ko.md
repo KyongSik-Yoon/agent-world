@@ -120,6 +120,7 @@ herdr plugin install KyongSik-Yoon/agent-world
 | `R` | `desk-review` 리뷰 읽기 | `T` | 낮/밤 테마 전환 |
 | `M` | `desk-look` 문서 읽기 | `Esc` | 창/패널 닫기 |
 | `A` | 마지막 응답 크게 보기 | `Alt`+`1`–`9` | 목록의 위에서 N번째 주민 고르기 |
+| `J` / `K` | 목록의 아래·위 주민 고르기 | | |
 
 입력란이나 터미널에 글을 치는 동안에는 단축키가 동작하지 않습니다.
 

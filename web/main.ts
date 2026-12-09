@@ -37,6 +37,7 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [kbd("H"), " ", t("처음 화면")],
     [kbd("N"), " ", t("다음 확인")],
     [kbd("Alt"), "+", kbd("1–9"), " ", t("주민 고르기")],
+    [kbd("J"), " ", kbd("K"), " ", t("아래·위 주민")],
     [kbd("C"), " ", t("말 걸기")],
     [kbd("`"), " ", t("터미널")],
     [kbd("D"), " ", t("확인 완료")],
@@ -1077,6 +1078,17 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  // J/K: 목록에서 고른 줄의 아래·위 주민으로 옮긴다 — Alt+숫자가 닿지 않는 열째 줄부터도 키로 간다. 누르고 있으면 이어서 내려간다.
+  // 한글 상태에서도 같은 키가 되게 자판 자리(code)로 읽는다.
+  if ((e.code === "KeyJ" || e.code === "KeyK") && !e.shiftKey) {
+    const id = hud.rosterStep(e.code === "KeyJ" ? 1 : -1);
+    if (id) {
+      e.preventDefault();
+      select(id);
+      hud.revealRow(id);
+    }
+    return;
+  }
   switch (e.key.toLowerCase()) {
     case "c":
       if (hud.focusComposer()) e.preventDefault();
