@@ -36,6 +36,7 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [t("휠 확대")],
     [kbd("H"), " ", t("처음 화면")],
     [kbd("N"), " ", t("다음 확인")],
+    [kbd("Alt"), "+", kbd("1–9"), " ", t("주민 고르기")],
     [kbd("C"), " ", t("말 걸기")],
     [kbd("`"), " ", t("터미널")],
     [kbd("D"), " ", t("확인 완료")],
@@ -1061,6 +1062,18 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (typing) target.blur();
     else select(null);
+    return;
+  }
+  // Alt+숫자: 목록에 지금 보이는 줄을 위에서부터 세어 그 번째 주민을 고른다(herdr 의 alt+1..9 와 같은 손버릇). 입력란에서 치던 중에도
+  // 듣는다 — 고르고, 말 걸고, 다음 주민으로 넘어가는 흐름이 끊기지 않게. 다만 말 걸기 칸에 쓰던 글이 있으면 듣지 않는다 — 주민을
+  // 바꾸면 그 글이 사라진다. Alt 와 한글 입력기가 key 를 바꾸므로 code 로 읽는다.
+  const digit = /^Digit([1-9])$/.exec(e.code);
+  const drafting = target instanceof HTMLTextAreaElement && target.value !== "";
+  if (digit && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !drafting && target?.closest("dialog") == null) {
+    e.preventDefault();
+    if (e.repeat) return;
+    const id = hud.rosterOrder[Number(digit[1]) - 1];
+    if (id) select(id);
     return;
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;

@@ -332,6 +332,9 @@ export class Hud {
     }
   }
 
+  /** 목록에 지금 보이는 줄의 순서(위에서 아래로). Alt+숫자가 이 순서로 고른다. */
+  rosterOrder: string[] = [];
+
   private renderRoster(): void {
     const all = this.snapshot!.agents;
     const agents = all.filter((a) => this.pass(a));
@@ -358,6 +361,7 @@ export class Hud {
         children.push(this.row(a));
       }
     }
+    this.rosterOrder = [...shown];
     // 스냅샷에서 실제로 사라진 에이전트만 폐기하고, 상태·검색 필터로 일시 숨겨진 행은 유지해 토글 시 타일 재생성을 막는다.
     const alive = new Set(all.map((a) => a.id));
     for (const [id, entry] of this.rows) {
