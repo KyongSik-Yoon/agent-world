@@ -119,6 +119,7 @@ herdr plugin install KyongSik-Yoon/agent-world
 | `D` | 확인 완료 | `H` | 처음 화면으로 카메라 복귀 |
 | `R` | `desk-review` 리뷰 읽기 | `T` | 낮/밤 테마 전환 |
 | `M` | `desk-look` 문서 읽기 | `Esc` | 창/패널 닫기 |
+| `A` | 마지막 응답 크게 보기 | | |
 
 입력란이나 터미널에 글을 치는 동안에는 단축키가 동작하지 않습니다.
 

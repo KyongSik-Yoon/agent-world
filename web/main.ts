@@ -1098,6 +1098,11 @@ window.addEventListener("keydown", (e) => {
       if (a?.doc && a.status !== "blocked") planReader.open(a, "doc");
       break;
     }
+    case "a": {
+      const a = hud.selected;
+      if (a?.lastReply) planReader.open(a, "reply");
+      break;
+    }
     case "n":
       nextAttention();
       break;

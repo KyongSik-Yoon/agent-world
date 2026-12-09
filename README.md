@@ -119,6 +119,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 | `D` | Mark finished agent as seen | `H` | Reset camera home |
 | `R` | Read `desk-review` report | `T` | Cycle Day / Night theme |
 | `M` | Read `desk-look` document | `Esc` | Close active window / panel |
+| `A` | Read the last reply in a large view | | |
 
 Shortcuts are disabled while typing in an input or terminal.
 

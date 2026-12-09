@@ -1554,7 +1554,7 @@ export class DetailPanel {
         this.button(t("크게 보기"), () => this.callbacks.act({ type: "reply", agent: this.latestAgent(agent) }), {
           cls: "",
           icon: "expand",
-          title: t("마지막 응답을 큰 창으로 읽고 코멘트를 보냅니다"),
+          title: t("마지막 응답을 큰 창으로 읽고 코멘트를 보냅니다 (A)"),
         }),
       );
     }
