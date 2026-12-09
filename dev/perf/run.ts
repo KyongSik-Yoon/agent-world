@@ -454,6 +454,10 @@ async function startServer(dir: string, label: string, socket: string, extra: Re
 async function startChrome(): Promise<CDP> {
   const port = freePort();
   const profile = join(tmp, "chrome");
+  // Chrome 159+ 는 Linux power-saver 모드에서 새 임시 프로필에도 Energy Saver 를 자동 발동해 모든 프레임 싱크를 30Hz 로
+  // 제한한다(SendBeginFrameDecision: ThrottleRequested). 60Hz 기준 불변식 측정을 위해 측정용 임시 프로필에서만 끈다.
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, "Local State"), JSON.stringify({ performance_tuning: { battery_saver_mode: { state: 0 } } }));
   const chrome = Bun.spawn(
     [CHROME, "--headless=new", "--enable-gpu", "--use-angle=vulkan", "--ignore-gpu-blocklist", `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, "--window-size=1600,1000", "--force-device-scale-factor=1", "--no-first-run", "--no-default-browser-check", "about:blank"],
     { stdout: "ignore", stderr: "ignore" },
