@@ -113,4 +113,19 @@ describe("agyReader 컴팩션 요약", () => {
     expect(s.lastReply).toBe("수정을 마쳤습니다.");
     expect(s.compacted).toBe(false);
   });
+
+  test("마지막 USER_INPUT 뒤 로그가 기본 꼬리 창(384KB)을 넘어도 창을 키워 마지막 지시와 시각을 읽는다", async () => {
+    const padding = "x".repeat(450 * 1024);
+    const path = await writeLog([
+      userRow("완성도를 높여 줘", "2026-12-10T06:31:37Z"),
+      plannerRow("중간 결과", "2026-12-10T06:35:00Z", [{ name: "run_command", args: { output: JSON.stringify(padding) } }]),
+      plannerRow("감사를 마쳤습니다.", "2026-12-10T06:38:23Z"),
+    ]);
+
+    const tail = new TailedLog(path, agyReader);
+    await tail.refresh();
+    expect(tail.state.lastPrompt).toBe("완성도를 높여 줘");
+    expect(tail.state.lastPromptAt).toBe("2026-12-10T06:31:37Z");
+    expect(tail.state.lastReply).toBe("감사를 마쳤습니다.");
+  });
 });

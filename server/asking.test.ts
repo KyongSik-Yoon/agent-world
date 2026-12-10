@@ -265,6 +265,48 @@ describe("AGY SQLite 핸들 재사용 및 typedFor 캐시", () => {
     expect(await agy.typed!(a, cwd, { prompt: "A 의 첫 지시", at: iso(tA) }, 0)).toBeUndefined();
     expect((await agy.typed!(b, cwd, {}, 0))?.queued).toEqual(["B 의 첫 지시"]);
   });
+
+  test("typedFor 는 /clear·/resume 이전의 줄 선 지시를 비우고 /clear 뒤 새 대화 지시만 남긴다", async () => {
+    const agyHome = await mkdtemp(join(tmpdir(), "agent-world-agy-clear-"));
+    dirs.push(agyHome);
+    process.env.AGY_HOME = agyHome;
+
+    const cwd = "/tmp/clear-repo";
+    const s1 = "11111111-1111-1111-1111-111111111111";
+    const s2 = "22222222-2222-2222-2222-222222222222";
+    const now = Date.now();
+    const t0 = now - 60_000;
+    const historyPath = join(agyHome, "history.jsonl");
+    const writeRows = (rows: unknown[]) => writeFile(historyPath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    // 1) 직전 세션에 줄 선 지시가 있었더라도 /clear 를 실행하면 비워진다.
+    await writeRows([
+      { display: "이전 지시", timestamp: t0, workspace: cwd, conversationId: s1 },
+      { display: "/clear", timestamp: t0 + 10_000, type: "slash_command", workspace: cwd, conversationId: s1 },
+    ]);
+    const cleared = await agy.typed!(s1, cwd, {}, 0);
+    expect(cleared?.clearedAt).toBe(t0 + 10_000);
+    expect(cleared?.queued).toBeUndefined();
+
+    // 2) /clear 뒤 새 대화에서 이전 대화 마지막 지시와 같은 문구를 보내도 새 지시로 잡는다.
+    await Bun.sleep(320);
+    await writeRows([
+      { display: "이전 지시", timestamp: t0, workspace: cwd, conversationId: s1 },
+      { display: "/clear", timestamp: t0 + 10_000, type: "slash_command", workspace: cwd, conversationId: s1 },
+      { display: "이전 지시", timestamp: t0 + 20_000, workspace: cwd, conversationId: s2 },
+    ]);
+    const afterNew = await agy.typed!(s1, cwd, { prompt: "이전 지시", at: new Date(t0).toISOString() }, 0);
+    expect(afterNew?.queued).toEqual(["이전 지시"]);
+
+    // 3) /resume 로 전환해도 전환 이전의 줄 선 지시는 비워진다.
+    await Bun.sleep(320);
+    await writeRows([
+      { display: "남아 있던 지시", timestamp: t0, workspace: cwd, conversationId: s1 },
+      { display: "/resume", timestamp: t0 + 10_000, type: "slash_command", workspace: cwd, conversationId: s1 },
+    ]);
+    const resumed = await agy.typed!(s1, cwd, {}, 0);
+    expect(resumed?.queued).toBeUndefined();
+  });
 });
 
 describe("models.ts JSON·Codex 모델 캐시 및 herdr·seen 최적화", () => {

@@ -494,7 +494,7 @@ export class World {
       summary = undefined;
       harnessTitle = undefined;
       view.recent = [];
-      view.activity = view.lastPrompt = view.lastReply = view.lastCommandOutput = view.pending = undefined;
+      view.activity = view.lastPrompt = view.lastReply = view.lastCommandOutput = view.pending = view.queued = undefined;
       view.contextTokens = view.review = view.reviewSent = view.doc = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
       view.docName = undefined;
     }

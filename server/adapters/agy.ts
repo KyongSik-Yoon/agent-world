@@ -261,7 +261,9 @@ export const agyReader: LogReader<LogSummary> = {
         break;
     }
   },
-  ready: (s) => s.sawAssistant,
+  // 마지막 지시 행(USER_INPUT)까지 닿아야 마지막 지시와 그 시각(줄 선 지시 판별 기준)을 안다.
+  // 로그가 길면 처음 한 번만 꼬리 창을 키워 읽고, 그 뒤로는 덧붙은 바이트만 읽는다.
+  ready: (s) => s.sawAssistant && s.lastPrompt !== undefined,
 };
 
 // ── 입력 기록(history.jsonl) ─────────────────────────────────────────────────────────────────
@@ -395,16 +397,26 @@ async function typedFor(
     if (r.session && r.command && CLEARS.test(r.text)) {
       cleared = true;
       clearedAt = r.at;
+      queued.length = 0;
+      oldestQueuedAt = undefined;
     }
     // 비운 뒤에 그 대화를 다시 열었으면(`/resume`, `agy -c`) 화면에는 그 대화가 있다 — herdr 가 알려 주는 id 로 다시 친 것이 있거나
     // 옮겨 가는 명령을 쳤으면 비운 것을 잊고, 무엇이 열려 있는지는 herdr 의 세션을 믿는다.
     else if (clearedAt !== undefined && (r.session === sessionId || (r.command && SWITCHES.test(r.text)))) {
       cleared = false;
       clearedAt = undefined;
+      if (r.command && SWITCHES.test(r.text)) {
+        queued.length = 0;
+        oldestQueuedAt = undefined;
+      }
+    } else if (r.command && SWITCHES.test(r.text)) {
+      queued.length = 0;
+      oldestQueuedAt = undefined;
     }
     if (r.command) command = { text: r.text, at: String(r.at) };
     // 로그의 시각은 초 단위라 같은 초에 보낸 지시가 "뒤"로 보인다 — 글이 같으면 이미 지시로 적힌 것이다.
-    else if (r.at > since && head(r.text) !== logged) {
+    // `/clear` 뒤 새 대화에서 보낸 첫 지시는 비우기 전 대화의 마지막 지시와 우연히 같을 수 있어 그대로 싣는다.
+    else if (r.at > since && (clearedAt !== undefined || head(r.text) !== logged)) {
       queued.push(r.text);
       if (oldestQueuedAt === undefined || r.at < oldestQueuedAt) oldestQueuedAt = r.at;
     }
