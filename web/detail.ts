@@ -1907,7 +1907,8 @@ export class DetailPanel {
   private queuedSection(queued: string[]): HTMLElement {
     const stamp = queued.join("\u0000");
     if (this.queuedCache?.stamp === stamp) return this.queuedCache.el;
-    const head = h("h3", {}, t("줄 선 지시"), h("span", { class: "hint" }, t("하던 일이 끊기는 대로 읽습니다")));
+    const hint = t("하던 일이 끊기는 대로 읽습니다");
+    const head = h("h3", {}, t("줄 선 지시"), h("span", { class: "hint", title: hint }, hint));
     const el = h("section", { class: "queued" }, head, ...queued.map((q) => h("div", { class: "prose" }, prose(q))));
     this.queuedCache = { stamp, el };
     return el;
