@@ -150,12 +150,56 @@ const builder = new Builder({
 
 /** 휴대폰에서 목록 서랍을 펴 둔 채 골라 들어왔다 — 뒤로 가기로 상태 창을 닫으면 그 목록으로 돌아간다. */
 let cameFromRoster = false;
+/** 상태 창 안에서의 이동(집 보기·집 안 주민/셸/별채) 이력. 돌아갈 때 스크롤 위치도 함께 복원한다. */
+const DETAIL_HISTORY_MAX = 30;
+const detailHistory: Array<{ id: string; scrollTop: number }> = [];
+
+function targetLabel(snapshot: WorldSnapshot | undefined, id: string): string | null {
+  if (!snapshot) return null;
+  const agent = snapshot.agents.find((a) => a.id === id);
+  if (agent) return agent.title;
+  const pane = snapshot.panes.find((p) => p.id === id);
+  if (pane) return pane.label || pane.title || t("터미널");
+  if (id.startsWith("ws:")) return snapshot.workspaces.find((w) => workspaceKey(w.id) === id)?.label ?? null;
+  return null;
+}
+
+/** 스냅샷에서 사라진 대상과 연속·꼭대기 중복을 이력에서 걷어 내고, 이전 단추를 맞춘다. */
+function syncDetailBack(snapshot: WorldSnapshot | undefined = hud.latest): void {
+  if (snapshot) {
+    for (let i = detailHistory.length - 1; i >= 0; i -= 1) {
+      if (targetLabel(snapshot, detailHistory[i]!.id) === null) detailHistory.splice(i, 1);
+    }
+    for (let i = detailHistory.length - 1; i > 0; i -= 1) {
+      if (detailHistory[i]!.id === detailHistory[i - 1]!.id) detailHistory.splice(i, 1);
+    }
+    while (detailHistory.length > 0 && detailHistory.at(-1)!.id === selectedId) detailHistory.pop();
+  }
+  const top = detailHistory.at(-1);
+  hud.setDetailBack(top ? targetLabel(snapshot, top.id) : null);
+}
+
+/** 상태 창 안의 이전 화면으로 한 단계 돌아간다. 돌아갈 곳이 없으면 false. */
+function goBack(): boolean {
+  const snap = hud.latest;
+  while (detailHistory.length > 0) {
+    const prev = detailHistory.pop()!;
+    if (prev.id === selectedId) continue;
+    if (snap && targetLabel(snap, prev.id) === null) continue;
+    select(prev.id, true, "pop", prev.scrollTop);
+    return true;
+  }
+  syncDetailBack(snap);
+  return false;
+}
 
 /** fly 가 false 면 고르기만 바꾸고 카메라는 보던 자리에 둔다. */
-function select(id: string | null, fly = true): void {
+function select(id: string | null, fly = true, history: "clear" | "push" | "pop" = "clear", scrollTop?: number): void {
   // 상태 창이 열려 있는 동안에는 지우지 않는다 — 목록에서 들어온 뒤 알림을 눌러 다른 세션으로 옮겨 가도 돌아갈 곳은 목록이다.
-  if (id === null) cameFromRoster = false;
-  else if (document.body.dataset.roster === "open" && phoneLayout.matches) cameFromRoster = true;
+  if (id === null) {
+    cameFromRoster = false;
+    detailHistory.length = 0;
+  } else if (document.body.dataset.roster === "open" && phoneLayout.matches) cameFromRoster = true;
   // 이미 고른 캐릭터를 다시 고르면, 다른 데를 보고 있었을 때 그 자리를 다시 비춘다(장면이 판단한다).
   // 좁은 화면에서는 목록이 마을이나 상태 창을 덮고 있으므로, 고르면 접는다. 지금 보던 것을 다시 골라도 접는다.
   if (id) setRoster(false);
@@ -163,9 +207,18 @@ function select(id: string | null, fly = true): void {
     if (id) scene.select(id);
     return;
   }
+  if (id !== null) {
+    if (history === "push" && selectedId !== null) {
+      detailHistory.push({ id: selectedId, scrollTop: hud.detailScrollTop });
+      if (detailHistory.length > DETAIL_HISTORY_MAX) detailHistory.shift();
+    } else if (history === "clear") {
+      detailHistory.length = 0;
+    }
+  }
   selectedId = id;
   scene.select(id, fly);
-  hud.select(id);
+  hud.select(id, scrollTop);
+  syncDetailBack();
   syncBack();
 }
 
@@ -224,7 +277,10 @@ function hasReading(a: AgentView): boolean {
 function act(action: Action): void {
   switch (action.type) {
     case "select":
-      select(action.id);
+      select(action.id, true, action.push ? "push" : "clear");
+      break;
+    case "back":
+      goBack();
       break;
     case "open-herdr":
       void openInHerdr(action.agent);
@@ -604,6 +660,7 @@ function applyVisual(snapshot: WorldSnapshot): void {
   else hud.setConnection("logs", t("herdr 없음 — 로그만으로 표시 · {n}", { n: snapshot.agents.length }), snapshot.herdrError?.[lang] ?? "");
   scene.sync(snapshot);
   hud.update(snapshot);
+  syncDetailBack(snapshot);
   if (terminal.isOpen) {
     terminal.setPlan(snapshot.agents.some((a) => a.paneId === terminal.pane && hasReading(a)));
     // 보는 동안 pane 크기가 바뀌면(herdr 창을 나누거나 터미널 창을 키우면) 글자 크기를 다시 맞춘다.
@@ -860,6 +917,7 @@ function topLayer(): (() => void) | null {
   if (document.body.dataset.roster === "open" && phoneLayout.matches) return () => setRoster(false);
   if (selectedId !== null)
     return () => {
+      if (goBack()) return;
       const toRoster = cameFromRoster && phoneLayout.matches;
       select(null);
       if (toRoster) setRoster(true, true);

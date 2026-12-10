@@ -17,7 +17,8 @@ import { TermKeys, TermMouse, TermScreen } from "./term.ts";
 export type TargetKind = "workspace" | "tab" | "pane" | "agent";
 
 export type Action =
-  | { type: "select"; id: string | null }
+  | { type: "select"; id: string | null; push?: boolean }
+  | { type: "back" }
   | { type: "open-herdr"; agent: AgentView }
   | { type: "terminal"; paneId: string }
   | { type: "plan"; agent: AgentView }
@@ -145,10 +146,14 @@ export class DetailPanel {
   private skillLoading: string | null = null;
   private headKey = "";
   private headTile: Element | undefined;
+  /** 상태 창 안에서 이동한 직전 화면으로 돌아가는 단추 — 머리를 다시 지어도 표시 상태가 이어지게 보관한다. */
+  private readonly backBtn = h("button", { class: "btn icon detail-back", type: "button", hidden: "" }, icon("left"));
   /** 상태 창을 왼쪽 목록 옆까지 가로로 끝까지 늘이는 단추 — 머리를 다시 지어도 눌림 상태가 이어지게 보관한다. */
   private readonly wideBtn = h("button", { class: "btn icon detail-wide", type: "button" });
   /** 상태 창을 가로로 끝까지 늘여 두었는지. */
   private detailWide = false;
+  /** 이전 화면으로 돌아갈 때 복원할 본문 스크롤 위치. */
+  private restoreScrollTop: number | null = null;
   private headTitle: HTMLElement | undefined;
   private headSub: HTMLElement | undefined;
   /** 지금 목록에 보이는 스킬과 고른 줄. */
@@ -472,6 +477,7 @@ export class DetailPanel {
     });
     this.attachBtn.addEventListener("click", () => picker.click());
     this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
+    this.backBtn.addEventListener("click", () => this.callbacks.act({ type: "back" }));
     this.setDetailWide(stored(DETAIL_WIDE_KEY) === "1", false);
     this.wideBtn.addEventListener("click", () => this.setDetailWide(!this.detailWide));
     this.root.replaceChildren(this.head, this.body, this.dock, this.grip());
@@ -753,6 +759,28 @@ export class DetailPanel {
   /** 사용자가 하던 일을 끊지 않으려고 다시 그리기를 미뤄 두었다. */
   private held = false;
 
+  /** 지금 상태 창 본문의 세로 스크롤 위치(px). 이전 가기 이력에 함께 적어 둔다. */
+  get scrollTop(): number {
+    return this.body.scrollTop;
+  }
+
+  /** 다음 대상 전환 때 복원할 본문 스크롤 위치를 미리 넘겨 둔다. */
+  prepareScroll(top: number | undefined): void {
+    this.restoreScrollTop = top ?? null;
+  }
+
+  /** 돌아갈 이전 화면 이름을 받아 뒤로 가기 단추를 보이거나 숨긴다. null 이면 숨긴다. */
+  setBack(label: string | null): void {
+    this.backBtn.hidden = label === null;
+    if (label !== null) {
+      const text = t("이전 — {name}", { name: label });
+      if (this.backBtn.title !== text) {
+        this.backBtn.title = text;
+        this.backBtn.setAttribute("aria-label", text);
+      }
+    }
+  }
+
   focusComposer(): boolean {
     if (!this.docked) return false;
     this.input.focus();
@@ -943,7 +971,8 @@ export class DetailPanel {
     const scroll = this.pendingScroll;
     this.pendingScroll = null;
     if (!sameTarget) {
-      this.body.scrollTop = 0;
+      this.body.scrollTop = this.restoreScrollTop ?? 0;
+      this.restoreScrollTop = null;
     } else if (scroll?.captured) {
       this.body.scrollTop = scroll.captured.top;
       const pin = scroll.captured.pin;
@@ -1269,7 +1298,7 @@ export class DetailPanel {
     // 제목은 두 줄까지, 버금줄은 한 줄. 넘치는 글은 말풍선으로 다 보인다.
     this.headTitle = h("h2", { title }, title);
     this.headSub = h("p", { title: sub }, sub);
-    this.head.replaceChildren(roster, tile, h("div", { class: "d-title" }, this.headTitle, this.headSub), h("div", { class: "d-head-actions" }, this.wideBtn, close));
+    this.head.replaceChildren(roster, this.backBtn, tile, h("div", { class: "d-title" }, this.headTitle, this.headSub), h("div", { class: "d-head-actions" }, this.wideBtn, close));
     this.headKey = key;
     this.headTile = tile;
     return tile;
@@ -1709,7 +1738,7 @@ export class DetailPanel {
       const paneId = a.paneId;
       tools.append(
         this.tool("pencil", t("이 pane 의 이름을 바꿉니다"), () => this.callbacks.act({ type: "rename", kind: "pane", id: paneId, current: this.latestAgent(a).paneLabel ?? "", what: t("pane 이름") })),
-        this.tool("house", t("집 보기"), () => this.callbacks.act({ type: "select", id: workspaceKey(a.workspaceId) })),
+        this.tool("house", t("집 보기"), () => this.callbacks.act({ type: "select", id: workspaceKey(a.workspaceId), push: true })),
         this.tool("trash", t("이 pane 을 닫습니다 — 에이전트도 함께 꺼집니다"), () => this.callbacks.act({ type: "close", kind: "pane", id: paneId }), true),
       );
     }
@@ -2190,7 +2219,7 @@ export class DetailPanel {
       if (trackAgeId) ages.push({ el: subEl, agentId: trackAgeId });
       const el = h("button", { class: "prow", type: "button" }, tile, h("span", { class: "title" }, title), subEl);
       if (status) el.dataset.status = status;
-      el.addEventListener("click", () => this.callbacks.act({ type: "select", id }));
+      el.addEventListener("click", () => this.callbacks.act({ type: "select", id, push: true }));
       return el;
     };
     if (kin.length > 0) {

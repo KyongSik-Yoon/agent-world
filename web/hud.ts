@@ -220,6 +220,14 @@ export class Hud {
     this.panel.setDraft(paneId, text);
   }
 
+  get detailScrollTop(): number {
+    return this.panel.scrollTop;
+  }
+
+  setDetailBack(label: string | null): void {
+    this.panel.setBack(label);
+  }
+
   update(snapshot: WorldSnapshot): void {
     this.snapshot = snapshot;
     this.usage.update(snapshot.usage ?? EMPTY_USAGE);
@@ -236,8 +244,9 @@ export class Hud {
     if (this.conn.title !== why) this.conn.title = why;
   }
 
-  select(id: string | null): void {
+  select(id: string | null, scrollTop?: number): void {
     this.selectedId = id;
+    this.panel.prepareScroll(scrollTop);
     // 눌러서 고른 줄에는 초점이 남는다. 키로(J/K·Alt+숫자·N) 다른 주민으로 옮기면 그 줄에 초점 테두리가 잔영처럼 남으므로 거둔다.
     const held = document.activeElement;
     if (held instanceof HTMLElement && held.classList.contains("row") && held !== (id === null ? undefined : this.rows.get(id)?.el)) held.blur();

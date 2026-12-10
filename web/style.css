@@ -1059,9 +1059,13 @@ kbd {
 }
 
 /* 목록 꺼내기 — 휴대폰에서만 보인다(넓은 화면은 목록이 늘 옆에 있다). */
+.d-head .btn.roster-open,
+.d-head .btn.detail-back {
+  flex: none;
+}
+
 .d-head .btn.roster-open {
   display: none;
-  flex: none;
 }
 
 .d-body {

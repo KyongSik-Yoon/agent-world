@@ -412,6 +412,7 @@ export const en: Record<string, string> = {
   "pane 이름": "Pane name",
   "이 pane 의 이름을 바꿉니다": "Rename this pane",
   "집 보기": "View house",
+  "이전 — {name}": "Back — {name}",
   "이 pane 을 닫습니다 — 에이전트도 함께 꺼집니다": "Close this pane — the agent stops too",
   "접기": "Show less",
   "펼치기": "Show more",
