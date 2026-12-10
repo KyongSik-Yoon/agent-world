@@ -511,4 +511,8 @@ export const en: Record<string, string> = {
   "서버를 띄울 때 찍힌 주소(…/#k=열쇠)를 붙여 넣으세요. 이 브라우저가 기억합니다.": "Paste the address printed when the server started (…/#k=key). This browser will remember it.",
   "그 PC 의 Agent World 가 찍어 준 주소(…/#k=열쇠)나 열쇠를 붙여 넣으세요. 이 기기에 한 번만 넣으면 됩니다.": "Paste the address that machine's Agent World printed (…/#k=key), or just the key. You only do this once on this device.",
   "열쇠 모양이 아닙니다.": "That does not look like a key.",
+  "눌러서 크게 보기": "Click to zoom",
+  "붙인 이미지 크게 보기": "Zoom attached image",
+  "PNG·JPEG·GIF·WebP 이미지만 붙일 수 있습니다.": "Only PNG, JPEG, GIF, and WebP images are supported.",
+  "이미지가 너무 큽니다(최대 {n}MB).": "The image is too large (max {n}MB).",
 };

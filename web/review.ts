@@ -82,8 +82,14 @@ export class ReviewReader {
       const box = dlg.getBoundingClientRect();
       if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
     });
-    // 이 안에서 누른 키는 월드의 단축키도, 터미널로 가는 입력도 아니다.
-    dlg.addEventListener("keydown", (e) => e.stopPropagation());
+    // 이 안에서 누른 키는 월드의 단축키도, 터미널로 가는 입력도 아니다. Ctrl/⌘+Enter 는 바로 보낸다.
+    dlg.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if ((e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter") && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+        e.preventDefault();
+        void this.send();
+      }
+    });
     dlg.addEventListener("close", () => {
       dlg.remove();
       if (this.dlg !== dlg) return;
@@ -277,7 +283,7 @@ export class ReviewReader {
     const notesOnly = n === 0 && this.notes.size > 0;
     send.disabled = this.sending || (n === 0 && !notesOnly);
     send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : notesOnly ? t("의견 보내기") : n === 0 ? t("고칠 항목을 고르세요") : t("{n}건 고치게 하기", { n });
-    send.title = notesOnly ? t("항목마다 단 의견을 이 에이전트에게 보냅니다") : t("고른 항목을 고치라는 지시를 이 에이전트에게 보냅니다");
+    send.title = `${notesOnly ? t("항목마다 단 의견을 이 에이전트에게 보냅니다") : t("고른 항목을 고치라는 지시를 이 에이전트에게 보냅니다")} (Ctrl+Enter)`;
   }
 
   /**

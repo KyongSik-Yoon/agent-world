@@ -190,7 +190,7 @@ function cells(line: string): string[] {
 
 const TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
 const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
-const FENCE = /^\s*(```|~~~)/;
+const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
 
 /**
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄.
@@ -222,12 +222,19 @@ export function prose(text: string, base?: number): DocumentFragment {
     if (fence) {
       const body: string[] = [];
       const start = i;
+      const mark = fence[1]!;
+      const rawLang = (fence[2] ?? "").replace(/[^\w.+#:/-]/g, "").slice(0, 32);
+      const closeRe = new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`);
       i += 1;
-      while (i < lines.length && !lines[i]!.trim().startsWith(fence[1]!)) body.push(lines[i++]!);
-      i += 1;
-      // 복사 단추는 pre 옆 제 칸에 둔다 — 긴 줄을 옆으로 밀어도 단추는 제자리에 있고 글을 가리지 않는다. 누르는 일은 main.ts 가 한 곳에서 받는다.
-      const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사") }, icon("copy"));
-      frag.append(tag(h("div", { class: "code" }, h("pre", {}, h("code", {}, body.join("\n"))), copy), start, i - 1));
+      while (i < lines.length && !closeRe.test(lines[i]!)) body.push(lines[i++]!);
+      if (i < lines.length) i += 1;
+      // 복사 단추는 누르는 일을 main.ts 가 한 곳에서 받는다. 언어 태그가 있으면 상단 헤더에 배치한다.
+      const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사"), "aria-pressed": "false" }, icon("copy"));
+      const pre = h("pre", {}, h("code", {}, body.join("\n")));
+      const box = rawLang
+        ? h("div", { class: "code has-lang" }, h("div", { class: "code-head" }, h("span", { class: "code-lang" }, rawLang), copy), pre)
+        : h("div", { class: "code" }, pre, copy);
+      frag.append(tag(box, start, i - 1));
       continue;
     }
 

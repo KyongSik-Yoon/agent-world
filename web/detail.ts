@@ -97,6 +97,10 @@ function logKey(a: Activity, n: number): string {
 const OMITTED = /<truncated omitted_approx_tokens="(\d+)"\s*\/>/g;
 /** 한 번에 붙일 수 있는 이미지 수(서버의 MAX_IMAGES 와 같다). */
 const MAX_SHOTS = 8;
+/** 서버가 받는 최대 이미지 크기(server/images.ts MAX_IMAGE_BYTES 와 같다). */
+const MAX_SHOT_BYTES = 10 * 1024 * 1024;
+/** 서버가 허용하는 이미지 형식(server/images.ts sniff 와 같다). */
+const SHOT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
 const MAX_LOG_TEXT = 30;
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
@@ -166,6 +170,8 @@ export class DetailPanel {
   /** 보낼 말에 붙인 이미지들. id 는 서버가 맡아 준 뒤에 생긴다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
   private shots: Array<{ id?: string; url: string; el: HTMLElement }> = [];
+  /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
+  private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
   /** 지어 둔 질문 카드와 그 내용(askCard). */
   private asked: { sig: string; pending: PendingRequest | undefined; el: HTMLElement } | undefined;
@@ -454,25 +460,51 @@ export class DetailPanel {
     });
     this.sendBtn.addEventListener("click", () => void this.submit());
     // 이미지는 붙여넣거나, 끌어다 놓거나, 클립 단추로 고른다. 글 붙여넣기는 건드리지 않는다.
-    const images = (list: FileList | undefined | null): File[] => [...(list ?? [])].filter((f) => f.type.startsWith("image/"));
+    const allFiles = (list: FileList | undefined | null): File[] => [...(list ?? [])];
+    const imageFiles = (list: FileList | undefined | null): File[] => allFiles(list).filter((f) => f.type.startsWith("image/"));
     this.input.addEventListener("paste", (e) => {
-      const files = images(e.clipboardData?.files);
+      const files = imageFiles(e.clipboardData?.files);
       if (files.length === 0 || !this.docked?.agent) return;
       e.preventDefault();
       this.attach(files);
+    });
+    // 에이전트를 골라 둔 상태에서는 입력창에 초점이 없어도 Ctrl+V 로 클립보드 이미지를 바로 첨부한다.
+    window.addEventListener("paste", (e) => {
+      if (!this.docked?.agent || this.dock.hidden || this.covered || document.querySelector("dialog[open]")) return;
+      if (e.target === this.input) return;
+      if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, [contenteditable]")) return;
+      const files = imageFiles(e.clipboardData?.files);
+      if (files.length === 0) return;
+      e.preventDefault();
+      this.attach(files);
+    });
+    let dragDepth = 0;
+    const clearDrag = (): void => {
+      dragDepth = 0;
+      this.dock.classList.remove("dragging");
+    };
+    this.dock.addEventListener("dragenter", (e) => {
+      if (!this.docked?.agent || !e.dataTransfer?.types.includes("Files")) return;
+      dragDepth += 1;
+      this.dock.classList.add("dragging");
     });
     this.dock.addEventListener("dragover", (e) => {
       if (this.docked?.agent && e.dataTransfer?.types.includes("Files")) e.preventDefault();
     });
+    this.dock.addEventListener("dragleave", () => {
+      if (dragDepth > 0 && (dragDepth -= 1) === 0) this.dock.classList.remove("dragging");
+    });
     this.dock.addEventListener("drop", (e) => {
-      const files = images(e.dataTransfer?.files);
-      if (files.length === 0 || !this.docked?.agent) return;
+      clearDrag();
+      if (!this.docked?.agent) return;
+      const dropped = allFiles(e.dataTransfer?.files);
+      if (dropped.length === 0) return;
       e.preventDefault();
-      this.attach(files);
+      this.attach(dropped);
     });
     const picker = h("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: "", hidden: "" });
     picker.addEventListener("change", () => {
-      this.attach(images(picker.files));
+      this.attach(allFiles(picker.files));
       picker.value = "";
     });
     this.attachBtn.addEventListener("click", () => picker.click());
@@ -1157,15 +1189,28 @@ export class DetailPanel {
   private attach(files: File[]): void {
     const target = this.docked;
     if (!target?.agent) return;
+    let attached = false;
     for (const file of files) {
+      if (!SHOT_TYPES.has(file.type)) {
+        this.setNote(t("PNG·JPEG·GIF·WebP 이미지만 붙일 수 있습니다."), "err");
+        continue;
+      }
+      if (file.size > MAX_SHOT_BYTES) {
+        this.setNote(t("이미지가 너무 큽니다(최대 {n}MB).", { n: MAX_SHOT_BYTES / 1024 / 1024 }), "err");
+        continue;
+      }
       if (this.shots.length >= MAX_SHOTS) {
         this.setNote(t("이미지는 한 번에 {n}장까지 붙일 수 있습니다.", { n: MAX_SHOTS }), "err");
         break;
       }
+      attached = true;
       const url = URL.createObjectURL(file);
-      const remove = h("button", { type: "button", title: t("이미지 빼기"), "aria-label": t("이미지 빼기") }, icon("close"));
-      const shot: (typeof this.shots)[number] = { url, el: h("div", { class: "shot busy" }, h("img", { src: url, alt: t("붙인 이미지") }), remove) };
+      const remove = h("button", { class: "shot-del", type: "button", title: t("이미지 빼기"), "aria-label": t("이미지 빼기") }, icon("close"));
+      const open = h("button", { class: "shot-open", type: "button", title: t("눌러서 크게 보기"), "aria-label": t("붙인 이미지 크게 보기") }, h("img", { src: url, alt: t("붙인 이미지") }));
+      open.addEventListener("click", () => this.openShotPreview(url));
+      const shot: (typeof this.shots)[number] = { url, el: h("div", { class: "shot busy" }, open, remove) };
       const drop = () => {
+        if (this.shotDlg?.url === url) this.shotDlg.dlg.close();
         this.shots = this.shots.filter((s) => s !== shot);
         shot.el.remove();
         URL.revokeObjectURL(url);
@@ -1187,10 +1232,40 @@ export class DetailPanel {
         },
       );
     }
-    this.input.focus();
+    if (attached) this.input.focus();
+  }
+
+  /** 붙인 이미지 썸네일을 눌러 원본 비율로 크게 본다. */
+  private openShotPreview(url: string): void {
+    this.shotDlg?.dlg.close();
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
+    const dlg = h(
+      "dialog",
+      { class: "dlg shot-dlg", "aria-label": t("붙인 이미지 크게 보기") },
+      h("header", {}, h("b", {}, t("붙인 이미지")), close),
+      h("div", { class: "shot-stage" }, h("img", { src: url, alt: t("붙인 이미지") })),
+    );
+    close.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("click", (e) => {
+      if (e.target !== dlg) return;
+      const box = dlg.getBoundingClientRect();
+      if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
+    });
+    dlg.addEventListener("keydown", (e) => e.stopPropagation());
+    dlg.addEventListener("close", () => {
+      if (this.shotDlg?.dlg === dlg) this.shotDlg = null;
+      dlg.remove();
+      if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
+    });
+    this.shotDlg = { dlg, url };
+    document.body.append(dlg);
+    dlg.showModal();
+    close.focus();
   }
 
   private clearShots(): void {
+    this.shotDlg?.dlg.close();
     for (const shot of this.shots) URL.revokeObjectURL(shot.url);
     this.shots = [];
     this.shotsEl.replaceChildren();

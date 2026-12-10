@@ -37,6 +37,29 @@ export class ApiError extends Error {
   }
 }
 
+/** 서버 오류 응답에서 JSON error/code 또는 짧은 평문 본문을 손실 없이 추출한다. */
+export async function parseErrorBody(res: Response): Promise<{ message: string; code?: string }> {
+  const ct = res.headers.get("content-type") ?? "";
+  const raw = await res.text().catch(() => "");
+  if (ct.includes("json") || raw.trimStart().startsWith("{")) {
+    try {
+      const data = JSON.parse(raw) as { error?: string; code?: string };
+      if (data && typeof data === "object") {
+        return { message: data.error || `HTTP ${res.status}`, code: data.code };
+      }
+    } catch {
+      // 깨진 JSON 이면 아래 평문 폴백으로 처리한다.
+    }
+  }
+  const plain = raw.replace(/\s+/g, " ").trim();
+  // 프록시 HTML 오류 페이지(<!doctype html> 등)는 그대로 노출하지 않는다.
+  if (plain && !plain.startsWith("<")) {
+    const clip = plain.length > 200 ? `${plain.slice(0, 199)}…` : plain;
+    return { message: clip };
+  }
+  return { message: `HTTP ${res.status}` };
+}
+
 /** keepalive 는 페이지가 닫히는 중에도 요청을 마저 보낸다(pagehide). */
 export async function post<T = Record<string, unknown>>(path: string, body: Record<string, unknown>, keepalive = false): Promise<T> {
   let res: Response;
@@ -45,9 +68,11 @@ export async function post<T = Record<string, unknown>>(path: string, body: Reco
   } catch {
     throw new ApiError(t("서버에 닿지 못했습니다."));
   }
-  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-  if (!res.ok) throw new ApiError(data.error ?? `HTTP ${res.status}`, data.code, res.status);
-  return data as T;
+  if (!res.ok) {
+    const err = await parseErrorBody(res);
+    throw new ApiError(err.message, err.code, res.status);
+  }
+  return (await res.json().catch(() => ({}))) as T;
 }
 
 /** 입력창에 붙인 이미지를 서버에 맡기고, 지시를 보낼 때 쓸 이름을 받는다. */
@@ -58,16 +83,27 @@ export async function uploadImage(paneId: string, image: Blob): Promise<string> 
   } catch {
     throw new ApiError(t("서버에 닿지 못했습니다."));
   }
+  if (!res.ok) {
+    const err = await parseErrorBody(res);
+    throw new ApiError(err.message, err.code, res.status);
+  }
   const data = (await res.json().catch(() => ({}))) as { id?: string; error?: string; code?: string };
-  if (!res.ok || !data.id) throw new ApiError(data.error ?? `HTTP ${res.status}`, data.code, res.status);
+  if (!data.id) throw new ApiError(data.error ?? `HTTP ${res.status}`, data.code, res.status);
   return data.id;
 }
 
 export async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path, { headers: headers() });
-  const data = (await res.json().catch(() => ({}))) as { error?: string };
-  if (!res.ok) throw new ApiError(data.error ?? `HTTP ${res.status}`, undefined, res.status);
-  return data as T;
+  let res: Response;
+  try {
+    res = await fetch(path, { headers: headers() });
+  } catch {
+    throw new ApiError(t("서버에 닿지 못했습니다."));
+  }
+  if (!res.ok) {
+    const err = await parseErrorBody(res);
+    throw new ApiError(err.message, err.code, res.status);
+  }
+  return (await res.json().catch(() => ({}))) as T;
 }
 
 export interface KeyInput {

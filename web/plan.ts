@@ -300,7 +300,7 @@ export class PlanReader {
     });
     // Ctrl/⌘+Enter 로 보낸다. 그냥 Enter 는 줄바꿈이다 — 여러 줄로 적는 일이 많다.
     note.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      if ((e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter") && (e.ctrlKey || e.metaKey) && !e.isComposing) {
         e.preventDefault();
         void this.send(a);
       }
@@ -366,7 +366,7 @@ export class PlanReader {
 
   /** 원문 전체를 클립보드에 복사하고 모달 헤더 단추에 짧은 확인 표시를 띄운다(토스트는 모달 뒤에 깔려 보이지 않는다). */
   private copyText(): void {
-    const text = this.plan?.text;
+    const text = this.pendingReply ?? this.plan?.text;
     const btn = this.copyBtn;
     if (!text || !btn) return;
     void navigator.clipboard.writeText(text).then(

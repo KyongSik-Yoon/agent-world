@@ -17,6 +17,7 @@ import { swipeToClose } from "./sheet.ts";
 import { PlanReader } from "./plan.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
 import { ReviewReader } from "./review.ts";
+import { resolveGlobalShortcut } from "./shortcuts.ts";
 import { TermOverlay, loadTermTheme } from "./term.ts";
 import type { Theme } from "./world/environment.ts";
 import { WorldScene } from "./world/scene.ts";
@@ -131,12 +132,28 @@ window.addEventListener("click", (e) => {
 });
 
 // 응답 글 안 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
+const codeCopyTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 document.addEventListener("click", (e) => {
-  const btn = e.target instanceof Element ? e.target.closest(".code-copy") : null;
-  const code = btn?.parentElement?.querySelector("pre > code")?.textContent;
+  const btn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".code-copy") : null;
+  const code = btn?.closest(".code")?.querySelector("pre > code")?.textContent;
   if (!btn || code == null) return;
   navigator.clipboard.writeText(code).then(
-    () => hud.toast(t("복사했습니다"), t("코드"), "var(--accent)"),
+    () => {
+      btn.replaceChildren(icon("check"));
+      btn.dataset.copied = "1";
+      btn.setAttribute("aria-pressed", "true");
+      clearTimeout(codeCopyTimers.get(btn));
+      codeCopyTimers.set(
+        btn,
+        setTimeout(() => {
+          btn.replaceChildren(icon("copy"));
+          delete btn.dataset.copied;
+          btn.setAttribute("aria-pressed", "false");
+          codeCopyTimers.delete(btn);
+        }, 1400),
+      );
+      if (!btn.closest("dialog")) hud.toast(t("복사했습니다"), t("코드"), "var(--accent)");
+    },
     () => hud.toast(t("복사하지 못했습니다"), t("코드"), "var(--blocked)"),
   );
 });
@@ -1164,11 +1181,12 @@ window.addEventListener("keydown", (e) => {
     }
     return;
   }
-  switch (e.key.toLowerCase()) {
-    case "c":
+  // 한글 IME 상태에서도 같은 자판 자리로 동작하도록 물리 키(e.code)로 해석한다.
+  switch (resolveGlobalShortcut(e)) {
+    case "compose":
       if (hud.focusComposer()) e.preventDefault();
       break;
-    case "`": {
+    case "terminal": {
       const paneId = hud.selectedPaneId;
       if (paneId) {
         e.preventDefault();
@@ -1176,44 +1194,44 @@ window.addEventListener("keydown", (e) => {
       }
       break;
     }
-    case "b":
+    case "build":
       if (!buildBtn.hidden) {
         e.preventDefault();
         builder.newHouse();
       }
       break;
-    case "d": {
+    case "seen": {
       const a = hud.selected;
       if (a?.status === "done") markSeen(a, false);
       break;
     }
-    case "r": {
+    case "review": {
       const a = hud.selected;
       // 상태 창의 카드와 같은 조건 — 확인 필요일 때는 질문 카드가 먼저다.
       if (a?.review && a.status !== "blocked") reviewReader.open(a);
       break;
     }
-    case "m": {
+    case "doc": {
       const a = hud.selected;
       if (a?.doc && a.status !== "blocked") planReader.open(a, "doc");
       break;
     }
-    case "a": {
+    case "reply": {
       const a = hud.selected;
       if (a?.lastReply) planReader.open(a, "reply");
       break;
     }
-    case "n":
+    case "next":
       nextAttention();
       break;
-    case "h":
+    case "home":
       select(null);
       scene.overview();
       break;
-    case "t":
+    case "theme":
       themeBtn.click();
       break;
-    case "/":
+    case "search":
       e.preventDefault();
       hud.focusSearch();
       break;
