@@ -15,6 +15,7 @@ import { LIVE_MODEL_KINDS, type ModelCatalog, type ModelChoice } from "../shared
 import { claudeModelId } from "./adapters/claude.ts";
 import { claudeComposer, squash } from "./composer.ts";
 import { herdrInput, herdrRaw, herdrScreen, herdrTerm } from "./herdr.ts";
+import { stateDir, writePrivate } from "./key.ts";
 import { L, type Text } from "./text.ts";
 
 export class ModelError extends Error {
@@ -103,12 +104,34 @@ async function codexModels(): Promise<ModelChoice[]> {
   return out;
 }
 
-/** `agy models` 를 묻는 데는 네트워크를 거쳐 1~2초가 걸린다. 한동안 기억해 둔다. */
+/**
+ * `agy models` 를 묻는 데는 네트워크를 거쳐 2~3초가 걸린다. 한동안 기억해 두고, 묵은 뒤에도 가진 목록을 먼저 내준 다음 뒤에서
+ * 다시 묻는다 — 창을 열 때마다 모델 칸이 그만큼 늦게 차지 않게. 서버를 다시 띄워도 기다리지 않도록 파일에도 적어 둔다.
+ */
 const AGY_TTL_MS = 10 * 60_000;
 const AGY_RETRY_MS = 30_000;
 const AGY_TIMEOUT_MS = 20_000;
 let agyCache: { at: number; ttl: number; models: ModelChoice[] } | undefined;
 let agyLoading: Promise<ModelChoice[]> | undefined;
+let agyKeptRead: Promise<void> | undefined;
+
+function agyKeptFile(): string {
+  return join(stateDir(), "agy-models.json");
+}
+
+/** 파일에 적어 둔 목록. 모양이 다르면 없는 것으로 친다. */
+export function parseKeptAgyModels(raw: string): ModelChoice[] {
+  try {
+    const body = JSON.parse(raw) as { models?: unknown };
+    if (!Array.isArray(body.models)) return [];
+    return body.models.filter(
+      (m): m is ModelChoice =>
+        !!m && typeof m.id === "string" && typeof m.label === "string" && Array.isArray(m.efforts) && m.efforts.every((e: unknown) => typeof e === "string"),
+    );
+  } catch {
+    return [];
+  }
+}
 
 /**
  * agy 는 수준을 모델 id 에 붙여 둔다(`claude-opus-5-5-high` · "Claude Opus 5.5 (High)"). 수준을 뗀 것끼리 묶어 한 모델로 보인다.
@@ -131,12 +154,12 @@ export function groupAgyModels(output: string): ModelChoice[] {
   return [...families.values()];
 }
 
-async function agyModels(): Promise<ModelChoice[]> {
-  if (agyCache && Date.now() - agyCache.at < agyCache.ttl) return agyCache.models;
+async function askAgyModels(): Promise<ModelChoice[]> {
   agyLoading ??= (async () => {
     let models: ModelChoice[] = [];
     try {
-      const bin = Bun.which("agy");
+      // Bun.which 는 뜰 때의 PATH 를 기억한다. 지금의 PATH 로 찾는다.
+      const bin = Bun.which("agy", { PATH: process.env.PATH ?? "" });
       if (bin) {
         const proc = Bun.spawn([bin, "models"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
         const timer = setTimeout(() => proc.kill(), AGY_TIMEOUT_MS);
@@ -147,12 +170,34 @@ async function agyModels(): Promise<ModelChoice[]> {
     } catch {
       // 못 읽으면 빈 목록 — 화면은 모델 칸을 감추고 실행 인자 칸만 둔다.
     }
-    agyCache = { at: Date.now(), ttl: models.length > 0 ? AGY_TTL_MS : AGY_RETRY_MS, models };
-    return models;
+    if (models.length > 0) {
+      agyCache = { at: Date.now(), ttl: AGY_TTL_MS, models };
+      void writePrivate(agyKeptFile(), JSON.stringify({ models })).catch(() => {});
+    } else {
+      // 잠깐 못 물은 것으로 가진 목록을 버리지 않는다. 곧 다시 묻는다.
+      agyCache = { at: Date.now(), ttl: AGY_RETRY_MS, models: agyCache?.models ?? [] };
+    }
+    return agyCache.models;
   })().finally(() => {
     agyLoading = undefined;
   });
   return agyLoading;
+}
+
+async function agyModels(): Promise<ModelChoice[]> {
+  if (!agyCache) {
+    // 서버가 뜬 뒤 처음: 지난번에 적어 둔 목록을 묵은 것으로 들인다(바로 내주고, 아래에서 다시 묻는다).
+    agyKeptRead ??= readFile(agyKeptFile(), "utf8")
+      .then((raw) => {
+        const models = parseKeptAgyModels(raw);
+        if (!agyCache && models.length > 0) agyCache = { at: 0, ttl: AGY_TTL_MS, models };
+      })
+      .catch(() => {});
+    await agyKeptRead;
+  }
+  if (agyCache && Date.now() - agyCache.at < agyCache.ttl) return agyCache.models;
+  const asking = askAgyModels();
+  return agyCache && agyCache.models.length > 0 ? agyCache.models : asking;
 }
 
 let agySplitAskedAt = 0;
