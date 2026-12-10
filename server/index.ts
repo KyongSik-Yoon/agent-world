@@ -13,7 +13,7 @@ import type { AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts
 import { controlRoutes } from "./control.ts";
 import { fontRoutes } from "./fonts.ts";
 import { termFontRoutes } from "./termfont.ts";
-import { MAX_IMAGE_BYTES } from "./images.ts";
+import { MAX_FILE_BYTES } from "./files.ts";
 import { herdrAlive, herdrFocus, herdrScreen, herdrSessionName, herdrSessionTag, herdrSocketPath } from "./herdr.ts";
 import { raiseHerdrWindow } from "./raise.ts";
 import { addressFile, isOurs, type Address } from "./address.ts";
@@ -575,8 +575,8 @@ const listen = (at: number) =>
   port: at,
   // 같은 포트를 여러 프로세스가 나눠 쓰지 않는다. 나눠 쓰면 요청이 서로 다른 herdr 에 붙은 서버들 사이를 오간다.
   reusePort: false,
-  // 가장 큰 요청은 이미지 한 장(10MB)이다. 그보다 훨씬 큰 본문은 읽기 전에 끊는다.
-  maxRequestBodySize: MAX_IMAGE_BYTES + 1024 * 1024,
+  // 가장 큰 요청은 붙인 파일 하나(50MB)다. 그보다 훨씬 큰 본문은 읽기 전에 끊는다.
+  maxRequestBodySize: MAX_FILE_BYTES + 1024 * 1024,
   idleTimeout: 0,
   // 평소에는 한 번 묶어 압축해 둔 번들을 내보낸다. 화면을 고치는 동안에는 AGENT_WORLD_DEV=1 로 띄운다.
   development: DEV,

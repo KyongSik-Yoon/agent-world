@@ -4,13 +4,13 @@
 // 스냅샷이 올 때마다 위쪽(머리·본문)은 다시 그리지만, 아래쪽 도크(빠른 키·입력창)는 고른 대상이 바뀔 때만
 // 새로 만든다 — 치고 있던 글과 초점이 스냅샷에 쓸려 가지 않게.
 import { type Activity, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type SkillView, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
-import { ApiError, get, headers, post, sendInput, uploadImage } from "./api.ts";
+import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
-import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, shortPath, statusAge, tokens } from "./format.ts";
+import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
 
@@ -95,11 +95,13 @@ function logKey(a: Activity, n: number): string {
 
 /** Codex 가 긴 지시를 기록할 때 가운데를 비우고 남기는 표식. */
 const OMITTED = /<truncated omitted_approx_tokens="(\d+)"\s*\/>/g;
-/** 한 번에 붙일 수 있는 이미지 수(서버의 MAX_IMAGES 와 같다). */
+/** 한 번에 붙일 수 있는 파일 수(서버의 MAX_FILES 와 같다). */
 const MAX_SHOTS = 8;
-/** 서버가 받는 최대 이미지 크기(server/images.ts MAX_IMAGE_BYTES 와 같다). */
+/** 서버가 받는 최대 이미지 크기(server/files.ts MAX_IMAGE_BYTES 와 같다). */
 const MAX_SHOT_BYTES = 10 * 1024 * 1024;
-/** 서버가 허용하는 이미지 형식(server/images.ts sniff 와 같다). */
+/** 이미지가 아닌 파일의 최대 크기(server/files.ts MAX_FILE_BYTES 와 같다). */
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** 서버가 이미지로 치는 형식(server/files.ts sniff 와 같다) — 작은 그림으로 보인다. 그 밖의 파일은 이름과 크기로 보인다. */
 const SHOT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
 const MAX_LOG_TEXT = 30;
@@ -142,7 +144,7 @@ export class DetailPanel {
   private readonly quick = h("div", { class: "quick" });
   private readonly input = h("textarea", { rows: "1", spellcheck: "false" });
   private readonly sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
-  private readonly attachBtn = h("button", { class: "attach", type: "button", title: t("이미지 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("이미지 붙이기") }, icon("plus"));
+  private readonly attachBtn = h("button", { class: "attach", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
   private readonly skillPop = h("div", { class: "skill-pop", role: "listbox", "aria-label": t("스킬"), hidden: "" });
   /** 스킬을 고를 수 있는 에이전트(지금은 Claude Code 만). */
   private skillAgent: string | null = null;
@@ -167,9 +169,9 @@ export class DetailPanel {
   private skillQuery = "";
   /** 쓰던 글이 있을 때 단추로 연 목록 — 거르지 않고 다 보이며, 고른 스킬을 그 글 앞에 붙인다. */
   private readonly note = h("div", { class: "dock-note" });
-  /** 보낼 말에 붙인 이미지들. id 는 서버가 맡아 준 뒤에 생긴다. */
+  /** 보낼 말에 붙인 파일들. id 는 서버가 맡아 준 뒤에 생긴다. url 은 작게 그려 보이는 이미지에만 있다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
-  private shots: Array<{ id?: string; url: string; el: HTMLElement }> = [];
+  private shots: Array<{ id?: string; url?: string; el: HTMLElement }> = [];
   /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
   private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
@@ -459,24 +461,40 @@ export class DetailPanel {
       void this.submit();
     });
     this.sendBtn.addEventListener("click", () => void this.submit());
-    // 이미지는 붙여넣거나, 끌어다 놓거나, 클립 단추로 고른다. 글 붙여넣기는 건드리지 않는다.
-    const allFiles = (list: FileList | undefined | null): File[] => [...(list ?? [])];
-    const imageFiles = (list: FileList | undefined | null): File[] => allFiles(list).filter((f) => f.type.startsWith("image/"));
+    // 파일은 붙여넣거나, 끌어다 놓거나, ＋ 단추로 고른다. 글 붙여넣기는 건드리지 않는다.
+    /** 붙여넣거나 끌어다 놓은 것에서 파일만 고른다. 폴더는 읽을 수 없어 빼고, 있었다는 것만 알린다. */
+    const carried = (data: DataTransfer | null | undefined): { files: File[]; folder: boolean } => {
+      const files: File[] = [];
+      let folder = false;
+      for (const item of data?.items ?? []) {
+        if (item.kind !== "file") continue;
+        if (item.webkitGetAsEntry?.()?.isDirectory) folder = true;
+        else {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      return { files, folder };
+    };
+    const take = (got: { files: File[]; folder: boolean }): void => {
+      this.attach(got.files);
+      if (got.folder) this.setNote(t("폴더는 붙일 수 없습니다. 파일을 골라 주세요."), "err");
+    };
     this.input.addEventListener("paste", (e) => {
-      const files = imageFiles(e.clipboardData?.files);
-      if (files.length === 0 || !this.docked?.agent) return;
+      const got = carried(e.clipboardData);
+      if ((got.files.length === 0 && !got.folder) || !this.docked?.agent) return;
       e.preventDefault();
-      this.attach(files);
+      take(got);
     });
-    // 에이전트를 골라 둔 상태에서는 입력창에 초점이 없어도 Ctrl+V 로 클립보드 이미지를 바로 첨부한다.
+    // 에이전트를 골라 둔 상태에서는 입력창에 초점이 없어도 Ctrl+V 로 클립보드의 파일을 바로 붙인다.
     window.addEventListener("paste", (e) => {
       if (!this.docked?.agent || this.dock.hidden || this.covered || document.querySelector("dialog[open]")) return;
       if (e.target === this.input) return;
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, [contenteditable]")) return;
-      const files = imageFiles(e.clipboardData?.files);
-      if (files.length === 0) return;
+      const got = carried(e.clipboardData);
+      if (got.files.length === 0 && !got.folder) return;
       e.preventDefault();
-      this.attach(files);
+      take(got);
     });
     let dragDepth = 0;
     const clearDrag = (): void => {
@@ -497,14 +515,14 @@ export class DetailPanel {
     this.dock.addEventListener("drop", (e) => {
       clearDrag();
       if (!this.docked?.agent) return;
-      const dropped = allFiles(e.dataTransfer?.files);
-      if (dropped.length === 0) return;
+      const got = carried(e.dataTransfer);
+      if (got.files.length === 0 && !got.folder) return;
       e.preventDefault();
-      this.attach(dropped);
+      take(got);
     });
-    const picker = h("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: "", hidden: "" });
+    const picker = h("input", { type: "file", multiple: "", hidden: "" });
     picker.addEventListener("change", () => {
-      this.attach(allFiles(picker.files));
+      this.attach([...(picker.files ?? [])]);
       picker.value = "";
     });
     this.attachBtn.addEventListener("click", () => picker.click());
@@ -1185,42 +1203,59 @@ export class DetailPanel {
     this.note.hidden = text === "";
   }
 
-  /** 이미지를 서버에 맡기고 입력창 위에 작게 보여 준다. 올라가는 동안에도 글은 계속 칠 수 있다. */
+  /** 파일을 서버에 맡기고 입력창 위에 작게 보여 준다 — 이미지는 그림으로, 그 밖의 파일은 이름과 크기로. 올라가는 동안에도 글은 계속 칠 수 있다. */
   private attach(files: File[]): void {
     const target = this.docked;
     if (!target?.agent) return;
     let attached = false;
     for (const file of files) {
-      if (!SHOT_TYPES.has(file.type)) {
-        this.setNote(t("PNG·JPEG·GIF·WebP 이미지만 붙일 수 있습니다."), "err");
+      const image = SHOT_TYPES.has(file.type);
+      if (file.size === 0) {
+        this.setNote(t("빈 파일은 붙일 수 없습니다."), "err");
         continue;
       }
-      if (file.size > MAX_SHOT_BYTES) {
-        this.setNote(t("이미지가 너무 큽니다(최대 {n}MB).", { n: MAX_SHOT_BYTES / 1024 / 1024 }), "err");
+      if (file.size > (image ? MAX_SHOT_BYTES : MAX_FILE_BYTES)) {
+        this.setNote(image ? t("이미지가 너무 큽니다(최대 {n}MB).", { n: MAX_SHOT_BYTES / 1024 / 1024 }) : t("파일이 너무 큽니다(최대 {n}MB).", { n: MAX_FILE_BYTES / 1024 / 1024 }), "err");
         continue;
       }
       if (this.shots.length >= MAX_SHOTS) {
-        this.setNote(t("이미지는 한 번에 {n}장까지 붙일 수 있습니다.", { n: MAX_SHOTS }), "err");
+        this.setNote(t("파일은 한 번에 {n}개까지 붙일 수 있습니다.", { n: MAX_SHOTS }), "err");
         break;
       }
       attached = true;
-      const url = URL.createObjectURL(file);
-      const remove = h("button", { class: "shot-del", type: "button", title: t("이미지 빼기"), "aria-label": t("이미지 빼기") }, icon("close"));
-      const open = h("button", { class: "shot-open", type: "button", title: t("눌러서 크게 보기"), "aria-label": t("붙인 이미지 크게 보기") }, h("img", { src: url, alt: t("붙인 이미지") }));
-      open.addEventListener("click", () => this.openShotPreview(url));
-      const shot: (typeof this.shots)[number] = { url, el: h("div", { class: "shot busy" }, open, remove) };
+      const url = image ? URL.createObjectURL(file) : undefined;
+      const remove = h("button", { class: "shot-del", type: "button", title: image ? t("이미지 빼기") : t("파일 빼기"), "aria-label": image ? t("이미지 빼기") : t("파일 빼기") }, icon("close"));
+      let face: HTMLElement;
+      if (url) {
+        face = h("button", { class: "shot-open", type: "button", title: t("눌러서 크게 보기"), "aria-label": t("붙인 이미지 크게 보기") }, h("img", { src: url, alt: t("붙인 이미지") }));
+        face.addEventListener("click", () => this.openShotPreview(url));
+      } else {
+        // 긴 이름은 앞을 줄이고 확장자를 남긴다 — 무슨 파일인지는 끝에서 갈린다.
+        const dot = file.name.lastIndexOf(".");
+        const ext = dot > 0 && file.name.length - dot <= 9 ? file.name.slice(dot) : "";
+        face = h(
+          "div",
+          { class: "shot-file", title: file.name },
+          icon("file"),
+          h("span", { class: "shot-name" }, h("span", { class: "shot-stem" }, file.name.slice(0, file.name.length - ext.length)), ext && h("span", { class: "shot-ext" }, ext)),
+          h("span", { class: "shot-size" }, fileSize(file.size)),
+        );
+      }
+      const shot: (typeof this.shots)[number] = { url, el: h("div", { class: url ? "shot busy" : "shot file busy" }, face, remove) };
       const drop = () => {
-        if (this.shotDlg?.url === url) this.shotDlg.dlg.close();
+        if (url && this.shotDlg?.url === url) this.shotDlg.dlg.close();
         this.shots = this.shots.filter((s) => s !== shot);
         shot.el.remove();
-        URL.revokeObjectURL(url);
+        if (url) URL.revokeObjectURL(url);
         this.shotsEl.hidden = this.shots.length === 0;
       };
       remove.addEventListener("click", drop);
       this.shots.push(shot);
       this.shotsEl.append(shot.el);
       this.shotsEl.hidden = false;
-      uploadImage(target.paneId, file).then(
+      // 두 줄을 넘겨 굴러가는 칸이면 방금 붙인 것이 보이게 한다.
+      this.shotsEl.scrollTop = this.shotsEl.scrollHeight;
+      uploadFile(target.paneId, file, file.name).then(
         (id) => {
           shot.id = id;
           shot.el.classList.remove("busy");
@@ -1266,7 +1301,7 @@ export class DetailPanel {
 
   private clearShots(): void {
     this.shotDlg?.dlg.close();
-    for (const shot of this.shots) URL.revokeObjectURL(shot.url);
+    for (const shot of this.shots) if (shot.url) URL.revokeObjectURL(shot.url);
     this.shots = [];
     this.shotsEl.replaceChildren();
     this.shotsEl.hidden = true;
@@ -1278,7 +1313,7 @@ export class DetailPanel {
     const shots = target?.agent ? this.shots : [];
     if (!target || (!text.trim() && shots.length === 0) || this.busy) return;
     if (shots.some((s) => !s.id)) {
-      this.setNote(t("이미지를 올리는 중입니다. 잠시 뒤에 다시 보내 주세요."), "wait");
+      this.setNote(t("파일을 올리는 중입니다. 잠시 뒤에 다시 보내 주세요."), "wait");
       return;
     }
     this.busy = true;
@@ -1291,7 +1326,7 @@ export class DetailPanel {
         // 보내기 전의 모습을 먼저 잡아 둔다. 서버는 글이 입력창을 떠난 것까지 보고 답하므로, 그 사이에 온 스냅샷에 이미 새 행이
         // 실려 있으면 "앞의 것"이 방금 보낸 것이 되어 끝내 받은 줄 모른다.
         const was = this.snapshot?.agents.find((a) => a.paneId === target.paneId);
-        await post("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { images: shots.map((s) => s.id) } : {}) });
+        await post("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
         this.sent = { text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
         this.setNote("", "");
         if (still()) this.clearShots();
@@ -1321,7 +1356,8 @@ export class DetailPanel {
   private confirmDelivery(a: AgentView): void {
     const sent = this.sent;
     if (!sent || sent.confirmed) return;
-    // 이미지를 붙여 보내면 로그의 사용자 턴 앞에 [Image #N] 표시가 붙는다. 글 없이 이미지만 보냈으면 턴이 바뀐 것으로 안다.
+    // 이미지를 붙여 보내면 로그의 사용자 턴 앞에 [Image #N] 표시가 붙고, 그 밖의 파일은 경로가 글 뒤에 실린다. 글 없이 파일만
+    // 보냈으면 턴이 바뀐 것으로 안다.
     const bare = (v: string): string => norm(v.replace(/^(\[Image #\d+\]\s*)+/, ""));
     const logged = a.lastPrompt ? bare(a.lastPrompt) : undefined;
     // AGY 는 플랜 모드 표시(`/plan `)를 떼고 읽는다(server/adapters/agy.ts) — 슬래시 목록에서 `/plan 할 일` 을 보냈어도 할 일로 견준다.

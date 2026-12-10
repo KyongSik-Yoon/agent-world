@@ -3838,12 +3838,19 @@ dialog.dlg input[type="checkbox"] {
   font-size: 12px;
 }
 
-/* 보낼 말에 붙인 이미지들. */
+/* 보낼 말에 붙인 파일들 — 이미지는 작은 그림으로, 그 밖의 파일은 이름과 크기로. */
 .shots {
+  --shot: 52px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 7px;
+  /* 두 줄까지만 보이고 넘치면 이 안에서 굴린다 — 이름이 긴 파일은 한 줄에 하나씩 서서, 그대로 쌓이면 보내기 줄을 창 밖으로 민다. */
+  max-height: calc(var(--shot) * 2 + 6px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-3) transparent;
 }
 
 .shots[hidden] {
@@ -3852,8 +3859,8 @@ dialog.dlg input[type="checkbox"] {
 
 .shot {
   position: relative;
-  width: 52px;
-  height: 52px;
+  width: var(--shot);
+  height: var(--shot);
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--soft);
@@ -3920,8 +3927,55 @@ dialog.dlg.shot-dlg .shot-stage img {
   border-radius: 6px;
 }
 
+/* 이미지가 아닌 파일. 긴 이름은 앞을 줄이고 확장자는 남긴다. 오른쪽은 빼기 단추 자리. */
+.shot.file {
+  width: auto;
+  max-width: min(220px, 100%);
+}
+
+.shot-file {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  column-gap: 7px;
+  height: 100%;
+  padding: 0 26px 0 9px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.shot-file .ico {
+  grid-row: 1 / 3;
+  align-self: center;
+  width: 20px;
+  height: 20px;
+  color: var(--ink-3);
+}
+
+.shot-name {
+  display: flex;
+  min-width: 0;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.shot-stem {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shot-ext {
+  flex: none;
+}
+
+.shot-size {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
 /* 서버에 올라가는 동안에는 흐리게. */
-.shot.busy img {
+.shot.busy img,
+.shot.busy .shot-file {
   opacity: 0.45;
 }
 
@@ -4539,8 +4593,9 @@ dialog.dlg .warn {
   }
   /* 안쪽 칸(＋·글·보내기)이 아래 .btn 의 손가락 높이 36px 과 같아지게 — 낮으면 ＋ 만 보내기보다 낮게 선다. */
   .compose { --compose-h: 44px; }
-  .shot { width: 60px; height: 60px; }
+  .shots { --shot: 60px; }
   .shot .shot-del { width: 24px; height: 24px; line-height: 24px; font-size: 12px; }
+  .shot-file { padding-right: 32px; }
 
   .btn {
     min-height: 36px;

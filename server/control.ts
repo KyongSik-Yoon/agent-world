@@ -35,7 +35,7 @@ import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
 import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
-import { MAX_IMAGE_BYTES, MAX_IMAGES, imagePath, saveImage } from "./images.ts";
+import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
 import { ModelError, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
 import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
@@ -768,26 +768,30 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     "/api/term/theme": { GET: guarded(async (req) => json(await termTheme(new URL(req.url).searchParams.get("scheme") === "light" ? "light" : "dark"))) },
 
     // ── 말 걸기와 키 입력 ────────────────────────────────────────────────────────────────────────
-    "/api/image": {
+    "/api/file": {
       POST: guarded(async (req) => {
         if (readonly) return json({ error: say(READONLY_TEXT, langOf(req)), code: "readonly" }, 403);
+        const url = new URL(req.url);
         try {
-          if (!(await world.has("agent", new URL(req.url).searchParams.get("pane") ?? ""))) return json({ error: say(L("지금 herdr 에 없는 에이전트입니다.", "That agent no longer exists in herdr."), langOf(req)) }, 404);
+          if (!(await world.has("agent", url.searchParams.get("pane") ?? ""))) return json({ error: say(L("지금 herdr 에 없는 에이전트입니다.", "That agent no longer exists in herdr."), langOf(req)) }, 404);
         } catch (e) {
           return herdrDown(e, req);
         }
-        const tooBig = () =>
-          json({ error: say(L(`이미지가 너무 큽니다(최대 ${MAX_IMAGE_BYTES / 1024 / 1024}MB).`, `The image is too large (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB).`), langOf(req)), code: "too_large" }, 413);
-        if (Number(req.headers.get("content-length") ?? 0) > MAX_IMAGE_BYTES) return tooBig();
+        const tooBig = (image: boolean) => {
+          const mb = (image ? MAX_IMAGE_BYTES : MAX_FILE_BYTES) / 1024 / 1024;
+          const text = image ? L(`이미지가 너무 큽니다(최대 ${mb}MB).`, `The image is too large (max ${mb}MB).`) : L(`파일이 너무 큽니다(최대 ${mb}MB).`, `The file is too large (max ${mb}MB).`);
+          return json({ error: say(text, langOf(req)), code: "too_large" }, 413);
+        };
+        if (Number(req.headers.get("content-length") ?? 0) > MAX_FILE_BYTES) return tooBig(false);
         const bytes = new Uint8Array(await req.arrayBuffer());
-        if (bytes.length > MAX_IMAGE_BYTES) return tooBig();
-        let id: string | null;
+        if (bytes.length === 0) return json({ error: say(L("빈 파일은 붙일 수 없습니다.", "Empty files cannot be attached."), langOf(req)), code: "empty" }, 400);
+        const image = isImage(bytes);
+        if (bytes.length > (image ? MAX_IMAGE_BYTES : MAX_FILE_BYTES)) return tooBig(image);
         try {
-          id = await saveImage(bytes);
+          return json({ ok: true, ...(await saveFile(bytes, url.searchParams.get("name") ?? "")) });
         } catch (e) {
-          return json({ error: say(L(`이미지를 저장하지 못했습니다: ${(e as Error).message}`, `Could not save the image: ${(e as Error).message}`), langOf(req)) }, 500);
+          return json({ error: say(L(`파일을 저장하지 못했습니다: ${(e as Error).message}`, `Could not save the file: ${(e as Error).message}`), langOf(req)) }, 500);
         }
-        return id ? json({ ok: true, id }) : json({ error: say(L("PNG·JPEG·GIF·WebP 이미지만 붙일 수 있습니다.", "Only PNG, JPEG, GIF and WebP images can be attached."), langOf(req)), code: "not_image" }, 415);
       }),
     },
     "/api/prompt": mutate(async (body) => {
@@ -795,38 +799,45 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const snap = await needSnap("agent", paneId);
       const pane = snap.agents.find((p) => p.pane_id === paneId);
       const prompt = text(body, "text", MAX_TEXT);
-      const ids = Array.isArray(body.images) ? body.images : [];
-      if (ids.length > MAX_IMAGES) throw new Reject(L(`이미지는 한 번에 ${MAX_IMAGES}장까지 보낼 수 있습니다.`, `You can send up to ${MAX_IMAGES} images at once.`), 400);
-      const images: string[] = [];
-      for (const id of ids) images.push((typeof id === "string" && (await imagePath(id))) || reject(L("붙인 이미지를 찾지 못했습니다. 다시 붙여 주세요.", "The attached image is gone. Attach it again."), 400));
-      if (!prompt.trim() && images.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
-      if (images.length === 0) await deliver(paneId, prompt, pane);
+      // 새로 고쳐지기 전의 옛 화면은 붙인 것을 images 로 보낸다.
+      const ids = Array.isArray(body.files) ? body.files : Array.isArray(body.images) ? body.images : [];
+      if (ids.length > MAX_FILES) throw new Reject(L(`파일은 한 번에 ${MAX_FILES}개까지 보낼 수 있습니다.`, `You can send up to ${MAX_FILES} files at once.`), 400);
+      const files: Array<{ path: string; image: boolean }> = [];
+      for (const id of ids) files.push((typeof id === "string" && (await filePath(id))) || reject(L("붙인 파일을 찾지 못했습니다. 다시 붙여 주세요.", "The attached file is gone. Attach it again."), 400));
+      if (!prompt.trim() && files.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
+      if (files.length === 0) await deliver(paneId, prompt, pane);
       else {
         // 질문에 막혀 있으면 붙여넣은 경로가 대화상자로 들어간다. agent.prompt 가 거절하는 것과 같은 이유로 먼저 막는다.
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
         await refuseIfAsking(paneId);
+        // 경로를 글 끝에 실으면 에이전트가 제 도구로 그 파일을 연다.
+        const withPaths = (paths: string[]): string => (paths.length > 0 ? [prompt.trim(), ...paths].filter(Boolean).join("\n") : prompt);
         if (pane?.agent === "claude") {
-          // Claude Code 는 경로만 붙여넣으면 그 파일을 읽어 [Image #N] 으로 단다. 새 번호가 장수만큼 보인 뒤에만 보낸다 —
+          // Claude Code 는 이미지 경로만 붙여넣으면 그 파일을 읽어 [Image #N] 으로 단다. 새 번호가 장수만큼 보인 뒤에만 보낸다 —
           // 붙지 않았다면 입력창이 아닌 무언가(herdr 가 못 알아본 대화상자 등)가 떠 있는 것이라, Enter 가 엉뚱한 것을 누른다.
-          const marks = async () => new Set((await herdrScreen(paneId)).match(IMAGE_MARK) ?? []);
-          const before = await marks();
-          for (const path of images) await herdrInput(paneId, path, undefined);
-          let attached = false;
-          for (const until = Date.now() + IMAGE_ATTACH_MS; !attached && Date.now() < until; ) {
-            await Bun.sleep(120);
-            attached = [...(await marks())].filter((m) => !before.has(m)).length >= images.length;
+          const images = files.filter((f) => f.image).map((f) => f.path);
+          if (images.length > 0) {
+            const marks = async () => new Set((await herdrScreen(paneId)).match(IMAGE_MARK) ?? []);
+            const before = await marks();
+            for (const path of images) await herdrInput(paneId, path, undefined);
+            let attached = false;
+            for (const until = Date.now() + IMAGE_ATTACH_MS; !attached && Date.now() < until; ) {
+              await Bun.sleep(120);
+              attached = [...(await marks())].filter((m) => !before.has(m)).length >= images.length;
+            }
+            if (!attached) throw new Reject(L("이미지가 에이전트 입력창에 붙지 않았습니다. 터미널 화면을 확인해 주세요.", "The image did not attach to the agent's input. Check the terminal."), 409, "image_not_attached");
           }
-          if (!attached) throw new Reject(L("이미지가 에이전트 입력창에 붙지 않았습니다. 터미널 화면을 확인해 주세요.", "The image did not attach to the agent's input. Check the terminal."), 409, "image_not_attached");
-          if (prompt.trim()) await deliver(paneId, prompt, pane);
+          // 이미지가 아닌 파일은 붙임으로 바뀌지 않는다 — 다른 하네스처럼 경로를 글에 싣는다.
+          const said = withPaths(files.filter((f) => !f.image).map((f) => f.path));
+          if (said.trim()) await deliver(paneId, said, pane);
           else await herdrInput(paneId, undefined, ["enter"]);
         } else {
-          // 그 밖의 하네스는 경로를 글에 실어 보낸다 — 에이전트가 제 도구로 파일을 연다.
-          await deliver(paneId, [prompt.trim(), ...images].filter(Boolean).join("\n"), pane);
+          await deliver(paneId, withPaths(files.map((f) => f.path)), pane);
         }
       }
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
       world.markSeen(paneId, false);
-      world.promptSent(paneId, images.length > 0 ? undefined : prompt);
+      world.promptSent(paneId, files.length > 0 ? undefined : prompt);
       poke(paneId);
     }),
     // 완료 알림에 쓴 답장. 알림은 한참 뒤에 답할 수 있으므로, 그 완료 뒤로 새 일을 시작했거나 질문에 막혔으면 보내지 않는다.

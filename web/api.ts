@@ -75,11 +75,15 @@ export async function post<T = Record<string, unknown>>(path: string, body: Reco
   return (await res.json().catch(() => ({}))) as T;
 }
 
-/** 입력창에 붙인 이미지를 서버에 맡기고, 지시를 보낼 때 쓸 이름을 받는다. */
-export async function uploadImage(paneId: string, image: Blob): Promise<string> {
+/** 입력창에 붙인 파일을 서버에 맡기고, 지시를 보낼 때 쓸 이름을 받는다. */
+export async function uploadFile(paneId: string, file: Blob, name: string): Promise<string> {
   let res: Response;
   try {
-    res = await fetch(`/api/image?pane=${encodeURIComponent(paneId)}`, { method: "POST", headers: { "content-type": "application/octet-stream", ...headers() }, body: image });
+    res = await fetch(`/api/file?pane=${encodeURIComponent(paneId)}&name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream", ...headers() },
+      body: file,
+    });
   } catch {
     throw new ApiError(t("서버에 닿지 못했습니다."));
   }

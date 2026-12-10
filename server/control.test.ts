@@ -205,6 +205,84 @@ describe("controlRoutes 터미널 공유 폴러 및 스냅샷 중복 제거", ()
     expect(wtCall?.params.workspace_id).toBe("ws-main");
   });
 
+  test("/api/file 로 올린 파일은 종류에 따라 Claude 에는 [Image #N] 붙임이나 글 끝의 경로로, 다른 하네스에는 경로로 들어간다", async () => {
+    const cache = await mkdtemp(join(tmpdir(), "agent-world-cache-"));
+    const prevCache = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    cleanups.push(async () => {
+      if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevCache;
+      await rm(cache, { recursive: true, force: true });
+    });
+    // Claude Code 입력창 흉내: 이미지 경로만 붙여넣으면 [Image #N] 으로 달고, 그 밖의 글은 그대로 쌓고, Enter 에 비운다.
+    let box = "";
+    let shots = 0;
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [],
+              agents: [
+                { pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" },
+                { pane_id: "codex", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "idle" },
+              ],
+            },
+          },
+        };
+      }
+      if (method === "pane.send_input") {
+        const typed = typeof params.text === "string" ? params.text : "";
+        if (/^\S+\/images\/\S+\.png$/.test(typed)) box += `[Image #${(shots += 1)}] `;
+        else box += typed;
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) box = "";
+      }
+      if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+      return { result: {} };
+    });
+    const routes = makeRoutes();
+    const upload = async (pane: string, name: string, bytes: ArrayBuffer) => {
+      const res = await routes["/api/file"]!.POST!(new Request(`http://localhost/api/file?pane=${pane}&name=${encodeURIComponent(name)}`, { method: "POST", body: bytes }));
+      return (await res.json()) as { id?: string; image?: boolean; code?: string };
+    };
+    const send = (paneId: string, text: string, files: string[]) =>
+      routes["/api/prompt"]!.POST!(new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId, text, files }) }));
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]).buffer;
+    const pdf = new TextEncoder().encode("%PDF-1.7 ...").buffer as ArrayBuffer;
+
+    expect((await upload("claude", "x.txt", new ArrayBuffer(0))).code).toBe("empty");
+    const shot = await upload("claude", "화면.png", png);
+    const doc = await upload("claude", "분기 보고서.pdf", pdf);
+    expect(shot.image).toBe(true);
+    expect(doc.image).toBe(false);
+    const shotPath = join(cache, "agent-world", "images", shot.id!);
+    const docPath = join(cache, "agent-world", "files", doc.id!);
+    expect(doc.id!.endsWith("-분기_보고서.pdf")).toBe(true);
+
+    // Claude: 이미지는 경로만 따로 붙여넣고, 문서 경로는 글 끝에 실어 한 번에 넣은 뒤 Enter.
+    calls.length = 0;
+    expect((await send("claude", "이거 요약해 줘", [shot.id!, doc.id!])).status).toBe(200);
+    const typed = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+    expect(typed).toEqual([shotPath, `이거 요약해 줘\n${docPath}`, ["enter"]]);
+
+    // Claude, 글 없이 문서만: 경로가 곧 지시다.
+    calls.length = 0;
+    expect((await send("claude", "", [doc.id!])).status).toBe(200);
+    expect(calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys)).toEqual([docPath, ["enter"]]);
+
+    // 다른 하네스: 종류를 가리지 않고 경로를 글 끝에 싣는다.
+    calls.length = 0;
+    expect((await send("codex", "봐 줘", [shot.id!, doc.id!])).status).toBe(200);
+    expect(calls.find((c) => c.method === "agent.prompt")?.params.text).toBe(`봐 줘\n${shotPath}\n${docPath}`);
+
+    // 이 서버가 지은 이름이 아니면 보내지 않는다.
+    calls.length = 0;
+    expect((await send("codex", "봐 줘", ["../../etc/passwd"])).status).toBe(400);
+    expect(calls.some((c) => c.method === "agent.prompt")).toBe(false);
+  });
+
   test("TermPoller 가 읽은 최신 화면(back=0)을 ANSI 제거 평문으로 registerScreenReader 에 노출한다", async () => {
     const ansiScreen = "\x1b[1mQuestion 1/1: Q?\x1b[0m\n> 1. Alpha\n  \x1b[2m↑/↓ Navigate · enter Select · esc Skip\x1b[0m";
     await startMockHerdr((method) => {

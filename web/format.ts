@@ -136,6 +136,13 @@ export function statusAge(a: AgentView, now = Date.now()): string {
   return a.status === "working" || a.status === "blocked" ? t("{time}째", { time: duration(a.statusSince, now) }) : ago(a.statusSince, now);
 }
 
+/** 파일 크기를 읽기 좋은 단위로. */
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  return kb < 999.5 ? `${Math.round(kb)} KB` : `${(kb / 1024).toFixed(1)} MB`;
+}
+
 export function tokens(n: number): string {
   return n >= 1_000_000 ? `${Number((n / 1_000_000).toFixed(2))}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 }
