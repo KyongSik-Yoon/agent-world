@@ -1299,27 +1299,6 @@ kbd {
   color: var(--accent);
 }
 
-.twin-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-  font: 600 11px/1.4 var(--font);
-}
-
-.twin-chip[hidden] {
-  display: none;
-}
-
-.twin-chip code {
-  font-family: var(--mono);
-  font-size: 11px;
-}
-
 .spec-top .effort {
   display: inline-flex;
   align-items: center;

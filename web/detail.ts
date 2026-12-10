@@ -172,7 +172,6 @@ export class DetailPanel {
   private readonly note = h("div", { class: "dock-note" });
   /** 보낼 말에 붙인 파일들. id 는 서버가 맡아 준 뒤에 생긴다. url 은 작게 그려 보이는 이미지에만 있다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
-  private readonly twinChip = h("div", { class: "twin-chip", hidden: "" }, h("code", {}, "/twin"), h("span", {}, t("자동 접두사 켜짐")));
   private shots: Array<{ id?: string; url?: string; el: HTMLElement }> = [];
   /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
   private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
@@ -528,7 +527,7 @@ export class DetailPanel {
       picker.value = "";
     });
     this.attachBtn.addEventListener("click", () => picker.click());
-    this.dock.append(this.quick, this.shotsEl, this.twinChip, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
+    this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
     this.backBtn.addEventListener("click", () => this.callbacks.act({ type: "back" }));
     this.setDetailWide(stored(DETAIL_WIDE_KEY) === "1", false);
     this.wideBtn.addEventListener("click", () => this.setDetailWide(!this.detailWide));
@@ -1054,7 +1053,7 @@ export class DetailPanel {
     if (this.preview.el.parentElement !== prevPreviewParent || wantPreview !== prevPreviewPane) this.preview.restoreScroll();
 
     const control = snapshot.control;
-    if (agent?.paneId && control) this.setDock({ paneId: agent.paneId, agent: true, twin: agent.vendor === "agy" && agent.twin === true });
+    if (agent?.paneId && control) this.setDock({ paneId: agent.paneId, agent: true });
     else if (pane && control) this.setDock({ paneId: pane.id, agent: false });
     else this.setDock(null);
     this.skillAgent = agent?.paneId && control && (agent.vendor === "claude" || agent.vendor === "agy") ? agent.id : null;
@@ -1064,13 +1063,11 @@ export class DetailPanel {
 
   // ── 도크 ───────────────────────────────────────────────────────────────────────────────────
 
-  private setDock(target: { paneId: string; agent: boolean; twin?: boolean } | null): void {
+  private setDock(target: { paneId: string; agent: boolean } | null): void {
     const same = target?.paneId === this.docked?.paneId && target?.agent === this.docked?.agent;
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
-    const hideTwin = !(target?.agent && target.twin);
-    if (this.twinChip.hidden !== hideTwin) this.twinChip.hidden = hideTwin;
     if (same || !target) return;
     this.closeSkills();
     this.setInput("");

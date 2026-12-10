@@ -526,6 +526,5 @@ export const en: Record<string, string> = {
   "Twin": "Twin",
   "끄면 /twin 자동 접두사를 해제합니다": "Turn off automatic /twin prefix",
   "켜면 보내는 지시 앞에 자동으로 /twin 을 붙입니다": "Turn on automatic /twin prefix for prompts",
-  "자동 접두사 켜짐": "auto-prefix on",
   "Twin 모드 변경 실패": "Could not change Twin mode",
 };
