@@ -236,7 +236,7 @@ Agent World installs **no hooks** into coding harnesses and leaves your harness 
 
 | Harness | Local log path | Plan & limit usage source |
 | --- | --- | --- |
-| **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | Polls `api.anthropic.com/api/oauth/usage` every 3 min using Claude's local sign-in token (read-only, backs off on 429/errors; disable via `AGENT_WORLD_CLAUDE_USAGE_API=0`), blended with statusLine caches (`~/.herdr/statusline-last.json`, `$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`). Plan name from `~/.claude.json`; context window size from `~/.herdr/statusline-context/`. |
+| **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | Polls `api.anthropic.com/api/oauth/usage` every 3 min using Claude's local sign-in token (read-only, backs off on 429/errors; disable via `AGENT_WORLD_CLAUDE_USAGE_API=0`). A newer copy of the same API response left by a statusLine script (`$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`) takes precedence; `~/.herdr/statusline-last.json` is used only when no API value is available. Plan name from `~/.claude.json`; context window size from `~/.herdr/statusline-context/`. |
 | **Codex** | `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl` | `rate_limits` in session log `token_count` rows (latest session). |
 | **Antigravity** | `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript_full.jsonl` | `/tmp/agy-statusline-<uid>/last-payload.json` (if written by your statusLine script; also supplies per-model context window size). |
 

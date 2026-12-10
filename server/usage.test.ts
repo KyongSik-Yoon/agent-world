@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { UsageWatch, agyStatusPayload } from "./usage.ts";
+import { UsageWatch, agyStatusPayload, claudeWindows } from "./usage.ts";
 
 const SAVED_ENV_KEYS = [
   "AGENT_WORLD_AGY_PAYLOAD",
@@ -207,5 +207,49 @@ describe("agyStatusPayload", () => {
     watch.current(codexLogs, true);
     await Bun.sleep(60);
     expect(watch.current(codexLogs, false).find((v) => v.vendor === "agy")?.windows[0]?.usedPct).toBe(50);
+  });
+});
+
+describe("claudeWindows", () => {
+  const WEEK = 7 * 1440;
+  const reset = Date.UTC(2026, 11, 12, 3, 0);
+  const week = (usedPct: number, group?: string, resetsAt = reset) => ({ usedPct, resetsAt, minutes: WEEK, ...(group ? { group } : {}) });
+  const shown = (got: { windows: { usedPct: number; group?: string }[] } | undefined) => got?.windows.map((w) => `${w.group ?? "7d"} ${w.usedPct}`);
+
+  test("한도를 초기화한 뒤에는 같은 창이어도 새로 받은 API 값을 쓰고, 쉬는 세션이 적는 앞 값으로 돌아가지 않는다", () => {
+    const held = new Map();
+    // 초기화 전에 이 서버가 받은 값과, 초기화 뒤에 statusLine 스크립트가 받은 값. 초기화 시각은 그대로다.
+    const api = { windows: [week(59), week(98, "Fable")], at: 1_000 };
+    const cache = { windows: [week(2), week(2, "Fable")], at: 2_000 };
+    for (const stale of [47, 1, 52, 1, 47]) {
+      const got = claudeWindows(held, { tee: { windows: [week(stale)], at: 3_000 }, api, cache });
+      expect(shown(got)).toEqual(["7d 2", "Fable 2"]);
+      expect(got?.at).toBe(2_000);
+    }
+  });
+
+  test("API 값 둘 가운데 나중에 받은 것을 쓴다", () => {
+    const older = { windows: [week(2)], at: 1_000 };
+    const newer = { windows: [week(5)], at: 2_000 };
+    expect(shown(claudeWindows(new Map(), { api: newer, cache: older }))).toEqual(["7d 5"]);
+    expect(shown(claudeWindows(new Map(), { api: older, cache: newer }))).toEqual(["7d 5"]);
+  });
+
+  test("API 값이 없으면 statusLine 기록에서 같은 창의 큰 값을, 초기화 시각이 늦은 새 창을 붙든다", () => {
+    const held = new Map();
+    const seen = [45, 65, 45].map((pct) => shown(claudeWindows(held, { tee: { windows: [week(pct)], at: 1_000 } })));
+    expect(seen).toEqual([["7d 45"], ["7d 65"], ["7d 65"]]);
+    const next = reset + WEEK * 60_000;
+    expect(shown(claudeWindows(held, { tee: { windows: [week(3, undefined, next)], at: 2_000 } }))).toEqual(["7d 3"]);
+    expect(shown(claudeWindows(held, { tee: { windows: [week(65)], at: 3_000 } }))).toEqual(["7d 3"]);
+  });
+
+  test("계정을 확인한 창과 초기화 시각이 다른 statusLine 스크립트 응답은 쓰지 않는다", () => {
+    const other = { windows: [week(80, undefined, reset + 3_600_000), week(90, "Fable", reset + 3_600_000)], at: 9_000 };
+    expect(shown(claudeWindows(new Map(), { tee: { windows: [week(10)], at: 1_000 }, cache: other }))).toEqual(["7d 10"]);
+    expect(shown(claudeWindows(new Map(), { api: { windows: [week(12)], at: 1_000 }, cache: other }))).toEqual(["7d 12"]);
+    // 같은 창이면 statusLine 기록만 있어도 이 계정 것으로 보고 모델별 한도까지 쓴다.
+    const same = { windows: [week(11), week(20, "Fable")], at: 9_000 };
+    expect(shown(claudeWindows(new Map(), { tee: { windows: [week(10)], at: 1_000 }, cache: same }))).toEqual(["7d 11", "Fable 20"]);
   });
 });

@@ -236,7 +236,7 @@ AGENT_WORLD_ALL=https://desk.<tailnet>.ts.net:4780/all bun start
 
 | 하네스 | 로컬 로그 경로 | 요금제·사용량 출처 |
 | --- | --- | --- |
-| **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | 로그인 토큰으로 3분마다 `api.anthropic.com/api/oauth/usage` 조회(읽기 전용, 오류 시 백오프, `AGENT_WORLD_CLAUDE_USAGE_API=0` 로 끔) + statusLine 캐시(`~/.herdr/statusline-last.json`, `$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`) 병합. 요금제는 `~/.claude.json`, 컨텍스트 창 크기는 `~/.herdr/statusline-context/`. |
+| **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | 로그인 토큰으로 3분마다 `api.anthropic.com/api/oauth/usage` 조회(읽기 전용, 오류 시 백오프, `AGENT_WORLD_CLAUDE_USAGE_API=0` 로 끔). statusLine 스크립트가 남긴 같은 API 응답(`$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`)이 더 새것이면 그것을 쓰고, API 값이 없을 때만 `~/.herdr/statusline-last.json` 의 값을 씁니다. 요금제는 `~/.claude.json`, 컨텍스트 창 크기는 `~/.herdr/statusline-context/`. |
 | **Codex** | `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl` | 가장 최근 세션 로그 `token_count` 행의 `rate_limits`. |
 | **Antigravity** | `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript_full.jsonl` | statusLine 스크립트가 남긴 `/tmp/agy-statusline-<uid>/last-payload.json` (모델별 컨텍스트 창 크기도 함께 참조). |
 

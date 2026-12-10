@@ -2,8 +2,8 @@
 //
 // 하네스에 훅을 걸지 않는다 — 각 하네스가 이 PC 에 남겨 둔 것을 읽고, Claude Code 만 사용량 API 에 한 번 묻는다.
 //  - Claude Code: Claude Code 가 남긴 로그인 토큰으로 사용량 API(`/api/oauth/usage`)를 3분마다 부른다(5시간·7일·모델별 창).
-//    토큰은 읽기만 하고 갱신하지 않는다. herdr 웹 UI 의 statusLine tee 가 남기는 `~/.herdr/statusline-last.json` 이
-//    있으면 그 값도 섞는다. 요금제 이름은 Claude 설정(`.claude.json`)의 계정 정보에서.
+//    토큰은 읽기만 하고 갱신하지 않는다. herdr 웹 UI 의 statusLine tee 가 남기는 `~/.herdr/statusline-last.json` 의
+//    값은 API 값을 받지 못했을 때만 쓴다. 요금제 이름은 Claude 설정(`.claude.json`)의 계정 정보에서.
 //  - Codex: 세션 로그의 token_count 행에 실려 오는 rate_limits(창과 요금제).
 //  - Antigravity: statusLine 스크립트가 받은 것을 `/tmp/agy-statusline-<uid>/last-payload.json` 에 남겨 두었을 때만.
 // 읽을 것이 없는 하네스는 칩이 없다. 계정 메일·id·토큰은 읽어도 화면으로 내보내지 않는다.
@@ -104,9 +104,11 @@ async function claudeSignedIn(want?: string): Promise<{ id?: string; plan?: stri
 }
 
 /**
- * 그 파일은 떠 있는 Claude 세션마다 statusLine 을 그릴 때(10초마다) 덮어쓴다. 그런데 세션의 한도 값은 그 세션이 마지막으로
- * 답을 받은 때의 것이라, 쉬고 있는 세션은 며칠 묵은 숫자를 계속 적는다 — 파일이 1초 사이에도 45%·65% 를 오간다.
- * 한 창(같은 초기화 시각) 안에서 사용량은 줄지 않으므로, 같은 창이면 가장 큰 값이 지금 값이고 더 늦은 초기화 시각이 새 창이다.
+ * statusLine 기록에서 붙든 창. 그 파일은 떠 있는 Claude 세션마다 statusLine 을 그릴 때(10초마다) 덮어쓰는데, 세션의 한도 값은
+ * 그 세션이 마지막으로 답을 받은 때의 것이라 쉬고 있는 세션은 며칠 묵은 숫자를 계속 적는다 — 파일이 1초 사이에도 45%·65% 를 오간다.
+ * 어느 값이 지금 것인지는 적혀 있지 않아, 더 늦은 초기화 시각을 새 창으로 보고 같은 창이면 가장 큰 값을 붙든다.
+ * 이 어림은 한도를 초기화(리셋권)하면 틀린다 — 같은 창 안에서 사용량이 내려가는데 큰 값이 남는다. 그래서 받은 시각을 아는
+ * API 값이 있으면 이 숫자는 내보내지 않고(claudeWindows), 초기화 시각만 계정을 가리는 데 쓴다.
  */
 let claudeHeld: { owner: string; windows: Map<string, UsageWindow> } | undefined;
 
@@ -120,9 +122,28 @@ function newerWindow(held: UsageWindow | undefined, seen: UsageWindow): UsageWin
 
 const heldKey = (w: UsageWindow): string => `${w.group ?? ""}:${w.minutes ?? 0}`;
 
-function hold(w: UsageWindow): void {
-  const key = heldKey(w);
-  claudeHeld!.windows.set(key, newerWindow(claudeHeld!.windows.get(key), w));
+/** 창들과 그것을 받은(적힌) 시각. */
+type Stamped = { windows: UsageWindow[]; at: number };
+
+/** 모델 묶음이 없는 창(5시간·7일) 가운데 길이가 같은 것. */
+const plainIn = (windows: UsageWindow[]) => (w: UsageWindow): UsageWindow | undefined => windows.find((a) => !a.group && a.minutes === w.minutes);
+
+/**
+ * 내보낼 Claude 창을 고른다. held 는 statusLine 기록에서 붙들어 온 창이고, 이번에 읽은 것(tee)을 여기서 보탠다.
+ *  - 사용량 API 응답은 받은 시각을 안다. 이 서버가 받은 것(api)과 statusLine 스크립트가 남긴 것(cache) 가운데 새것을 그대로 쓴다.
+ *    큰 값을 고르지 않는다 — 한도를 초기화하면 같은 창 안에서도 사용량이 내려간다.
+ *  - cache 에는 계정이 적혀 있지 않다. 계정을 확인한 창(statusLine 기록, api)과 초기화 시각이 같을 때만 이 계정 것으로 본다.
+ *  - statusLine 기록의 숫자는 API 값이 하나도 없을 때만 내보낸다.
+ */
+export function claudeWindows(held: Map<string, UsageWindow>, src: { tee?: Stamped; api?: Stamped; cache?: Stamped }): Stamped | undefined {
+  for (const w of src.tee?.windows ?? []) held.set(heldKey(w), newerWindow(held.get(heldKey(w)), w));
+  const mine = (cache: Stamped): boolean => sameWindows(cache.windows, (w) => held.get(heldKey(w))) || (!!src.api && sameWindows(cache.windows, plainIn(src.api.windows)));
+  const cache = src.cache && mine(src.cache) ? src.cache : undefined;
+  const newest = cache && (!src.api || cache.at > src.api.at) ? cache : src.api;
+  const picked = newest ?? (src.tee ? { windows: [...held.values()], at: src.tee.at } : undefined);
+  if (!picked || picked.windows.length === 0) return undefined;
+  // 모델 묶음이 없는 창(5시간·7일)이 먼저, 그 안에서는 짧은 창부터.
+  return { windows: [...picked.windows].sort((a, b) => (a.group ? 1 : 0) - (b.group ? 1 : 0) || (a.minutes ?? 0) - (b.minutes ?? 0)), at: picked.at };
 }
 
 /**
@@ -276,37 +297,28 @@ async function readClaude(): Promise<Reading | undefined> {
   const owner = account.id ?? "";
   // statusLine 스크립트의 응답이 3분 안의 것이고 앞서 API 로 받은 이 계정의 창과 같으면 API 를 다시 부르지 않는다.
   const lastApi = claudeApi?.owner === owner ? claudeApi : undefined;
-  const cacheFresh =
-    !!cache && !!lastApi && Date.now() - cache.at < CLAUDE_API_EVERY_MS && sameWindows(cache.windows, (w) => lastApi.windows.find((a) => !a.group && a.minutes === w.minutes));
+  const cacheFresh = !!cache && !!lastApi && Date.now() - cache.at < CLAUDE_API_EVERY_MS && sameWindows(cache.windows, plainIn(lastApi.windows));
   const api = await claudeUsageApi(owner, cacheFresh).catch(() => undefined);
   // statusLine 기록은 그것을 그린 CLI 의 계정 것이다. 지금 설정의 계정과 다르면(다른 프로필, 시험용 빈 설정 폴더) 남의 숫자다.
   // API 값은 이 설정 폴더의 로그인 토큰으로 물은 것이라 이 계정 것이다.
   const tee = got && teeOwner !== undefined && account.id === teeOwner ? got : undefined;
   if (!tee && !api) return undefined;
   if (claudeHeld?.owner !== owner) claudeHeld = { owner, windows: new Map() };
-  let at = 0;
-  if (tee) {
-    const limits = isRecord(tee.body.rate_limits) ? tee.body.rate_limits : {};
-    for (const [key, minutes] of [["five_hour", 300], ["seven_day", 7 * 1440]] as const) {
-      const w = isRecord(limits[key]) ? limits[key] : undefined;
-      const resets = num(w?.resets_at);
-      const made = window(num(w?.used_percentage), resets === undefined ? undefined : resets * 1000, minutes);
-      if (made) hold(made);
-    }
-    at = tee.mtimeMs;
+  const picked = claudeWindows(claudeHeld.windows, { tee: tee && { windows: teeWindows(tee.body), at: tee.mtimeMs }, api, cache });
+  return picked && { plan: account.plan, ...picked };
+}
+
+/** statusLine 기록의 창들. */
+function teeWindows(body: Record<string, unknown>): UsageWindow[] {
+  const limits = isRecord(body.rate_limits) ? body.rate_limits : {};
+  const windows: UsageWindow[] = [];
+  for (const [key, minutes] of [["five_hour", 300], ["seven_day", 7 * 1440]] as const) {
+    const w = isRecord(limits[key]) ? limits[key] : undefined;
+    const resets = num(w?.resets_at);
+    const made = window(num(w?.used_percentage), resets === undefined ? undefined : resets * 1000, minutes);
+    if (made) windows.push(made);
   }
-  if (api) {
-    for (const w of api.windows) hold(w);
-    at = Math.max(at, api.at);
-  }
-  // statusLine 스크립트가 남긴 응답에는 계정이 적혀 있지 않다. 계정을 확인한 창과 초기화 시각이 같을 때만 같은 계정·같은 창의 것으로 본다.
-  if (cache && sameWindows(cache.windows, (w) => claudeHeld?.windows.get(heldKey(w)))) {
-    for (const w of cache.windows) hold(w);
-    at = Math.max(at, cache.at);
-  }
-  // 모델 묶음이 없는 창(5시간·7일)이 먼저, 그 안에서는 짧은 창부터.
-  const windows = [...claudeHeld.windows.values()].sort((a, b) => (a.group ? 1 : 0) - (b.group ? 1 : 0) || (a.minutes ?? 0) - (b.minutes ?? 0));
-  return windows.length > 0 ? { plan: account.plan, windows, at } : undefined;
+  return windows;
 }
 
 // ── Codex ───────────────────────────────────────────────────────────────────────────────────
