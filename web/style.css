@@ -773,6 +773,11 @@ kbd {
   overflow: hidden;
 }
 
+/* 서랍이 오르내리는 틀 — 휴대폰에서만 상자가 된다(아래 휴대폰 배치). 넓은 화면에서는 없는 것과 같다. */
+#roster-slot {
+  display: contents;
+}
+
 /* 서랍 손잡이 — 휴대폰에서만 보인다. */
 .sheet-grip {
   display: none;
@@ -4767,17 +4772,38 @@ dialog.dlg .warn {
     font-size: 0;
   }
 
+  /*
+   * 서랍이 오르내리는 틀. 서랍은 막대 뒤로 내려가는데(올라올 때, 끌어내릴 때), 막대 밑에는 화면 끝까지 틈(--bar-bottom)이 있어
+   * 그 틈과 막대의 둥근 모서리 밖으로 지나가는 목록이 비쳤다. 틀을 접힌 막대(한 줄)의 가운데 높이에서 끊어 그 아래로는 그리지 않는다.
+   * 끊기는 자리는 늘 막대 뒤다 — 막대가 두 줄에서 한 줄로 접히는 동안(roster-leaving)에도, 모서리가 둥근 구간도 아니다.
+   * 틀은 층을 만들지 않으므로(z-index 없음) 서랍의 층(25, 상태 창 위에서는 31)은 그대로 문서 전체에서 겨룬다. 누름은 서랍만 받는다.
+   * 움직임마다 clip-path 를 따라 고치는 안 대신 고정된 틀을 둔 까닭: 서랍의 transform 은 합성 스레드에서 도는데 clip-path 는 장마다 스타일 계산을 부른다.
+   */
+  #roster-slot {
+    display: block;
+    position: absolute;
+    inset: 0 0 calc(var(--bar-bottom) + var(--bar-h1) / 2) 0;
+    overflow: clip;
+    pointer-events: none;
+  }
+
+  /* 상태 창 위로 꺼낸 목록은 화면 바닥에 붙는다 — 그 앞에 막대가 없으니 화면 끝까지 그린다. */
+  body:has(#detail:not([hidden])) #roster-slot {
+    bottom: 0;
+  }
+
   /* 목록은 아래에서 올라오는 서랍 — 평소에는 접혀 있어 마을이 보인다. */
   #roster {
     display: none;
     top: auto;
     left: 6px;
     right: 6px;
-    /* 막대 바로 위에 붙는다. 서랍이 보이는 동안 막대는 늘 두 줄이다. */
-    bottom: calc(var(--bar-bottom) + var(--bar-h2) + 6px);
+    /* 막대 바로 위에 붙는다. 서랍이 보이는 동안 막대는 늘 두 줄이다. 틀의 바닥(막대 한 줄의 가운데)에서 잰 높이다. */
+    bottom: calc(var(--bar-h2) - var(--bar-h1) / 2 + 6px);
     width: auto;
     max-height: min(62dvh, calc(100dvh - var(--bar-bottom) - var(--bar-h2) - 12px - env(safe-area-inset-top)));
     z-index: 25;
+    pointer-events: auto;
   }
 
   /* 상태 창 위로 꺼낸 목록은 화면 바닥에 붙는다 — 막대는 상태 창 밑에 있다.
