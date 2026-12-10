@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { UsageWatch, agyStatusPayload, claudeWindows } from "./usage.ts";
+import { UsageWatch, agyStatusPayload, claudeWindows, usageWindows } from "./usage.ts";
 
 const SAVED_ENV_KEYS = [
   "AGENT_WORLD_AGY_PAYLOAD",
@@ -251,5 +251,21 @@ describe("claudeWindows", () => {
     // 같은 창이면 statusLine 기록만 있어도 이 계정 것으로 보고 모델별 한도까지 쓴다.
     const same = { windows: [week(11), week(20, "Fable")], at: 9_000 };
     expect(shown(claudeWindows(new Map(), { tee: { windows: [week(10)], at: 1_000 }, cache: same }))).toEqual(["7d 11", "Fable 20"]);
+  });
+});
+
+describe("usageWindows", () => {
+  const resets_at = "2026-12-12T03:00:00.489037+00:00";
+  const scoped = { kind: "weekly_scoped", percent: 3, percent_precise: 2.6, resets_at, scope: { model: { display_name: "Fable" } } };
+
+  test("5시간·7일은 소수 값이 있으면 그것을 반올림해 statusLine 과 같은 숫자를 낸다", () => {
+    const got = usageWindows({ five_hour: null, seven_day: { utilization: 2.0, utilization_precise: 1.1, resets_at }, limits: [{ kind: "weekly_all", percent: 2, resets_at }, scoped] });
+    expect(got.map((w) => `${w.group ?? "7d"} ${w.usedPct}`)).toEqual(["7d 1", "Fable 3"]);
+    expect(got[0]?.resetsAt).toBe(Date.UTC(2026, 11, 12, 3, 0));
+  });
+
+  test("소수 값이 없는 응답은 정수 값을 그대로 쓴다", () => {
+    const got = usageWindows({ five_hour: { utilization: 40, resets_at }, seven_day: { utilization: 59, resets_at } });
+    expect(got.map((w) => `${w.minutes} ${w.usedPct}`)).toEqual(["300 40", "10080 59"]);
   });
 });

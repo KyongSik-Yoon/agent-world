@@ -157,8 +157,12 @@ function claudeUsageCachePath(): string | undefined {
   return join(process.env.XDG_RUNTIME_DIR || join(homedir(), ".cache"), "claude-statusline", "statusline-usage-cache.json");
 }
 
-/** usage API 응답의 창들. 모델별 한도는 모델 이름을 묶음으로 단다. */
-function usageWindows(body: Record<string, unknown>): UsageWindow[] {
+/**
+ * usage API 응답의 창들. 모델별 한도는 모델 이름을 묶음으로 단다.
+ * 5시간·7일의 `utilization` 은 소수 값(`utilization_precise`)을 올린 정수인데, Claude Code 가 statusLine 에 주는 값은 반올림이다
+ * (1.1 이면 2 와 1). 터미널의 상태줄과 같은 숫자가 보이게 소수 값이 있으면 그것을 반올림한다.
+ */
+export function usageWindows(body: Record<string, unknown>): UsageWindow[] {
   const at = (v: unknown): number | undefined => {
     const t = Date.parse(str(v) ?? "");
     return Number.isFinite(t) ? t : undefined;
@@ -166,7 +170,7 @@ function usageWindows(body: Record<string, unknown>): UsageWindow[] {
   const windows: UsageWindow[] = [];
   for (const [key, minutes] of [["five_hour", 300], ["seven_day", 7 * 1440]] as const) {
     const w = isRecord(body[key]) ? body[key] : undefined;
-    const made = window(num(w?.utilization), at(w?.resets_at), minutes);
+    const made = window(num(w?.utilization_precise) ?? num(w?.utilization), at(w?.resets_at), minutes);
     if (made) windows.push(made);
   }
   for (const limit of Array.isArray(body.limits) ? body.limits : []) {
