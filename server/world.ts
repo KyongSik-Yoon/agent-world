@@ -21,7 +21,7 @@ import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
-import { ClosedStore, NameStore, SeenStore, type CardKind } from "./seen.ts";
+import { ClosedStore, NameStore, SeenStore, TwinStore, type CardKind } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, refOf, type LogSummary } from "./summary.ts";
@@ -223,6 +223,8 @@ export class World {
   private readonly closed = new ClosedStore();
   /** 월드에서 지어 준 pane 이름. label 이 그대로인 동안 주민의 제목이 된다. */
   private readonly names = new NameStore();
+  /** Twin 모드(Antigravity 전용)를 켠 pane 들. 지시 앞에 `/twin ` 을 자동으로 붙인다. */
+  private readonly twins = new TwinStore();
   /** herdr 는 working 이라 하지만 카드를 띄워 답을 기다리는 pane 들. */
   private readonly asking = new AskingPanes();
   /** herdr 는 쉰다고 하지만 화면에 확인 창을 띄워 답을 기다리는 agy pane 들. */
@@ -517,6 +519,7 @@ export class World {
         if (started.codeMode) view.codeMode = true;
       }
     }
+    if (view.vendor === "agy" && this.twins.has(pane.pane_id)) view.twin = true;
     // 첫 응답 전(또는 `/clear` 직후)에는 로그에 모델·수준이 없다. 세션별 statusLine 기록과 하네스 기본 설정에서 채운다.
     if (!loggedModel && harness) {
       if (!view.model && view.sessionId && harness.sessionModel) view.model = await harness.sessionModel(view.sessionId);
@@ -744,7 +747,7 @@ export class World {
 
   private async build(active: boolean): Promise<WorldSnapshot> {
     this.used = new Set();
-    await Promise.all([this.seen.load(), this.names.load(), this.closed.load()]);
+    await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load()]);
     let snap: HerdrSnapshot | undefined;
     let herdrError: Text | undefined;
     try {
@@ -820,6 +823,7 @@ export class World {
       this.seen.prune(alive);
       this.names.prune(alive);
       this.closed.prune(alive);
+      this.twins.prune(alive);
       this.dialogs.prune(alive);
       for (const id of this.doneSeq.keys()) if (!alive.has(id)) this.doneSeq.delete(id);
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
@@ -918,6 +922,16 @@ export class World {
     if (chosen.model || chosen.effort || chosen.codeMode)
       this.started.set(paneId, { model: chosen.model || undefined, effort: chosen.effort || undefined, codeMode: chosen.codeMode || undefined, at: Date.now() });
     else this.started.delete(paneId);
+  }
+
+  /** 그 pane 에 Twin 모드가 켜져 있는지. */
+  isTwin(paneId: string): boolean {
+    return this.twins.has(paneId);
+  }
+
+  /** 그 pane 의 Twin 모드를 켜거나 끈다. */
+  setTwin(paneId: string, on: boolean): void {
+    this.twins.set(paneId, on ? true : null);
   }
 
   /** 그 세션의 모델·수준을 바꿨다고 적는다. 다음 응답이 로그에 적힐 때까지 바꾼 값을 보인다. */

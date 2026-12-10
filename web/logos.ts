@@ -185,10 +185,11 @@ function agyOrbit(color: string): string {
   return `<ellipse cx="56" cy="60" rx="46" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="${color}" stroke-width="4.8" stroke-linecap="round" opacity="0.92"/><circle cx="95" cy="46" r="5" fill="#FFFFFF" stroke="${color}" stroke-width="2"/>`;
 }
 
-/** 차림을 입힌 Antigravity 아치. 열쇠는 `agy`, `agy-orch`, 그 뒤에 `+carbon` 같은 원소 계열(brands.ts 의 tileLook). */
+/** 차림을 입힌 Antigravity 아치. 열쇠는 `agy`, `agy-orch`, `-twin`, 그 뒤에 `+carbon` 같은 원소 계열(brands.ts 의 tileLook). */
 function agyLogo(key: string): { viewBox: string; body: string } {
-  const [base, tier] = key.split("+");
-  const orchestrator = base === "agy-orch";
+  const [base = "", tier] = key.split("+");
+  const orchestrator = base.includes("-orch");
+  const twin = base.includes("-twin");
   const theme = (tier && AGY_THEMES[tier]) || AGY_THEMES.default!;
   const hasSpark = tier === "carbon";
   const haloFill = `<path d="${AGY_ARCH}" fill="${theme.base}"/>${theme.grads.map((id) => `<path d="${AGY_ARCH}" fill="url(#${id})"/>`).join("")}`;
@@ -200,8 +201,13 @@ function agyLogo(key: string): { viewBox: string; body: string } {
     <g transform="rotate(-24 56 56)"><rect class="logo-agy-sheen" opacity="0" x="-92" y="-28" width="52" height="168" fill="url(#lg-agy-sheen)"/></g>
   </g>
   <path d="${AGY_ARCH}" fill="none" stroke="${theme.stroke}" stroke-opacity="${theme.strokeOpacity}" stroke-width="2.4"/>`;
-  const archMoved = hasSpark ? `<g transform="translate(0 6)">${archCore}</g>` : archCore;
-  const haloMoved = hasSpark ? ` transform="translate(0 6)"` : "";
+  // Twin 모드: 뒤쪽 우상단에 반투명 쌍둥이 아치를 한 겹 겹친다. 추가 필터 없이 벡터 경로만 써서 굽기·표시 비용이 같다.
+  const twinLayer = twin
+    ? `<g opacity="0.46" transform="translate(56 56) translate(15 -6) scale(0.84) translate(-56 -56)"><g clip-path="url(#lg-agy-clip)">${rects}</g><path d="${AGY_ARCH}" fill="none" stroke="${theme.stroke}" stroke-opacity="0.65" stroke-width="3"/></g><g transform="translate(56 56) translate(-9 5) scale(0.86) translate(-56 -56)">${archCore}</g>`
+    : archCore;
+  const archMoved = hasSpark ? `<g transform="translate(0 6)">${twinLayer}</g>` : twinLayer;
+  const haloTransform = [hasSpark ? "translate(0 6)" : "", twin ? "translate(-6 4) scale(0.88)" : ""].filter(Boolean).join(" ");
+  const haloMoved = haloTransform ? ` transform="${haloTransform}"` : "";
   const extras = `${hasSpark ? AGY_SPARK : ""}${orchestrator ? agyOrbit(theme.ring) : ""}`;
   let body = `
 <g class="logo-agy-halo" opacity="0.48" filter="url(#lg-agy-glow)"${haloMoved}>${haloFill}</g>
@@ -274,7 +280,7 @@ function logoOf(key: string): Logo | undefined {
   if (/^claude(-code)?(\+\w+)?$/.test(key)) {
     logo = { viewBox: "2 3.5 38 38", body: clawd(key), seconds: 3.84, frames: 16, motion: "claude" };
     LOGOS.set(key, logo);
-  } else if (/^agy(-orch)?(\+\w+)?$/.test(key)) {
+  } else if (/^agy(-orch)?(-twin)?(\+\w+)?$/.test(key)) {
     const built = agyLogo(key);
     logo = { viewBox: built.viewBox, body: built.body, seconds: 3.6, frames: 15, motion: "agy" };
     LOGOS.set(key, logo);

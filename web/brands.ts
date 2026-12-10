@@ -134,10 +134,11 @@ export function agyLook(model: string | undefined): AgyLook {
   return { tier: found ?? (orchestrator ? "carbon" : undefined), orchestrator };
 }
 
-/** 캐릭터의 차림을 가르는 것: Code Mode 로 떴는지, 어느 모델인지. AgentView 를 그대로 넘기면 된다. */
+/** 캐릭터의 차림을 가르는 것: Code Mode·Twin 모드 여부, 어느 모델인지. AgentView 를 그대로 넘기면 된다. */
 export interface Look {
   vendor: string;
   codeMode?: boolean;
+  twin?: boolean;
   model?: string;
 }
 
@@ -151,7 +152,7 @@ export function tileLook(a: Look): string {
   }
   if (key === "agy") {
     const { tier, orchestrator } = agyLook(a.model);
-    return `agy${orchestrator ? "-orch" : ""}${tier ? `+${tier}` : ""}`;
+    return `agy${orchestrator ? "-orch" : ""}${a.twin ? "-twin" : ""}${tier ? `+${tier}` : ""}`;
   }
   return key;
 }

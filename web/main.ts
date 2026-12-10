@@ -344,6 +344,9 @@ function act(action: Action): void {
     case "model":
       builder.switchModel(action.agent);
       break;
+    case "twin":
+      void post("/api/twin", { paneId: action.paneId, twin: action.twin }).catch((e: Error) => hud.toast(t("Twin 모드 변경 실패"), e.message, "var(--blocked)"));
+      break;
     case "close":
       builder.close(action.kind, action.id);
       break;

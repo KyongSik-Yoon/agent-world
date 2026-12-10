@@ -518,4 +518,14 @@ export const en: Record<string, string> = {
   "파일이 너무 큽니다(최대 {n}MB).": "The file is too large (max {n}MB).",
   "빈 파일은 붙일 수 없습니다.": "Empty files cannot be attached.",
   "폴더는 붙일 수 없습니다. 파일을 골라 주세요.": "Folders cannot be attached. Pick the files instead.",
+
+  // ── Twin 모드 ──
+  "Twin 모드 (/twin)": "Twin mode (/twin)",
+  "이 세션에 보내는 지시 앞에 자동으로 /twin 을 붙입니다 — 원격 Gemini 세션으로 보낼 때 씁니다.": "Automatically prepends /twin to prompts sent to this session — for remote Gemini sessions.",
+  "Twin 켜짐": "Twin on",
+  "Twin": "Twin",
+  "끄면 /twin 자동 접두사를 해제합니다": "Turn off automatic /twin prefix",
+  "켜면 보내는 지시 앞에 자동으로 /twin 을 붙입니다": "Turn on automatic /twin prefix for prompts",
+  "자동 접두사 켜짐": "auto-prefix on",
+  "Twin 모드 변경 실패": "Could not change Twin mode",
 };

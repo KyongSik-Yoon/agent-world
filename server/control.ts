@@ -83,6 +83,15 @@ const SUBMIT_CHECK_MS = 20_000;
 const SUBMIT_POLL_MS = 100;
 /** 플랜 승인 키를 보낸 뒤 카드가 내려가기를(desk-plan 이 표식 파일을 지우기를) 기다리는 시간. */
 const PLAN_APPROVE_MS = 3_000;
+
+/**
+ * Twin 모드(Antigravity 전용)의 지시 앞에 `/twin ` 을 붙인다.
+ * 이미 슬래시 커맨드(`/twin`, `/compact`, `/plan` …)나 셸 명령(`!…`)으로 시작하거나 빈 문자열이면 건드리지 않는다.
+ */
+export function withTwinPrefix(prompt: string): string {
+  if (!prompt.trim() || /^\s*[/!]/.test(prompt)) return prompt;
+  return `/twin ${prompt}`;
+}
 /** 플랜 카드가 내려간 뒤 고칠 점이 세션 로그에 실리기를 기다리는 시간. */
 const REVISE_LANDED_MS = 3_000;
 /** 플랜 카드의 고칠 점 — 줄 댓글을 원문과 함께 싣는다. 파이프 한 번에 들어가야 한다(asking.ts MAX_ANSWER_BYTES). */
@@ -799,14 +808,18 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const snap = await needSnap("agent", paneId);
       const pane = snap.agents.find((p) => p.pane_id === paneId);
       const prompt = text(body, "text", MAX_TEXT);
+      const isTwin = pane?.agent === "agy" && world.isTwin(paneId);
       // 새로 고쳐지기 전의 옛 화면은 붙인 것을 images 로 보낸다.
       const ids = Array.isArray(body.files) ? body.files : Array.isArray(body.images) ? body.images : [];
       if (ids.length > MAX_FILES) throw new Reject(L(`파일은 한 번에 ${MAX_FILES}개까지 보낼 수 있습니다.`, `You can send up to ${MAX_FILES} files at once.`), 400);
       const files: Array<{ path: string; image: boolean }> = [];
       for (const id of ids) files.push((typeof id === "string" && (await filePath(id))) || reject(L("붙인 파일을 찾지 못했습니다. 다시 붙여 주세요.", "The attached file is gone. Attach it again."), 400));
       if (!prompt.trim() && files.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
-      if (files.length === 0) await deliver(paneId, prompt, pane);
-      else {
+      let sentText = prompt;
+      if (files.length === 0) {
+        sentText = isTwin ? withTwinPrefix(prompt) : prompt;
+        await deliver(paneId, sentText, pane);
+      } else {
         // 질문에 막혀 있으면 붙여넣은 경로가 대화상자로 들어간다. agent.prompt 가 거절하는 것과 같은 이유로 먼저 막는다.
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
         await refuseIfAsking(paneId);
@@ -832,12 +845,13 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           if (said.trim()) await deliver(paneId, said, pane);
           else await herdrInput(paneId, undefined, ["enter"]);
         } else {
-          await deliver(paneId, withPaths(files.map((f) => f.path)), pane);
+          const combined = withPaths(files.map((f) => f.path));
+          await deliver(paneId, isTwin ? withTwinPrefix(combined) : combined, pane);
         }
       }
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
       world.markSeen(paneId, false);
-      world.promptSent(paneId, files.length > 0 ? undefined : prompt);
+      world.promptSent(paneId, files.length > 0 ? undefined : sentText);
       poke(paneId);
     }),
     // 완료 알림에 쓴 답장. 알림은 한참 뒤에 답할 수 있으므로, 그 완료 뒤로 새 일을 시작했거나 질문에 막혔으면 보내지 않는다.
@@ -855,15 +869,16 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       replied.delete(paneId);
       replied.set(paneId, ticket);
       while (replied.size > MAX_REPLIED) replied.delete(replied.keys().next().value!);
+      const sentText = agent.vendor === "agy" && world.isTwin(paneId) ? withTwinPrefix(prompt) : prompt;
       try {
-        await deliver(paneId, prompt);
+        await deliver(paneId, sentText);
       } catch (e) {
         // 들어가지 않은 것이 분명할 때만 같은 알림에서 다시 보낼 수 있게 둔다.
         if (e instanceof Reject && e.status !== 504) replied.delete(paneId);
         throw e;
       }
       world.markSeen(paneId, false);
-      world.promptSent(paneId, prompt);
+      world.promptSent(paneId, sentText);
       poke(paneId);
     }),
     "/api/keys": mutate(
@@ -1103,14 +1118,28 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       // Code Mode 는 체크한 주민에게만 실행 인자로 넘긴다 — 켜 두면 못 쓰는 도구가 있어 전역으로는 켜지 않는다.
       const codeMode = body.codeMode === true;
       if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
+      // Twin 모드는 Antigravity 전용이다 — 켜 두면 보내는 지시 앞에 `/twin ` 을 자동으로 붙인다.
+      const twin = kind === "agy" && body.twin === true;
+      world.setTwin(paneId, twin);
       // 첫 응답 전에는 로그에 모델도 Code Mode 도 없다. 고른 값을 상세·차림에 바로 보이게 적어 둔다(world.started).
       world.agentStarted(paneId, { model, effort, codeMode });
       try {
         await herdrStartAgent(paneId, kind, name, [...flags, ...(args as string[])]);
       } catch (e) {
         world.agentStarted(paneId, {});
+        world.setTwin(paneId, false);
         throw e;
       }
+    }),
+    "/api/twin": mutate(async (body) => {
+      const paneId = text(body, "paneId");
+      const snap = await needSnap("agent", paneId);
+      const pane = snap.agents.find((p) => p.pane_id === paneId);
+      if (pane?.agent !== "agy") throw new Reject(L("Twin 모드는 Antigravity 세션에서만 쓸 수 있습니다.", "Twin mode is only available for Antigravity sessions."), 400);
+      const twin = body.twin === true;
+      world.setTwin(paneId, twin);
+      poke(paneId);
+      return { twin };
     }),
     "/api/model": mutate(async (body) => {
       const paneId = text(body, "paneId");

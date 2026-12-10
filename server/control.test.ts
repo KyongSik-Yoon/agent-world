@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { controlRoutes } from "./control.ts";
+import { controlRoutes, withTwinPrefix } from "./control.ts";
 import type { World } from "./world.ts";
 
 interface RpcCall {
@@ -58,6 +58,8 @@ function makeRoutes(worldOverrides: Partial<World> = {}, extra: { registerScreen
     holding: () => false,
     stopRequested: () => {},
     stopCancelled: () => {},
+    isTwin: () => false,
+    setTwin: () => {},
     ...worldOverrides,
   } as unknown as World;
   return controlRoutes({
@@ -338,5 +340,80 @@ describe("controlRoutes 터미널 공유 폴러 및 스냅샷 중복 제거", ()
     );
     expect(res.status).toBe(200);
     expect(seenFroms).toEqual([100, 240, 380]);
+  });
+});
+
+describe("Twin 모드 (/twin 자동 접두사 및 토글)", () => {
+  test("withTwinPrefix 는 일반 지시에만 /twin 을 붙이고 슬래시·셸 명령과 빈 글은 그대로 둔다", () => {
+    expect(withTwinPrefix("안녕")).toBe("/twin 안녕");
+    expect(withTwinPrefix("/twin 이미 있음")).toBe("/twin 이미 있음");
+    expect(withTwinPrefix("  /compact")).toBe("  /compact");
+    expect(withTwinPrefix("!git status")).toBe("!git status");
+    expect(withTwinPrefix("   ")).toBe("   ");
+  });
+
+  test("/api/twin 은 agy 세션만 토글하고 다른 하네스는 400 으로 거절한다", async () => {
+    await startMockHerdr(() => ({
+      result: {
+        snapshot: {
+          workspaces: [],
+          tabs: [],
+          panes: [
+            { pane_id: "p-agy", workspace_id: "w1", tab_id: "t1" },
+            { pane_id: "p-claude", workspace_id: "w1", tab_id: "t1" },
+          ],
+          agents: [
+            { pane_id: "p-agy", agent: "agy", agent_status: "idle" },
+            { pane_id: "p-claude", agent: "claude", agent_status: "idle" },
+          ],
+        },
+      },
+    }));
+
+    const twins = new Map<string, boolean>();
+    const routes = makeRoutes({
+      isTwin: (id) => twins.get(id) === true,
+      setTwin: (id, on) => {
+        if (on) twins.set(id, true);
+        else twins.delete(id);
+      },
+    });
+
+    const onRes = await routes["/api/twin"]!.POST!(new Request("http://localhost/api/twin", { method: "POST", body: JSON.stringify({ paneId: "p-agy", twin: true }) }));
+    expect(onRes.status).toBe(200);
+    expect(twins.get("p-agy")).toBe(true);
+
+    const offRes = await routes["/api/twin"]!.POST!(new Request("http://localhost/api/twin", { method: "POST", body: JSON.stringify({ paneId: "p-agy", twin: false }) }));
+    expect(offRes.status).toBe(200);
+    expect(twins.has("p-agy")).toBe(false);
+
+    const badRes = await routes["/api/twin"]!.POST!(new Request("http://localhost/api/twin", { method: "POST", body: JSON.stringify({ paneId: "p-claude", twin: true }) }));
+    expect(badRes.status).toBe(400);
+  });
+
+  test("/api/prompt 는 Twin 이 켜진 agy 세션에 /twin 접두사를 자동으로 붙여 보낸다", async () => {
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "pane.read") return { result: { read: { text: "" } } };
+      if (method === "agent.prompt") return { result: { ok: true } };
+      return {
+        result: {
+          snapshot: {
+            workspaces: [],
+            tabs: [],
+            panes: [{ pane_id: "p-agy", workspace_id: "w1", tab_id: "t1" }],
+            agents: [{ pane_id: "p-agy", agent: "agy", agent_status: "idle" }],
+          },
+        },
+      };
+    });
+
+    const routes = makeRoutes({ isTwin: (id) => id === "p-agy" });
+    const res1 = await routes["/api/prompt"]!.POST!(new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p-agy", text: "리팩토링 해줘" }) }));
+    expect(res1.status).toBe(200);
+    const res2 = await routes["/api/prompt"]!.POST!(new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p-agy", text: "/compact" }) }));
+    expect(res2.status).toBe(200);
+
+    const prompts = calls.filter((c) => c.method === "agent.prompt").map((c) => c.params.text);
+    expect(prompts).toEqual(["/twin 리팩토링 해줘", "/compact"]);
   });
 });

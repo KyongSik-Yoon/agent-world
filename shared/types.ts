@@ -127,6 +127,8 @@ export interface AgentView {
   permissionMode?: string;
   /** Code Mode(실험 기능)로 뜬 Claude Code 세션이다 — 로그에서 읽는다. 캐릭터가 다른 얼굴을 한다. */
   codeMode?: boolean;
+  /** Twin 모드(Antigravity 전용) — 보내는 지시 앞에 자동으로 `/twin ` 을 붙인다. 아이콘과 캐릭터가 두 겹으로 보인다. */
+  twin?: boolean;
   harnessVersion?: string;
   branch?: string;
   /** 마지막 요청의 컨텍스트 크기(입력+캐시 토큰). */

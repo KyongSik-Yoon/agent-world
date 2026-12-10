@@ -181,3 +181,14 @@ export class NameStore extends PaneStore<string> {
     return undefined;
   }
 }
+
+export class TwinStore extends PaneStore<true> {
+  constructor() {
+    super("twins", (v): v is true => v === true, L("Twin 모드 기록 저장 실패:", "Could not save the Twin mode marks:"));
+  }
+
+  /** 그 pane 에 Twin 모드(`/twin ` 자동 접두사)가 켜져 있는지. */
+  has(paneId: string): boolean {
+    return this.marks.get(paneId) === true;
+  }
+}

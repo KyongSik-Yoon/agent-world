@@ -33,6 +33,7 @@ export type Action =
   | { type: "split"; paneId: string; direction: "right" | "down" }
   | { type: "rename"; kind: TargetKind; id: string; current: string; what: string }
   | { type: "model"; agent: AgentView }
+  | { type: "twin"; paneId: string; twin: boolean }
   | { type: "close"; kind: "workspace" | "tab" | "pane"; id: string }
   | { type: "seen"; paneId: string; undo: boolean }
   | { type: "close-card"; agent: AgentView; card: "review" | "doc" | "artifact" }
@@ -171,6 +172,7 @@ export class DetailPanel {
   private readonly note = h("div", { class: "dock-note" });
   /** 보낼 말에 붙인 파일들. id 는 서버가 맡아 준 뒤에 생긴다. url 은 작게 그려 보이는 이미지에만 있다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
+  private readonly twinChip = h("div", { class: "twin-chip", hidden: "" }, h("code", {}, "/twin"), h("span", {}, t("자동 접두사 켜짐")));
   private shots: Array<{ id?: string; url?: string; el: HTMLElement }> = [];
   /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
   private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
@@ -526,7 +528,7 @@ export class DetailPanel {
       picker.value = "";
     });
     this.attachBtn.addEventListener("click", () => picker.click());
-    this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
+    this.dock.append(this.quick, this.shotsEl, this.twinChip, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
     this.backBtn.addEventListener("click", () => this.callbacks.act({ type: "back" }));
     this.setDetailWide(stored(DETAIL_WIDE_KEY) === "1", false);
     this.wideBtn.addEventListener("click", () => this.setDetailWide(!this.detailWide));
@@ -1052,7 +1054,7 @@ export class DetailPanel {
     if (this.preview.el.parentElement !== prevPreviewParent || wantPreview !== prevPreviewPane) this.preview.restoreScroll();
 
     const control = snapshot.control;
-    if (agent?.paneId && control) this.setDock({ paneId: agent.paneId, agent: true });
+    if (agent?.paneId && control) this.setDock({ paneId: agent.paneId, agent: true, twin: agent.vendor === "agy" && agent.twin === true });
     else if (pane && control) this.setDock({ paneId: pane.id, agent: false });
     else this.setDock(null);
     this.skillAgent = agent?.paneId && control && (agent.vendor === "claude" || agent.vendor === "agy") ? agent.id : null;
@@ -1062,11 +1064,13 @@ export class DetailPanel {
 
   // ── 도크 ───────────────────────────────────────────────────────────────────────────────────
 
-  private setDock(target: { paneId: string; agent: boolean } | null): void {
+  private setDock(target: { paneId: string; agent: boolean; twin?: boolean } | null): void {
     const same = target?.paneId === this.docked?.paneId && target?.agent === this.docked?.agent;
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
+    const hideTwin = !(target?.agent && target.twin);
+    if (this.twinChip.hidden !== hideTwin) this.twinChip.hidden = hideTwin;
     if (same || !target) return;
     this.closeSkills();
     this.setInput("");
@@ -1359,9 +1363,10 @@ export class DetailPanel {
     // 이미지를 붙여 보내면 로그의 사용자 턴 앞에 [Image #N] 표시가 붙고, 그 밖의 파일은 경로가 글 뒤에 실린다. 글 없이 파일만
     // 보냈으면 턴이 바뀐 것으로 안다.
     const bare = (v: string): string => norm(v.replace(/^(\[Image #\d+\]\s*)+/, ""));
-    const logged = a.lastPrompt ? bare(a.lastPrompt) : undefined;
-    // AGY 는 플랜 모드 표시(`/plan `)를 떼고 읽는다(server/adapters/agy.ts) — 슬래시 목록에서 `/plan 할 일` 을 보냈어도 할 일로 견준다.
-    const said = a.vendor === "agy" ? sent.text.replace(/^\s*\/plan\s+(?=\S)/, "") : sent.text;
+    const stripAgyPrefix = (v: string): string => v.replace(/^\s*\/(?:plan|twin)\s+(?=\S)/, "");
+    const logged = a.lastPrompt ? bare(a.vendor === "agy" ? stripAgyPrefix(a.lastPrompt) : a.lastPrompt) : undefined;
+    // AGY 는 플랜 모드(`/plan `)나 Twin 모드(`/twin `) 접두사를 떼고 견준다 — 서버가 `/twin ` 을 붙여 보냈어도 원문과 맞는다.
+    const said = a.vendor === "agy" ? stripAgyPrefix(sent.text) : sent.text;
     const want = norm(said).slice(0, 32);
     // 일하는 중에 보낸 지시는 줄에 섰다가 나중에 들어간다 — 줄에 선 것도 받은 것이다. 줄의 글에도 [Image #N] 이 붙는다.
     const queued = want !== "" && a.queued?.some((q) => bare(q).startsWith(want)) === true;
@@ -1724,6 +1729,7 @@ export class DetailPanel {
       a.vendor,
       a.model,
       a.effort,
+      a.twin === true,
       a.paneId,
       Boolean(this.snapshot?.control),
       busy,
@@ -1761,7 +1767,18 @@ export class DetailPanel {
       });
       if (!a.model) top.unshift(h("span", { class: "k" }, t("모델")));
     }
-    if (top.length > 0) card.append(h("div", { class: "spec-top" }, ...top, change));
+    // Twin 모드(Antigravity 전용) — 상세 패널에서 바로 켜고 끌 수 있다.
+    let twinBtn: HTMLButtonElement | null = null;
+    if (a.vendor === "agy" && a.paneId && this.snapshot?.control) {
+      const paneId = a.paneId;
+      const on = a.twin === true;
+      twinBtn = this.button(on ? t("Twin 켜짐") : t("Twin"), () => this.callbacks.act({ type: "twin", paneId, twin: !on }), {
+        cls: on ? "twin-toggle on" : "twin-toggle",
+        title: on ? t("끄면 /twin 자동 접두사를 해제합니다") : t("켜면 보내는 지시 앞에 자동으로 /twin 을 붙입니다"),
+      });
+      twinBtn.setAttribute("aria-pressed", String(on));
+    }
+    if (top.length > 0 || change || twinBtn) card.append(h("div", { class: "spec-top" }, ...top, change, twinBtn));
     if (a.contextTokens) {
       const used = a.contextWindow ? Math.round((a.contextTokens / a.contextWindow) * 100) : 0;
       const text = a.contextWindow ? `${tokens(a.contextTokens)} / ${tokens(a.contextWindow)} · ${used}%` : t("{n} 토큰", { n: tokens(a.contextTokens) });

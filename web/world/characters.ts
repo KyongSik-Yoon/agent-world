@@ -653,6 +653,26 @@ function antigravity(seed: number): Rig {
     return orbit;
   };
 
+  // Twin 모드의 뒤쪽 쌍둥이 아치 — 해당 주민에게만 지연 생성하고 기존 지오메트리를 공유하며 그림자 패스는 생략한다.
+  let twinArch: THREE.Mesh | undefined;
+  const twinOf = (): THREE.Mesh => {
+    if (twinArch) return twinArch;
+    const twinMat = paint.mat("#FFFFFF", {
+      vertexColors: true,
+      flatShading: false,
+      roughness: 0.34,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.44,
+      depthWrite: false,
+    });
+    twinArch = new THREE.Mesh(agyGeometry("default"), twinMat);
+    twinArch.position.set(0.22, 0.08, -0.22);
+    twinArch.scale.setScalar(0.86);
+    root.add(twinArch);
+    return twinArch;
+  };
+
   const rig: Rig = {
     group,
     height: 1.25 + 0.42,
@@ -722,7 +742,8 @@ function antigravity(seed: number): Rig {
     setLook(look) {
       const { tier, orchestrator } = agyLook(look.model);
       const tierKey: AgyThemeKey = tier ?? "default";
-      const key = `${tierKey}|${orchestrator ? 1 : 0}`;
+      const isTwin = look.twin === true;
+      const key = `${tierKey}|${orchestrator ? 1 : 0}|${isTwin ? 1 : 0}`;
       if (key === lastLookKey) return;
       lastLookKey = key;
 
@@ -758,6 +779,14 @@ function antigravity(seed: number): Rig {
         o.satMat.emissive.set(theme.ringColor);
       } else if (orbit) {
         orbit.group.visible = false;
+      }
+
+      if (isTwin) {
+        const tw = twinOf();
+        tw.visible = true;
+        tw.geometry = agyGeometry(tierKey);
+      } else if (twinArch) {
+        twinArch.visible = false;
       }
 
       rig.height = (1.25 + (isCarbon ? 0.48 : 0)) * scale + 0.42;
