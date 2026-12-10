@@ -3456,7 +3456,7 @@ button.aq-opt:focus-visible {
   --compose-h: 38px;
   --compose-in: calc(var(--compose-h) - 8px);
   display: grid;
-  grid-template: "plus text send" auto / auto 1fr auto;
+  grid-template: "plus photo text send" auto / auto auto 1fr auto;
   column-gap: 0;
   align-items: end;
   padding: 3px;
@@ -3486,13 +3486,17 @@ button.aq-opt:focus-visible {
 
 .compose.tall {
   grid-template:
-    "text text text" auto
-    "plus . send" auto / auto 1fr auto;
+    "text text text text" auto
+    "plus photo . send" auto / auto auto 1fr auto;
   row-gap: 2px;
 }
 
 .compose .attach {
   grid-area: plus;
+}
+
+.compose .attach.photo {
+  grid-area: photo;
 }
 
 .compose .btn {
@@ -3751,6 +3755,11 @@ dialog.dlg input[type="checkbox"] {
 }
 
 .compose .attach[hidden] {
+  display: none;
+}
+
+/* 사진 단추는 손가락 기기에서만 보인다(아래 pointer: coarse). 마우스 화면의 파일 창은 ＋ 하나로 사진도 바로 고른다. */
+.compose .attach.photo {
   display: none;
 }
 
@@ -4593,6 +4602,7 @@ dialog.dlg .warn {
   }
   /* 안쪽 칸(＋·글·보내기)이 아래 .btn 의 손가락 높이 36px 과 같아지게 — 낮으면 ＋ 만 보내기보다 낮게 선다. */
   .compose { --compose-h: 44px; }
+  .compose .attach.photo:not([hidden]) { display: grid; }
   .shots { --shot: 60px; }
   .shot .shot-del { width: 24px; height: 24px; line-height: 24px; font-size: 12px; }
   .shot-file { padding-right: 32px; }

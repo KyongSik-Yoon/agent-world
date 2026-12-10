@@ -145,6 +145,8 @@ export class DetailPanel {
   private readonly input = h("textarea", { rows: "1", spellcheck: "false" });
   private readonly sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
   private readonly attachBtn = h("button", { class: "attach", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
+  /** 손가락 기기에서만 보이는 사진 단추. 안드로이드는 종류를 가리지 않는 ＋ 에 "작업 선택" 시트와 파일 앱을 거치게 해서, 사진은 곧장 고르게 따로 둔다. */
+  private readonly photoBtn = h("button", { class: "attach photo", type: "button", title: t("사진 붙이기"), "aria-label": t("사진 붙이기") }, icon("image"));
   private readonly skillPop = h("div", { class: "skill-pop", role: "listbox", "aria-label": t("스킬"), hidden: "" });
   /** 스킬을 고를 수 있는 에이전트(지금은 Claude Code 만). */
   private skillAgent: string | null = null;
@@ -526,7 +528,14 @@ export class DetailPanel {
       picker.value = "";
     });
     this.attachBtn.addEventListener("click", () => picker.click());
-    this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
+    // 사진 단추는 이미지 형식만 받는다고 알려, 기기가 사진 고르는 창을 바로 띄우게 한다(SHOT_TYPES 와 같은 형식).
+    const photoPicker = h("input", { type: "file", accept: [...SHOT_TYPES].join(","), multiple: "", hidden: "" });
+    photoPicker.addEventListener("change", () => {
+      this.attach([...(photoPicker.files ?? [])]);
+      photoPicker.value = "";
+    });
+    this.photoBtn.addEventListener("click", () => photoPicker.click());
+    this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.photoBtn, this.input, this.sendBtn, this.skillPop), picker, photoPicker, this.note);
     this.backBtn.addEventListener("click", () => this.callbacks.act({ type: "back" }));
     this.setDetailWide(stored(DETAIL_WIDE_KEY) === "1", false);
     this.wideBtn.addEventListener("click", () => this.setDetailWide(!this.detailWide));
@@ -1067,12 +1076,13 @@ export class DetailPanel {
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
+    this.photoBtn.hidden = !target?.agent;
     if (same || !target) return;
     this.closeSkills();
     this.setInput("");
     this.clearShots();
     const touch = target.agent && touchFirst.matches;
-    this.input.placeholder = !target.agent ? t("Enter 실행") : touch ? t("Enter 줄바꿈 · 보내기 단추로 전송") : t("Enter 전송 · Shift+Enter 줄바꿈");
+    this.input.placeholder = !target.agent ? t("Enter 실행") : touch ? t("Enter 줄바꿈 · 단추로 전송") : t("Enter 전송 · Shift+Enter 줄바꿈");
     this.input.enterKeyHint = touch ? "enter" : target.agent ? "send" : "go";
     this.sendBtn.textContent = target.agent ? t("보내기") : t("실행");
     this.setNote("", "");
