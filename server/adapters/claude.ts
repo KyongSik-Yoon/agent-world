@@ -145,6 +145,29 @@ function withoutBlocks(text: string, open: string, close: string): string {
   }
 }
 
+/**
+ * 컴팩션 요약 행(`isCompactSummary: true`)의 content 에서 앞뒤 재개 안내와 `<system-reminder>` 를 걷어내고 요약 본문만 꺼낸다.
+ */
+function compactSummary(raw: string): string {
+  let body = withoutBlocks(withoutBlocks(raw, "<system-reminder>", "</system-reminder>"), "<analysis>", "</analysis>");
+  const marker = "\nSummary:\n";
+  const a = body.indexOf(marker);
+  if (a >= 0) body = body.slice(a + marker.length);
+  else if (body.startsWith("Summary:\n")) body = body.slice("Summary:\n".length);
+  const tails = [
+    "\nIf you need specific details from before compaction",
+    "\nContinue the conversation from where it left off",
+    "\nThe messages after this summary are the most recent messages",
+  ];
+  let cut = -1;
+  for (const tail of tails) {
+    const idx = body.indexOf(tail);
+    if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
+  }
+  if (cut >= 0) body = body.slice(0, cut);
+  return body.trim();
+}
+
 /** 선택 창의 모델 이름("Sonnet 5.5")을 로그가 쓰는 모델 id("claude-sonnet-5-5")로. 모양이 다르면 이름 그대로 둔다. */
 export function claudeModelId(name: string): string {
   return /^[A-Za-z]+ \d+(\.\d+)*$/.test(name) ? `claude-${name.toLowerCase().replace(/[ .]/g, "-")}` : name;
@@ -162,7 +185,12 @@ export function claudeModelId(name: string): string {
  */
 function feedCommandOutput(s: LogSummary, raw: string): void {
   const result = commandResult(raw);
-  if (result !== undefined) setCommandOutput(s, result);
+  if (result !== undefined) {
+    const clean = result.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
+    // 컴팩션 요약 본문을 이미 마지막 응답에 실었으면 터미널 단축키 안내("Compacted (ctrl+o …)")는 명령 결과로 중복 띄우지 않는다.
+    const redundantCompact = s.compacted === true && s.lastCommand?.text.startsWith("/compact") && /^Compacted\b/.test(clean);
+    if (!redundantCompact) setCommandOutput(s, result);
+  }
   // 결과 행은 이 꼬리표로 시작한다. 지시나 응답 안에 인용된 같은 글이 모델을 바꾸지 않게 맨 앞만 본다.
   const out = /^\s*<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/.exec(raw)?.[1];
   if (!out) return;
@@ -195,12 +223,13 @@ function feedAssistant(s: LogSummary, row: Record<string, unknown>, at: string):
 
   const content = Array.isArray(message.content) ? message.content : [];
   let calledTool = false;
+  const texts: string[] = [];
   for (const part of content) {
     if (!isRecord(part)) continue;
     if (part.type === "text") {
       const text = str(part.text);
       if (text?.trim()) {
-        setReply(s, text);
+        texts.push(text.trim());
         dropCommandOutput(s);
         pushActivity(s, "text", "", text, at);
       }
@@ -217,6 +246,7 @@ function feedAssistant(s: LogSummary, row: Record<string, unknown>, at: string):
       if (id && doc) (s.docCalls ??= new Map()).set(id, doc);
     }
   }
+  if (texts.length > 0) setReply(s, texts.join("\n\n"));
   const stop = str(message.stop_reason);
   if (calledTool || stop === "tool_use") s.turnOpen = true;
   else if (stop === "end_turn" || stop === "stop_sequence" || stop === "refusal") {
@@ -235,9 +265,34 @@ function noteReviewReply(s: LogSummary, text: string): void {
 
 function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void {
   if (row.isMeta === true) return;
-  // 컴팩션이 남긴 요약문은 사용자 행 모양이지만 사람이 보낸 지시가 아니다.
+  // 컴팩션이 남긴 요약문은 사용자 행 모양이지만 사람이 보낸 지시가 아니다 — 요약 본문을 마지막 응답에 싣고 활동 줄에 원문을 단다.
   if (row.isCompactSummary === true) {
     s.compacted = true;
+    const message = row.message;
+    const content = isRecord(message) ? message.content : undefined;
+    const raw =
+      typeof content === "string"
+        ? content
+        : Array.isArray(content)
+          ? content
+              .filter((p): p is Record<string, unknown> => isRecord(p) && p.type === "text")
+              .map((p) => str(p.text) ?? "")
+              .join("\n\n")
+          : "";
+    const summary = raw ? compactSummary(raw) : "";
+    if (summary) {
+      setReply(s, summary);
+      dropCommandOutput(s);
+      // 바로 앞의 compact_boundary 가 세운 빈 활동 줄을 요약 원문이 달린 이 행의 활동으로 갈아 끼운다.
+      for (let i = s.recent.length - 1; i >= 0; i -= 1) {
+        const a = s.recent[i]!;
+        if (a.kind === "compact" && a.text === "") {
+          s.recent.splice(i, 1);
+          break;
+        }
+      }
+      pushActivity(s, "compact", "", summary, at);
+    }
     return;
   }
   const message = row.message;

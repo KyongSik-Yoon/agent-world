@@ -78,9 +78,9 @@ const STAGE_HEIGHT_KEY = "agent-world.stage-height";
 const STAGE_TALL_KEY = "agent-world.stage-tall";
 /** 미리보기가 이만큼(px) 넘게 보이면 다시 그릴 때 그것을 제자리에 붙든다(pinPoint). 상자 높이의 절반쯤이다. */
 const PIN_SCREEN_PX = 160;
-/** 원문을 펼쳐 볼 수 있는 활동 — 생각은 원문이 로그에 남지 않는다. */
+/** 원문을 펼쳐 볼 수 있는 활동 — 생각과 본문 없는 컴팩션은 원문이 없다. */
 function expandable(a: Activity): boolean {
-  return a.kind === "text" || a.kind === "user" || a.kind === "tool";
+  return a.kind === "text" || a.kind === "user" || a.kind === "tool" || (a.kind === "compact" && Boolean(a.text));
 }
 
 /**

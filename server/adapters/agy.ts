@@ -140,6 +140,27 @@ async function contextWindow(_sessionId: string, model: string | undefined): Pro
   return model ? seenWindows.get(modelKey(model)) : undefined;
 }
 
+/**
+ * CHECKPOINT 행의 content 에서 사람이 읽을 대화 요약 본문만 꺼낸다.
+ * AGY 는 `# Resuming from a compaction ... <summary>...</summary> ... # Conversation Logs ...` 모양으로 적는다.
+ * 닫는 꼬리표가 토큰 한도로 잘렸거나 `<summary>` 자체가 없는 경우에도 꼬리 안내만 걷어내고 본문을 남긴다.
+ */
+function checkpointSummary(content: string): string {
+  const open = "<summary>";
+  const a = content.indexOf(open);
+  let body: string;
+  if (a >= 0) {
+    const start = a + open.length;
+    const b = content.indexOf("</summary>", start);
+    body = b >= 0 ? content.slice(start, b) : content.slice(start);
+  } else {
+    body = content;
+  }
+  const logs = body.lastIndexOf("\n# Conversation Logs\n");
+  if (logs >= 0) body = body.slice(0, logs);
+  return body.trim();
+}
+
 /** 대화를 요약하는 명령. AGY 는 이것을 지시처럼 USER_INPUT 으로 적는다. */
 const COMPACT = /^\/compact(\s|$)/;
 
@@ -172,11 +193,14 @@ export const agyReader: LogReader<LogSummary> = {
         s.replyHead = undefined;
         break;
       }
-      case "CHECKPOINT":
+      case "CHECKPOINT": {
         // 컴팩션이 끝나 요약이 적혔다. 일하는 도중의 자동 컴팩션도 같은 행이지만 뒤에 응답이 이어진다.
         // 사람이 친 `/compact` 의 끝이면 그 턴도 끝났다 — 그 자리를 남겨 화면이 알리게 한다.
         s.compacted = true;
-        pushActivity(s, "compact", "", "", at);
+        s.replyHead = undefined;
+        const summary = checkpointSummary(content);
+        if (summary) setReply(s, summary);
+        pushActivity(s, "compact", "", summary, at);
         if (s.compactAsked) {
           s.compactAsked = false;
           s.compaction = String(pos);
@@ -185,6 +209,7 @@ export const agyReader: LogReader<LogSummary> = {
           s.agyAsk = undefined;
         }
         break;
+      }
       case "PLANNER_RESPONSE": {
         s.sawAssistant = true;
         s.compacted = false;

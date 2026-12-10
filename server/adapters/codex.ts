@@ -37,6 +37,7 @@ function toolInput(raw: unknown): unknown {
 function feedEvent(s: LogSummary, p: Record<string, unknown>, at: string): void {
   switch (p.type) {
     case "task_started":
+      s.compacted = false;
       s.turnOpen = true;
       s.open.clear();
       s.contextWindow = num(p.model_context_window) ?? s.contextWindow;
@@ -68,6 +69,7 @@ function feedEvent(s: LogSummary, p: Record<string, unknown>, at: string): void 
       if (!isRecord(item) || item.type !== "UserMessage") break;
       const text = partsText(item.content).trim();
       if (text) {
+        s.compacted = false;
         setPrompt(s, text);
         pushActivity(s, "user", "", text, at);
       }
@@ -77,6 +79,7 @@ function feedEvent(s: LogSummary, p: Record<string, unknown>, at: string): void 
       const text = str(p.message);
       if (text) {
         s.sawAssistant = true;
+        s.compacted = false;
         setReply(s, text);
         pushActivity(s, "text", "", text, at);
       }
@@ -92,6 +95,7 @@ function feedItem(s: LogSummary, p: Record<string, unknown>, at: string): void {
       const text = partsText(p.content).trim();
       if (text) {
         s.sawAssistant = true;
+        s.compacted = false;
         setReply(s, text);
         pushActivity(s, "text", "", text, at);
       }
@@ -151,6 +155,13 @@ export const codexReader: LogReader<LogSummary> = {
       case "response_item":
         feedItem(s, p, at);
         break;
+      case "compacted": {
+        s.compacted = true;
+        const text = str(p.message)?.trim() ?? "";
+        if (text) setReply(s, text);
+        pushActivity(s, "compact", "", text, at);
+        break;
+      }
     }
   },
   ready: (s) => s.sawAssistant && s.model !== undefined,

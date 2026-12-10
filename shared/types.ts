@@ -2,7 +2,7 @@
 
 export type AgentStatus = "working" | "blocked" | "done" | "idle" | "unknown";
 
-/** compact: 대화를 요약했다(컴팩션) — 글은 비어 있고 화면이 문장을 붙인다. */
+/** compact: 대화를 요약했다(컴팩션) — 화면이 문장을 붙이고, text 에 요약 한 줄이 있으면 눌러 원문을 펼친다. */
 export type ActivityKind = "tool" | "text" | "thinking" | "user" | "result" | "compact";
 
 export interface Activity {

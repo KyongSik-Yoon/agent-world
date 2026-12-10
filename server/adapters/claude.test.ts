@@ -1,6 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { claudeReader } from "./claude.ts";
+import { activityText, refOf } from "../summary.ts";
+import { TailedLog } from "../tail.ts";
 
 describe("claudeReader continued-in", () => {
   test("continued-in 부기 행을 걸러내지 않고 새 세션 id 를 기록하며 즉시 ready 로 본다", () => {
@@ -98,5 +103,140 @@ describe("claudeReader 명령 결과", () => {
     const quoted = read(KICKOFF, prompt("이 출력 봐: <local-command-stdout>x</local-command-stdout>"));
     expect(quoted.lastCommand?.output).toBeUndefined();
     expect(quoted.lastPrompt).toContain("이 출력 봐");
+  });
+});
+
+describe("claudeReader 컴팩션 요약 및 다중 텍스트", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  test("수동 /compact 요약 본문을 마지막 응답과 활동 원문에 싣고 중복 Compacted 명령 결과는 억제한다", async () => {
+    const summaryBody = "1. **Primary Request and Intent:**\n   - 버그 수정 및 테스트 보강\n\n2. **Next Steps:**\n   - 배포";
+    const fullSummary = [
+      "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.",
+      "",
+      "<system-reminder>",
+      "<tools-used-before-summary>Bash, Edit, Read</tools-used-before-summary>",
+      "</system-reminder>",
+      "Summary:",
+      summaryBody,
+      "",
+      "If you need specific details from before compaction, read the full transcript at: /tmp/x.jsonl",
+      "Continue the conversation from where it left off without asking the user any further questions.",
+    ].join("\n");
+
+    const rows = [
+      { parentUuid: null, type: "user", message: { role: "user", content: "고쳐 줘" }, timestamp: "2026-12-09T13:20:00.000Z" },
+      {
+        parentUuid: "u1",
+        type: "assistant",
+        message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "고쳤습니다." }], stop_reason: "end_turn" },
+        timestamp: "2026-12-09T13:21:00.000Z",
+      },
+      {
+        parentUuid: null,
+        isSidechain: false,
+        type: "system",
+        subtype: "compact_boundary",
+        content: "Conversation compacted",
+        compactMetadata: { trigger: "manual", preTokens: 200000, postTokens: 25000 },
+        timestamp: "2026-12-09T13:30:00.100Z",
+      },
+      {
+        parentUuid: "b1",
+        isSidechain: false,
+        type: "user",
+        isCompactSummary: true,
+        message: { role: "user", content: fullSummary },
+        timestamp: "2026-12-09T13:30:00.200Z",
+      },
+      {
+        parentUuid: "s1",
+        isSidechain: false,
+        type: "user",
+        message: { role: "user", content: "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>" },
+        timestamp: "2026-12-09T13:30:00.300Z",
+      },
+      {
+        parentUuid: "c1",
+        isSidechain: false,
+        type: "user",
+        message: { role: "user", content: "<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m</local-command-stdout>" },
+        timestamp: "2026-12-09T13:30:00.400Z",
+      },
+    ];
+
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-claude-"));
+    dirs.push(dir);
+    const path = join(dir, "session.jsonl");
+    await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    const tail = new TailedLog(path, claudeReader);
+    await tail.refresh();
+    const s = tail.state;
+
+    expect(s.lastPrompt).toBe("고쳐 줘");
+    expect(s.lastReply).toBe(summaryBody);
+    expect(s.compacted).toBe(true);
+    expect(s.compaction).toBeDefined();
+    expect(s.contextTokens).toBe(25000);
+    expect(s.lastCommand).toEqual({ text: "/compact", at: "2026-12-09T13:30:00.300Z" });
+
+    // compact 활동 줄이 중복되지 않고 원문을 펼쳐 볼 수 있어야 한다.
+    const compactActs = s.recent.filter((a) => a.kind === "compact");
+    expect(compactActs).toHaveLength(1);
+    const ref = refOf(compactActs[0]!);
+    expect(ref).toBeDefined();
+    expect(await activityText(path, claudeReader, ref!, compactActs[0]!.at)).toBe(summaryBody);
+  });
+
+  test("실패한 /compact 는 마지막 응답을 유지하고 실패 메시지를 명령 결과로 보여 준다", () => {
+    const s = claudeReader.init();
+    const rows = [
+      { type: "user", message: { role: "user", content: "안녕" }, timestamp: "2026-12-09T13:20:00.000Z" },
+      {
+        type: "assistant",
+        message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "안녕하세요" }], stop_reason: "end_turn" },
+        timestamp: "2026-12-09T13:21:00.000Z",
+      },
+      {
+        type: "user",
+        message: { role: "user", content: "<command-name>/compact</command-name>\n<command-args></command-args>" },
+        timestamp: "2026-12-09T13:22:00.000Z",
+      },
+      {
+        type: "user",
+        message: { role: "user", content: "<local-command-stderr>Not enough messages to compact</local-command-stderr>" },
+        timestamp: "2026-12-09T13:22:01.000Z",
+      },
+    ];
+    rows.forEach((r, i) => claudeReader.feed(s, r, i));
+    expect(s.lastReply).toBe("안녕하세요");
+    expect(s.lastCommand?.output).toBe("Not enough messages to compact");
+  });
+
+  test("한 assistant 행에 텍스트 블록이 여러 개면 모두 이어 붙여 마지막 응답으로 삼는다", () => {
+    const s = claudeReader.init();
+    claudeReader.feed(
+      s,
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [
+            { type: "text", text: "첫 문단" },
+            { type: "text", text: "둘째 문단" },
+          ],
+          stop_reason: "end_turn",
+        },
+        timestamp: "2026-12-09T13:25:00.000Z",
+      },
+      0,
+    );
+    expect(s.lastReply).toBe("첫 문단\n\n둘째 문단");
   });
 });
