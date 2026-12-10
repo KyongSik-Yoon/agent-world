@@ -819,8 +819,9 @@ function syncCovered(): void {
   const open = !detailEl.hidden && !terminal.isOpen;
   const sheet = phoneLayout.matches && open;
   const wide = !phoneLayout.matches && open && detailEl.classList.contains("wide");
-  scene.setCovered(terminal.isOpen || sheet || wide);
-  setSolo(sheet || wide);
+  const covered = terminal.isOpen || sheet || wide;
+  scene.setCovered(covered);
+  setSolo(sheet || wide, covered);
 }
 new MutationObserver(syncCovered).observe(document.getElementById("detail")!, { attributes: true, attributeFilter: ["hidden", "class"] });
 phoneLayout.addEventListener("change", syncCovered);

@@ -3,6 +3,7 @@
 // 닫기는 herdr 의 API 가 TUI 처럼 되묻지 않으므로, 여기서 무엇이 함께 꺼지는지 보여 주고 확인을 받는다.
 import type { AgentView, ModelCatalog, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, post } from "./api.ts";
+import { holdBeat } from "./beat.ts";
 import { brandFor } from "./brands.ts";
 import { type TargetKind, workspaceKey } from "./detail.ts";
 import { type Child, growCompose, h } from "./dom.ts";
@@ -420,8 +421,16 @@ export class Builder {
     const form = h("form", { method: "dialog" }, h("h2", {}, title), ...fields, progress, error, actionsIn ? null : h("div", { class: "dlg-actions" }, cancel, submit));
     actionsIn?.append(cancel, submit);
     dlg.append(form);
+    let releaseBeat: (() => void) | undefined;
+    const stopBeat = () => {
+      releaseBeat?.();
+      releaseBeat = undefined;
+    };
     cancel.addEventListener("click", () => dlg.close());
-    dlg.addEventListener("close", () => dlg.remove());
+    dlg.addEventListener("close", () => {
+      stopBeat();
+      dlg.remove();
+    });
     // 대화상자 안에서 친 글자가 월드의 단축키로 새지 않게 한다.
     dlg.addEventListener("keydown", (e) => e.stopPropagation());
     form.addEventListener("submit", (e) => {
@@ -440,6 +449,9 @@ export class Builder {
         track.replaceChildren(...labels.map((_, i) => h("i", { class: i < at ? "ok" : i > at ? "" : failed ? "fail" : "cur" })));
         stepText.textContent = labels[at] ?? "";
         stepCount.textContent = labels.length > 1 ? `${at + 1} / ${labels.length}` : "";
+        // 3D 장면이 넓힌 상태 창·휴대폰 상태 창·전체 화면에 덮여 멈춘 동안에도 진행 칸은 박자를 이어 간다.
+        if (at >= 0 && !failed && dlg.open) releaseBeat ??= holdBeat();
+        else stopBeat();
       };
       const step: Step = Object.assign(
         (text: string) => {
@@ -468,6 +480,7 @@ export class Builder {
           form.dispatchEvent(new CustomEvent("failed", { detail: err }));
         })
         .finally(() => {
+          stopBeat();
           submit.disabled = false;
         });
     });

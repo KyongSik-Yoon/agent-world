@@ -23,11 +23,18 @@ function flip(attribute: string): (count: number) => void {
 
 /** 일하는 로고가 한 칸 넘어가는 간격(ms). 굽는 칸 수도 여기에 맞춘다(logos.ts). */
 export const LOGO_STEP_MS = 240;
+/** 일하는 점과 대화상자 진행 막대가 깜빡이는 반주기(ms). */
+const BEAT_MS = 600;
+/** solo 타이머가 rAF 경계로 몇 ms 일찍 깨어나도 헛돌지 않게 허용하는 여유(ms). */
+const SOLO_SLOP_MS = 16;
+
+const logoTick: Tick = { every: LOGO_STEP_MS, at: 0, count: 0, run: stepLogos };
+// 일하는 에이전트의 점과 대화상자 진행 막대: 0.6초마다 흐려졌다 돌아온다.
+const beatTick: Tick = { every: BEAT_MS, at: 0, count: 0, run: flip("data-beat") };
 
 const ticks: Tick[] = [
-  { every: LOGO_STEP_MS, at: 0, count: 0, run: stepLogos },
-  // 일하는 에이전트의 점: 0.6초마다 흐려졌다 돌아온다.
-  { every: 600, at: 0, count: 0, run: flip("data-beat") },
+  logoTick,
+  beatTick,
   // 확인이 필요한 에이전트의 점은 두 배로 빨리 깜빡이고, 말풍선은 0.45초마다 들썩인다.
   { every: 300, at: 0, count: 0, run: flip("data-beat-quick") },
   { every: 450, at: 0, count: 0, run: flip("data-beat-nudge") },
@@ -55,44 +62,99 @@ function flush(): void {
 export function rideFrame(fn: () => void): () => void {
   riders.add(fn);
   // 장면이 멈춰 있으면 얹을 프레임이 오지 않는다 — 기다리지 않고 바로 그린다.
-  stranded ??= setTimeout(() => requestAnimationFrame(flush), solo ? 0 : RIDE_WAIT_MS);
+  stranded ??= setTimeout(() => requestAnimationFrame(flush), covered ? 0 : RIDE_WAIT_MS);
   return () => riders.delete(fn);
 }
 
 const stillness = matchMedia("(prefers-reduced-motion: reduce)");
 
-/** 장면은 덮여 멈췄는데 그 위의 창(휴대폰의 상태 창)은 보이는 중이다. */
+/** 장면이 덮여 멈췄다(터미널 전체 화면·휴대폰 상태 창·넓힌 상태 창). */
+let covered = false;
+/** 장면은 덮여 멈췄는데 그 위의 창(상태 창·목록)에서 일하는 로고 띠가 보이는 중이다. */
 let solo = false;
+/** 장면이 덮여 있어도 data-beat 박자가 필요한 요소 수(진행 중인 대화상자 막대 등). */
+let beatHolders = 0;
 let soloTimer: ReturnType<typeof setTimeout> | undefined;
 let soloRaf: number | undefined;
+let soloDueAt = Infinity;
 
 function stopSolo(): void {
   clearTimeout(soloTimer);
   soloTimer = undefined;
+  soloDueAt = Infinity;
   if (soloRaf !== undefined) {
     cancelAnimationFrame(soloRaf);
     soloRaf = undefined;
   }
 }
 
+function soloTargets(): Tick[] {
+  const active: Tick[] = [];
+  if (solo && hasDetailStrip()) active.push(logoTick);
+  if (covered && beatHolders > 0) active.push(beatTick);
+  return active;
+}
+
 function scheduleSolo(): void {
-  // 움직일 로고가 없거나 화면이 가려진 동안에는 유휴 타이머를 돌리지 않는다.
-  if (!solo || soloTimer !== undefined || soloRaf !== undefined || document.hidden || stillness.matches || !hasDetailStrip()) return;
+  if (soloRaf !== undefined || document.hidden || stillness.matches) return;
+  const active = soloTargets();
+  if (active.length === 0) {
+    stopSolo();
+    return;
+  }
+  const now = performance.now();
+  let nextAt = Infinity;
+  for (const tick of active) {
+    if (tick.at === 0 || now - tick.at > tick.every * 2) tick.at = now;
+    const due = tick.at + tick.every;
+    if (due < nextAt) nextAt = due;
+  }
+  if (soloTimer !== undefined && soloDueAt <= nextAt + SOLO_SLOP_MS) return;
+  clearTimeout(soloTimer);
+  soloDueAt = nextAt;
   soloTimer = setTimeout(() => {
     soloTimer = undefined;
-    if (!solo || document.hidden || stillness.matches || !hasDetailStrip()) return;
+    soloDueAt = Infinity;
+    if (document.hidden || stillness.matches || soloTargets().length === 0) return;
     soloRaf = requestAnimationFrame(() => {
       soloRaf = undefined;
-      if (!solo || document.hidden || stillness.matches || !hasDetailStrip()) return;
-      stepLogos();
+      if (document.hidden || stillness.matches) return;
+      const due = soloTargets();
+      if (due.length === 0) return;
+      const t = performance.now();
+      for (const tick of due) {
+        if (t - tick.at < tick.every - SOLO_SLOP_MS) continue;
+        tick.at = t;
+        tick.run((tick.count += 1));
+      }
       scheduleSolo();
     });
-  }, LOGO_STEP_MS);
+  }, Math.max(0, nextAt - now));
 }
 
 /** 상태 창(#detail)에 움직이는 로고 띠가 추가되거나 화면이 다시 보일 때 solo 박자를 깨운다. */
 export function wakeSolo(): void {
   scheduleSolo();
+}
+
+/**
+ * 장면이 덮여 멈춘 동안에도 `body[data-beat]` 박자가 필요함을 알린다(대화상자의 진행 막대 등).
+ * 돌려주는 함수를 부르면 놓아 주며, 남은 수요가 없으면 타이머를 바로 멈춘다.
+ */
+export function holdBeat(): () => void {
+  beatHolders += 1;
+  if (beatHolders === 1 && covered) {
+    if (beatTick.count % 2 === 1) beatTick.run((beatTick.count = 0));
+    beatTick.at = performance.now();
+    wakeSolo();
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    beatHolders = Math.max(0, beatHolders - 1);
+    if (beatHolders === 0) scheduleSolo();
+  };
 }
 
 onDetailStrip(wakeSolo);
@@ -101,19 +163,23 @@ document.addEventListener("visibilitychange", () => {
   else wakeSolo();
 });
 stillness.addEventListener("change", () => {
-  if (stillness.matches) stopSolo();
-  else wakeSolo();
+  if (stillness.matches) {
+    stopSolo();
+    for (const tick of ticks) if (tick.count % 2 === 1) tick.run((tick.count = 0));
+  } else wakeSolo();
 });
 
 /**
- * 장면이 덮여 멈춘 동안 그 위에 보이는 창의 박자를 따로 이어 간다. 넘기는 것은 일하는 로고뿐이다 — 깜빡이는 이름표는
- * 장면과 같이 가려져 있다. 움직일 로고가 없거나 탭이 가려지면 타이머를 멈추고, 로고가 붙거나 복귀할 때 다시 깨운다.
+ * 장면이 덮여 멈춘 동안 그 위에 보이는 창의 박자를 따로 이어 간다. 평소는 일하는 로고만 넘기고(깜빡이는 이름표는
+ * 장면과 같이 가려져 있다), 대화상자 진행 막대처럼 `holdBeat()` 를 잡은 동안에는 `data-beat` 도 같이 넘긴다.
+ * 움직일 대상이 없거나 탭이 가려지면 타이머를 멈추고, 붙거나 복귀할 때 다시 깨운다.
  */
-export function setSolo(on: boolean): void {
-  if (on === solo) return;
+export function setSolo(on: boolean, sceneCovered = on): void {
+  if (on === solo && sceneCovered === covered) return;
   solo = on;
+  covered = sceneCovered;
   stopSolo();
-  if (!on) return;
+  if (!covered) return;
   if (riders.size > 0) {
     clearTimeout(stranded);
     stranded = setTimeout(() => requestAnimationFrame(flush), 0);
