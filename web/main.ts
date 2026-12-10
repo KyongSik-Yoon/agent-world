@@ -841,6 +841,7 @@ const rosterEl = document.getElementById("roster")!;
  */
 function setRoster(open: boolean, still = false): void {
   rosterEl.toggleAttribute("data-still", open && still);
+  document.body.classList.remove("roster-leaving");
   document.body.dataset.roster = open ? "open" : "closed";
   if (chipsEl.hasAttribute("aria-expanded")) chipsEl.setAttribute("aria-expanded", String(open));
   setRosterVisible(!phoneLayout.matches || open);
@@ -862,12 +863,14 @@ chipsEl.addEventListener("keydown", (e) => {
   e.preventDefault();
   toggleRoster();
 });
-// 휴대폰의 서랍은 아래로 끌어내려도 닫힌다.
+// 휴대폰의 서랍은 아래로 끌어내려도 닫힌다. 서랍이 내려가는 동안 막대의 윗줄과 상태 창의 어두운 막도 같이 거둔다
+// (style.css 의 body.roster-leaving) — 다 내려간 뒤에 거두면 서랍이 사라진 자리에서 그것들만 한 박자 늦게 툭 꺼진다.
 swipeToClose(
   rosterEl,
   document.getElementById("roster-list")!,
   () => document.body.dataset.roster === "open" && phoneLayout.matches,
   () => setRoster(false),
+  () => document.body.classList.add("roster-leaving"),
 );
 // 상태 창 위로 꺼낸 목록은 뒤의 어두운 막(상태 창의 ::after)을 누르면 닫힌다. 막을 누른 손가락은 상태 창 안의 단추에 닿지 않는다.
 document.getElementById("detail")!.addEventListener("click", (e) => {

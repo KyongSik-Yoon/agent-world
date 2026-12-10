@@ -2074,7 +2074,10 @@ kbd {
     animation: none !important;
   }
 
-  #roster {
+  #roster,
+  #topbar,
+  #topbar .btn,
+  #detail::after {
     transition: none !important;
   }
 }
@@ -4713,6 +4716,29 @@ dialog.dlg .warn {
     display: none;
   }
 
+  /*
+   * 서랍을 끌어내려 닫을 때(sheet.ts 의 leaving): 서랍이 내려가는 0.22초 동안 막대도 같이 한 줄로 접힌다. 윗줄은 제자리에서
+   * 흐려지고 막대의 위쪽 테두리가 그 위로 내려온다. 다 내려간 뒤(setRoster)에는 이미 한 줄이라 바뀌는 것이 없다.
+   * 전환은 이 표식에만 건다 — 막대의 높이에 늘 걸어 두면 숫자를 눌러 여닫을 때(서랍은 바로 서고 사라진다) 막대만 늦게 따라온다.
+   */
+  body.roster-leaving[data-roster="open"] #topbar {
+    height: var(--bar-h1);
+    /* 줄어드는 동안 윗줄이 막대 위로 삐져나오지 않게. */
+    overflow: clip;
+    transition: height 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  body.roster-leaving #topbar :is(#btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  /* 숫자 묶음의 "열림" 테두리도 놓는 순간에 내린다 — 끝에 가서 혼자 바뀌지 않게. */
+  body.roster-leaving[data-roster="open"] #chips {
+    border-color: var(--line);
+  }
+
   /* 알림은 화면 맨 위에 뜬다(hud.ts placeToasts) — 아래는 조작, 위는 알림. */
   #toasts.at-top {
     padding-top: env(safe-area-inset-top);
@@ -4828,6 +4854,12 @@ dialog.dlg .warn {
     z-index: 100;
     background: rgb(0 0 0 / 0.4);
     animation: fade-in 0.24s ease-out;
+  }
+
+  /* 끌어내려 닫는 동안에는 막도 서랍과 함께 걷힌다(위 body.roster-leaving). */
+  body.roster-leaving #detail::after {
+    opacity: 0;
+    transition: opacity 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   /* 상태 창은 화면 전체를 쓴다. */
