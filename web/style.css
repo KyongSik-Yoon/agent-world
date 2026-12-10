@@ -959,6 +959,20 @@ kbd {
   container: detail / inline-size;
 }
 
+/* 가로로 끝까지 늘인 상태 창 — 왼쪽 목록 바로 옆까지 가운데를 채운다. 손으로 맞춘 --detail-w 는 건드리지 않아 풀면 돌아온다.
+   가운데 전체를 덮으므로 유리 흐림(.glass)을 끄고 불투명 바탕을 써서 GPU 흐림 비용을 없앤다. */
+#detail.wide {
+  left: calc(var(--detail-left, 304px) + 12px);
+  width: auto;
+  background: var(--panel-solid);
+  backdrop-filter: none;
+}
+
+#detail.wide .term.preview {
+  max-height: 400px;
+  font-size: 12px;
+}
+
 .d-grip {
   position: absolute;
   inset: 0 auto 0 0;
@@ -1033,8 +1047,14 @@ kbd {
   text-overflow: ellipsis;
 }
 
-.d-head .close {
+.d-head-actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
+  flex: none;
+}
+
+.d-head .close {
   flex: none;
 }
 
@@ -4691,10 +4711,15 @@ dialog.dlg .warn {
     display: none;
   }
 
+  .d-head .btn.detail-wide {
+    display: none;
+  }
+
   /*
    * 상태 창 머리는 화면 맨 위에 선다 — 왼쪽에 목록 단추, 오른쪽 끝에 닫기.
    */
-  #detail {
+  #detail,
+  #detail.wide {
     inset: 0;
     width: auto;
     padding-top: max(6px, env(safe-area-inset-top));

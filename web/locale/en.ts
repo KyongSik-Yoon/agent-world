@@ -422,6 +422,8 @@ export const en: Record<string, string> = {
   "가운데 화면 접기": "Hide the centre terminal",
   "세로로 끝까지 늘이기": "Stretch to full height",
   "원래 높이로": "Restore height",
+  "가로로 끝까지 늘이기": "Stretch to full width",
+  "원래 폭으로": "Restore width",
   "가운데에 띄우기": "Show in centre",
   "보기": "Show",
 

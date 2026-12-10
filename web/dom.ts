@@ -37,6 +37,8 @@ const ICONS = {
   fold: "M6 9l6 6 6-6",
   tall: "M12 4v16M7 9l5-5 5 5M7 15l5 5 5-5",
   short: "M12 3v6M12 15v6M7 4l5 5 5-5M7 20l5-5 5 5",
+  wide: "M4 12h16M9 7l-5 5 5 5M15 7l5 5-5 5",
+  narrow: "M3 12h6M15 12h6M4 7l5 5-5 5M20 7l-5 5 5 5",
   info: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 1 0 0-17zM12 11v5.5M12 7.6v.1",
   play: "M8 5.5v13l10.5-6.5z",
   stop: "M7 7h10v10H7z",

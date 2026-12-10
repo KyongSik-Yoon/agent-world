@@ -811,14 +811,18 @@ const BACK_GUARD = "agent-world.back";
 const STAGE_MIN_WIDTH = 520;
 const STAGE_MIN_HEIGHT = 680;
 
-// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 전체 화면, 그리고 휴대폰에서 화면 전체를 쓰는 상태 창.
-// 상태 창은 휴대폰에서 가장 오래 보는 화면인데, 그 뒤에서 장면이 초당 30장(창을 만질 때마다 2.5초씩 60장)을 그리고 있었다.
+// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 전체 화면, 휴대폰에서 화면 전체를 쓰는 상태 창,
+// 그리고 데스크톱에서 가운데까지 가로로 끝까지 늘인 상태 창.
+// 상태 창은 가장 오래 보는 화면인데, 그 뒤에서 장면이 초당 30장(창을 만질 때마다 2.5초씩 60장)을 그리고 있었다.
 function syncCovered(): void {
-  const sheet = phoneLayout.matches && !document.getElementById("detail")!.hidden && !terminal.isOpen;
-  scene.setCovered(terminal.isOpen || sheet);
-  setSolo(sheet);
+  const detailEl = document.getElementById("detail")!;
+  const open = !detailEl.hidden && !terminal.isOpen;
+  const sheet = phoneLayout.matches && open;
+  const wide = !phoneLayout.matches && open && detailEl.classList.contains("wide");
+  scene.setCovered(terminal.isOpen || sheet || wide);
+  setSolo(sheet || wide);
 }
-new MutationObserver(syncCovered).observe(document.getElementById("detail")!, { attributes: true, attributeFilter: ["hidden"] });
+new MutationObserver(syncCovered).observe(document.getElementById("detail")!, { attributes: true, attributeFilter: ["hidden", "class"] });
 phoneLayout.addEventListener("change", syncCovered);
 syncCovered();
 // 휴대폰 배치에서는 상태 숫자 묶음이 단추다. 넓은 화면에서 걸어 둔 상태 거르기는 풀 길이 없으니 들어설 때 푼다.
@@ -956,6 +960,7 @@ if (onGuard()) history.replaceState(null, "");
     if (left !== lastStageLeft) {
       lastStageLeft = left;
       stageEl.style.setProperty("--stage-left", `${left}px`);
+      detailEl.style.setProperty("--detail-left", `${left}px`);
     }
     if (right !== lastStageRight) {
       lastStageRight = right;

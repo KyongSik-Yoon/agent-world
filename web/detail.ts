@@ -104,6 +104,8 @@ const MAX_INPUT_PX = 220;
 const MIN_INPUT_PX = 48;
 /** 끌어서 맞춘 상태 창의 폭을 적어 두는 자리. */
 const WIDTH_KEY = "agent-world.detail-width";
+/** 상태 창을 가로로 끝까지(목록 바로 옆까지) 늘여 두었는지. 손으로 맞춘 폭(WIDTH_KEY)은 그대로 두어, 풀면 그 폭으로 돌아온다. */
+const DETAIL_WIDE_KEY = "agent-world.detail-wide";
 
 function norm(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -143,6 +145,10 @@ export class DetailPanel {
   private skillLoading: string | null = null;
   private headKey = "";
   private headTile: Element | undefined;
+  /** 상태 창을 왼쪽 목록 옆까지 가로로 끝까지 늘이는 단추 — 머리를 다시 지어도 눌림 상태가 이어지게 보관한다. */
+  private readonly wideBtn = h("button", { class: "btn icon detail-wide", type: "button" });
+  /** 상태 창을 가로로 끝까지 늘여 두었는지. */
+  private detailWide = false;
   private headTitle: HTMLElement | undefined;
   private headSub: HTMLElement | undefined;
   /** 지금 목록에 보이는 스킬과 고른 줄. */
@@ -466,6 +472,8 @@ export class DetailPanel {
     });
     this.attachBtn.addEventListener("click", () => picker.click());
     this.dock.append(this.quick, this.shotsEl, h("div", { class: "compose" }, this.attachBtn, this.input, this.sendBtn, this.skillPop), picker, this.note);
+    this.setDetailWide(stored(DETAIL_WIDE_KEY) === "1", false);
+    this.wideBtn.addEventListener("click", () => this.setDetailWide(!this.detailWide));
     this.root.replaceChildren(this.head, this.body, this.dock, this.grip());
     this.preview.el.classList.add("preview");
     this.preview.el.title = t("눌러서 전체 화면");
@@ -545,6 +553,11 @@ export class DetailPanel {
     });
     grip.addEventListener("pointermove", (e) => {
       if (!drag) return;
+      // 끝까지 늘여 둔 채로 끌면 그 폭에서 이어 끈다 — 늘이기는 풀리고 끈 폭이 새 폭이 된다.
+      if (!drag.moved && this.root.classList.contains("wide")) {
+        this.root.style.setProperty("--detail-w", `${Math.round(drag.width)}px`);
+        this.setDetailWide(false);
+      }
       drag.moved = true;
       // 창은 오른쪽에 붙어 있으니 왼쪽으로 끈 만큼 넓어진다.
       next = Math.round(drag.width + drag.x - e.clientX);
@@ -558,6 +571,11 @@ export class DetailPanel {
       if (!drag) return;
       const moved = drag.moved;
       drag = null;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+        this.root.style.setProperty("--detail-w", `${next}px`);
+      }
       this.root.classList.remove("resizing");
       // 누르기만 한 것은 폭을 정한 것이 아니다(두 번 누르기의 되돌림을 덮어쓰지 않게).
       if (!moved) return;
@@ -575,6 +593,7 @@ export class DetailPanel {
     grip.addEventListener("dblclick", () => {
       this.root.style.removeProperty("--detail-w");
       store(WIDTH_KEY, null);
+      this.setDetailWide(false);
     });
     return grip;
   }
@@ -684,9 +703,23 @@ export class DetailPanel {
     this.rerender();
   }
 
+  /** 상태 창의 가로 끝까지 늘이기를 켜고 끈다. keep 이 false 면 저장하지 않는다. */
+  private setDetailWide(on: boolean, keep = true): void {
+    this.detailWide = on;
+    this.root.classList.toggle("wide", on);
+    const label = on ? t("원래 폭으로") : t("가로로 끝까지 늘이기");
+    this.wideBtn.title = label;
+    this.wideBtn.setAttribute("aria-label", label);
+    this.wideBtn.setAttribute("aria-pressed", String(on));
+    this.wideBtn.replaceChildren(icon(on ? "narrow" : "wide"));
+    if (keep) store(DETAIL_WIDE_KEY, on ? "1" : null);
+    if (this.snapshot) this.rerender();
+    if (this.preview.pane) this.preview.refit();
+  }
+
   /** 터미널 화면을 무대에 띄우는 중인가. */
   private get staged(): boolean {
-    return this.stage !== undefined && this.stageRoom && !this.stageOff;
+    return this.stage !== undefined && this.stageRoom && !this.stageOff && !this.detailWide;
   }
 
   /** 미리보기를 무대에 올리거나 내린다. 글자 크기가 자리마다 달라 칸 눈금을 다시 맞춘다. */
@@ -1236,7 +1269,7 @@ export class DetailPanel {
     // 제목은 두 줄까지, 버금줄은 한 줄. 넘치는 글은 말풍선으로 다 보인다.
     this.headTitle = h("h2", { title }, title);
     this.headSub = h("p", { title: sub }, sub);
-    this.head.replaceChildren(roster, tile, h("div", { class: "d-title" }, this.headTitle, this.headSub), close);
+    this.head.replaceChildren(roster, tile, h("div", { class: "d-title" }, this.headTitle, this.headSub), h("div", { class: "d-head-actions" }, this.wideBtn, close));
     this.headKey = key;
     this.headTile = tile;
     return tile;

@@ -389,17 +389,18 @@ export function setRosterVisible(visible: boolean): void {
   }
 }
 
-/** 상태 창(#detail) 안에 움직이는 로고 띠가 붙어 있는지. solo 박자가 전체 DOM 을 훑지 않게 한다. */
+/** 상태 창(#detail)이나 보이는 목록(#roster) 안에 움직이는 로고 띠가 붙어 있는지. solo 박자가 전체 DOM 을 훑지 않게 한다. */
 export function hasDetailStrip(): boolean {
   if (activeStrips.size === 0) return false;
   detailEl ??= document.getElementById("detail");
-  if (!detailEl || detailEl.hidden) return false;
+  const detailVisible = Boolean(detailEl && !detailEl.hidden);
+  if (!rosterVisible && !detailVisible) return false;
   for (const strip of activeStrips) {
     if (!strip.isConnected) {
       activeStrips.delete(strip);
       continue;
     }
-    if (detailEl.contains(strip)) return true;
+    if (rosterVisible || detailEl?.contains(strip)) return true;
   }
   return false;
 }
