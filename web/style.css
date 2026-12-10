@@ -1542,6 +1542,20 @@ kbd {
   border-left: 3px solid var(--accent);
 }
 
+/* 대화를 요약했다는 한 줄 — 응답이 아니라서 머리글 없이 흐리게 둔다. */
+.summarized .prose {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-2);
+}
+
+.summarized .ico {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
 /* 명령 결과의 머리 — 친 명령을 곁에 적는다. 오른쪽 복사 단추와 붙지 않게 여백을 둔다. */
 .command h3 .hint {
   margin-right: 8px;

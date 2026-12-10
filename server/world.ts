@@ -405,6 +405,7 @@ export class World {
     view.queued = queued?.length ? queued : undefined;
     view.lastReply = s.lastReply;
     view.compaction = s.compaction;
+    view.summarized = s.compacted || undefined;
     const reviewAt = s.review ? Date.parse(s.review.at) : NaN;
     const shut = (kind: CardKind): boolean => {
       const stamp = view.paneId ? cardStamp(entry, kind) : undefined;
@@ -496,7 +497,7 @@ export class World {
       view.recent = [];
       view.activity = view.lastPrompt = view.lastReply = view.lastCommandOutput = view.pending = view.queued = undefined;
       view.contextTokens = view.review = view.reviewSent = view.doc = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
-      view.docName = undefined;
+      view.docName = view.summarized = undefined;
     }
     if (typed?.queued) view.queued = typed.queued;
     // 내놓은 글에 답한 지시는 AGY 가 턴을 시작해야 로그에 적힌다(일하는 중이면 그 턴이 끝난 뒤). 입력 기록에 줄 선 것이

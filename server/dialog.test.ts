@@ -157,6 +157,7 @@ function fullAgentView(): Required<AgentView> {
     seen: false,
     compacted: false,
     compaction: "123",
+    summarized: false,
     pending: {
       tool: "AskUserQuestion",
       detail: "질문?",
@@ -251,6 +252,7 @@ describe("sameAgentView", () => {
       ["seen", (v) => (v.seen = true)],
       ["compacted", (v) => (v.compacted = true)],
       ["compaction", (v) => (v.compaction = "456")],
+      ["summarized", (v) => (v.summarized = true)],
       ["pending", (v) => (v.pending.questions![0]!.options[0]!.description = "변경")],
       ["ask", (v) => (v.ask.questions[0]!.options[0]!.label = "B")],
       ["plan", (v) => (v.plan = 1001)],

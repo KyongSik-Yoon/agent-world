@@ -42,7 +42,7 @@ const checkpointRow = (content: string, at: string) => ({
 });
 
 describe("agyReader 컴팩션 요약", () => {
-  test("수동 /compact 뒤 CHECKPOINT 의 <summary> 본문을 마지막 응답과 활동 원문에 싣는다", async () => {
+  test("수동 /compact 뒤 CHECKPOINT 의 <summary> 본문은 활동 원문에만 싣고 마지막 응답은 요약 전의 것으로 둔다", async () => {
     const summaryBody = "## 1. 작업 개요\n- Pages 반영 완료\n\n## 2. 다음 할 일\n- 없음";
     const checkpointContent = [
       "# Resuming from a compaction",
@@ -69,7 +69,7 @@ describe("agyReader 컴팩션 요약", () => {
     const s = tail.state;
 
     expect(s.lastPrompt).toBe("응 덮어써줘");
-    expect(s.lastReply).toBe(summaryBody);
+    expect(s.lastReply).toBe("교정본을 사내 Pages에 덮어쓰기 반영했습니다.");
     expect(s.compacted).toBe(true);
     expect(s.compaction).toBeDefined();
     expect(s.turnOpen).toBe(false);
@@ -89,7 +89,8 @@ describe("agyReader 컴팩션 요약", () => {
       checkpointRow("# Resuming\n\n<summary>\n## 1. 요약\n중간에 잘림\n\n# Conversation Logs\nRead transcript.jsonl", "2026-12-10T06:20:16Z"),
       0,
     );
-    expect(unclosed.lastReply).toBe("## 1. 요약\n중간에 잘림");
+    expect(unclosed.recent.at(-1)!.text).toBe("## 1. 요약 중간에 잘림");
+    expect(unclosed.lastReply).toBeUndefined();
 
     const noTag = agyReader.init();
     agyReader.feed(
@@ -97,15 +98,16 @@ describe("agyReader 컴팩션 요약", () => {
       checkpointRow("# User Requests\n1. 작업 진행\n\n# Conversation Logs\nRead transcript.jsonl", "2026-12-10T06:20:16Z"),
       0,
     );
-    expect(noTag.lastReply).toBe("# User Requests\n1. 작업 진행");
+    expect(noTag.recent.at(-1)!.text).toBe("# User Requests 1. 작업 진행");
   });
 
-  test("자동 컴팩션 CHECKPOINT 는 replyHead 를 비우고, 이어지는 응답이 오면 마지막 응답과 compacted 를 갱신한다", () => {
+  test("자동 컴팩션 CHECKPOINT 는 마지막 응답을 그대로 두고 replyHead 를 비우며, 이어지는 응답이 오면 마지막 응답과 compacted 를 갱신한다", () => {
     const s = agyReader.init();
     agyReader.feed(s, userRow("수정해 줘", "2026-12-10T04:00:00Z"), 0);
     agyReader.feed(s, plannerRow("앞부분 안내", "2026-12-10T04:00:05Z", [{ name: "update_steps", args: {} }]), 1);
     agyReader.feed(s, checkpointRow("<summary>\n## 요약\n중간 정리\n</summary>", "2026-12-10T04:01:00Z"), 2);
-    expect(s.lastReply).toBe("## 요약\n중간 정리");
+    expect(s.lastReply).toBe("앞부분 안내");
+    expect(s.replyHead).toBeUndefined();
     expect(s.compacted).toBe(true);
     expect(s.compaction).toBeUndefined();
 

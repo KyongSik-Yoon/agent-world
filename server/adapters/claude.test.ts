@@ -113,7 +113,7 @@ describe("claudeReader 컴팩션 요약 및 다중 텍스트", () => {
     while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
   });
 
-  test("수동 /compact 요약 본문을 마지막 응답과 활동 원문에 싣고 중복 Compacted 명령 결과는 억제한다", async () => {
+  test("수동 /compact 요약 본문은 활동 원문에만 싣고 마지막 응답은 요약 전의 것으로 두며 Compacted 명령 결과는 억제한다", async () => {
     const summaryBody = "1. **Primary Request and Intent:**\n   - 버그 수정 및 테스트 보강\n\n2. **Next Steps:**\n   - 배포";
     const fullSummary = [
       "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.",
@@ -179,7 +179,7 @@ describe("claudeReader 컴팩션 요약 및 다중 텍스트", () => {
     const s = tail.state;
 
     expect(s.lastPrompt).toBe("고쳐 줘");
-    expect(s.lastReply).toBe(summaryBody);
+    expect(s.lastReply).toBe("고쳤습니다.");
     expect(s.compacted).toBe(true);
     expect(s.compaction).toBeDefined();
     expect(s.contextTokens).toBe(25000);

@@ -198,8 +198,8 @@ export const agyReader: LogReader<LogSummary> = {
         // 사람이 친 `/compact` 의 끝이면 그 턴도 끝났다 — 그 자리를 남겨 화면이 알리게 한다.
         s.compacted = true;
         s.replyHead = undefined;
+        // 요약은 응답이 아니다 — 마지막 응답은 요약 전의 것으로 두고 활동 줄에만 원문을 단다.
         const summary = checkpointSummary(content);
-        if (summary) setReply(s, summary);
         pushActivity(s, "compact", "", summary, at);
         if (s.compactAsked) {
           s.compactAsked = false;

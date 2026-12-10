@@ -14,7 +14,7 @@ afterEach(async () => {
 });
 
 describe("codexReader 컴팩션", () => {
-  test("compacted 행에 요약 message 가 있으면 마지막 응답과 활동 원문에 싣는다", async () => {
+  test("compacted 행의 요약 message 는 활동 원문에만 싣고 마지막 응답은 요약 전의 것으로 둔다", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-world-codex-"));
     dirs.push(dir);
     const path = join(dir, "rollout.jsonl");
@@ -35,7 +35,7 @@ describe("codexReader 컴팩션", () => {
     const s = tail.state;
 
     expect(s.compacted).toBe(true);
-    expect(s.lastReply).toBe(summary);
+    expect(s.lastReply).toBe("이전 응답");
     const act = s.recent.at(-1)!;
     expect(act.kind).toBe("compact");
     const ref = refOf(act);

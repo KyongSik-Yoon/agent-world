@@ -187,7 +187,7 @@ function feedCommandOutput(s: LogSummary, raw: string): void {
   const result = commandResult(raw);
   if (result !== undefined) {
     const clean = result.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
-    // 컴팩션 요약 본문을 이미 마지막 응답에 실었으면 터미널 단축키 안내("Compacted (ctrl+o …)")는 명령 결과로 중복 띄우지 않는다.
+    // 컴팩션은 화면이 "대화를 요약했습니다" 한 줄로 알린다(AgentView.summarized) — 터미널 단축키 안내("Compacted (ctrl+o …)")를 명령 결과로 또 띄우지 않는다.
     const redundantCompact = s.compacted === true && s.lastCommand?.text.startsWith("/compact") && /^Compacted\b/.test(clean);
     if (!redundantCompact) setCommandOutput(s, result);
   }
@@ -265,7 +265,8 @@ function noteReviewReply(s: LogSummary, text: string): void {
 
 function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void {
   if (row.isMeta === true) return;
-  // 컴팩션이 남긴 요약문은 사용자 행 모양이지만 사람이 보낸 지시가 아니다 — 요약 본문을 마지막 응답에 싣고 활동 줄에 원문을 단다.
+  // 컴팩션이 남긴 요약문은 사용자 행 모양이지만 사람이 보낸 지시가 아니다. 응답도 아니다 — 마지막 응답은 요약 전의 것으로 두고
+  // (길고, 에이전트가 읽으라고 쓴 글이다) 활동 줄에만 원문을 단다.
   if (row.isCompactSummary === true) {
     s.compacted = true;
     const message = row.message;
@@ -281,7 +282,6 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
           : "";
     const summary = raw ? compactSummary(raw) : "";
     if (summary) {
-      setReply(s, summary);
       dropCommandOutput(s);
       // 바로 앞의 compact_boundary 가 세운 빈 활동 줄을 요약 원문이 달린 이 행의 활동으로 갈아 끼운다.
       for (let i = s.recent.length - 1; i >= 0; i -= 1) {

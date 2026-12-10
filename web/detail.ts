@@ -1490,6 +1490,7 @@ export class DetailPanel {
       ["facts", this.facts(a)],
       ["actions", this.actions(a)],
       ["command", a.lastCommand && a.lastCommandOutput ? this.commandSection(a.lastCommand, a.lastCommandOutput) : null],
+      ["summarized", a.summarized ? this.summarizedNote() : null],
       ["prompt", a.lastPrompt ? this.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
       ["queued", a.queued?.length ? this.queuedSection(a.queued) : null],
       ["reply", a.lastReply ? this.textSection(t("마지막 응답"), a.lastReply, "reply", a) : null],
@@ -1935,6 +1936,17 @@ export class DetailPanel {
     const el = h("section", { class: "command" }, head, h("pre", { class: /\S {3,}\S|^ {4,}\S/m.test(output) ? "prose grid" : "prose" }, output));
     this.commandCache = { stamp, el };
     return el;
+  }
+
+  /**
+   * 대화를 요약(컴팩션)한 것이 로그의 가장 새 일일 때 세우는 한 줄. 요약 본문은 싣지 않는다 — 길고, 에이전트가 이어 일하려고 읽는
+   * 글이라 사람에게는 쓸모가 적다(원문은 활동 로그의 같은 줄을 눌러 펼친다). "마지막 응답"은 요약 전의 응답 그대로 둔다.
+   * 명령 결과처럼 지시나 응답이 새로 오면 사라진다.
+   */
+  private summarizedEl?: HTMLElement;
+
+  private summarizedNote(): HTMLElement {
+    return (this.summarizedEl ??= h("section", { class: "summarized" }, h("div", { class: "prose" }, icon("short"), t("대화를 요약했습니다"))));
   }
 
   /** 일하는 중에 보내 아직 줄에 서 있는 지시. 에이전트가 읽기 전이라 "마지막 지시"는 그대로다 — 보낸 글이 어디 갔는지 여기서 보인다. */

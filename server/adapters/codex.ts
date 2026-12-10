@@ -157,8 +157,8 @@ export const codexReader: LogReader<LogSummary> = {
         break;
       case "compacted": {
         s.compacted = true;
+        // 요약은 응답이 아니다 — 마지막 응답은 요약 전의 것으로 두고 활동 줄에만 원문을 단다.
         const text = str(p.message)?.trim() ?? "";
-        if (text) setReply(s, text);
         pushActivity(s, "compact", "", text, at);
         break;
       }
