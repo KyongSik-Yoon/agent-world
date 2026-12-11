@@ -102,6 +102,8 @@ const MAX_SHOTS = 8;
 const MAX_SHOT_BYTES = 10 * 1024 * 1024;
 /** 이미지가 아닌 파일의 최대 크기(server/files.ts MAX_FILE_BYTES 와 같다). */
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** 이보다 긴 글을 입력창에 붙여 넣으면 textarea 대신 `.txt` 파일로 자동 첨부한다. */
+const LARGE_PASTE_CHARS = 10_000;
 /** 서버가 이미지로 치는 형식(server/files.ts sniff 와 같다) — 작은 그림으로 보인다. 그 밖의 파일은 이름과 크기로 보인다. */
 const SHOT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
@@ -173,6 +175,8 @@ export class DetailPanel {
   /** 보낼 말에 붙인 파일들. id 는 서버가 맡아 준 뒤에 생긴다. url 은 작게 그려 보이는 이미지에만 있다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
   private shots: Array<{ id?: string; url?: string; el: HTMLElement }> = [];
+  /** 한 지시 안에서 긴 글 붙여넣기로 만든 파일 번호. clearShots 에서 초기화한다. */
+  private pasteSeq = 0;
   /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
   private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
@@ -482,10 +486,18 @@ export class DetailPanel {
       if (got.folder) this.setNote(t("폴더는 붙일 수 없습니다. 파일을 골라 주세요."), "err");
     };
     this.input.addEventListener("paste", (e) => {
+      if (!this.docked?.agent) return;
       const got = carried(e.clipboardData);
-      if ((got.files.length === 0 && !got.folder) || !this.docked?.agent) return;
+      if (got.files.length > 0 || got.folder) {
+        e.preventDefault();
+        take(got);
+        return;
+      }
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (text.length < LARGE_PASTE_CHARS) return;
       e.preventDefault();
-      take(got);
+      const file = new File([text], `pasted-${++this.pasteSeq}.txt`, { type: "text/plain" });
+      if (this.attach([file])) this.callbacks.toast(t("긴 글을 파일로 붙였습니다"), `${file.name} (${fileSize(file.size)})`, "var(--accent)");
     });
     // 에이전트를 골라 둔 상태에서는 입력창에 초점이 없어도 Ctrl+V 로 클립보드의 파일을 바로 붙인다.
     window.addEventListener("paste", (e) => {
@@ -1205,9 +1217,9 @@ export class DetailPanel {
   }
 
   /** 파일을 서버에 맡기고 입력창 위에 작게 보여 준다 — 이미지는 그림으로, 그 밖의 파일은 이름과 크기로. 올라가는 동안에도 글은 계속 칠 수 있다. */
-  private attach(files: File[]): void {
+  private attach(files: File[]): boolean {
     const target = this.docked;
-    if (!target?.agent) return;
+    if (!target?.agent) return false;
     let attached = false;
     for (const file of files) {
       const image = SHOT_TYPES.has(file.type);
@@ -1269,6 +1281,7 @@ export class DetailPanel {
       );
     }
     if (attached) this.input.focus();
+    return attached;
   }
 
   /** 붙인 이미지 썸네일을 눌러 원본 비율로 크게 본다. */
@@ -1304,6 +1317,7 @@ export class DetailPanel {
     this.shotDlg?.dlg.close();
     for (const shot of this.shots) if (shot.url) URL.revokeObjectURL(shot.url);
     this.shots = [];
+    this.pasteSeq = 0;
     this.shotsEl.replaceChildren();
     this.shotsEl.hidden = true;
   }

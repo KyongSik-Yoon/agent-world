@@ -350,6 +350,7 @@ export const en: Record<string, string> = {
   "Enter 줄바꿈 · 보내기 단추로 전송": "Enter for a new line · tap Send to send",
   "실행": "Run",
   "파일은 한 번에 {n}개까지 붙일 수 있습니다.": "You can attach up to {n} files at a time.",
+  "긴 글을 파일로 붙였습니다": "Attached long text as a file",
   "이미지 빼기": "Remove image",
   "파일 빼기": "Remove file",
   "붙인 이미지": "Attached image",
