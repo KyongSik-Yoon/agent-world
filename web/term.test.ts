@@ -73,6 +73,16 @@ if (typeof globalThis.document === "undefined") {
       else this.childNodes.push(node);
       return node;
     }
+    get children(): FakeNode[] {
+      return this.childNodes.filter((n) => n.nodeType === 1);
+    }
+    prepend(...items: Array<FakeNode | string>): void {
+      const first = this.childNodes[0] ?? null;
+      for (const item of items) {
+        const node = typeof item === "string" ? new FakeNode(3, item) : item;
+        this.insertBefore(node, first);
+      }
+    }
     replaceChildren(...items: Array<FakeNode | string>): void {
       for (const c of this.childNodes) c.parentNode = null;
       this.childNodes = [];
@@ -135,6 +145,9 @@ if (typeof globalThis.document === "undefined") {
     createDocumentFragment: () => new FakeContainer(11),
   };
 }
+if (typeof globalThis.Node === "undefined") {
+  (globalThis as unknown as Record<string, unknown>).Node = { TEXT_NODE: 3 };
+}
 if (typeof globalThis.matchMedia !== "function") {
   (globalThis as unknown as Record<string, unknown>).matchMedia = () => ({
     matches: false,
@@ -143,7 +156,7 @@ if (typeof globalThis.matchMedia !== "function") {
   });
 }
 
-const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, stackPanes, undropCol } = await import("./term.ts");
+const { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, stackPanes, undropCol } = await import("./term.ts");
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -920,5 +933,40 @@ describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
     expect(rawDisplayCols("⚠️ ok ✅")).toBe(8);
     expect(rawDisplayCols("e\u0301x")).toBe(2);
     expect(rawDisplayCols("🚀1")).toBe(3);
+  });
+
+  test("플랜 승인 대화상자(비표 글 상자)는 boxForm 에서 table=false 이고 FRAME_TRAILED 꼬리를 뺀 원래 상자 폭(rawCols)을 보존한다", () => {
+    const inner = 99;
+    const bar = "─".repeat(inner);
+    const padRow = (content: string) => {
+      const cols = rawDisplayCols(plainText(content));
+      return ` \x1b[34m│\x1b[0m ${content}${" ".repeat(Math.max(0, inner - 1 - cols))}\x1b[34m│\x1b[0m`;
+    };
+    const raw = [
+      ` \x1b[34m╭${bar}╮\x1b[0m [-]`,
+      padRow("\x1b[1m1.4.0 릴리즈 + 운영 서버 반영\x1b[0m"),
+      padRow("The plan is ready. Proceed with it?"),
+      padRow(""),
+      padRow("\x1b[1m[ 1: Approve and start ]\x1b[0m  2 : ⊞ View plan"),
+      ` \x1b[34m╰${bar}╯\x1b[0m`,
+    ];
+    const group = raw.map((line) => ({ line, text: plainText(line) }));
+    const form = boxForm(group);
+    expect(form.table).toBe(false);
+    // blankColumns 가 긴 공백을 줄여 cols 는 작아지지만, rawCols 는 [-] 를 뺀 원래 상자 폭(102)을 유지한다.
+    expect(form.cols).toBeLessThan(60);
+    expect(form.rawCols).toBe(102);
+
+    const mapped = panelLinesMapped(raw, form.lines ?? undefined);
+    expect(mapped.lines).toHaveLength(6);
+    // 윗줄 ╭───╮ [-] 는 .tl.trailed 로 분리되고, 본문과 아래 테두리는 .tl.panel(.hang/.flowed|.run/.edge)로 그려진다.
+    const top = renderPanel(mapped.lines[0]!, {});
+    expect(top.node.className).toBe("tl trailed");
+    const boldRow = renderPanel(mapped.lines[4]!, {});
+    expect(boldRow.node.className).toBe("tl panel");
+    expect([...boldRow.node.children].map((c) => c.className)).toEqual(["hang", "flowed", "edge"]);
+    const bottom = renderPanel(mapped.lines[5]!, {});
+    expect(bottom.node.className).toBe("tl panel");
+    expect([...bottom.node.children].map((c) => c.className)).toEqual(["hang", "run", "edge"]);
   });
 });

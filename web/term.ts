@@ -481,14 +481,16 @@ interface BoxForm {
   /** blankColumns 가 뗀 원본 열 표시. */
   drop: boolean[] | null;
   cols: number;
+  /** 빈 칸을 떼기 전 상자 본체의 원래 칸 수(FRAME_TRAILED 꼬리 제외). 넓은 화면에서 .tl.panel 폭 상한(--panel-cols)에 쓴다. */
+  rawCols: number;
   table: boolean;
-  /** 오른쪽 테두리까지 떼고 넘긴 줄을 이어 붙인 줄들과 이어 붙인 위치 맵(본문 크기로 넘칠 때). 앞줄에 붙은 줄은 null. 처음 쓸 때 만든다. */
+  /** 오른쪽 테두리까지 떼고 넘긴 줄을 이어 붙인 줄들과 이어 붙인 위치 맵(글 상자일 때). 앞줄에 붙은 줄은 null. 처음 쓸 때 만든다. */
   panel?: PanelLinesResult;
   /** 위쪽이 잘린 채 접을 때의 줄들과 그때 잘린 줄 수. 잘린 자리가 같은 동안 다시 쓴다. */
   cutPanel?: { cut: number; lines: Array<string | null>; joins: Map<number, PanelJoin[]> };
 }
 
-function boxForm(group: ReadonlyArray<{ text: string; line: string }>): BoxForm {
+export function boxForm(group: ReadonlyArray<{ text: string; line: string }>): BoxForm {
   const texts = group.map((r) => r.text);
   const drop = blankColumns(texts);
   const shown = drop ? texts.map((t) => dropColumns(t, drop)) : texts;
@@ -496,6 +498,10 @@ function boxForm(group: ReadonlyArray<{ text: string; line: string }>): BoxForm 
     lines: drop ? group.map((r) => dropColumns(r.line, drop)) : null,
     drop,
     cols: Math.max(0, ...shown.map((t) => displayCols(t))),
+    rawCols: Math.max(0, ...texts.map((t) => {
+      const trimmed = t.trimEnd();
+      return displayCols(FRAME_TRAILED.exec(trimmed)?.[1] ?? trimmed);
+    })),
     table: isTable(shown),
   };
 }
@@ -2379,7 +2385,7 @@ function column(cls: string, from: HTMLElement): HTMLElement {
  * 안에서 이어지며, 양쪽 세로선은 접힌 줄 높이만큼 내려온다. 오른쪽 테두리는 화면 오른쪽 끝에 붙고, 위·아래 테두리 줄은
  * 모서리를 양 끝에 둔 채 가운데 가로줄만 잘린다 — 상자가 화면 폭에 맞춰 닫힌다(스타일시트의 .tl.panel).
  */
-function renderPanel(raw: string, start: Style): Row {
+export function renderPanel(raw: string, start: Style): Row {
   const text = plain(raw).trimEnd();
   const frame = FRAME_ROW.test(text);
   const trailed = frame ? null : FRAME_TRAILED.exec(text);
@@ -3897,10 +3903,11 @@ export class TermScreen {
         }
       };
       // 표의 모든 줄에서 비어 있는 긴 칸 구간은 떼어 낸다. 배너 상자는 로고 자리가 흐트러지지 않게 두고 따로 맞춘다.
-      // 표가 아닌 상자(선택지 대화상자 같은 글 상자)가 본문 크기로도 넘치면, 칸을 지키지 않고 오른쪽 테두리를 떼어 글을 접는다.
+      // 표가 아닌 글 상자(플랜 승인·선택지 대화상자 등)는 넓은 창(#detail.wide)에서도 .tl.panel 로 그려,
+      // 굵은 글씨·한글·글꼴 힌팅 폭 차이로 오른쪽 세로선(│)이 모서리(╮·╯)와 어긋나는 현상을 막는다.
       const kept: Array<[number, number]> = [];
+      const panelCols = new Array<number>(rows.length).fill(0);
       const forms = new Map<string, BoxForm>();
-      let bodyCols = 0;
       for (const [top, bottom] of grids) {
         // 묶음의 모양(뗄 칸, 표인지)은 잘린 위쪽까지 넣어 정하고, 그리는 것은 남은 줄만.
         const to = bottom - offset;
@@ -3914,8 +3921,7 @@ export class TermScreen {
         const key = group.map((r) => r.key).join("\n");
         const form = this.boxForms.get(key) ?? boxForm(group);
         forms.set(key, form);
-        bodyCols ||= Math.max(1, ((this.lastWidth || this.el.clientWidth) - 24) / ((this.fontPx || parseFloat(getComputedStyle(this.el).fontSize)) * 0.62));
-        const fits = form.table || form.cols <= bodyCols;
+        const fits = form.table;
         if (fits) kept.push([from, to]);
         // 접는 글 상자는 남은 줄만으로 잇는다 — 잘린 윗줄에 이어 붙으면 그 글이 사라진다.
         const cut = Math.max(0, offset - top);
@@ -3946,6 +3952,7 @@ export class TermScreen {
             (gone ??= new Set()).add(at);
           } else {
             rows[at] = this.reline(row, line!, pool, !fits);
+            if (!fits && form.rawCols > 0) panelCols[at] = form.rawCols;
             if (origins) {
               const base = origins[at]!;
               let segs: FlowSegment[] | undefined;
@@ -4017,9 +4024,16 @@ export class TermScreen {
         }
         if (fit) {
           const next = String(cols);
-          if (row.node.style.getPropertyValue("--fit-cols") !== next) row.node.style.setProperty("--fit-cols", next);
-        } else if (row.node.style.getPropertyValue("--fit-cols")) {
-          row.node.style.removeProperty("--fit-cols");
+          if (style.getPropertyValue("--fit-cols") !== next) style.setProperty("--fit-cols", next);
+        } else if (style.getPropertyValue("--fit-cols")) {
+          style.removeProperty("--fit-cols");
+        }
+        const pCols = panelCols[i]!;
+        if (pCols > 0) {
+          const next = String(pCols);
+          if (style.getPropertyValue("--panel-cols") !== next) style.setProperty("--panel-cols", next);
+        } else if (style.getPropertyValue("--panel-cols")) {
+          style.removeProperty("--panel-cols");
         }
       });
       this.gridded = gridded;

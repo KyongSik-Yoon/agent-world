@@ -771,7 +771,7 @@ export class DetailPanel {
     this.wideBtn.replaceChildren(icon(on ? "narrow" : "wide"));
     if (keep) store(DETAIL_WIDE_KEY, on ? "1" : null);
     if (this.snapshot) this.rerender();
-    if (this.preview.pane) this.preview.refit();
+    this.preview.refit();
   }
 
   /** 터미널 화면을 무대에 띄우는 중인가. */
