@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agyReader } from "./agy.ts";
+import { agy, agyReader } from "./agy.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -129,5 +129,37 @@ describe("agyReader 컴팩션 요약", () => {
     expect(tail.state.lastPrompt).toBe("완성도를 높여 줘");
     expect(tail.state.lastPromptAt).toBe("2026-12-10T06:31:37Z");
     expect(tail.state.lastReply).toBe("감사를 마쳤습니다.");
+  });
+
+  test("USER_INPUT 과 history.jsonl 에서 /twin · /plan 접두사를 떼고 일반 지시(queued)로 분류한다", async () => {
+    const s = agyReader.init();
+    agyReader.feed(s, userRow("/twin 상태 확인해 줘", "2026-12-11T23:50:00Z"), 0);
+    expect(s.lastPrompt).toBe("상태 확인해 줘");
+    agyReader.feed(s, userRow("/plan 계획 세워 줘", "2026-12-11T23:51:00Z"), 1);
+    expect(s.lastPrompt).toBe("계획 세워 줘");
+    agyReader.feed(s, userRow("/twin", "2026-12-11T23:52:00Z"), 2);
+    expect(s.lastPrompt).toBe("/twin");
+
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-home-"));
+    dirs.push(dir);
+    const now = Date.now();
+    const sid = "c88e7c39-955d-4191-9a92-32396deba4e2";
+    const rows = [
+      { display: "/twin", timestamp: now - 5_000, workspace: "/repo", conversationId: sid },
+      { display: "/twin 대기 순서가 꼬인 듯", timestamp: now - 2_000, workspace: "/repo", conversationId: sid },
+      { display: "/plan 다음 단계 정리", timestamp: now - 1_000, workspace: "/repo", conversationId: sid },
+    ];
+    await writeFile(join(dir, "history.jsonl"), `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      const typed = await agy.typed!(sid, "/repo", { prompt: "이전 지시", at: new Date(now - 10_000).toISOString() });
+      expect(typed?.command?.text).toBe("/twin");
+      expect(typed?.queued).toEqual(["대기 순서가 꼬인 듯", "다음 단계 정리"]);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
   });
 });

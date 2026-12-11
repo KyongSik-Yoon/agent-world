@@ -330,7 +330,18 @@ export function prose(text: string, base?: number): DocumentFragment {
   return frag;
 }
 
-const composeState = new WeakMap<HTMLTextAreaElement, { len: number; border: number }>();
+const composeState = new WeakMap<HTMLTextAreaElement, { len: number; border: number; maxed: boolean }>();
+/** `.compose textarea` 의 CSS `max-height` 상한과 맞춘 값(px). */
+const COMPOSE_MAX_PX = 220;
+/** 이 길이 이상이거나 줄바꿈이 COMPOSE_MAX_LINES 개 이상이면 max-height 를 명백히 넘겨 리플로우 측정 없이 고정한다. */
+const COMPOSE_FAST_CHARS = 1_500;
+const COMPOSE_MAX_LINES = 12;
+
+function hasManyLines(text: string, limit: number): boolean {
+  let count = 0;
+  for (let pos = -1; (pos = text.indexOf("\n", pos + 1)) !== -1; ) if (++count >= limit) return true;
+  return false;
+}
 
 /**
  * 입력줄(.compose)의 글 칸 높이를 글에 맞춘다. 한 줄 높이에서 시작해 글이 늘면 따라 커지고(최대 높이는 CSS 가 정한다),
@@ -348,20 +359,35 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   }
   const prev = composeState.get(input);
   const tall = box?.classList.contains("tall") === true;
+  const capPx = parseFloat(input.style.maxHeight) || COMPOSE_MAX_PX;
+  // 긴 텍스트는 height: auto + scrollHeight 강제 리플로우 없이 바로 .tall + 상한 높이로 고정한다.
+  if (val.length >= COMPOSE_FAST_CHARS || hasManyLines(val, COMPOSE_MAX_LINES)) {
+    box?.classList.add("tall");
+    const cap = input.style.maxHeight || `${COMPOSE_MAX_PX}px`;
+    if (input.style.height !== cap) input.style.height = cap;
+    composeState.set(input, { len: val.length, border: prev?.border ?? 0, maxed: true });
+    return;
+  }
   // 한 줄 상태이고 줄바꿈이 없으며 아직 넘치지 않았으면 DOM 을 건드리지 않는다 — 매 키 입력마다 .tall 토글과
   // height: auto 로 강제 리플로우를 일으키지 않게.
   if (!tall && !val.includes("\n") && input.scrollHeight <= input.clientHeight + 2) {
-    composeState.set(input, { len: val.length, border: prev?.border ?? 0 });
+    composeState.set(input, { len: val.length, border: prev?.border ?? 0, maxed: false });
     return;
   }
   // 이미 여러 줄(.tall)이고 글이 줄지 않았으며 폭도 그대로면 .tall 을 떼었다 붙이지 않는다 —
-  // 넘칠 때만 높이를 키우고, 줄 수가 그대로면 리플로우를 일으키지 않는다.
+  // 이미 최대 높이에 도달했으면 측정 자체를 생략하고, 아니면 넘칠 때만 높이를 키운다.
   if (tall && !force && prev && val.length >= prev.len) {
+    if (prev.maxed) {
+      prev.len = val.length;
+      return;
+    }
     const sh = input.scrollHeight;
     const ch = input.clientHeight;
     if (sh > ch + 2) {
-      const next = `${sh + prev.border}px`;
+      const hPx = sh + prev.border;
+      const next = `${hPx}px`;
       if (input.style.height !== next) input.style.height = next;
+      if (hPx >= capPx) prev.maxed = true;
     }
     prev.len = val.length;
     return;
@@ -370,9 +396,10 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   if (tall && val.includes("\n")) {
     input.style.height = "auto";
     const border = input.offsetHeight - input.clientHeight;
-    const next = `${input.scrollHeight + border}px`;
+    const hPx = input.scrollHeight + border;
+    const next = `${hPx}px`;
     if (input.style.height !== next) input.style.height = next;
-    composeState.set(input, { len: val.length, border });
+    composeState.set(input, { len: val.length, border, maxed: hPx >= capPx });
     return;
   }
   // 한 줄 배치의 폭에서 재서 정한다 — 넓어진 폭에서 재면 줄 수가 줄어 두 배치 사이를 오간다.
@@ -385,9 +412,10 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
     input.style.height = "auto";
   }
   const border = input.offsetHeight - input.clientHeight;
-  const next = `${input.scrollHeight + border}px`;
+  const hPx = input.scrollHeight + border;
+  const next = `${hPx}px`;
   if (input.style.height !== next) input.style.height = next;
-  composeState.set(input, { len: val.length, border });
+  composeState.set(input, { len: val.length, border, maxed: hPx >= capPx });
 }
 
 /** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */
@@ -400,6 +428,8 @@ export function growCompose(input: HTMLTextAreaElement): void {
     const width = entry?.contentRect.width ?? 0;
     if (width === seen) return;
     seen = width;
+    // 이미 최대 높이에 도달한 글(.tall 전환 직후 포함)은 폭이 바뀌어도 높이가 그대로라 중복 리플로우를 생략한다.
+    if (composeState.get(input)?.maxed) return;
     // perf-ok: 글 칸 폭이 바뀐 때 한 번 — 도는 것이 아니다
     requestAnimationFrame(() => fitCompose(input, true));
   }).observe(input);

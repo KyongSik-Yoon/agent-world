@@ -105,11 +105,11 @@ function userRequest(content: string): string {
 }
 
 /**
- * 플랜 모드(shift+tab)의 AGY 는 지시마다 앞에 `/plan ` 을 붙여 로그와 입력 기록에 남긴다(1.5.16 에서 확인). 명령이 아니라 모드 표시라
- * 떼고 읽는다 — 그대로 두면 보낸 글과 견줄 수 없어 받았는데도 "받은 흔적이 없다"가 뜨고, 입력 기록에서는 명령으로 잡혀 줄 선 지시로도
- * 보이지 않는다. `/plan` 만 친 것은 모드를 바꾸는 명령이라 둔다.
+ * 플랜 모드(`/plan `)와 Twin 모드(`/twin `)의 AGY 는 지시마다 앞에 모드 접두사를 붙여 로그와 입력 기록에 남긴다.
+ * 명령이 아니라 모드 표시라 떼고 읽는다 — 그대로 두면 보낸 글과 견줄 수 없어 받았는데도 "받은 흔적이 없다"가 뜨고,
+ * 입력 기록에서는 슬래시 명령으로 잡혀 줄 선 지시(`queued`)로도 보이지 않는다. `/plan`·`/twin` 만 친 것은 명령이라 둔다.
  */
-const withoutPlanMark = (text: string): string => text.replace(/^\/plan\s+(?=\S)/, "");
+const withoutModeMark = (text: string): string => text.replace(/^\/(?:plan|twin)\s+(?=\S)/, "");
 
 // ── 문맥 창 크기 ─────────────────────────────────────────────────────────────────────────────
 //
@@ -176,7 +176,7 @@ export const agyReader: LogReader<LogSummary> = {
     const content = str(row.content) ?? "";
     switch (row.type) {
       case "USER_INPUT": {
-        const text = withoutPlanMark(userRequest(content));
+        const text = withoutModeMark(userRequest(content));
         if (!text) break;
         s.compacted = false;
         // `/compact` 는 지시가 아니라 명령이다 — 마지막 지시를 덮지 않는다(Claude 의 내장 명령처럼). 친 것은 활동에 남긴다.
@@ -305,7 +305,7 @@ const typedReader: LogReader<{ rows: TypedRow[] }> = {
   feed(s, row) {
     if (!isRecord(row)) return;
     const raw = str(row.display);
-    const display = raw && withoutPlanMark(raw);
+    const display = raw && withoutModeMark(raw);
     const at = num(row.timestamp);
     if (!display || at === undefined) return;
     const shell = row.type === "shell";
