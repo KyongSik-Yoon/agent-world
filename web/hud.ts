@@ -220,6 +220,10 @@ export class Hud {
     this.panel.setDraft(paneId, text);
   }
 
+  trackSent(paneId: string, text: string, before?: AgentView): void {
+    this.panel.trackSent(paneId, text, before);
+  }
+
   get detailScrollTop(): number {
     return this.panel.scrollTop;
   }

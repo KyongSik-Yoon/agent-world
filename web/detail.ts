@@ -194,7 +194,7 @@ export class DetailPanel {
   private selectedId: string | null = null;
   /** 도크가 지금 붙어 있는 pane 과 방식. */
   private docked: { paneId: string; agent: boolean } | null = null;
-  private sent: { text: string; at: number; confirmed: boolean; before?: string; beforeCommand?: string; beforeStatus?: string } | null = null;
+  private sent: { paneId: string; text: string; at: number; confirmed: boolean; before?: string; beforeCommand?: string; beforeStatus?: string } | null = null;
   /** 마지막 응답은 읽으려고 여는 것이라 펼쳐 두고, 필요할 때 접는다. 지시와 터미널 미리보기는 접어 둔다. */
   private readonly open = { prompt: false, reply: true, screen: false };
   private readonly sectionOf: { prompt?: { stamp: string; el: HTMLElement }; reply?: { stamp: string; el: HTMLElement } } = {};
@@ -1342,7 +1342,7 @@ export class DetailPanel {
         // 실려 있으면 "앞의 것"이 방금 보낸 것이 되어 끝내 받은 줄 모른다.
         const was = this.snapshot?.agents.find((a) => a.paneId === target.paneId);
         await post("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
-        this.sent = { text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
+        this.sent = { paneId: target.paneId, text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
         this.setNote("", "");
         if (still()) this.clearShots();
       } else {
@@ -1367,10 +1367,19 @@ export class DetailPanel {
     }
   }
 
+  /** 외부 창(줄댓글·아티팩트·리뷰 보고)에서 `/api/prompt` 로 보낸 지시도 같은 로그 기반 수신 확인을 탄다. */
+  trackSent(paneId: string, text: string, before?: AgentView): void {
+    if (this.docked?.paneId !== paneId) return;
+    this.sent = { paneId, text, at: Date.now(), confirmed: false, before: before?.lastPrompt, beforeCommand: before?.lastCommandAt, beforeStatus: before?.status };
+    this.setNote("", "");
+    const cur = this.snapshot?.agents.find((a) => a.paneId === paneId);
+    if (cur) this.confirmDelivery(cur);
+  }
+
   /** 보낸 말이 실제로 들어갔는지는 herdr 의 응답이 아니라 로그에 찍힌 사용자 턴으로 확인한다. */
   private confirmDelivery(a: AgentView): void {
     const sent = this.sent;
-    if (!sent || sent.confirmed) return;
+    if (!sent || sent.confirmed || sent.paneId !== a.paneId) return;
     // 이미지를 붙여 보내면 로그의 사용자 턴 앞에 [Image #N] 표시가 붙고, 그 밖의 파일은 경로가 글 뒤에 실린다. 글 없이 파일만
     // 보냈으면 턴이 바뀐 것으로 안다.
     const bare = (v: string): string => norm(v.replace(/^(\[Image #\d+\]\s*)+/, ""));

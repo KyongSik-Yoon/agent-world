@@ -107,8 +107,10 @@ terminal.onPlan = (paneId) => {
 // 아티팩트·문서에 대한 답은 평범한 지시다. 실패는 창이 제 안에 적고, 닿았으면 창이 닫히므로 토스트로 알린다.
 planReader.onArtifactSend = async (a, text, reply) => {
   if (!a.paneId) throw new Error(t("이 세션은 herdr 밖에서 돌아 지시를 보낼 pane 이 없습니다."));
+  const was = hud.latest?.agents.find((x) => x.paneId === a.paneId);
   await post("/api/prompt", { paneId: a.paneId, text });
   hud.toast(reply === "approve" ? t("승인을 보냈습니다") : reply === "comment" ? t("코멘트를 보냈습니다") : t("고칠 점을 보냈습니다"), a.title, "var(--accent)");
+  hud.trackSent(a.paneId, text, was);
 };
 
 // 마지막 턴의 리뷰 보고를 읽고 고칠 항목을 골라 보내는 창.
@@ -117,8 +119,10 @@ reviewReader.canSend = () => hud.latest?.control === true;
 // 실패는 리뷰 창이 제 안에 적는다(토스트는 모달 창 뒤에 깔린다). 보냈으면 창이 닫히므로 토스트로 알린다.
 reviewReader.onSend = async (a, text) => {
   if (!a.paneId) throw new Error(t("이 세션은 herdr 밖에서 돌아 지시를 보낼 pane 이 없습니다."));
+  const was = hud.latest?.agents.find((x) => x.paneId === a.paneId);
   await post("/api/prompt", { paneId: a.paneId, text });
   hud.toast(t("고칠 항목을 보냈습니다"), a.title, "var(--accent)");
+  hud.trackSent(a.paneId, text, was);
 };
 
 // 마우스·손가락으로 누른 단추에는 초점을 남기지 않는다. 첫 화면은 단축키로 쓰는 화면이라, 초점이 남으면 다음 키에 그 단추에
