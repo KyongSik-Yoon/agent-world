@@ -2924,6 +2924,7 @@ dialog.dlg p.plan-note {
 }
 
 .plan-lines {
+  --plan-ln-w: 52.5px;
   font: 12.5px/1.6 var(--mono);
 }
 
@@ -2938,7 +2939,7 @@ dialog.dlg p.plan-note {
 
 .plan-lines .ln {
   flex: none;
-  width: 4.2em;
+  width: var(--plan-ln-w);
   padding: 0 0.9em 0 0;
   border: 0;
   background: none;
@@ -2965,7 +2966,7 @@ dialog.dlg p.plan-note {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin: 4px 0 8px 4.2em;
+  margin: 4px 0 8px var(--plan-ln-w, 52.5px);
   padding: 6px 6px 6px 10px;
   border-left: 3px solid var(--accent);
   border-radius: 0 8px 8px 0;
@@ -5113,6 +5114,11 @@ dialog.dlg .warn {
 
   .prose.plan-body {
     padding: 14px 16px 18px;
+  }
+
+  /* 좁은 화면에서는 줄 번호 열만큼 비우지 않고 오른쪽 여백(12px)과 맞춘다. */
+  .plan-lines .plan-cmt {
+    margin-left: 12px;
   }
 
   .plot-sign {
