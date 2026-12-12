@@ -92,6 +92,8 @@ export class PlanReader {
   private lines = false;
   /** 원문 줄 보기에서 댓글을 적으려고 고른 범위. */
   private pick: { from: number; to: number } | undefined;
+  /** 지금 열려 있는 줄댓글 입력 줄(.plan-cmt.edit) — 가상 키보드로 본문이 줄어들 때 다시 보이게 굴린다. */
+  private editRow: HTMLElement | undefined;
   /** 키로 옮기는 커서(원문 줄)와, Shift 로 넓힐 때의 반대쪽 끝. 커서는 그리지 않고 클래스만 옮긴다. */
   private cur: number | undefined;
   private anchor: number | undefined;
@@ -149,6 +151,7 @@ export class PlanReader {
     this.plan = undefined;
     this.lines = false;
     this.pick = undefined;
+    this.editRow = undefined;
     this.cur = this.anchor = this.hot = this.gut = undefined;
     this.unitEls = [];
     this.unitRanges = [];
@@ -250,7 +253,32 @@ export class PlanReader {
       e.preventDefault();
       this.setPick(undefined);
     });
+    // 모바일 가상 키보드가 올라오면 포커스 직후보다 늦게 본문(.plan-body) 높이가 줄어든다.
+    // 본문이 줄어든 시점에 열려 있는 줄댓글 입력 칸을 다시 보이게 굴린다.
+    const stop = new AbortController();
+    let lastBodyH = 0;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height ?? body.clientHeight;
+      const shrank = lastBodyH > 0 && h < lastBodyH - 1;
+      lastBodyH = h;
+      if (shrank) this.revealEdit();
+    });
+    ro.observe(body);
+    let lastVvH = visualViewport?.height ?? 0;
+    const onViewport = (): void => {
+      const vv = visualViewport;
+      if (!vv) return;
+      // iOS Safari 등 interactive-widget=resizes-content 를 지원하지 않는 환경에서는
+      // visualViewport 만 줄고 94dvh 는 남으므로, 창 최대 높이를 보이는 높이에 맞춰 본문이 줄어들게 한다.
+      dlg.style.maxHeight = Math.abs(vv.scale - 1) < 0.01 && vv.height < innerHeight - 1 ? `${Math.floor(vv.height)}px` : "";
+      const shrank = lastVvH > 0 && vv.height < lastVvH - 1;
+      lastVvH = vv.height;
+      if (shrank) this.revealEdit();
+    };
+    visualViewport?.addEventListener("resize", onViewport, { signal: stop.signal });
     dlg.addEventListener("close", () => {
+      stop.abort();
+      ro.disconnect();
       dlg.remove();
       if (this.dlg !== dlg) return;
       const key = this.draftKey();
@@ -271,6 +299,7 @@ export class PlanReader {
       this.painted = [];
       this.onEls = [];
       this.cmtEls = [];
+      this.editRow = undefined;
       this.hot = this.gut = undefined;
       this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
       this.onClose?.();
@@ -565,6 +594,7 @@ export class PlanReader {
   private decorate(): void {
     for (const el of this.cmtEls) el.remove();
     this.cmtEls = [];
+    this.editRow = undefined;
     for (const el of this.onEls) el.classList.remove("on");
     this.onEls = [];
     if (this.gut) this.gut.hidden = true;
@@ -647,6 +677,7 @@ export class PlanReader {
       this.setPick(undefined);
       this.updateFoot();
     };
+    input.addEventListener("input", () => this.revealEdit());
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -658,12 +689,19 @@ export class PlanReader {
     const cancel = h("button", { class: "btn", type: "button" }, t("취소"));
     cancel.addEventListener("click", () => this.setPick(undefined));
     const row = h("div", { class: "plan-cmt edit" }, input, ok, cancel);
+    this.editRow = row;
     // 키로 열면 커서가 화면 끝에 있을 수 있다 — 칸이 잘리지 않게 보이는 데까지만 굴린다.
     queueMicrotask(() => {
       input.focus({ preventScroll: true });
-      row.scrollIntoView({ block: "nearest" });
+      this.revealEdit();
     });
     return row;
+  }
+
+  /** 열려 있는 줄댓글 입력 칸이 본문 영역 안에 보이게 굴린다. */
+  private revealEdit(): void {
+    const row = this.editRow;
+    if (row?.isConnected) row.scrollIntoView({ block: "nearest" });
   }
 
   private setPick(pick: { from: number; to: number } | undefined): void {

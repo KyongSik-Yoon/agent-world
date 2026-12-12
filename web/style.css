@@ -2992,6 +2992,7 @@ dialog.dlg p.plan-note {
 
 .plan-cmt.edit {
   align-items: flex-end;
+  scroll-margin-block: 12px;
 }
 
 .plan-cmt.edit .rv-note {
