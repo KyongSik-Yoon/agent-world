@@ -104,12 +104,28 @@ function userRequest(content: string): string {
   return (b >= 0 ? content.slice(a + open.length, b) : withoutBlocks(content, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")).trim();
 }
 
+const TWIN_VALUE_OPTION = /^(?:-t|--thinking|-m|--model|-c|--conv|-d|--device|--wait)(?:=\S+|\s+\S+)(?:\s+|$)/;
+const TWIN_FLAG_OPTION = /^(?:--temp|--no-agent)(?:\s+|$)/;
+
 /**
  * 플랜 모드(`/plan `)와 Twin 모드(`/twin `)의 AGY 는 지시마다 앞에 모드 접두사를 붙여 로그와 입력 기록에 남긴다.
  * 명령이 아니라 모드 표시라 떼고 읽는다 — 그대로 두면 보낸 글과 견줄 수 없어 받았는데도 "받은 흔적이 없다"가 뜨고,
- * 입력 기록에서는 슬래시 명령으로 잡혀 줄 선 지시(`queued`)로도 보이지 않는다. `/plan`·`/twin` 만 친 것은 명령이라 둔다.
+ * 입력 기록에서는 슬래시 명령으로 잡혀 줄 선 지시(`queued`)로도 보이지 않는다. `/plan`·`/twin` 만 친 것이나
+ * 옵션만 있고 본문이 없는 경우는 명령이라 둔다.
  */
-const withoutModeMark = (text: string): string => text.replace(/^\/(?:plan|twin)\s+(?=\S)/, "");
+function withoutModeMark(text: string): string {
+  const plan = text.match(/^\/plan\s+(?=\S)/);
+  if (plan) return text.slice(plan[0].length);
+  const twin = text.match(/^\/twin\s+(?=\S)/i);
+  if (!twin) return text;
+  let rest = text.slice(twin[0].length).trimStart();
+  while (rest) {
+    const opt = rest.match(TWIN_VALUE_OPTION) ?? rest.match(TWIN_FLAG_OPTION);
+    if (!opt) break;
+    rest = rest.slice(opt[0].length).trimStart();
+  }
+  return rest ? rest : text;
+}
 
 // ── 문맥 창 크기 ─────────────────────────────────────────────────────────────────────────────
 //
