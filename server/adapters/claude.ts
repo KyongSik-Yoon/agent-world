@@ -14,6 +14,7 @@ import {
   dropCommandOutput,
   emptySummary,
   isRecord,
+  markLastToolError,
   num,
   pendingRequest,
   pushActivity,
@@ -345,13 +346,7 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
       }
       if (part.is_error !== true) continue;
       // 방금 부른 도구가 실패했다 — 가장 최근 도구 활동에 표시한다.
-      for (let i = s.recent.length - 1; i >= 0; i -= 1) {
-        const a = s.recent[i]!;
-        if (a.kind === "tool") {
-          a.error = true;
-          break;
-        }
-      }
+      markLastToolError(s);
     }
   }
   if (texts.length > 0 && human) {

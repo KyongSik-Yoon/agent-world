@@ -88,6 +88,8 @@ export interface LogSummary {
   capture?: { nth: number; text?: string; at?: string };
   /** recent 보관 상한 재정의(과거 청크 페이지네이션 시 제한을 풀기 위해 사용). */
   maxRecent?: number;
+  /** 현재 청크 앞머리에서 아직 도구 행을 만나지 못한 채 도구 실패 결과만 나온 경우(역방향 청크 경계 전파용). */
+  leadingToolError?: boolean;
 }
 
 export function emptySummary(): LogSummary {
@@ -226,6 +228,18 @@ export function pushActivity(s: LogSummary, kind: ActivityKind, name: string, te
   return activity;
 }
 
+/** 가장 최근 도구 활동에 실패 표시를 단다. 청크 맨 앞처럼 아직 도구 행을 만나지 못했으면 미매칭 실패로 남긴다. */
+export function markLastToolError(s: LogSummary): void {
+  for (let i = s.recent.length - 1; i >= 0; i -= 1) {
+    const a = s.recent[i]!;
+    if (a.kind === "tool") {
+      a.error = true;
+      return;
+    }
+  }
+  s.leadingToolError = true;
+}
+
 export function setPrompt(s: LogSummary, text: string): void {
   s.lastPrompt = clip(text.trim(), MAX_PROMPT_CHARS);
 }
@@ -351,6 +365,8 @@ export async function readActivitiesBefore(path: string, reader: LogReader<LogSu
     let scanned = 0;
     let carry: Buffer = Buffer.alloc(0);
     let nextBefore: number | null = cursor;
+    // 역방향 스캔 중 다음(더 최신) 청크 앞머리에서 미매칭된 도구 실패가 있으면 직전(더 과거) 청크의 마지막 도구에 이어 붙인다.
+    let carryToolError = false;
 
     while (cursor > 0 && items.length < limit && scanned < maxScanBytes) {
       const start = Math.max(0, cursor - chunkBytes);
@@ -396,6 +412,19 @@ export async function readActivitiesBefore(path: string, reader: LogReader<LogSu
           }
           from = nl + 1;
         }
+
+        let appliedCarry = false;
+        if (carryToolError) {
+          for (let i = s.recent.length - 1; i >= 0; i -= 1) {
+            const a = s.recent[i]!;
+            if (a.kind === "tool") {
+              a.error = true;
+              appliedCarry = true;
+              break;
+            }
+          }
+        }
+        carryToolError = Boolean(s.leadingToolError) || (carryToolError && !appliedCarry);
 
         const byLine: Array<{ pos: number; list: ActivityPageItem[] }> = [];
         for (const a of s.recent) {

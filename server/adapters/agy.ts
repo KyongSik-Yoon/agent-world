@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import { agyQuestions } from "../agyask.ts";
 import { type LogReader, TailedLog } from "../tail.ts";
-import { beginRow, clip, emptySummary, isRecord, num, pendingRequest, pushActivity, setPrompt, setReply, str, summarizeToolInput, type LogSummary } from "../summary.ts";
+import { beginRow, clip, emptySummary, isRecord, markLastToolError, num, pendingRequest, pushActivity, setPrompt, setReply, str, summarizeToolInput, type LogSummary } from "../summary.ts";
 import { agyStatusPayload } from "../usage.ts";
 import type { Harness, LogFile, Typed } from "./types.ts";
 
@@ -265,15 +265,7 @@ export const agyReader: LogReader<LogSummary> = {
         if (/^A1:\s*/m.test(content)) s.agyAsk = undefined;
         // falls through
       case "ERROR_MESSAGE":
-        if (row.status === "ERROR") {
-          for (let i = s.recent.length - 1; i >= 0; i -= 1) {
-            const a = s.recent[i]!;
-            if (a.kind === "tool") {
-              a.error = true;
-              break;
-            }
-          }
-        }
+        if (row.status === "ERROR") markLastToolError(s);
         break;
     }
   },

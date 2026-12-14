@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { emptyActivityFilter, matchesActivityFilter, toolCategory } from "../shared/activity.ts";
 import type { Activity } from "../shared/types.ts";
+import { claudeReader } from "./adapters/claude.ts";
 import { activityText, beginRow, emptySummary, pushActivity, readActivitiesBefore, type LogSummary } from "./summary.ts";
 import type { LogReader } from "./tail.ts";
 
@@ -123,6 +124,71 @@ describe("readActivitiesBefore & ref activityText", () => {
       // 줄 경계가 아닌 임의 오프셋은 거부되어야 한다
       const badRef = `${Number(sample.ref!.split(".")[0]) + 3}.0`;
       expect(await activityText(file, fakeReader, badRef, sample.at, true)).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves tool error flag when tool_use and tool_result cross a chunk boundary", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-act-err-"));
+    try {
+      const file = join(dir, "claude.jsonl");
+      const lines: string[] = [];
+      // 앞쪽 패딩(실제 Claude 대화 행은 parentUuid 등 필드로 시작해 BOOKKEEPING 필터를 통과한다).
+      for (let i = 0; i < 6; i += 1) {
+        lines.push(
+          JSON.stringify({
+            parentUuid: null,
+            type: "assistant",
+            timestamp: `2026-01-01T00:00:${String(i).padStart(2, "0")}Z`,
+            message: { content: [{ type: "text", text: `pad-before-${i} ${"a".repeat(260)}` }] },
+          }),
+        );
+      }
+      const toolUseLine = JSON.stringify({
+        parentUuid: null,
+        type: "assistant",
+        timestamp: "2026-01-01T00:01:00Z",
+        message: { content: [{ type: "tool_use", id: "toolu_cross", name: "Bash", input: { command: "false", note: "x".repeat(400) } }] },
+      });
+      const toolResultLine = JSON.stringify({
+        parentUuid: null,
+        type: "user",
+        timestamp: "2026-01-01T00:01:01Z",
+        message: { content: [{ type: "tool_result", tool_use_id: "toolu_cross", is_error: true, content: "exit 1" }] },
+      });
+      lines.push(toolUseLine, toolResultLine);
+      // 뒤쪽 패딩을 정확히 ~3750B 로 맞춰 (size - 4096) 이 toolUseLine 한가운데를 자르게 한다.
+      for (let i = 0; i < 10; i += 1) {
+        lines.push(
+          JSON.stringify({
+            parentUuid: null,
+            type: "assistant",
+            timestamp: `2026-01-01T00:02:${String(i).padStart(2, "0")}Z`,
+            message: { content: [{ type: "text", text: `pad-after-${i} ${"b".repeat(250)}` }] },
+          }),
+        );
+      }
+      const content = `${lines.join("\n")}\n`;
+      await writeFile(file, content, "utf8");
+      const size = Buffer.byteLength(content, "utf8");
+      const toolUseStart = Buffer.byteLength(`${lines.slice(0, 6).join("\n")}\n`, "utf8");
+      const toolResultStart = Buffer.byteLength(`${lines.slice(0, 7).join("\n")}\n`, "utf8");
+      const boundary = size - 4096;
+      // tool_use 와 tool_result 가 실제로 서로 다른 4096B 청크로 갈라지는지 경계 자체를 검증한다.
+      expect(toolUseStart).toBeLessThan(boundary);
+      expect(toolResultStart).toBeGreaterThan(boundary);
+
+      const page = await readActivitiesBefore(file, claudeReader, {
+        before: size,
+        limit: 40,
+        filter: { kinds: [], tools: [], errorOnly: true },
+        chunkBytes: 4096,
+      });
+      expect(page.items.length).toBe(1);
+      expect(page.items[0]!.kind).toBe("tool");
+      expect(page.items[0]!.name).toBe("Bash");
+      expect(page.items[0]!.error).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
