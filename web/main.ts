@@ -6,7 +6,7 @@ import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
 import { type Action, workspaceKey } from "./detail.ts";
 import { STATUS_VAR, h, icon, store, stored } from "./dom.ts";
-import { STATUS_LABEL, bubbleText, needsAttention } from "./format.ts";
+import { STATUS_LABEL, bubbleText, fileSize, needsAttention } from "./format.ts";
 import { Hud } from "./hud.ts";
 import { lang, localizeStatic, t, setLang } from "./i18n.ts";
 import { acceptKey, key, withKey } from "./key.ts";
@@ -73,6 +73,7 @@ const terminal = new TermOverlay();
 addEventListener("pagehide", () => terminal.pageHide());
 document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && terminal.pageHide());
 terminal.onError = (message) => hud.toast(t("입력을 보내지 못했습니다"), message, "var(--blocked)");
+terminal.onConvertedFile = (info) => hud.toast(t("긴 글을 파일로 붙였습니다"), `${info.name} (${fileSize(info.size)})`, "var(--accent)");
 terminal.onGone = (title) => hud.toast(t("터미널을 닫았습니다"), t("{title} — 이 pane 이 herdr 에서 닫혔습니다.", { title }), "var(--idle)");
 terminal.onToggle = (open) => {
   syncCovered();

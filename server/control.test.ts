@@ -417,3 +417,158 @@ describe("Twin 모드 (/twin 자동 접두사 및 토글)", () => {
     expect(prompts).toEqual(["/twin 리팩토링 해줘", "/compact"]);
   });
 });
+
+describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () => {
+  test("/api/prompt 는 긴 멀티라인 한글 로그를 .txt 파일로 자동 저장해 경로만 전달한다", async () => {
+    const cache = await mkdtemp(join(tmpdir(), "agent-world-large-prompt-"));
+    cleanups.push(() => rm(cache, { recursive: true, force: true }));
+    const prevCache = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    try {
+      let box = "";
+      const { calls } = await startMockHerdr((method, params) => {
+        if (method === "session.snapshot") {
+          return {
+            result: {
+              snapshot: {
+                workspaces: [],
+                tabs: [],
+                panes: [
+                  { pane_id: "claude", workspace_id: "w", tab_id: "t" },
+                  { pane_id: "codex", workspace_id: "w", tab_id: "t" },
+                ],
+                agents: [
+                  { pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" },
+                  { pane_id: "codex", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "idle" },
+                ],
+              },
+            },
+          };
+        }
+        if (method === "pane.send_input") {
+          const typed = typeof params.text === "string" ? params.text : "";
+          box += typed;
+          if (Array.isArray(params.keys) && params.keys.includes("enter")) box = "";
+        }
+        if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+        return { result: {} };
+      });
+
+      const routes = makeRoutes();
+      const bigLog = Array.from({ length: 200 }, (_, i) => `06:38:${String(i % 60).padStart(2, "0")} ▶ Gemini: 다 말함 — 조각 ${i} → OK`).join("\n");
+
+      // Claude: 원문이 아닌 저장된 파일 경로만 pane.send_input 으로 전달된다.
+      const resClaude = await routes["/api/prompt"]!.POST!(
+        new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: bigLog }) }),
+      );
+      expect(resClaude.status).toBe(200);
+      expect((await resClaude.json()) as { convertedFile?: boolean }).toMatchObject({ ok: true, convertedFile: true });
+      const claudeSent = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+      expect(claudeSent.length).toBe(2);
+      const savedPath = claudeSent[0] as string;
+      expect(savedPath.startsWith(join(cache, "agent-world", "files"))).toBe(true);
+      expect(savedPath.endsWith("-pasted-prompt.txt")).toBe(true);
+      expect(await Bun.file(savedPath).text()).toBe(bigLog);
+      expect(claudeSent[1]).toEqual(["enter"]);
+
+      // Codex: agent.prompt 에도 원문이 아닌 저장된 파일 경로가 전달된다.
+      calls.length = 0;
+      const resCodex = await routes["/api/prompt"]!.POST!(
+        new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "codex", text: bigLog }) }),
+      );
+      expect(resCodex.status).toBe(200);
+      const codexSent = calls.find((c) => c.method === "agent.prompt")?.params.text as string;
+      expect(codexSent.endsWith("-pasted-prompt.txt")).toBe(true);
+      expect(await Bun.file(codexSent).text()).toBe(bigLog);
+    } finally {
+      if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevCache;
+    }
+  });
+
+  test("/api/keys 는 에이전트 pane 의 대용량 비-raw 붙여넣기만 파일 경로로 전환한다", async () => {
+    const cache = await mkdtemp(join(tmpdir(), "agent-world-large-keys-"));
+    cleanups.push(() => rm(cache, { recursive: true, force: true }));
+    const prevCache = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    try {
+      const { calls } = await startMockHerdr((method) => {
+        if (method === "session.snapshot") {
+          return {
+            result: {
+              snapshot: {
+                workspaces: [],
+                tabs: [],
+                panes: [
+                  { pane_id: "p-agent", workspace_id: "w", tab_id: "t" },
+                  { pane_id: "p-shell", workspace_id: "w", tab_id: "t" },
+                ],
+                agents: [{ pane_id: "p-agent", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" }],
+              },
+            },
+          };
+        }
+        return { result: {} };
+      });
+
+      const routes = makeRoutes({ has: async (kind, id) => kind === "agent" && id === "p-agent" });
+      const bigLog = "06:38:42 · Gemini: 다 말함\n".repeat(200);
+
+      // 에이전트 pane + non-raw: 파일로 저장 후 경로 주입 + convertedFile 반환.
+      const resAgent = await routes["/api/keys"]!.POST!(
+        new Request("http://localhost/api/keys", { method: "POST", body: JSON.stringify({ paneId: "p-agent", text: bigLog }) }),
+      );
+      expect(resAgent.status).toBe(200);
+      const bodyAgent = (await resAgent.json()) as { convertedFile?: { name: string; size: number } };
+      expect(bodyAgent.convertedFile?.name).toBe("pasted-terminal.txt");
+      expect(bodyAgent.convertedFile?.size).toBe(new TextEncoder().encode(bigLog).length);
+      const sentAgent = calls.find((c) => c.method === "pane.send_input")?.params.text as string;
+      expect(sentAgent.endsWith("-pasted-terminal.txt")).toBe(true);
+      expect(await Bun.file(sentAgent).text()).toBe(bigLog);
+
+      // 일반 셸 pane: 변환하지 않고 원문 전달.
+      calls.length = 0;
+      const resShell = await routes["/api/keys"]!.POST!(
+        new Request("http://localhost/api/keys", { method: "POST", body: JSON.stringify({ paneId: "p-shell", text: bigLog }) }),
+      );
+      expect(resShell.status).toBe(200);
+      expect((await resShell.json()) as { convertedFile?: unknown }).not.toHaveProperty("convertedFile");
+      expect(calls.find((c) => c.method === "pane.send_input")?.params.text).toBe(bigLog);
+    } finally {
+      if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevCache;
+    }
+  });
+
+  test("submitToClaude 의 composerDraft 롤백은 [Pasted text #N] 표시일 때 Backspace 를 1회만 보낸다", async () => {
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [{ pane_id: "claude", workspace_id: "w", tab_id: "t" }],
+              agents: [{ pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" }],
+            },
+          },
+        };
+      }
+      if (method === "pane.read") {
+        // 기존 초안 뒤에 [Pasted text #1] 이 붙고, 앞부분에도 mark 와 우연히 겹치는 글이 있는 최악의 상황.
+        return { result: { read: { text: `${"─".repeat(40)}\n❯ 기존초안 hello [Pasted text #1 +50 lines]\n${"─".repeat(40)}\n` } } };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const res = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "hello ".repeat(500) }) }),
+    );
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { code?: string }).toMatchObject({ code: "composer_draft" });
+    const backspaces = calls.filter((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys)).flatMap((c) => c.params.keys as string[]);
+    expect(backspaces).toEqual(["backspace"]);
+  });
+});
+

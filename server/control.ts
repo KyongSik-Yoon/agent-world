@@ -29,6 +29,7 @@ import {
   type HerdrSnapshot,
   type Kind,
 } from "./herdr.ts";
+import { isLargeText } from "../shared/paste.ts";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
@@ -632,8 +633,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     // 시작하는 지시를 기다리다 "받은 흔적이 없다"고 한다(응답 전에 끊은 지시를 Claude Code 가 입력창에 되돌려 놓았을 때 그랬다).
     // 넣은 글만 지우고 알린다 — 쓰던 글은 사람이 터미널에서 치던 것일 수 있어 건드리지 않는다.
     if (box !== undefined && composerDraft(box, mark)) {
-      const typed = mark !== "" && squash(box).includes(mark);
-      const chars = typed ? [...new Intl.Segmenter().segment(prompt.trimEnd())].length : 1;
+      // 긴 붙여넣기가 [Pasted text #N] 으로 접혔으면 Backspace 한 번으로 통째로 지워진다.
+      // 평문이어도 수백 회 연속 RPC 를 막기 위해 롤백 Backspace 횟수에 상한을 둔다.
+      const pasted = PASTED_MARK.test(box);
+      const typed = !pasted && mark !== "" && squash(box).includes(mark);
+      const chars = typed ? Math.min(256, [...new Intl.Segmenter().segment(prompt.trimEnd())].length) : 1;
       for (let left = chars; left > 0; left -= 64) await herdrInput(paneId, undefined, Array<string>(Math.min(64, left)).fill("backspace"));
       throw new Reject(
         L(
@@ -807,7 +811,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const paneId = text(body, "paneId");
       const snap = await needSnap("agent", paneId);
       const pane = snap.agents.find((p) => p.pane_id === paneId);
-      const prompt = text(body, "text", MAX_TEXT);
+      let prompt = text(body, "text", MAX_TEXT);
       const isTwin = pane?.agent === "agy" && world.isTwin(paneId);
       // 새로 고쳐지기 전의 옛 화면은 붙인 것을 images 로 보낸다.
       const ids = Array.isArray(body.files) ? body.files : Array.isArray(body.images) ? body.images : [];
@@ -815,6 +819,19 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const files: Array<{ path: string; image: boolean }> = [];
       for (const id of ids) files.push((typeof id === "string" && (await filePath(id))) || reject(L("붙인 파일을 찾지 못했습니다. 다시 붙여 주세요.", "The attached file is gone. Attach it again."), 400));
       if (!prompt.trim() && files.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
+      let convertedFile = false;
+      // 모바일 키보드·모달·구버전 탭 등 어떤 경로로든 긴 평문이 들어오면 서버가 직접 .txt 파일로 저장해 PTY 병목을 막는다.
+      if (isLargeText(prompt)) {
+        if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+        await refuseIfAsking(paneId);
+        const saved = await saveFile(ENCODER.encode(prompt), "pasted-prompt.txt");
+        const resolved = await filePath(saved.id);
+        if (resolved) {
+          files.push(resolved);
+          prompt = "";
+          convertedFile = true;
+        }
+      }
       let sentText = prompt;
       if (files.length === 0) {
         sentText = isTwin ? withTwinPrefix(prompt) : prompt;
@@ -853,6 +870,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       world.markSeen(paneId, false);
       world.promptSent(paneId, files.length > 0 ? undefined : sentText);
       poke(paneId);
+      return convertedFile ? { convertedFile: true } : undefined;
     }),
     // 완료 알림에 쓴 답장. 알림은 한참 뒤에 답할 수 있으므로, 그 완료 뒤로 새 일을 시작했거나 질문에 막혔으면 보내지 않는다.
     "/api/reply": mutate(async (body) => {
@@ -892,8 +910,24 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         if (keys.length > 64 || keys.some((k) => typeof k !== "string" || k.length === 0 || k.length > 32)) throw new Reject(L("keys 가 올바르지 않습니다.", "keys is not valid."), 400);
         if (!input && keys.length === 0) throw new Reject(L("보낼 입력이 없습니다.", "There is no input to send."), 400);
         // raw 는 제어 문자·이스케이프 시퀀스를 그대로 넣을 때 쓴다(herdr 에 논리 키가 없는 Home, PageUp 등).
-        if (body.raw === true) await herdrRaw(paneId, input);
-        else await herdrInput(paneId, input || undefined, keys as string[]);
+        if (body.raw === true) {
+          await herdrRaw(paneId, input);
+          poke(paneId);
+          return;
+        }
+        // 터미널에 직접 긴 글을 붙여넣은 경우, 대상이 에이전트 pane 이면 파일로 저장해 경로만 주입한다.
+        if (input && isLargeText(input) && (await world.has("agent", paneId))) {
+          const bytes = ENCODER.encode(input);
+          const name = "pasted-terminal.txt";
+          const saved = await saveFile(bytes, name);
+          const resolved = await filePath(saved.id);
+          if (resolved) {
+            await herdrInput(paneId, resolved.path, keys as string[]);
+            poke(paneId);
+            return { convertedFile: { name, size: bytes.length } };
+          }
+        }
+        await herdrInput(paneId, input || undefined, keys as string[]);
         poke(paneId);
       },
       () => {

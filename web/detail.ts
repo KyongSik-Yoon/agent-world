@@ -3,6 +3,7 @@
 //
 // 스냅샷이 올 때마다 위쪽(머리·본문)은 다시 그리지만, 아래쪽 도크(빠른 키·입력창)는 고른 대상이 바뀔 때만
 // 새로 만든다 — 치고 있던 글과 초점이 스냅샷에 쓸려 가지 않게.
+import { isLargeText } from "../shared/paste.ts";
 import { type Activity, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type SkillView, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
@@ -102,8 +103,6 @@ const MAX_SHOTS = 8;
 const MAX_SHOT_BYTES = 10 * 1024 * 1024;
 /** 이미지가 아닌 파일의 최대 크기(server/files.ts MAX_FILE_BYTES 와 같다). */
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
-/** 이보다 긴 글을 입력창에 붙여 넣으면 textarea 대신 `.txt` 파일로 자동 첨부한다. */
-const LARGE_PASTE_CHARS = 10_000;
 /** 서버가 이미지로 치는 형식(server/files.ts sniff 와 같다) — 작은 그림으로 보인다. 그 밖의 파일은 이름과 크기로 보인다. */
 const SHOT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
@@ -444,7 +443,24 @@ export class DetailPanel {
       });
     });
     for (const el of [this.root, this.head, this.dock]) watch.observe(el);
+    this.stageKeys.onConvertedFile = (info) => this.callbacks.toast(t("긴 글을 파일로 붙였습니다"), `${info.name} (${fileSize(info.size)})`, "var(--accent)");
+    // 모바일 가상 키보드 클립보드 칩 등 paste 이벤트를 거치지 않는 긴 붙여넣기를 DOM 삽입 전에 가로챈다.
+    this.input.addEventListener("beforeinput", (e) => {
+      if (!this.docked?.agent) return;
+      const data = e.data ?? e.dataTransfer?.getData("text/plain") ?? "";
+      if (!isLargeText(data)) return;
+      e.preventDefault();
+      this.attachLargeText(data);
+    });
     this.input.addEventListener("input", () => {
+      // beforeinput 에서 data 가 비어 통과했거나 분할 붙여넣기로 누적 길이가 임계값을 넘긴 경우의 최종 폴백.
+      if (this.docked?.agent && isLargeText(this.input.value)) {
+        if (this.attachLargeText(this.input.value)) {
+          this.setInput("");
+          this.closeSkills();
+          return;
+        }
+      }
       this.noteTyping();
       this.updateSkills();
     });
@@ -494,10 +510,9 @@ export class DetailPanel {
         return;
       }
       const text = e.clipboardData?.getData("text/plain") ?? "";
-      if (text.length < LARGE_PASTE_CHARS) return;
+      if (!isLargeText(text)) return;
       e.preventDefault();
-      const file = new File([text], `pasted-${++this.pasteSeq}.txt`, { type: "text/plain" });
-      if (this.attach([file])) this.callbacks.toast(t("긴 글을 파일로 붙였습니다"), `${file.name} (${fileSize(file.size)})`, "var(--accent)");
+      this.attachLargeText(text);
     });
     // 에이전트를 골라 둔 상태에서는 입력창에 초점이 없어도 Ctrl+V 로 클립보드의 파일을 바로 붙인다.
     window.addEventListener("paste", (e) => {
@@ -1216,6 +1231,15 @@ export class DetailPanel {
     this.note.hidden = text === "";
   }
 
+  /** 긴 글을 `.txt` 파일로 만들어 자동 첨부하고 토스트로 알린다. */
+  private attachLargeText(text: string): boolean {
+    if (!this.docked?.agent || !isLargeText(text)) return false;
+    const file = new File([text], `pasted-${++this.pasteSeq}.txt`, { type: "text/plain" });
+    if (!this.attach([file])) return false;
+    this.callbacks.toast(t("긴 글을 파일로 붙였습니다"), `${file.name} (${fileSize(file.size)})`, "var(--accent)");
+    return true;
+  }
+
   /** 파일을 서버에 맡기고 입력창 위에 작게 보여 준다 — 이미지는 그림으로, 그 밖의 파일은 이름과 크기로. 올라가는 동안에도 글은 계속 칠 수 있다. */
   private attach(files: File[]): boolean {
     const target = this.docked;
@@ -1341,8 +1365,8 @@ export class DetailPanel {
         // 보내기 전의 모습을 먼저 잡아 둔다. 서버는 글이 입력창을 떠난 것까지 보고 답하므로, 그 사이에 온 스냅샷에 이미 새 행이
         // 실려 있으면 "앞의 것"이 방금 보낸 것이 되어 끝내 받은 줄 모른다.
         const was = this.snapshot?.agents.find((a) => a.paneId === target.paneId);
-        await post("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
-        this.sent = { paneId: target.paneId, text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
+        const res = await post<{ convertedFile?: boolean }>("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
+        this.sent = { paneId: target.paneId, text: res.convertedFile ? "" : text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
         this.setNote("", "");
         if (still()) this.clearShots();
       } else {

@@ -117,15 +117,24 @@ export interface KeyInput {
   raw?: boolean;
 }
 
-const queues = new Map<string, Promise<void>>();
+export interface ConvertedFileInfo {
+  name: string;
+  size: number;
+}
 
-function enqueue(paneId: string, run: () => Promise<unknown>): Promise<void> {
+export interface SendInputResult {
+  convertedFile?: ConvertedFileInfo;
+}
+
+const queues = new Map<string, Promise<unknown>>();
+
+function enqueue<T>(paneId: string, run: () => Promise<T>): Promise<T> {
   const prev = queues.get(paneId) ?? Promise.resolve();
   const next = prev
     .catch(() => {})
     .then(async () => {
       try {
-        await run();
+        return await run();
       } finally {
         if (queues.get(paneId) === next) queues.delete(paneId);
       }
@@ -135,8 +144,8 @@ function enqueue(paneId: string, run: () => Promise<unknown>): Promise<void> {
 }
 
 /** pane 에 입력을 보낸다. 같은 pane 으로 가는 입력은 보낸 순서대로 하나씩 처리한다. */
-export function sendInput(paneId: string, input: KeyInput): Promise<void> {
-  return enqueue(paneId, () => post("/api/keys", { paneId, ...input }));
+export function sendInput(paneId: string, input: KeyInput): Promise<SendInputResult> {
+  return enqueue(paneId, () => post<SendInputResult>("/api/keys", { paneId, ...input }));
 }
 
 /** 마우스를 그 칸(1-based)으로 옮겼다고 pane 의 앱에 알린다(SGR 움직임). 앞서 보낸 키·클릭 뒤에 간다. */

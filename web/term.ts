@@ -3,8 +3,9 @@
 // herdr 는 화면을 "지금 보이는 그대로"의 줄들로 준다 — 커서 이동이 없고 색·굵기 코드만 있다. 그래서
 // 터미널 에뮬레이터 없이 줄마다 span 으로 그리면 된다. 표와 테두리가 어긋나지 않도록 한글 같은
 // 전각 문자는 2칸, 글꼴에 없을 법한 기호는 1칸 너비의 상자에 넣는다.
+import { isLargeText } from "../shared/paste.ts";
 import { rideFrame } from "./beat.ts";
-import { ApiError, get, post, sendHover, sendInput, sendToBottom, headers } from "./api.ts";
+import { ApiError, type ConvertedFileInfo, get, post, sendHover, sendInput, sendToBottom, headers } from "./api.ts";
 import { withKey } from "./key.ts";
 import { tapOnPress } from "./haptic.ts";
 import { drawnClass } from "./cells.ts";
@@ -4301,6 +4302,8 @@ export class TermKeys {
   /** 조합이 끝나기 전에 이미 보낸 앞부분. 뒤늦게 오는 compositionend 에서 떼어 낸다. */
   private sentEarly = "";
   onError: ((message: string) => void) | undefined;
+  /** 터미널에 붙여넣은 긴 글이 서버에서 파일로 자동 첨부되었을 때 알린다. */
+  onConvertedFile: ((info: ConvertedFileInfo) => void) | undefined;
   /** Shift+Esc — 터미널에서 나간다. */
   onLeave: (() => void) | undefined;
   /** 걸어 둔 조합 키가 바뀌었다. */
@@ -4349,10 +4352,16 @@ export class TermKeys {
       }
       const typed = this.takeEarly(this.ime.value);
       this.ime.value = "";
+      // 모바일 클립보드 칩 등으로 긴 글이 input 으로 들어온 경우 raw(줄바꿈=Enter) 대신 붙여넣기 경로로 보낸다.
+      if (isLargeText(typed)) {
+        this.flush();
+        this.send({ text: typed });
+        return;
+      }
       if (this.isHeld()) this.typeHeld(typed);
       else this.type(typed);
     });
-    // 화면 자판은 지우기·줄바꿈을 keydown 이 아니라 이 이벤트로만 알려 주는 경우가 많다.
+    // 화면 자판은 지우기·줄바꿈·클립보드 붙여넣기를 keydown/paste 가 아니라 이 이벤트로만 알려 주는 경우가 많다.
     this.ime.addEventListener("beforeinput", (e) => {
       if (e.isComposing) return;
       if (e.inputType === "deleteContentBackward" && this.ime.value === "") {
@@ -4363,6 +4372,13 @@ export class TermKeys {
         e.preventDefault();
         this.flush();
         this.sendHeld(chord("Enter", this.mods()));
+      } else if (e.inputType === "insertFromPaste" || e.inputType === "insertText" || e.inputType === "insertFromDrop") {
+        const data = e.data ?? e.dataTransfer?.getData("text/plain") ?? "";
+        if (isLargeText(data)) {
+          e.preventDefault();
+          this.flush();
+          this.send({ text: data });
+        }
       }
     });
     this.ime.addEventListener("compositionend", (e) => {
@@ -4476,7 +4492,12 @@ export class TermKeys {
     const next = this.queue.shift()!;
     this.inFlight = true;
     void sendInput(next.pane, next.input)
-      .catch((e: Error) => this.onError?.(e.message))
+      .then(
+        (res) => {
+          if (res?.convertedFile) this.onConvertedFile?.(res.convertedFile);
+        },
+        (e: Error) => this.onError?.(e.message),
+      )
       .finally(() => {
         this.inFlight = false;
         this.pump();
@@ -5073,6 +5094,8 @@ export class TermOverlay {
     error: (message) => this.onError?.(message),
   });
   onError: ((message: string) => void) | undefined;
+  /** 터미널에 붙여넣은 긴 글이 서버에서 파일로 자동 첨부되었을 때 알린다. */
+  onConvertedFile: ((info: ConvertedFileInfo) => void) | undefined;
   /** 보고 있던 pane 이 herdr 에서 사라져 창을 닫을 때 알린다. */
   onGone: ((title: string) => void) | undefined;
   /** 열리고 닫힐 때 알린다 — 열려 있는 동안에는 뒤의 월드가 가려진다. */
@@ -5152,6 +5175,7 @@ export class TermOverlay {
     // 터치 기기에서는 이 입력란이 화면 아래에 보인다(조합 중인 글자를 볼 수 있게).
     this.ime.placeholder = t("여기에 치면 터미널로 들어갑니다");
     this.keys.onError = (message) => this.onError?.(message);
+    this.keys.onConvertedFile = (info) => this.onConvertedFile?.(info);
     this.keys.onLeave = () => this.close();
     this.keys.onHeld = (which, on) => this.latchBtns[which]?.setAttribute("aria-pressed", String(on));
     this.keys.onCaret = (action) => this.screen.applyCaret(action);

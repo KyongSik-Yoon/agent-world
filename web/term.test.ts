@@ -603,6 +603,51 @@ describe("TermKeys 한글 IME 연속 코드 에코 차단", () => {
       restore();
     }
   });
+
+  test("모바일 클립보드 칩 등 beforeinput·input 으로 긴 글이 들어와도 raw 대신 붙여넣기 경로로 보내고 파일 전환 알림을 전파한다", async () => {
+    const origFetch = globalThis.fetch;
+    const sent: Array<Record<string, unknown>> = [];
+    const converted: Array<{ name: string; size: number }> = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ ok: true, convertedFile: { name: "pasted-terminal.txt", size: 24000 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const keys = new TermKeys(() => "w1:p1");
+    keys.onConvertedFile = (info) => converted.push(info);
+    const ime = keys.ime as unknown as FakeIme;
+    const bigLog = "06:38:42 · Gemini: 다 말함\n".repeat(200);
+    try {
+      let prevented = false;
+      ime.dispatch("beforeinput", {
+        isComposing: false,
+        inputType: "insertFromPaste",
+        data: bigLog,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      expect(prevented).toBe(true);
+
+      // beforeinput 에서 data 가 비어 통과한 경우 input 폴백에서도 raw:true 가 아닌 text 로 보낸다.
+      ime.value = bigLog;
+      ime.dispatch("input", { isComposing: false, data: null });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sent).toEqual([
+        { paneId: "w1:p1", text: bigLog },
+        { paneId: "w1:p1", text: bigLog },
+      ]);
+      expect(converted).toEqual([
+        { name: "pasted-terminal.txt", size: 24000 },
+        { name: "pasted-terminal.txt", size: 24000 },
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 describe("ClickGate", () => {
