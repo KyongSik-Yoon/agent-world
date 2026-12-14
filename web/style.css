@@ -2365,6 +2365,12 @@ kbd {
   min-height: calc(var(--term-line) * 1em);
 }
 
+/* 칸 지킴 모드(비-flow)에서는 줄마다 레이아웃·스타일을 격리해 스크롤 시 이웃 줄 재계산을 줄인다.
+   paint 격리는 .blk 의 -0.5px 겹침을 잘라내므로 넣지 않는다. */
+.term:not(.flow) .tl {
+  contain: layout style;
+}
+
 /* 칸 지킴 모드에서 세로로 나뉜 화면(desk-look·플랜 옆 창)은 좌·우를 독립 컨테이너로 둔다.
    한쪽만 굴릴 때 반대쪽 DOM 과 레이아웃을 건드리지 않아 스크롤 비용이 1/20 로 준다. */
 .term-split {
@@ -2606,8 +2612,10 @@ kbd {
 }
 
 /* 한글·한자는 대개 1em 폭이라 두 칸(영문 0.6em×2)에 못 미쳐, 칸 가운데 떠서 글자 사이가 벌어진다. 이 기기에서 잰 배율로
-   글자만 키워 두 칸을 채운다 — transform 이라 칸 자리와 줄 배치는 그대로다. 배율(가로·세로)은 term.ts 의 fitWide 가 정한다. */
-.term .w2.cjk {
+   글자만 키워 두 칸을 채운다 — transform 이라 칸 자리와 줄 배치는 그대로다. 배율(가로·세로)은 term.ts 의 fitWide 가 정한다.
+   이미 두 칸을 채우는 데스크톱 글꼴에서는 transform: scale(1, 1) 자체가 한글 글자마다 페인트 레이어·스태킹 컨텍스트를
+   수천 개 만들어 스크롤을 끊기게 하므로, 확대가 실제로 필요한 기기(:root.wide-scale)에만 건다. */
+:root.wide-scale .term .w2.cjk {
   /* 세로 배율은 줄 높이를 넘지 않게 — 전체 화면이 줄 높이를 낮추면(--term-line) 키운 글자가 이웃 줄에 닿는다. */
   transform: scale(var(--wide-x, 1), min(var(--wide-y, 1), var(--term-line)));
 }

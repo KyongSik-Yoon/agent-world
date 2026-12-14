@@ -55,9 +55,10 @@ function fitWide(): void {
   // 두 칸보다 넓은 글꼴은 줄이지 않는다(칸 밖으로 넘치는 것은 줄여도 보기 나쁘다). 크게 어긋난 값은 믿지 않는다.
   // 세로는 1.15배까지만 — 더 키우면 줄 높이(1.22em)를 넘어 윗줄·아랫줄 글자에 닿는다. 그 이상은 가로로만 채운다.
   const x = Math.min(1.4, Math.max(1, (2 * cell) / glyph));
-  const root = document.documentElement.style;
-  root.setProperty("--wide-x", x.toFixed(3));
-  root.setProperty("--wide-y", Math.min(x, 1.15).toFixed(3));
+  const doc = document.documentElement;
+  doc.classList.toggle("wide-scale", x > 1.005);
+  doc.style.setProperty("--wide-x", x.toFixed(3));
+  doc.style.setProperty("--wide-y", Math.min(x, 1.15).toFixed(3));
 }
 
 /** 터미널 기호 글꼴(서버가 이 PC 의 것을 내준다)을 아이콘·기술 기호 범위에만 건다. 범위 밖의 글자에는 쓰이지 않는다. */
@@ -2559,13 +2560,13 @@ export function bannerRanges(lines: ReadonlyArray<{ text: string; bgLogo?: boole
 }
 
 /** 한 번 그리는 데 이 시간(ms) 이하로 들었으면 강제 휴식 없이 다음 rAF 에 곧바로 그린다(60Hz 스크롤 끊김 방지). */
-const DRAW_BUDGET_MS = 10;
+const DRAW_BUDGET_MS = 14;
 /** 예산을 넘긴 무거운 그리기 뒤에는 초과 시간의 이만큼을 쉰다. 쉬지 않고 흐르는 큰 화면이 메인 스레드를 독점하지 않게 한다. */
 const DRAW_REST = 4;
 /** 아무리 무거워도 이보다 오래 쉬지는 않는다 — 초당 네 번은 그린다. */
 const DRAW_REST_MAX_MS = 250;
-/** 전체 화면에서 스크롤로 화면 밖으로 밀려난 Row 를 보관하는 LRU 상한. 위아래 왕복 스크롤 시 SGR 파싱·DOM 재생성을 건너뛴다. */
-const ROW_CACHE_MAX = 400;
+/** 전체 화면에서 스크롤로 화면 밖으로 밀려난 Row 를 보관하는 LRU 상한. 긴 대화의 위아래 왕복 스크롤 시 SGR 파싱·DOM 재생성을 건너뛴다. */
+const ROW_CACHE_MAX = 2000;
 
 class RowCache {
   private readonly buckets = new Map<string, Row[]>();
@@ -3530,10 +3531,10 @@ export class TermScreen {
       this.unride = undefined;
       if (!this.raw) return;
       const began = performance.now();
-      this.draw(this.raw);
-      // 전체 화면은 배치까지 여기서 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
+      const changed = this.draw(this.raw);
+      // 전체 화면은 DOM 이 바뀐 프레임에서만 배치까지 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
       // rAF 한복판에서 문서 전체의 강제 리플로우를 유발하므로 생략한다.
-      if (!this.options.ride) void this.el.offsetHeight;
+      if (!this.options.ride && changed) void this.el.offsetHeight;
       const now = performance.now();
       const excess = now - began - DRAW_BUDGET_MS;
       this.restUntil = excess > 0 ? now + Math.min(DRAW_REST_MAX_MS, excess * DRAW_REST) : 0;
@@ -3661,13 +3662,14 @@ export class TermScreen {
     return want <= base ? base : base + Math.ceil((want - base) / 16) * 16;
   }
 
-  private draw(screen: readonly string[]): void {
+  private draw(screen: readonly string[]): boolean {
     const keep = holdSelection(this.el);
-    this.drawRows(screen);
+    const changed = this.drawRows(screen);
     keep?.();
+    return changed;
   }
 
-  private drawRows(screen: readonly string[]): void {
+  private drawRows(screen: readonly string[]): boolean {
     let raw = screen;
     this.rawRows = raw.length;
     const tail = this.tailLimit();
@@ -3800,8 +3802,9 @@ export class TermScreen {
       nodes.push(view.node);
       for (const r of bottomRows) nodes.push(r.node);
       const changed = syncChildren(this.el, nodes);
-      if (this.pinned && (changed || leftChanged || rightChanged) && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
-      return;
+      const dirty = changed || leftChanged || rightChanged;
+      if (this.pinned && dirty && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
+      return dirty;
     }
     if (this.splitView) {
       this.splitView = undefined;
@@ -3814,7 +3817,7 @@ export class TermScreen {
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
       if (this.pinned && changed && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
-      return;
+      return changed || m.patched;
     }
     const prevRows = this.rows;
     const pool = buildPool();
@@ -4110,6 +4113,7 @@ export class TermScreen {
     if ((changed || patched) && (tail || this.back === 0 ? this.pinned : stick)) {
       if (this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop > 1) this.el.scrollTop = this.el.scrollHeight;
     }
+    return changed || patched;
   }
 }
 
@@ -4313,7 +4317,7 @@ const CTRL_END = "\x1b[1;5F";
  * 한 번에 보내는 휠 칸 수의 상한. Claude Code 는 몰아서 온 칸을 가속해(실측: 5칸 6줄, 10칸 19줄, 20칸 67줄) 많이 묶을수록
  * 훌쩍 넘어간다(5칸까지는 거의 그대로다). 보내는 동안 쌓인 칸도 이 두 배까지만 들고 있는다 — 더 쌓아 두면 손을 뗀 뒤에도 한참 굴러간다.
  */
-const ROLL_MAX = 5;
+const ROLL_MAX = 8;
 
 /** 화면 자판에 없는 키들 — 전체 화면 위쪽에 단추로 둔다(터치 기기에서만 보인다). */
 /** 글자 기호(← ⏎ ⌫ ⇧)는 기기의 글꼴마다 굵기와 높이가 달라 선 아이콘으로 그린다. label 은 읽어 주는 이름이 된다. */
