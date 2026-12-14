@@ -2612,12 +2612,12 @@ kbd {
 }
 
 /* 한글·한자는 대개 1em 폭이라 두 칸(영문 0.6em×2)에 못 미쳐, 칸 가운데 떠서 글자 사이가 벌어진다. 이 기기에서 잰 배율로
-   글자만 키워 두 칸을 채운다 — transform 이라 칸 자리와 줄 배치는 그대로다. 배율(가로·세로)은 term.ts 의 fitWide 가 정한다.
-   이미 두 칸을 채우는 데스크톱 글꼴에서는 transform: scale(1, 1) 자체가 한글 글자마다 페인트 레이어·스태킹 컨텍스트를
-   수천 개 만들어 스크롤을 끊기게 하므로, 확대가 실제로 필요한 기기(:root.wide-scale)에만 건다. */
-:root.wide-scale .term .w2.cjk {
-  /* 세로 배율은 줄 높이를 넘지 않게 — 전체 화면이 줄 높이를 낮추면(--term-line) 키운 글자가 이웃 줄에 닿는다. */
-  transform: scale(var(--wide-x, 1), min(var(--wide-y, 1), var(--term-line)));
+   글자 크기만 키워 두 칸을 채운다 — transform: scale(...) 을 쓰면 한글 글자마다 페인트 레이어·스태킹 컨텍스트가 1,200+ 개
+   생겨 Blink Layerize/Paint 가 100ms 넘게 막히므로, font-size + line-height: 1 로 확대해 레이어 생성을 0 으로 유지한다.
+   .tl.fit 은 --cell: 1ch 를 쓰므로 제외한다. 배율은 term.ts 의 fitWide 가 정한다. */
+:root.wide-scale .term .tl:not(.fit) .w2.cjk {
+  font-size: calc(min(var(--wide-y, 1), var(--term-line)) * 1em);
+  line-height: 1;
 }
 
 /* 터미널이 그림을 그려 둔 자리. 그림은 받아 올 수 없어 자리만 옅게 칠한다. */
