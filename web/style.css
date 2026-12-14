@@ -1945,8 +1945,7 @@ kbd {
 
 .log > li {
   display: grid;
-  grid-template-columns: 58px 15px minmax(0, 1fr) auto;
-  align-items: center;
+  grid-template-columns: 58px 15px 1fr;
   gap: 8px;
   padding: 3px 0;
   border-bottom: 1px dashed var(--line);
@@ -1964,32 +1963,8 @@ kbd {
 .log > li > .ico {
   width: 15px;
   height: 15px;
+  margin-top: 3px;
   color: var(--ink-3);
-}
-
-.log > li > .log-expand {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin: -2px 0 -2px 2px;
-  padding: 2px 4px;
-  border: 0;
-  border-radius: 5px;
-  background: none;
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.log > li > .log-expand:hover {
-  background: var(--soft-2);
-}
-
-.log > li > .log-expand .ico {
-  width: 13px;
-  height: 13px;
 }
 
 .log > li.latest > .ico {
@@ -5281,11 +5256,42 @@ dialog.dlg .warn {
 
   /* 입력란 글자가 16px 보다 작으면 iOS 가 화면을 확대한다. */
   #search,
+  .log-search-input,
   .compose textarea,
   .field input[type="text"],
   .field select,
   .field textarea {
     font-size: 16px;
+  }
+
+  .log-toolbar {
+    flex-wrap: nowrap;
+  }
+
+  .log-search {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+    height: 30px;
+  }
+
+  .log-filters {
+    flex-wrap: nowrap;
+    flex: none;
+    margin-left: 0;
+  }
+
+  .log-filters .log-chip {
+    padding: 5px 6px;
+  }
+
+  .log-filters .log-chip > span {
+    display: none;
+  }
+
+  .log-filters .log-chip .ico {
+    width: 14px;
+    height: 14px;
   }
 
   #search {

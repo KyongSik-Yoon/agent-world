@@ -2313,18 +2313,19 @@ export class DetailPanel {
       const on = f.kinds.includes(item.kind);
       const btn = h(
         "button",
-        { class: on ? "log-chip on" : "log-chip", type: "button", "aria-pressed": String(on) },
+        { class: on ? "log-chip on" : "log-chip", type: "button", title: item.label, "aria-label": item.label, "aria-pressed": String(on) },
         icon(item.icon),
         h("span", {}, item.label),
       );
       btn.addEventListener("click", () => this.toggleLogKind(item.kind));
       return btn;
     });
+    const errLabel = t("실패");
     const errBtn = h(
       "button",
-      { class: f.errorOnly ? "log-chip err on" : "log-chip err", type: "button", "aria-pressed": String(f.errorOnly) },
+      { class: f.errorOnly ? "log-chip err on" : "log-chip err", type: "button", title: errLabel, "aria-label": errLabel, "aria-pressed": String(f.errorOnly) },
       icon("info"),
-      h("span", {}, t("실패")),
+      h("span", {}, errLabel),
     );
     errBtn.addEventListener("click", () => this.toggleLogError());
     pNodes.push(errBtn);
@@ -2501,20 +2502,7 @@ export class DetailPanel {
         const { icon: kind, text: line } = activityParts(item);
         const text = h("span", {}, item.error ? t("{line} — 실패", { line }) : line);
         text.title = line;
-        const expandBtn = ref
-          ? h(
-              "button",
-              {
-                class: "log-expand",
-                type: "button",
-                title: t("활동 원문을 큰 창으로 읽고 코멘트를 보냅니다"),
-                "aria-label": t("크게 보기"),
-              },
-              icon("expand"),
-              h("span", {}, t("크게 보기")),
-            )
-          : null;
-        row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text, expandBtn);
+        row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text);
         row.dataset.k = `log:${key}`;
         if (ref) {
           row.tabIndex = 0;
@@ -2696,14 +2684,6 @@ export class DetailPanel {
       // 행별 리스너 대신 목록에 한 번만 위임해 스크롤·가상화 시 클로저 할당을 없앤다.
       list.addEventListener("click", (e) => {
         const target = e.target as Element;
-        const expandBtn = target.closest<HTMLButtonElement>(".log-expand");
-        if (expandBtn) {
-          e.stopPropagation();
-          const row = expandBtn.closest<HTMLLIElement>("li[data-k]");
-          const found = row?.dataset.k ? cache!.entryByKey.get(row.dataset.k) : undefined;
-          if (found) this.openActivityModal(cache!.agentId, found.item, found.n, found.key);
-          return;
-        }
         if (target.closest(".log-detail")) return;
         if (!window.getSelection()?.isCollapsed) return;
         const row = target.closest<HTMLLIElement>("li.more[data-k]");
@@ -2932,6 +2912,7 @@ export class DetailPanel {
     const bar = h(
       "div",
       { class: "log-bar" },
+      this.button(t("크게 보기"), () => this.openActivityModal(agentId, item, n, ref), { cls: "", icon: "expand", title: t("활동 원문을 큰 창으로 읽고 코멘트를 보냅니다") }),
       this.button(t("복사"), () => this.copy(raw, what), { cls: "", icon: "copy", title: t("이 원문을 클립보드에 복사합니다") }),
       this.button(t("접기"), () => this.toggleLog(agentId, item, n), { cls: "" }),
     );
