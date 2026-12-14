@@ -908,6 +908,7 @@ function syncCovered(): void {
   const sheet = phoneLayout.matches && open;
   const wide = !phoneLayout.matches && open && detailEl.classList.contains("wide");
   const covered = terminal.isOpen || sheet || wide;
+  document.body.toggleAttribute("data-detail-wide", wide);
   scene.setCovered(covered);
   setSolo(sheet || wide, covered);
 }
