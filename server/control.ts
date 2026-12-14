@@ -54,8 +54,8 @@ const TERM_LIVE_FOR_MS = 2000;
 /** 휴대폰에서 전체 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
     화면을 여는 내내 초당 10번 넘게 받고 그리느라 무선과 GPU 가 쉬지 못한다. 친 글자는 TERM_ECHO_MS 가 따로 챙긴다. */
 const TERM_CALM_LIVE_MS = 250;
-/** 입력을 보낸 직후의 간격과 그 시간 — 친 글자가 곧바로 보이게. */
-const TERM_ECHO_MS = 25;
+/** 입력·휠 직후의 간격과 그 시간 — 친 글자와 스크롤이 60Hz 화면 박자에 맞춰 곧바로 따라오게. */
+const TERM_ECHO_MS = 16;
 const TERM_ECHO_FOR_MS = 600;
 const TERM_BACK_POLL_MS = 1500;
 const TERM_BACK_ECHO_MS = 150;

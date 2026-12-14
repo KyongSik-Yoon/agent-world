@@ -2558,10 +2558,53 @@ export function bannerRanges(lines: ReadonlyArray<{ text: string; bgLogo?: boole
   return ranges;
 }
 
-/** 한 번 그린 뒤, 그리는 데 든 시간의 이만큼을 쉰다. 칠하기까지 쳐서, 쉬지 않고 흐르는 큰 화면이 메인 스레드의 40% 안팎을 쓴다. */
+/** 한 번 그리는 데 이 시간(ms) 이하로 들었으면 강제 휴식 없이 다음 rAF 에 곧바로 그린다(60Hz 스크롤 끊김 방지). */
+const DRAW_BUDGET_MS = 10;
+/** 예산을 넘긴 무거운 그리기 뒤에는 초과 시간의 이만큼을 쉰다. 쉬지 않고 흐르는 큰 화면이 메인 스레드를 독점하지 않게 한다. */
 const DRAW_REST = 4;
 /** 아무리 무거워도 이보다 오래 쉬지는 않는다 — 초당 네 번은 그린다. */
 const DRAW_REST_MAX_MS = 250;
+/** 전체 화면에서 스크롤로 화면 밖으로 밀려난 Row 를 보관하는 LRU 상한. 위아래 왕복 스크롤 시 SGR 파싱·DOM 재생성을 건너뛴다. */
+const ROW_CACHE_MAX = 400;
+
+class RowCache {
+  private readonly buckets = new Map<string, Row[]>();
+  private count = 0;
+
+  take(key: string): Row | undefined {
+    const list = this.buckets.get(key);
+    if (!list || list.length === 0) return undefined;
+    const row = list.pop()!;
+    this.count -= 1;
+    if (list.length === 0) this.buckets.delete(key);
+    return row;
+  }
+
+  put(row: Row): void {
+    const list = this.buckets.get(row.key);
+    if (list) {
+      this.buckets.delete(row.key);
+      list.push(row);
+      this.buckets.set(row.key, list);
+    } else {
+      this.buckets.set(row.key, [row]);
+    }
+    this.count += 1;
+    while (this.count > ROW_CACHE_MAX) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.buckets.get(oldestKey)!;
+      oldest.shift();
+      this.count -= 1;
+      if (oldest.length === 0) this.buckets.delete(oldestKey);
+    }
+  }
+
+  clear(): void {
+    this.buckets.clear();
+    this.count = 0;
+  }
+}
 
 /** 전체 화면에서 글자가 커질 수 있는 한도(px). 80칸짜리 pane 을 넓은 창에 띄워도 구석에 작게 몰리지 않게 한다. */
 const MAX_FONT_PX = 17;
@@ -2621,6 +2664,7 @@ export function matchRows(
   startStyle: Style,
   reflow: boolean,
   resetEach = false,
+  cache?: RowCache,
 ): { rows: Row[]; end: Style; same: boolean; patched: boolean } {
   const n = lines.length;
   const pn = prev.length;
@@ -2663,6 +2707,7 @@ export function matchRows(
     else pool.set(row.key, [row]);
   }
   // 4. Pass 1: 키가 완전히 일치하는 줄을 먼저 짝지어, 다른 줄이 재사용할 기존 노드를 확정한다.
+  // 직전 화면에 없으면 분리 Row LRU 캐시에서 꺼내 위아래 왕복 스크롤 시 DOM 재생성을 피한다.
   const used = new Set<Row>();
   const pending: Array<{ i: number; line: string; start: Style }> = [];
   let style = startStyle;
@@ -2679,7 +2724,7 @@ export function matchRows(
       reserved[j] = 2;
       row = prev[j]!;
     } else {
-      row = pool.get(key)?.pop();
+      row = pool.get(key)?.pop() ?? cache?.take(key);
     }
     if (row) {
       used.add(row);
@@ -2691,11 +2736,12 @@ export function matchRows(
       style = full.includes("\x1b") ? tailStyle(s, full) : s;
     }
   }
-  // 5. Pass 2: 달라진 줄은 같은 자리의 미사용 기존 노드가 있으면 제자리 갱신(patchLine)해 DOM 삭제·재삽입을 피한다.
+  // 5. Pass 2: 제자리 갱신(shift === 0)은 같은 자리의 미사용 기존 노드를 patchLine 으로 고쳐 깜빡임을 막는다.
+  // 스크롤(shift !== 0)에서는 밀려난 기존 노드를 덮어쓰지 않고 cache 에 온전히 보존해 왕복 스크롤 히트율을 높인다.
   let patched = false;
   for (const p of pending) {
     const j = p.i - shift;
-    const reuse = j >= 0 && j < pn ? prev[j] : undefined;
+    const reuse = shift === 0 && j >= 0 && j < pn ? prev[j] : undefined;
     let row: Row;
     if (reuse && reuse.runs !== undefined && !used.has(reuse)) {
       used.add(reuse);
@@ -2706,6 +2752,12 @@ export function matchRows(
     }
     if (same && row !== prev[p.i]) same = false;
     rows[p.i] = row;
+  }
+  if (cache) {
+    for (let j = 0; j < pn; j += 1) {
+      const row = prev[j]!;
+      if (!used.has(row)) cache.put(row);
+    }
   }
   return { rows, end: style, same, patched };
 }
@@ -2983,6 +3035,8 @@ export class TermScreen {
   /** 받아 둔 화면의 줄들(SGR 포함). 서버는 처음에 통째로, 그 뒤로는 달라진 줄만 보낸다. */
   private raw: string[] | undefined;
   private rows: Row[] = [];
+  /** 전체 화면에서 스크롤로 화면 밖으로 밀려난 Row 를 보관하는 LRU 캐시(왕복 스크롤 시 DOM 재생성 방지). */
+  private readonly rowCache = new RowCache();
   private frame = 0;
   /** 장면의 프레임에 얹어 둔 그리기를 무르는 함수. */
   private unride: (() => void) | undefined;
@@ -3109,6 +3163,7 @@ export class TermScreen {
     this.flowing = on;
     this.el.classList.toggle("flow", on);
     this.rows = [];
+    this.rowCache.clear();
     this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
@@ -3419,6 +3474,7 @@ export class TermScreen {
     this.rawLineCols = [];
     this.rawMaxCols = -1;
     this.rows = [];
+    this.rowCache.clear();
     this.rawRows = 0;
     this.rawCols = 0;
     this.flowOrigins = undefined;
@@ -3436,6 +3492,7 @@ export class TermScreen {
 
   private resetMessage(message: string): void {
     this.rows = [];
+    this.rowCache.clear();
     this.rawRows = 0;
     this.rawCols = 0;
     this.rawLineCols = [];
@@ -3455,8 +3512,8 @@ export class TermScreen {
    * 받아 둔 화면을 다음 프레임에 그린다. 한 프레임 사이에 여러 번 바뀌어도 마지막 것만 그린다.
    *
    * 큰 화면이 통째로 바뀌면 한 번 그리는 데 수십 ms 가 든다(느린 기기나 저전력 상태에서는 더). 그런 화면이 쉬지 않고
-   * 흐르면 그리기가 메인 스레드를 다 쓰므로, 그리는 데 든 시간의 몇 배만큼 쉬었다가 그린다. 한 줄만 바뀌는
-   * 그리기(글자 입력)는 1ms 도 들지 않아 쉬지 않는다.
+   * 흐르면 그리기가 메인 스레드를 다 쓰므로, 프레임 예산(DRAW_BUDGET_MS)을 넘긴 초과분에 대해서만 몇 배만큼 쉬었다가 그린다.
+   * 예산 안의 빠른 그리기(글자 입력·스크롤)는 쉬지 않고 60Hz 박자에 맞춰 곧바로 따라온다.
    */
   redraw(): void {
     if (this.frame || this.restTimer !== undefined) return;
@@ -3478,7 +3535,8 @@ export class TermScreen {
       // rAF 한복판에서 문서 전체의 강제 리플로우를 유발하므로 생략한다.
       if (!this.options.ride) void this.el.offsetHeight;
       const now = performance.now();
-      this.restUntil = now + Math.min(DRAW_REST_MAX_MS, (now - began) * DRAW_REST);
+      const excess = now - began - DRAW_BUDGET_MS;
+      this.restUntil = excess > 0 ? now + Math.min(DRAW_REST_MAX_MS, excess * DRAW_REST) : 0;
     };
     if (this.options.ride) {
       this.frame = 1;
@@ -3675,8 +3733,8 @@ export class TermScreen {
       let rightSame = false;
       if (allIsolated) {
         // 오른쪽 모든 줄이 SGR 초기화로 시작하고 끝나므로(desk-look·플랜 창) 좌·우를 완전히 독립 매칭한다.
-        const lm = matchRows(prev?.leftRows ?? [], leftLines, style, false, true);
-        const rm = matchRows(prev?.rightRows ?? [], rightLines, {}, false, true);
+        const lm = matchRows(prev?.leftRows ?? [], leftLines, style, false, true, this.rowCache);
+        const rm = matchRows(prev?.rightRows ?? [], rightLines, {}, false, true, this.rowCache);
         leftRows = lm.rows;
         rightRows = rm.rows;
         leftSame = lm.same;
@@ -3742,7 +3800,7 @@ export class TermScreen {
       nodes.push(view.node);
       for (const r of bottomRows) nodes.push(r.node);
       const changed = syncChildren(this.el, nodes);
-      if (this.pinned && (changed || leftChanged || rightChanged)) this.el.scrollTop = this.el.scrollHeight;
+      if (this.pinned && (changed || leftChanged || rightChanged) && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
     if (this.splitView) {
@@ -3752,10 +3810,10 @@ export class TermScreen {
     if (!reflow && !tail && live) {
       this.flowOrigins = undefined;
       raw = this.decorateInput(raw);
-      const m = matchRows(this.rows, raw, {}, false);
+      const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
-      if (this.pinned && changed) this.el.scrollTop = this.el.scrollHeight;
+      if (this.pinned && changed && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
       return;
     }
     const prevRows = this.rows;
@@ -4785,7 +4843,7 @@ export class TermMouse {
     const atTop = () => el.scrollTop < 2;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight < 2;
     const targetAt = (clientX: number, clientY: number, target?: EventTarget | null, reuse = false): { at: string; side: "l" | "r" } => {
-      if (reuse && this.screen.flow) {
+      if (reuse) {
         const cached = this.wheelCache;
         const now = performance.now();
         if (
