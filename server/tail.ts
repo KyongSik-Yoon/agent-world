@@ -20,9 +20,9 @@ export interface LogReader<S> {
   ready(state: S): boolean;
 }
 
-type Handle = Awaited<ReturnType<typeof open>>;
+export type FileHandle = Awaited<ReturnType<typeof open>>;
 
-async function readRangeFrom(handle: Handle, start: number, end: number): Promise<Buffer> {
+export async function readRangeFrom(handle: FileHandle, start: number, end: number): Promise<Buffer> {
   const length = Math.max(0, end - start);
   const buf = Buffer.allocUnsafe(length);
   if (length === 0) return buf;
@@ -33,6 +33,20 @@ async function readRangeFrom(handle: Handle, start: number, end: number): Promis
     got += bytesRead;
   }
   return got === length ? buf : buf.subarray(0, got);
+}
+
+/** pos 가 파일의 유효한 줄 시작(0 이거나 직전 바이트가 개행)인지 확인한다. */
+export async function isLineStart(path: string, pos: number): Promise<boolean> {
+  if (!Number.isInteger(pos) || pos < 0) return false;
+  if (pos === 0) return true;
+  const handle = await open(path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(1);
+    const { bytesRead } = await handle.read(buf, 0, 1, pos - 1);
+    return bytesRead === 1 && buf[0] === NEWLINE;
+  } finally {
+    await handle.close();
+  }
 }
 
 async function readRange(path: string, start: number, end: number): Promise<Buffer> {

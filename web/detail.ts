@@ -3,8 +3,19 @@
 //
 // 스냅샷이 올 때마다 위쪽(머리·본문)은 다시 그리지만, 아래쪽 도크(빠른 키·입력창)는 고른 대상이 바뀔 때만
 // 새로 만든다 — 치고 있던 글과 초점이 스냅샷에 쓸려 가지 않게.
+import {
+  FILTER_KINDS,
+  TOOL_CATEGORIES,
+  emptyActivityFilter,
+  isFilterActive,
+  matchesActivityFilter,
+  type ActivityFilter,
+  type ActivityPage,
+  type ActivityPageItem,
+  type ToolCategory,
+} from "../shared/activity.ts";
 import { isLargeText } from "../shared/paste.ts";
-import { type Activity, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type SkillView, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
+import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type SkillView, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
@@ -107,6 +118,62 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const SHOT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 /** 펼쳐 둔 활동 로그 원문 캐시 상한 — 오래 열어 둔 세션에서 DOM·문자열이 끝없이 쌓이지 않게. */
 const MAX_LOG_TEXT = 30;
+/** 활동 로그 필터 선택 상태를 저장하는 키. */
+const LOG_FILTER_KEY = "agent-world.log-filter";
+/** 클라이언트 메모리에 보관하는 활동 로그 최대 건수(슬라이딩 상한). */
+const MAX_LOG_ITEMS = 500;
+/** 과거 활동 페이지 요청당 건수. */
+const LOG_PAGE_SIZE = 40;
+/** 필터 적용 시 표시 건수가 이보다 적으면 과거 로그를 자동으로 한 페이지 더 불러온다. */
+const LOG_MIN_FILL = 16;
+/** 부분 렌더링(가상화)이 켜지는 최소 건수와 기본 행 높이·오버스캔. */
+const LOG_VIRTUAL_MIN = 50;
+const LOG_ROW_HEIGHT = 28;
+const LOG_OVERSCAN = 15;
+
+function loadLogFilter(): ActivityFilter {
+  const raw = stored(LOG_FILTER_KEY);
+  if (!raw) return emptyActivityFilter();
+  try {
+    const parsed = JSON.parse(raw) as { kinds?: unknown; tools?: unknown; errorOnly?: unknown };
+    const kinds = Array.isArray(parsed.kinds)
+      ? parsed.kinds.filter((v): v is ActivityKind => typeof v === "string" && (FILTER_KINDS as readonly string[]).includes(v))
+      : [];
+    const tools = Array.isArray(parsed.tools)
+      ? parsed.tools.filter((v): v is ToolCategory => typeof v === "string" && (TOOL_CATEGORIES as readonly string[]).includes(v))
+      : [];
+    return { kinds, tools, errorOnly: parsed.errorOnly === true };
+  } catch {
+    return emptyActivityFilter();
+  }
+}
+
+function saveLogFilter(f: ActivityFilter): void {
+  store(LOG_FILTER_KEY, isFilterActive(f) ? JSON.stringify(f) : null);
+}
+
+function filterSig(f: ActivityFilter): string {
+  return `${f.kinds.join(",")}|${f.tools.join(",")}|${f.errorOnly ? 1 : 0}`;
+}
+
+function activitySig(a: Activity): string {
+  return `${a.at}\0${a.kind}\0${a.name}\0${a.text}`;
+}
+
+interface LogCache {
+  sig: string;
+  el: HTMLElement;
+  list: HTMLOListElement;
+  filterBar: HTMLElement;
+  subBar: HTMLElement;
+  resetBtn: HTMLButtonElement;
+  empty: HTMLElement;
+  foot: HTMLElement;
+  sentinel: HTMLElement;
+  agentId: string;
+  entries: Array<{ item: ActivityPageItem; n: number; key: string }>;
+  rows: Map<string, { sig: string; el: HTMLLIElement }>;
+}
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
 const MAX_INPUT_PX = 220;
 /** 창이 아주 낮아도 글 칸은 두 줄쯤은 남긴다. */
@@ -205,7 +272,7 @@ export class DetailPanel {
   private reviewCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private artifactCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private docCache: { sig: string; el: HTMLElement; sub: HTMLElement } | undefined;
-  private logCache: { sig: string; el: HTMLElement; list: HTMLOListElement; rows: Map<string, { sig: string; el: HTMLLIElement }> } | undefined;
+  private logCache: LogCache | undefined;
   private shellCache: { sig: string; parts: Child[] } | undefined;
   private houseCache: { sig: string; parts: Child[]; ages: Array<{ el: HTMLElement; agentId: string }> } | undefined;
   /** 집 보기에서 15초마다 경과 시간 문구만 제자리 갱신할 목록. */
@@ -226,6 +293,28 @@ export class DetailPanel {
   } | null = null;
   /** 본문 DOM 이 실제로 바뀌기 직전에만 한 번 캡처하는 스크롤 고정 정보. */
   private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
+  /** 활동 로그 필터(로컬 저장소에 기억). */
+  private logFilter: ActivityFilter = loadLogFilter();
+  /** 현재 선택된 에이전트의 실시간 누적 활동(최신순, SSE 16개 창 밖으로 밀려도 유지). */
+  private logLive: Activity[] = [];
+  private logLastRecent: Activity[] | null = null;
+  /** `/api/activities` 로 추가로 받아 둔 과거 활동(최신순, 현재 필터 기준). */
+  private logOlder: ActivityPageItem[] = [];
+  private logCursor: number | null = null;
+  private logHasMore = true;
+  private logLoading = false;
+  private logLoadError: string | null = null;
+  private logEpoch = 0;
+  private logRowHeight = LOG_ROW_HEIGHT;
+  private logWindow: { start: number; end: number } | null = null;
+  /** 활동 로그 하단 센티넬이 보이면 과거 페이지를 자동 로드한다. */
+  private readonly logMoreWatch = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      if (this.selectedId && this.logCache?.agentId === this.selectedId) void this.loadMoreLogs(this.selectedId);
+    },
+    { root: this.body, rootMargin: "240px 0px" },
+  );
   /** 활동 로그에서 펼친 줄(logKey). 원문은 펼칠 때 서버에서 받아 둔다 — 스냅샷에는 한 줄 요약만 온다. */
   private logOpen: string | null = null;
   /** logKey → 받아 온 원문(받는 중이면 빈 객체). 그려 둔 상자와 상단 표식(stuckWatch 관찰 대상)도 함께 둔다. */
@@ -584,6 +673,7 @@ export class DetailPanel {
     window.addEventListener("pointerup", released);
     window.addEventListener("pointercancel", released);
     document.addEventListener("selectionchange", () => this.flushHeld());
+    this.body.addEventListener("scroll", () => this.syncLogWindow(), { passive: true });
   }
 
   /** 타이핑 직후 스냅샷 다시 그리기를 잠시 미뤄 두는 상태. */
@@ -987,6 +1077,16 @@ export class DetailPanel {
       this.logPin = null;
       this.logText.clear();
       this.stuckWatch.disconnect();
+      this.logMoreWatch.disconnect();
+      this.logLive = [];
+      this.logLastRecent = null;
+      this.logOlder = [];
+      this.logCursor = null;
+      this.logHasMore = true;
+      this.logLoading = false;
+      this.logLoadError = null;
+      this.logEpoch += 1;
+      this.logWindow = null;
       this.statusCache =
         this.nowCache =
         this.factsCache =
@@ -2023,34 +2123,246 @@ export class DetailPanel {
     return el;
   }
 
-  private logSection(a: AgentView): HTMLElement {
-    const openGot = this.logOpen ? this.logText.get(this.logOpen) : undefined;
-    const openState = this.logOpen ? `${this.logOpen}:${openGot?.text !== undefined ? "ok" : openGot?.error ? `err:${openGot.error}` : "wait"}` : "";
-    const sig = `${a.id}|${openState}|${this.logRevealKey ?? ""}|${a.recent.map((r) => `${r.at}\t${r.kind}\t${r.error ? 1 : 0}\t${r.text}`).join("\n")}`;
-    if (this.logCache?.sig === sig) return this.logCache.el;
+  /** SSE `a.recent` 를 누적 라이브 목록(`this.logLive`, 최신순)에 병합한다. */
+  private mergeLogLive(recent: Activity[]): void {
+    if (this.logLastRecent === recent) return;
+    this.logLastRecent = recent;
+    const rev = [...recent].reverse();
+    if (rev.length === 0) {
+      this.logLive = [];
+      this.logOlder = [];
+      this.logCursor = null;
+      this.logHasMore = false;
+      this.logLoadError = null;
+      this.logEpoch += 1;
+      return;
+    }
+    if (this.logLive.length === 0) {
+      this.logLive = rev;
+      return;
+    }
+    // 일시적인 thinking 이 직전 맨 위에 있었다가 다음 활동으로 교체된 경우 앞머리를 떼고 겹침을 찾는다.
+    let base = this.logLive;
+    if (base[0]?.kind === "thinking" && rev[0]?.kind !== "thinking") base = base.slice(1);
+    const baseSigs = base.slice(0, rev.length).map(activitySig);
+    let overlap = -1;
+    for (let k = 0; k < rev.length; k += 1) {
+      const len = Math.min(rev.length - k, baseSigs.length);
+      let ok = len > 0;
+      for (let i = 0; ok && i < len; i += 1) {
+        if (activitySig(rev[k + i]!) !== baseSigs[i]) ok = false;
+      }
+      if (ok) {
+        overlap = k;
+        break;
+      }
+    }
+    if (overlap >= 0) {
+      this.logLive = [...rev.slice(0, overlap), ...base];
+      if (this.logLive.length > MAX_LOG_ITEMS) this.logLive.length = MAX_LOG_ITEMS;
+    } else {
+      // 세션 리셋(/clear)이나 한 틱에 16건 이상 진행 — 과거 버퍼를 비워 정합성을 지킨다.
+      this.logLive = rev;
+      this.logOlder = [];
+      this.logCursor = null;
+      this.logHasMore = true;
+      this.logLoadError = null;
+      this.logEpoch += 1;
+    }
+  }
 
-    let cache = this.logCache;
-    if (!cache) {
-      const list = h("ol", { class: "log" });
-      const el = h("section", {}, h("h3", {}, t("활동 로그")), list);
-      cache = { sig: "", el, list, rows: new Map() };
-      this.logCache = cache;
+  private onLogFilterChange(): void {
+    saveLogFilter(this.logFilter);
+    this.logOlder = [];
+    this.logCursor = null;
+    this.logHasMore = true;
+    this.logLoading = false;
+    this.logLoadError = null;
+    this.logEpoch += 1;
+    this.logWindow = null;
+    this.rerender();
+  }
+
+  private toggleLogKind(kind: ActivityKind): void {
+    const idx = this.logFilter.kinds.indexOf(kind);
+    if (idx >= 0) {
+      this.logFilter.kinds.splice(idx, 1);
+      if (kind === "tool") this.logFilter.tools = [];
+    } else {
+      this.logFilter.kinds.push(kind);
+    }
+    this.onLogFilterChange();
+  }
+
+  private toggleLogTool(cat: ToolCategory): void {
+    const idx = this.logFilter.tools.indexOf(cat);
+    if (idx >= 0) {
+      this.logFilter.tools.splice(idx, 1);
+    } else {
+      if (!this.logFilter.kinds.includes("tool")) this.logFilter.kinds.push("tool");
+      this.logFilter.tools.push(cat);
+    }
+    this.onLogFilterChange();
+  }
+
+  private toggleLogError(): void {
+    this.logFilter.errorOnly = !this.logFilter.errorOnly;
+    this.onLogFilterChange();
+  }
+
+  private resetLogFilter(): void {
+    this.logFilter = emptyActivityFilter();
+    this.onLogFilterChange();
+  }
+
+  private buildLogFilters(cache: LogCache): void {
+    const f = this.logFilter;
+    const primary: Array<{ kind: ActivityKind; icon: IconName; label: string }> = [
+      { kind: "user", icon: "person", label: t("지시") },
+      { kind: "text", icon: "chat", label: t("응답") },
+      { kind: "tool", icon: "bolt", label: t("도구") },
+      { kind: "compact", icon: "fold", label: t("요약") },
+    ];
+    const pNodes: HTMLElement[] = primary.map((item) => {
+      const on = f.kinds.includes(item.kind);
+      const btn = h(
+        "button",
+        { class: on ? "log-chip on" : "log-chip", type: "button", "aria-pressed": String(on) },
+        icon(item.icon),
+        h("span", {}, item.label),
+      );
+      btn.addEventListener("click", () => this.toggleLogKind(item.kind));
+      return btn;
+    });
+    const errBtn = h(
+      "button",
+      { class: f.errorOnly ? "log-chip err on" : "log-chip err", type: "button", "aria-pressed": String(f.errorOnly) },
+      icon("info"),
+      h("span", {}, t("실패")),
+    );
+    errBtn.addEventListener("click", () => this.toggleLogError());
+    pNodes.push(errBtn);
+    cache.filterBar.replaceChildren(...pNodes);
+
+    const showTools = f.kinds.includes("tool") || f.tools.length > 0;
+    cache.subBar.hidden = !showTools;
+    if (showTools) {
+      const sub: Array<{ cat: ToolCategory; icon: IconName; label: string }> = [
+        { cat: "shell", icon: "bolt", label: t("실행") },
+        { cat: "read", icon: "file", label: t("읽기") },
+        { cat: "edit", icon: "pencil", label: t("수정") },
+        { cat: "search", icon: "search", label: t("검색") },
+        { cat: "agent", icon: "people", label: t("위임") },
+        { cat: "web", icon: "globe", label: t("웹") },
+        { cat: "plan", icon: "list", label: t("계획") },
+        { cat: "mcp", icon: "plug", label: "MCP" },
+        { cat: "other", icon: "box", label: t("기타") },
+      ];
+      cache.subBar.replaceChildren(
+        ...sub.map((item) => {
+          const on = f.tools.includes(item.cat);
+          const btn = h(
+            "button",
+            { class: on ? "log-chip on" : "log-chip", type: "button", "aria-pressed": String(on) },
+            icon(item.icon),
+            h("span", {}, item.label),
+          );
+          btn.addEventListener("click", () => this.toggleLogTool(item.cat));
+          return btn;
+        }),
+      );
+    }
+    cache.resetBtn.hidden = !isFilterActive(f);
+  }
+
+  private async loadMoreLogs(agentId: string): Promise<void> {
+    if (this.logLoading || !this.logHasMore || this.selectedId !== agentId) return;
+    if (this.logLive.length + this.logOlder.length >= MAX_LOG_ITEMS) {
+      this.logHasMore = false;
+      this.lastRender = null;
+      if (this.snapshot) this.render(this.snapshot, this.selectedId);
+      return;
+    }
+    const epoch = this.logEpoch;
+    this.logLoading = true;
+    this.logLoadError = null;
+    this.lastRender = null;
+    if (this.snapshot) this.render(this.snapshot, this.selectedId);
+
+    try {
+      const query = new URLSearchParams({ agent: agentId, limit: String(LOG_PAGE_SIZE) });
+      if (this.logCursor !== null) query.set("before", String(this.logCursor));
+      if (this.logFilter.kinds.length > 0) query.set("kinds", this.logFilter.kinds.join(","));
+      if (this.logFilter.tools.length > 0) query.set("tools", this.logFilter.tools.join(","));
+      if (this.logFilter.errorOnly) query.set("error", "1");
+      const res = await fetch(`/api/activities?${query}`, { headers: headers() });
+      if (!res.ok) throw new Error(t("이전 로그를 불러오지 못했습니다."));
+      const page = (await res.json()) as ActivityPage;
+      if (epoch !== this.logEpoch || this.selectedId !== agentId) return;
+
+      const existing = new Set<string>();
+      for (const a of this.logLive) existing.add(activitySig(a));
+      for (const a of this.logOlder) existing.add(a.ref ?? activitySig(a));
+      for (const item of page.items) {
+        const key = item.ref ?? activitySig(item);
+        if (existing.has(key) || existing.has(activitySig(item))) continue;
+        existing.add(key);
+        this.logOlder.push(item);
+        if (this.logLive.length + this.logOlder.length >= MAX_LOG_ITEMS) break;
+      }
+      this.logCursor = page.nextBefore;
+      this.logHasMore = page.hasMore && this.logLive.length + this.logOlder.length < MAX_LOG_ITEMS;
+    } catch {
+      if (epoch !== this.logEpoch || this.selectedId !== agentId) return;
+      this.logLoadError = t("이전 로그를 불러오지 못했습니다.");
+    } finally {
+      if (epoch === this.logEpoch && this.selectedId === agentId) {
+        this.logLoading = false;
+        this.lastRender = null;
+        if (this.snapshot) this.render(this.snapshot, this.selectedId);
+      }
+    }
+  }
+
+  /** 현재 뷰포트에 보이는 활동 로그 구간만 DOM 에 마운트한다(50건 초과 시 슬라이딩 윈도우). */
+  private computeLogWindow(cache: LogCache): { start: number; end: number } {
+    const total = cache.entries.length;
+    if (total <= LOG_VIRTUAL_MIN) return { start: 0, end: total };
+    if (!cache.list.isConnected) return { start: 0, end: Math.min(total, LOG_VIRTUAL_MIN) };
+    const bodyRect = this.body.getBoundingClientRect();
+    const listRect = cache.list.getBoundingClientRect();
+    const listTop = listRect.top - bodyRect.top + this.body.scrollTop;
+    const viewTop = this.body.scrollTop - listTop;
+    const viewBottom = viewTop + this.body.clientHeight;
+    const rowH = this.logRowHeight;
+    let start = Math.max(0, Math.floor(viewTop / rowH) - LOG_OVERSCAN);
+    let end = Math.min(total, Math.ceil(viewBottom / rowH) + LOG_OVERSCAN);
+    if (end <= start) {
+      start = 0;
+      end = Math.min(total, LOG_OVERSCAN * 2 + 10);
+    }
+    return { start, end };
+  }
+
+  private renderLogRows(cache: LogCache, win: { start: number; end: number }): void {
+    const total = cache.entries.length;
+    const nodes: HTMLElement[] = [];
+    const nextRows = new Map<string, { sig: string; el: HTMLLIElement }>();
+    let openedInList = false;
+
+    if (total > LOG_VIRTUAL_MIN && win.start > 0) {
+      const topSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
+      topSpacer.style.height = `${win.start * this.logRowHeight}px`;
+      nodes.push(topSpacer);
     }
 
-    const seen = new Map<string, number>();
-    const nextRows = new Map<string, { sig: string; el: HTMLLIElement }>();
-    const nodes: HTMLElement[] = [];
-    let openedInList = false;
-    [...a.recent].reverse().forEach((item, i) => {
-      const same = `${item.at}\n${item.text}`;
-      const n = seen.get(same) ?? 0;
-      seen.set(same, n + 1);
-      const key = logKey(item, n);
+    for (let i = win.start; i < win.end; i += 1) {
+      const { item, n, key } = cache.entries[i]!;
       const ref = expandable(item) ? key : undefined;
       const open = ref !== undefined && ref === this.logOpen;
       const cls = [item.error ? "err" : "", i === 0 ? "latest" : "", ref ? "more" : "", open ? "open" : ""].filter(Boolean).join(" ");
       const rowSig = `${item.kind}|${cls}`;
-      const prev = cache!.rows.get(key);
+      const prev = cache.rows.get(key);
       let row: HTMLLIElement;
       if (prev && prev.sig === rowSig) {
         row = prev.el;
@@ -2061,18 +2373,17 @@ export class DetailPanel {
         row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text);
         row.dataset.k = `log:${key}`;
         if (ref) {
-          // 줄 전체가 펼치는 단추다. 글을 골라 두고 뗀 손은 펼치지 않는다.
           row.tabIndex = 0;
           row.setAttribute("role", "button");
           row.setAttribute("aria-expanded", String(open));
           row.addEventListener("click", () => {
             if (!window.getSelection()?.isCollapsed) return;
-            this.toggleLog(a.id, item, n);
+            this.toggleLog(cache.agentId, item, n);
           });
           row.addEventListener("keydown", (e) => {
             if (e.key !== "Enter" && e.key !== " ") return;
             e.preventDefault();
-            this.toggleLog(a.id, item, n);
+            this.toggleLog(cache.agentId, item, n);
           });
         }
       }
@@ -2084,12 +2395,20 @@ export class DetailPanel {
       nodes.push(row);
       if (open) {
         openedInList = true;
-        nodes.push(this.logDetail(a.id, item, n));
+        nodes.push(this.logDetail(cache.agentId, item, n));
       }
-    });
+    }
+
+    if (total > LOG_VIRTUAL_MIN && win.end < total) {
+      const botSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
+      botSpacer.style.height = `${(total - win.end) * this.logRowHeight}px`;
+      nodes.push(botSpacer);
+    }
+
     if (this.logOpen && !openedInList) this.unwatchLog(this.logOpen);
     cache.rows = nextRows;
-    cache.sig = sig;
+    this.logWindow = win;
+
     const list = cache.list;
     const cur = list.childNodes;
     let sameList = cur.length === nodes.length;
@@ -2103,7 +2422,106 @@ export class DetailPanel {
         if (node === at) at = at.nextSibling;
         else list.insertBefore(node, at);
       }
+      // 첫 일반 행 높이로 가상화 행 높이를 보정한다.
+      const sample = list.querySelector<HTMLLIElement>("li:not(.log-spacer):not(.log-detail):not(.open)");
+      if (sample) {
+        const hPx = sample.getBoundingClientRect().height;
+        if (hPx >= 18 && hPx <= 60) this.logRowHeight = Math.round(hPx);
+      }
     }
+  }
+
+  private syncLogWindow(): void {
+    const cache = this.logCache;
+    if (!cache || !cache.el.isConnected || cache.entries.length <= LOG_VIRTUAL_MIN) return;
+    const win = this.computeLogWindow(cache);
+    if (this.logWindow && this.logWindow.start === win.start && this.logWindow.end === win.end) return;
+    this.renderLogRows(cache, win);
+  }
+
+  private logSection(a: AgentView): HTMLElement {
+    this.mergeLogLive(a.recent);
+    const openGot = this.logOpen ? this.logText.get(this.logOpen) : undefined;
+    const openState = this.logOpen ? `${this.logOpen}:${openGot?.text !== undefined ? "ok" : openGot?.error ? `err:${openGot.error}` : "wait"}` : "";
+    const fSig = filterSig(this.logFilter);
+    const liveSig = this.logLive.map((r) => `${r.at}\t${r.kind}\t${r.error ? 1 : 0}\t${r.text}`).join("\n");
+    const olderSig = `${this.logOlder.length}:${this.logCursor ?? ""}:${this.logHasMore ? 1 : 0}:${this.logLoading ? 1 : 0}:${this.logLoadError ?? ""}`;
+    const sig = `${a.id}|${fSig}|${openState}|${this.logRevealKey ?? ""}|${olderSig}|${liveSig}`;
+    if (this.logCache?.sig === sig) return this.logCache.el;
+
+    let cache = this.logCache;
+    if (!cache) {
+      const resetBtn = h("button", { class: "log-reset", type: "button", hidden: "" }, t("초기화"));
+      resetBtn.addEventListener("click", () => this.resetLogFilter());
+      const head = h("div", { class: "log-head" }, h("h3", {}, t("활동 로그")), resetBtn);
+      const filterBar = h("div", { class: "log-filters", role: "group", "aria-label": t("활동 필터") });
+      const subBar = h("div", { class: "log-subfilters", role: "group", "aria-label": t("도구 필터"), hidden: "" });
+      const list = h("ol", { class: "log" });
+      const empty = h("div", { class: "log-empty", hidden: "" }, t("조건에 맞는 활동이 없습니다."));
+      const foot = h("div", { class: "log-foot" });
+      const sentinel = h("div", { class: "log-sentinel", "aria-hidden": "true" });
+      const el = h("section", {}, head, filterBar, subBar, list, empty, foot, sentinel);
+      cache = { sig: "", el, list, filterBar, subBar, resetBtn, empty, foot, sentinel, agentId: a.id, entries: [], rows: new Map() };
+      this.logCache = cache;
+    }
+    cache.agentId = a.id;
+    this.buildLogFilters(cache);
+
+    const filtered: ActivityPageItem[] = [];
+    const seenSig = new Set<string>();
+    for (const item of this.logLive) {
+      if (!matchesActivityFilter(item, this.logFilter)) continue;
+      filtered.push(item);
+      seenSig.add(activitySig(item));
+    }
+    for (const item of this.logOlder) {
+      if (!matchesActivityFilter(item, this.logFilter)) continue;
+      if (seenSig.has(activitySig(item))) continue;
+      filtered.push(item);
+      if (filtered.length >= MAX_LOG_ITEMS) break;
+    }
+
+    const seen = new Map<string, number>();
+    cache.entries = filtered.map((item) => {
+      const same = `${item.at}\n${item.text}`;
+      const n = seen.get(same) ?? 0;
+      seen.set(same, n + 1);
+      return { item, n, key: logKey(item, n) };
+    });
+
+    cache.empty.hidden = cache.entries.length > 0 || this.logLoading;
+    const win = this.computeLogWindow(cache);
+    this.renderLogRows(cache, win);
+
+    // 하단 상태 표시 및 센티넬 감시
+    this.logMoreWatch.unobserve(cache.sentinel);
+    cache.foot.className = "log-foot";
+    if (this.logLoading) {
+      cache.foot.replaceChildren(t("이전 로그를 불러오는 중…"));
+    } else if (this.logLoadError) {
+      cache.foot.className = "log-foot err";
+      const retry = h("button", { type: "button" }, t("이전 로그 더 보기"));
+      retry.addEventListener("click", () => void this.loadMoreLogs(a.id));
+      cache.foot.replaceChildren(h("span", {}, `${this.logLoadError} `), retry);
+    } else if (this.logHasMore && a.hasLog) {
+      const more = h("button", { type: "button" }, t("이전 로그 더 보기"));
+      more.addEventListener("click", () => void this.loadMoreLogs(a.id));
+      cache.foot.replaceChildren(more);
+      this.logMoreWatch.observe(cache.sentinel);
+    } else if (this.logLive.length + this.logOlder.length >= MAX_LOG_ITEMS) {
+      cache.foot.replaceChildren(t("최근 {n}건까지 표시", { n: MAX_LOG_ITEMS }));
+    } else if (this.logOlder.length > 0) {
+      cache.foot.replaceChildren(t("로그의 처음입니다"));
+    } else {
+      cache.foot.replaceChildren();
+    }
+
+    // 필터가 켜져 있는데 표시 건수가 적으면 자동으로 과거 청크를 한 페이지 더 불러 채운다.
+    if (a.hasLog && isFilterActive(this.logFilter) && cache.entries.length < LOG_MIN_FILL && this.logHasMore && !this.logLoading && !this.logLoadError) {
+      queueMicrotask(() => void this.loadMoreLogs(a.id));
+    }
+
+    cache.sig = sig;
     return cache.el;
   }
 
@@ -2155,7 +2573,7 @@ export class DetailPanel {
     }
   }
 
-  private toggleLog(agentId: string, item: Activity, n: number): void {
+  private toggleLog(agentId: string, item: ActivityPageItem, n: number): void {
     const ref = logKey(item, n);
     const key = `log:${ref}`;
     const row = [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === key);
@@ -2169,7 +2587,7 @@ export class DetailPanel {
     this.rerender();
   }
 
-  private async loadLog(agentId: string, item: Activity, n: number): Promise<void> {
+  private async loadLog(agentId: string, item: ActivityPageItem, n: number): Promise<void> {
     const ref = logKey(item, n);
     const prev = this.logText.get(ref);
     if (prev?.mark) this.stuckWatch.unobserve(prev.mark);
@@ -2179,6 +2597,7 @@ export class DetailPanel {
     let got: { text?: string; error?: string };
     try {
       const query = new URLSearchParams({ agent: agentId, at: item.at, text: item.text, n: String(n) });
+      if (item.ref) query.set("ref", item.ref);
       const res = await fetch(`/api/activity?${query}`, { headers: headers() });
       const body = (await res.json()) as { text?: string; error?: string };
       got = res.ok && typeof body.text === "string" ? { text: body.text } : { error: body.error ?? t("원문을 불러오지 못했습니다.") };
@@ -2196,7 +2615,7 @@ export class DetailPanel {
   }
 
   /** 펼친 줄 아래의 원문. 응답·지시는 글로, 도구 호출은 입력 그대로 고정폭으로. */
-  private logDetail(agentId: string, item: Activity, n: number): HTMLElement {
+  private logDetail(agentId: string, item: ActivityPageItem, n: number): HTMLElement {
     const ref = logKey(item, n);
     const got = this.logText.get(ref);
     if (!got || (got.text === undefined && !got.error)) return h("li", { class: "log-detail wait" }, t("원문을 불러오는 중…"));

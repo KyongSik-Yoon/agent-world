@@ -5,6 +5,7 @@
 import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
@@ -24,7 +25,7 @@ import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, TwinStore, type CardKind } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills } from "./skills.ts";
-import { activityText, currentPending, markCut, oneLine, refOf, type LogSummary } from "./summary.ts";
+import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, refOf, refPos, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
 import { UsageWatch } from "./usage.ts";
 
@@ -1125,14 +1126,33 @@ export class World {
    * 활동 로그 한 줄의 원문. 화면은 그 줄의 시각과 한 줄 요약으로 가리키고, 서버는 지금의 최근 활동에서 둘이 같은 것을
    * 찾아 그 자리를 다시 읽는다 — 화면이 로그의 아무 자리나 읽게 하지 않는다. 이미 밀려났거나 로그를 놓았으면 undefined.
    */
-  /** n: 시각과 요약이 같은 활동 가운데 최신부터 몇 번째인지(화면의 logKey 와 같은 셈). */
-  async activityText(agentId: string, at: string, text: string, n = 0): Promise<string | undefined> {
+  /** n: 시각과 요약이 같은 활동 가운데 최신부터 몇 번째인지(화면의 logKey 와 같은 셈). ref 가 있으면 줄 경계와 시각을 검증해 과거 활동 원문도 읽는다. */
+  async activityText(agentId: string, at: string, text: string, n = 0, ref?: string): Promise<string | undefined> {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
-    const activity = entry?.tail.state.recent.filter((a) => a.at === at && a.text === text).at(-1 - n);
-    const ref = activity && refOf(activity);
-    if (!entry || !activity || !ref) return undefined;
-    return activityText(entry.path, entry.harness.reader, ref, at);
+    if (!entry) return undefined;
+    if (ref) return activityText(entry.path, entry.harness.reader, ref, at, true);
+    const activity = entry.tail.state.recent.filter((a) => a.at === at && a.text === text).at(-1 - n);
+    const foundRef = activity && refOf(activity);
+    if (!activity || !foundRef) return undefined;
+    return activityText(entry.path, entry.harness.reader, foundRef, at);
+  }
+
+  /** 과거 활동 로그를 before 바이트 오프셋 앞쪽에서 페이지 단위로 역방향 스캔한다. */
+  async activities(agentId: string, opts: { before?: number; limit: number; filter?: ActivityFilter }): Promise<ActivityPage> {
+    const key = this.logOf.get(agentId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    if (!entry) return { items: [], nextBefore: null, hasMore: false };
+    let before = opts.before;
+    if (before === undefined) {
+      let earliest: number | undefined;
+      for (const a of entry.tail.state.recent) {
+        const pos = refPos(refOf(a));
+        if (pos !== undefined && (earliest === undefined || pos < earliest)) earliest = pos;
+      }
+      before = earliest ?? entry.tail.start;
+    }
+    return readActivitiesBefore(entry.path, entry.harness.reader, { before, limit: opts.limit, filter: opts.filter });
   }
 
   /** 입력창에서 고를 스킬과 내장 명령. 지금은 Claude Code 만 — 다른 하네스는 부르는 문법과 목록의 출처를 아직 확인하지 않았다. */

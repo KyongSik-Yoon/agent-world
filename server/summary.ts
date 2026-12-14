@@ -1,10 +1,12 @@
 // 어댑터들이 공통으로 채우는 로그 요약과, 그 요약을 다루는 작은 도구들.
+import { open } from "node:fs/promises";
 import { basename } from "node:path";
 
+import { matchesActivityFilter, type ActivityFilter, type ActivityPage, type ActivityPageItem } from "../shared/activity.ts";
 import type { Activity, ActivityKind, AskQuestion, PendingRequest } from "../shared/types.ts";
 import type { DocMark } from "./doc.ts";
 import type { ReviewMark } from "./review.ts";
-import { type LogReader, readLineAt } from "./tail.ts";
+import { isLineStart, type LogReader, readLineAt, readRangeFrom } from "./tail.ts";
 
 export const MAX_RECENT = 16;
 const MAX_ACTIVITY_CHARS = 220;
@@ -84,6 +86,8 @@ export interface LogSummary {
   row?: { pos: number; nth: number };
   /** 원문을 다시 읽을 때만: 이 행의 nth 번째 활동의 원문을 여기에 받는다. */
   capture?: { nth: number; text?: string; at?: string };
+  /** recent 보관 상한 재정의(과거 청크 페이지네이션 시 제한을 풀기 위해 사용). */
+  maxRecent?: number;
 }
 
 export function emptySummary(): LogSummary {
@@ -188,6 +192,15 @@ export function refOf(activity: Activity): string | undefined {
   return refs.get(activity);
 }
 
+/** ref("pos.nth") 에서 줄 시작 바이트 위치를 꺼낸다. */
+export function refPos(ref: string | undefined): number | undefined {
+  if (!ref) return undefined;
+  const dot = ref.indexOf(".");
+  if (dot <= 0) return undefined;
+  const pos = Number(ref.slice(0, dot));
+  return Number.isInteger(pos) && pos >= 0 ? pos : undefined;
+}
+
 /** 리더가 행을 하나 읽기 시작할 때 부른다 — 그 행에서 나오는 활동들이 이 자리를 ref 로 단다. */
 export function beginRow(s: LogSummary, pos: number): void {
   s.row = { pos, nth: 0 };
@@ -208,7 +221,8 @@ export function pushActivity(s: LogSummary, kind: ActivityKind, name: string, te
   // 생각은 원문이 로그에 남지 않으니 펼칠 것이 없다.
   if (row && kind !== "thinking") refs.set(activity, `${row.pos}.${nth}`);
   s.recent.push(activity);
-  if (s.recent.length > MAX_RECENT) s.recent.splice(0, s.recent.length - MAX_RECENT);
+  const cap = s.maxRecent ?? MAX_RECENT;
+  if (s.recent.length > cap) s.recent.splice(0, s.recent.length - cap);
   return activity;
 }
 
@@ -281,10 +295,11 @@ export function fullToolInput(input: unknown): string {
  * ref 자리에 적힌 활동의 원문. 그 한 줄만 다시 읽어, 같은 리더로 풀어서 그 활동을 찾는다 — 서버는 원문을 들고 있지 않는다.
  * 그 자리의 행이 이제 다른 것이면(파일이 다시 쓰였다) 시각이 어긋나므로 undefined.
  */
-export async function activityText(path: string, reader: LogReader<LogSummary>, ref: string, at: string): Promise<string | undefined> {
+export async function activityText(path: string, reader: LogReader<LogSummary>, ref: string, at: string, verifyBoundary = false): Promise<string | undefined> {
   const m = /^(\d+)\.(\d+)$/.exec(ref);
   if (!m) return undefined;
   const pos = Number(m[1]);
+  if (verifyBoundary && !(await isLineStart(path, pos))) return undefined;
   const line = await readLineAt(path, pos);
   if (line === undefined) return undefined;
   let row: unknown;
@@ -297,6 +312,129 @@ export async function activityText(path: string, reader: LogReader<LogSummary>, 
   s.capture = { nth: Number(m[2]) };
   reader.feed(s, row, pos);
   return s.capture.text !== undefined && s.capture.at === at ? s.capture.text : undefined;
+}
+
+const PAGE_CHUNK_BYTES = 128 * 1024;
+const PAGE_MAX_SCAN_BYTES = 8 * 1024 * 1024;
+const PAGE_MAX_CARRY_BYTES = 8 * 1024 * 1024;
+const PAGE_NEWLINE = 0x0a;
+
+export interface ReadActivitiesOptions {
+  /** 이 바이트 위치보다 앞의 완전한 줄들만 읽는다. */
+  before: number;
+  limit: number;
+  filter?: ActivityFilter;
+  chunkBytes?: number;
+  maxScanBytes?: number;
+}
+
+/**
+ * 로그 파일에서 `before` 바이트 앞쪽을 고정 크기 청크로 역방향 스캔해 활동 목록을 한 페이지 돌려준다.
+ * 서버 메모리에 과거 로그를 상주시키지 않으며, 요청당 스캔 상한(`maxScanBytes`)을 두어 이벤트 루프를 보호한다.
+ * 반환 항목은 최신 것부터 오래된 순이며, `nextBefore` 는 줄 경계에 맞춰 중복·누락 없이 이어진다.
+ */
+export async function readActivitiesBefore(path: string, reader: LogReader<LogSummary>, opts: ReadActivitiesOptions): Promise<ActivityPage> {
+  const limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+  const chunkBytes = Math.max(4096, opts.chunkBytes ?? PAGE_CHUNK_BYTES);
+  const maxScanBytes = Math.max(chunkBytes, opts.maxScanBytes ?? PAGE_MAX_SCAN_BYTES);
+  if (!Number.isFinite(opts.before) || opts.before <= 0) {
+    return { items: [], nextBefore: null, hasMore: false };
+  }
+
+  const handle = await open(path, "r");
+  try {
+    const info = await handle.stat();
+    let cursor = Math.min(Math.floor(opts.before), info.size);
+    if (cursor <= 0) return { items: [], nextBefore: null, hasMore: false };
+
+    const items: ActivityPageItem[] = [];
+    let scanned = 0;
+    let carry: Buffer = Buffer.alloc(0);
+    let nextBefore: number | null = cursor;
+
+    while (cursor > 0 && items.length < limit && scanned < maxScanBytes) {
+      const start = Math.max(0, cursor - chunkBytes);
+      const chunk = await readRangeFrom(handle, start, cursor);
+      scanned += cursor - start;
+      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+
+      let base: number;
+      let complete: Buffer;
+      if (start === 0) {
+        base = 0;
+        carry = Buffer.alloc(0);
+        complete = buf;
+      } else {
+        const firstNl = buf.indexOf(PAGE_NEWLINE);
+        if (firstNl === -1) {
+          carry = buf.length <= PAGE_MAX_CARRY_BYTES ? Buffer.from(buf) : Buffer.alloc(0);
+          cursor = start;
+          nextBefore = start;
+          continue;
+        }
+        base = start + firstNl + 1;
+        carry = Buffer.from(buf.subarray(0, firstNl + 1));
+        complete = buf.subarray(firstNl + 1);
+      }
+
+      if (complete.length > 0) {
+        const s = reader.init();
+        s.maxRecent = Number.POSITIVE_INFINITY;
+        let from = 0;
+        while (from < complete.length) {
+          let nl = complete.indexOf(PAGE_NEWLINE, from);
+          if (nl === -1) nl = complete.length;
+          if (nl > from) {
+            const line = complete.toString("utf8", from, nl);
+            if (!reader.want || reader.want(line)) {
+              try {
+                reader.feed(s, JSON.parse(line), base + from);
+              } catch {
+                // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
+              }
+            }
+          }
+          from = nl + 1;
+        }
+
+        const byLine: Array<{ pos: number; list: ActivityPageItem[] }> = [];
+        for (const a of s.recent) {
+          if (a.kind === "thinking") continue;
+          if (opts.filter && !matchesActivityFilter(a, opts.filter)) continue;
+          const ref = refOf(a);
+          const pos = refPos(ref) ?? base;
+          const item: ActivityPageItem = ref ? { ...a, ref } : { ...a };
+          const last = byLine[byLine.length - 1];
+          if (last && last.pos === pos) last.list.push(item);
+          else byLine.push({ pos, list: [item] });
+        }
+
+        let stoppedAtLine = false;
+        for (let i = byLine.length - 1; i >= 0; i -= 1) {
+          const group = byLine[i]!;
+          for (let j = group.list.length - 1; j >= 0; j -= 1) {
+            items.push(group.list[j]!);
+          }
+          if (items.length >= limit) {
+            nextBefore = group.pos;
+            stoppedAtLine = true;
+            break;
+          }
+        }
+        if (stoppedAtLine) {
+          return { items, nextBefore: nextBefore > 0 ? nextBefore : null, hasMore: nextBefore > 0 };
+        }
+      }
+
+      cursor = start;
+      nextBefore = base;
+    }
+
+    const hasMore = nextBefore !== null && nextBefore > 0;
+    return { items, nextBefore: hasMore ? nextBefore : null, hasMore };
+  } finally {
+    await handle.close();
+  }
 }
 
 const MAX_PENDING_CHARS = 2000;

@@ -9,7 +9,8 @@ import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 
 import index from "../web/index.html";
 import allIndex from "../web/all.html";
-import type { AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import { FILTER_KINDS, TOOL_CATEGORIES, type ActivityFilter, type ToolCategory } from "../shared/activity.ts";
+import type { ActivityKind, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
 import { controlRoutes } from "./control.ts";
 import { fontRoutes } from "./fonts.ts";
 import { termFontRoutes } from "./termfont.ts";
@@ -650,8 +651,37 @@ const listen = (at: number) =>
         const params = new URL(req.url).searchParams;
         try {
           const n = Number(params.get("n") ?? 0);
-          const text = await world.activityText(params.get("agent") ?? "", params.get("at") ?? "", params.get("text") ?? "", Number.isInteger(n) && n >= 0 ? n : 0);
+          const ref = params.get("ref") ?? undefined;
+          const text = await world.activityText(params.get("agent") ?? "", params.get("at") ?? "", params.get("text") ?? "", Number.isInteger(n) && n >= 0 ? n : 0, ref);
           return text === undefined ? json({ error: say(NO_ACTIVITY, langOf(req)) }, 404) : json({ text });
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
+    // 과거 활동 로그 페이지네이션 — SSE 스냅샷은 최근 16개만 유지하고, 스크롤·필터 시 필요한 청크만 역방향으로 읽는다.
+    "/api/activities": {
+      GET: guarded(async (req) => {
+        const params = new URL(req.url).searchParams;
+        try {
+          const agent = params.get("agent") ?? "";
+          const beforeRaw = params.get("before");
+          const beforeParsed = beforeRaw !== null && beforeRaw !== "" ? Number(beforeRaw) : undefined;
+          const before = beforeParsed !== undefined && Number.isInteger(beforeParsed) && beforeParsed >= 0 ? beforeParsed : undefined;
+          const limitRaw = Number(params.get("limit") ?? 40);
+          const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, Math.floor(limitRaw))) : 40;
+          const kinds = (params.get("kinds") ?? "")
+            .split(",")
+            .map((v) => v.trim())
+            .filter((v): v is ActivityKind => (FILTER_KINDS as readonly string[]).includes(v));
+          const tools = (params.get("tools") ?? "")
+            .split(",")
+            .map((v) => v.trim())
+            .filter((v): v is ToolCategory => (TOOL_CATEGORIES as readonly string[]).includes(v));
+          const errorOnly = params.get("error") === "1";
+          const filter: ActivityFilter | undefined = kinds.length > 0 || tools.length > 0 || errorOnly ? { kinds, tools, errorOnly } : undefined;
+          const page = await world.activities(agent, { before, limit, filter });
+          return json(page);
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
         }
