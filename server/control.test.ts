@@ -619,14 +619,15 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
       (await (await routes["/api/term/back"]!.GET!(new Request(`http://localhost/api/term/back?pane=${pane}`))).json()) as {
         page: boolean;
         wheel: boolean;
+        wheelLines: number;
         ctrlEnd: boolean;
         below: number;
       };
 
-    expect(await ask("p-claude")).toMatchObject({ page: true, wheel: true, ctrlEnd: true, below: 0 });
-    expect(await ask("p-agy")).toMatchObject({ page: true, wheel: true, ctrlEnd: false, below: 42 });
-    expect(await ask("p-codex")).toMatchObject({ page: true, wheel: true, ctrlEnd: false, below: 0 });
-    expect(await ask("p-other")).toMatchObject({ page: true, wheel: false, ctrlEnd: false, below: 0 });
+    expect(await ask("p-claude")).toMatchObject({ page: true, wheel: true, wheelLines: 1, ctrlEnd: true, below: 0 });
+    expect(await ask("p-agy")).toMatchObject({ page: true, wheel: true, wheelLines: 3, ctrlEnd: false, below: 42 });
+    expect(await ask("p-codex")).toMatchObject({ page: true, wheel: true, wheelLines: 1, ctrlEnd: false, below: 0 });
+    expect(await ask("p-other")).toMatchObject({ page: true, wheel: false, wheelLines: 1, ctrlEnd: false, below: 0 });
 
     // /api/term/bottom: Claude(ctrlEnd)는 Ctrl+End, agy 는 wheel:true 구클라이언트 요청이어도 PageDown(agyToBottom) 을 보낸다.
     calls.length = 0;

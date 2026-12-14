@@ -54,8 +54,8 @@ const TERM_LIVE_FOR_MS = 2000;
 /** 휴대폰에서 전체 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
     화면을 여는 내내 초당 10번 넘게 받고 그리느라 무선과 GPU 가 쉬지 못한다. 친 글자는 TERM_ECHO_MS 가 따로 챙긴다. */
 const TERM_CALM_LIVE_MS = 250;
-/** 입력·휠 직후의 간격과 그 시간 — 친 글자와 스크롤이 60Hz 화면 박자에 맞춰 곧바로 따라오게. */
-const TERM_ECHO_MS = 16;
+/** 입력·휠 직후의 간격과 그 시간 — 60Hz(16.67ms) 화면 갱신을 에일리어싱 없이 포착하도록 나이퀴스트 주기(8ms)로 읽는다(미변경 시 SSE 전송 없음). */
+const TERM_ECHO_MS = 8;
 const TERM_ECHO_FOR_MS = 600;
 const TERM_BACK_POLL_MS = 1500;
 const TERM_BACK_ECHO_MS = 150;
@@ -241,6 +241,7 @@ class TermPoller implements Watcher {
   stalledError: string | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private nextAt = 0;
+  private lastStartAt = 0;
   private lastDoneAt = 0;
   private reading = false;
   /** 읽는 도중에 입력이 들어갔다 — 그 읽기는 입력 전의 화면일 수 있으니 끝나자마자 다시 읽는다. */
@@ -321,8 +322,11 @@ class TermPoller implements Watcher {
     if (this.clients.size === 0) return;
     const now = Date.now();
     const delay = this.wait(now);
-    this.nextAt = now + delay;
-    this.timer = setTimeout(() => void this.loop(), delay);
+    // fixed-rate: herdrTerm 소요 시간만큼 다음 주기가 뒤로 밀려 60Hz 박자와 어긋나지 않게 시작 시각 기준으로 맞춘다.
+    const elapsed = this.lastStartAt > 0 ? Math.max(0, now - this.lastStartAt) : 0;
+    const wait = Math.max(1, delay - elapsed);
+    this.nextAt = now + wait;
+    this.timer = setTimeout(() => void this.loop(), wait);
   }
 
   private reschedule(): void {
@@ -361,6 +365,7 @@ class TermPoller implements Watcher {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.reading = true;
+    this.lastStartAt = Date.now();
     try {
       const rawText = this.back > 0 ? await herdrTerm(this.paneId, "recent", this.back) : await herdrTerm(this.paneId, "visible");
       if (this.clients.size === 0) return;
@@ -775,8 +780,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           // 알려 주지 않아, SGR 마우스(?1006h) 활성화를 실측한 에이전트(Claude Code·agy·Codex)에만 보낸다.
           // 단, 맨 아래로 복귀하는 Ctrl+End(\x1b[1;5F)는 Claude Code 만 받아 ctrlEnd 로 분리한다(agy 는 PageDown 루프 사용).
           const isClaude = /claude/i.test(agent ?? "");
-          const wheel = Boolean(agent && (isClaude || agy.matches(agent) || codex.matches(agent)));
-          return json({ scrollback: recent > visible, page: Boolean(agent), wheel, ctrlEnd: isClaude, below });
+          const isAgy = Boolean(agent && agy.matches(agent));
+          const wheel = Boolean(agent && (isClaude || isAgy || codex.matches(agent)));
+          // agy 는 SGR 휠 1신호당 정확히 3줄을 넘긴다(실측). 1줄=1신호로 환산하면 1노치에 24줄씩 점프하므로 에이전트별 배율을 알린다.
+          const wheelLines = isAgy ? 3 : 1;
+          return json({ scrollback: recent > visible, page: Boolean(agent), wheel, wheelLines, ctrlEnd: isClaude, below });
         } catch (e) {
           return herdrDown(e, req);
         }

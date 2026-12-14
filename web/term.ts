@@ -3051,6 +3051,8 @@ export class TermScreen {
    */
   private pinned = true;
   private savedTop = 0;
+  /** 세로 스크롤 여유가 있는지(ResizeObserver·줄 수 변경 시 갱신해 매 프레임 scrollHeight 강제 리플로우를 피한다). */
+  private overflowY = false;
   /** 이 pane 을 이 폭에서 그리는 동안 본 가장 넓은 상태줄의 칸 수(unfoldFooter). */
   private footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
   /** 상태줄 묶음(mascot). 처음 묶을 때 만든다. */
@@ -3108,8 +3110,9 @@ export class TermScreen {
     new ResizeObserver((entries) => {
       const h = entries[0]?.contentRect.height ?? 0;
       if (h > 0) this.lastHeight = h;
+      this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
       // 높이만 바뀌어도(화면 자판·무대 높이 조절) 붙어 있던 화면은 다시 맨 아래로.
-      if (this.pinned && this.el.isConnected) this.el.scrollTop = this.el.scrollHeight;
+      if (this.pinned && this.el.isConnected && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       const w = this.el.clientWidth;
       const widthChanged = w !== this.lastWidth;
       if (widthChanged) this.lastWidth = w;
@@ -3144,6 +3147,7 @@ export class TermScreen {
       "scroll",
       () => {
         if (!this.el.isConnected) return;
+        this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
         this.savedTop = this.el.scrollTop;
         if (this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40) this.pinned = true;
         // 손을 뗀 뒤에도 관성으로 한동안 구른다.
@@ -3228,7 +3232,8 @@ export class TermScreen {
 
   /** 다시 붙은 미리보기의 스크롤을 떼기 전 자리로 돌린다 — 맨 아래에 있었으면 맨 아래로. */
   restoreScroll(): void {
-    this.el.scrollTop = this.pinned ? this.el.scrollHeight : this.savedTop;
+    this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
+    if (this.overflowY) this.el.scrollTop = this.pinned ? this.el.scrollHeight : this.savedTop;
   }
 
   get pane(): string {
@@ -3531,10 +3536,9 @@ export class TermScreen {
       this.unride = undefined;
       if (!this.raw) return;
       const began = performance.now();
-      const changed = this.draw(this.raw);
-      // 전체 화면은 DOM 이 바뀐 프레임에서만 배치까지 끝내 백프레셔 값을 잰다. 장면 프레임(rideFrame)에 얹히는 미리보기는
-      // rAF 한복판에서 문서 전체의 강제 리플로우를 유발하므로 생략한다.
-      if (!this.options.ride && changed) void this.el.offsetHeight;
+      this.draw(this.raw);
+      // rAF 안에서 offsetHeight 로 강제 동기 리플로우를 일으키면 60Hz 스크롤 프레임이 33ms 로 밀린다.
+      // JS 그리기 시간이 예산을 넘길 때만 백프레셔를 걸고, 배치·칠하기는 브라우저의 정상 프레임 파이프라인에 맡긴다.
       const now = performance.now();
       const excess = now - began - DRAW_BUDGET_MS;
       this.restUntil = excess > 0 ? now + Math.min(DRAW_REST_MAX_MS, excess * DRAW_REST) : 0;
@@ -3671,6 +3675,7 @@ export class TermScreen {
 
   private drawRows(screen: readonly string[]): boolean {
     let raw = screen;
+    const rowsChanged = raw.length !== this.rawRows;
     this.rawRows = raw.length;
     const tail = this.tailLimit();
     this.lastTail = tail;
@@ -3803,7 +3808,8 @@ export class TermScreen {
       for (const r of bottomRows) nodes.push(r.node);
       const changed = syncChildren(this.el, nodes);
       const dirty = changed || leftChanged || rightChanged;
-      if (this.pinned && dirty && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
+      if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
+      if (this.pinned && dirty && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return dirty;
     }
     if (this.splitView) {
@@ -3816,7 +3822,8 @@ export class TermScreen {
       const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
-      if (this.pinned && changed && this.el.scrollHeight > this.el.clientHeight) this.el.scrollTop = this.el.scrollHeight;
+      if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
+      if (this.pinned && changed && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return changed || m.patched;
     }
     const prevRows = this.rows;
@@ -4318,6 +4325,8 @@ const CTRL_END = "\x1b[1;5F";
  * 훌쩍 넘어간다(5칸까지는 거의 그대로다). 보내는 동안 쌓인 칸도 이 두 배까지만 들고 있는다 — 더 쌓아 두면 손을 뗀 뒤에도 한참 굴러간다.
  */
 const ROLL_MAX = 8;
+/** SGR 휠 1신호당 여러 줄을 넘기는 앱(agy: 3줄/신호)에서 마우스 노치를 60Hz 박자로 고르게 나눠 보내는 간격(ms). */
+const ROLL_PACE_MS = 16;
 
 /** 화면 자판에 없는 키들 — 전체 화면 위쪽에 단추로 둔다(터치 기기에서만 보인다). */
 /** 글자 기호(← ⏎ ⌫ ⇧)는 기기의 글꼴마다 굵기와 높이가 달라 선 아이콘으로 그린다. label 은 읽어 주는 이름이 된다. */
@@ -4807,6 +4816,8 @@ export class TermMouse {
    * 쪽 단위로 끊기는 PageUp 보다 손을 잘 따라온다.
    */
   private wheels = false;
+  /** SGR 휠 신호 1개가 앱에서 넘기는 줄 수(agy=3, 그 외=1). */
+  private wheelLines = 1;
   /** 맨 아래 복귀에 Ctrl+End(\x1b[1;5F) 를 쓸 수 있는지(Claude Code). false 면 /api/term/bottom(agyToBottom·PageDown) 을 쓴다. */
   private ctrlEnd = false;
   /** ctrlEnd 를 못 쓰는 휠 에이전트에서 위로 굴린 누적 칸 수(복귀 시 대략적인 PageDown 횟수 추정용). */
@@ -4817,6 +4828,8 @@ export class TermMouse {
   private rollAt = "";
   private rollSide: "l" | "r" | "" = "";
   private rolling = false;
+  private rollSentAt = 0;
+  private rollTimer: ReturnType<typeof setTimeout> | undefined;
   /** 마우스 올리기(SGR 움직임)를 보는 pane 으로. */
   private readonly hover = new HoverSender((col, row) =>
     sendHover(this.screen.pane, col, row).catch((e: unknown) => {
@@ -4880,9 +4893,9 @@ export class TermMouse {
       // 끝에 닿기 전에 끈 거리는 세지 않는다 — 끝에 닿은 뒤로 더 끈 만큼만.
       if (!(atTop() && y > pullY) && !(atBottom() && y < pullY)) pullY = y;
       else if (this.wheels) {
-        const line = this.screen.linePx;
-        const n = Math.trunc((y - pullY) / line);
-        pullY += n * line;
+        const step = this.screen.linePx * this.wheelLines;
+        const n = Math.trunc((y - pullY) / step);
+        pullY += n * step;
         const { at, side } = targetAt(touch.clientX, y);
         this.roll(n, at, side);
       } else if (y - pullY > PAGE_PULL_PX) {
@@ -4901,13 +4914,14 @@ export class TermMouse {
         this.rollPending = 0;
         this.rollRest = 0;
       }
-      // 굴린 거리를 줄 수로 바꾼다. 방향을 바꾸면 반대쪽으로 모아 둔 나머지는 버린다.
+      // 굴린 거리를 앱의 SGR 휠 신호 수로 바꾼다(agy 는 1신호=3줄). 방향을 바꾸면 반대쪽으로 모아 둔 나머지는 버린다.
       const line = this.screen.linePx;
+      const step = line * this.wheelLines;
       const px = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? e.deltaY : e.deltaY * line * (e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? Math.max(1, this.host.size().rows - 2) : 1);
       if (px * this.rollRest < 0) this.rollRest = 0;
       this.rollRest += px;
-      const n = Math.trunc(this.rollRest / line);
-      this.rollRest -= n * line;
+      const n = Math.trunc(this.rollRest / step);
+      this.rollRest -= n * step;
       this.roll(-n, at, side);
     }, { passive: true });
     // 전체 화면 Claude Code(desk-look 등)의 버튼·오른쪽 패널 포커스를 위해, 드래그·선택이 아닌 좌클릭·모바일 탭을 SGR 마우스 클릭으로 보낸다.
@@ -5018,27 +5032,36 @@ export class TermMouse {
   attach(paneId: string): void {
     this.pages = undefined;
     this.wheels = false;
+    this.wheelLines = 1;
     this.ctrlEnd = false;
     this.rolledUp = 0;
     this.paged = 0;
     this.stuck = false;
-    this.rollPending = 0;
-    this.rollRest = 0;
-    this.rollAt = "";
-    this.rollSide = "";
+    this.clearRoll();
     this.wheelCache = null;
     this.clearHover();
     this.hover.reset();
-    void get<{ page: boolean; wheel?: boolean; ctrlEnd?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
+    void get<{ page: boolean; wheel?: boolean; wheelLines?: number; ctrlEnd?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
       .then((r) => {
         if (this.screen.pane !== paneId) return;
         this.pages = r.page;
         this.wheels = r.page && r.wheel === true;
+        this.wheelLines = r.wheelLines && r.wheelLines > 0 ? r.wheelLines : 1;
         this.ctrlEnd = this.wheels && (r.ctrlEnd ?? true);
         this.stuck = r.page && (r.below ?? 0) > 0;
         this.host.changed();
       })
       .catch(() => {});
+  }
+
+  private clearRoll(): void {
+    clearTimeout(this.rollTimer);
+    this.rollTimer = undefined;
+    this.rollPending = 0;
+    this.rollRest = 0;
+    this.rollAt = "";
+    this.rollSide = "";
+    this.rolling = false;
   }
 
   /** 이 화면이 넘겨 둔 앱 화면은 지금 화면으로 돌려 두고 떠난다 — PC 에서 보는 화면도 같은 pane 이다. */
@@ -5057,10 +5080,7 @@ export class TermMouse {
     void post("/api/term/bottom", this.ctrlEnd ? { paneId: this.screen.pane, ctrlEnd: true } : { paneId: this.screen.pane, pages: this.paged }, true).catch(() => {});
     this.paged = 0;
     this.rolledUp = 0;
-    this.rollPending = 0;
-    this.rollRest = 0;
-    this.rollAt = "";
-    this.rollSide = "";
+    this.clearRoll();
     this.screen.toBottom();
     this.host.changed();
   }
@@ -5088,17 +5108,29 @@ export class TermMouse {
     this.rollSide = side;
     this.rollAt = at;
     if (n === 0) return;
-    if (n * this.rollPending < 0) this.rollPending = 0;
-    this.rollPending = Math.max(-2 * ROLL_MAX, Math.min(2 * ROLL_MAX, this.rollPending + n));
+    const reversed = n * this.rollPending < 0;
+    if (reversed) this.rollPending = 0;
+    const cap = this.wheelLines > 1 ? ROLL_MAX : 2 * ROLL_MAX;
+    this.rollPending = Math.max(-cap, Math.min(cap, this.rollPending + n));
+    // 방향이 바뀌었고 페이스 대기 중이면 기다리지 않고 즉시 반대 방향으로 보낸다.
+    if (reversed && this.rollTimer !== undefined) {
+      clearTimeout(this.rollTimer);
+      this.rollTimer = undefined;
+      this.rolling = false;
+    }
     if (this.rolling) return;
     const pane = this.screen.pane;
     const next = (): void => {
-      const up = this.rollPending > 0;
-      const count = Math.min(Math.abs(this.rollPending), ROLL_MAX);
-      if (count === 0 || this.screen.pane !== pane || !this.host.active()) {
+      this.rollTimer = undefined;
+      const abs = Math.abs(this.rollPending);
+      if (abs === 0 || this.screen.pane !== pane || !this.host.active()) {
         this.rolling = false;
         return;
       }
+      const up = this.rollPending > 0;
+      // 1신호당 여러 줄을 넘기는 앱(agy)은 한꺼번에 뭉쳐 보내면 3줄→21줄 톱니 점프가 생기므로,
+      // 평소에는 60Hz 박자로 1신호(3줄)씩 고르게 흘려보내고, 빠르게 밀릴 때만 최대 3프레임 안에 소진되게 비례 가속한다.
+      const count = this.wheelLines > 1 ? Math.min(ROLL_MAX, Math.ceil(abs / 3)) : Math.min(abs, ROLL_MAX);
       this.rollPending -= up ? count : -count;
       // 오른쪽 분할 패널(desk-look 등)은 자체 스크롤이라 왼쪽 대화의 "지난 출력 보기" 복귀 상태를 건드리지 않는다.
       if (this.rollSide !== "r") {
@@ -5107,22 +5139,36 @@ export class TermMouse {
           if (this.ctrlEnd) {
             this.paged = 1;
           } else {
-            this.rolledUp += count;
+            this.rolledUp += count * this.wheelLines;
             const step = Math.max(1, Math.floor((this.host.size().rows || 24) / 2));
             this.paged = Math.max(1, Math.ceil(this.rolledUp / step));
           }
           if (wasZero) this.host.changed();
         } else if (!this.ctrlEnd) {
-          this.rolledUp = Math.max(0, this.rolledUp - count);
+          this.rolledUp = Math.max(0, this.rolledUp - count * this.wheelLines);
         }
       }
       const pos = this.rollAt || `${Math.max(1, Math.floor(this.host.size().cols / 2))};${Math.max(1, Math.floor((this.host.size().rows || 10) / 2))}`;
+      this.rollSentAt = performance.now();
       void sendInput(pane, { text: `\x1b[<${up ? 64 : 65};${pos}M`.repeat(count), raw: true })
         .catch((e: Error) => {
           this.rollPending = 0;
           this.host.error(e.message);
         })
-        .finally(next);
+        .finally(() => {
+          if (this.rollPending === 0 || this.screen.pane !== pane || !this.host.active()) {
+            this.rolling = false;
+            return;
+          }
+          if (this.wheelLines > 1) {
+            const wait = ROLL_PACE_MS - (performance.now() - this.rollSentAt);
+            if (wait > 2) {
+              this.rollTimer = setTimeout(next, wait);
+              return;
+            }
+          }
+          next();
+        });
     };
     this.rolling = true;
     next();
@@ -5134,10 +5180,7 @@ export class TermMouse {
    * 넘긴 횟수로는 못 돌아오고, 서버가 화면의 "↓ N lines" 표시가 사라질 때까지 내린다.
    */
   unpage(): void {
-    this.rollPending = 0;
-    this.rollRest = 0;
-    this.rollAt = "";
-    this.rollSide = "";
+    this.clearRoll();
     this.rolledUp = 0;
     if (this.paged <= 0 && !this.stuck) return;
     if (this.ctrlEnd) this.keys.send({ text: CTRL_END, raw: true });

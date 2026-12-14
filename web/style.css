@@ -2365,9 +2365,11 @@ kbd {
   min-height: calc(var(--term-line) * 1em);
 }
 
-/* 칸 지킴 모드(비-flow)에서는 줄마다 레이아웃·스타일을 격리해 스크롤 시 이웃 줄 재계산을 줄인다.
+/* 칸 지킴 모드(비-flow)에서는 모든 줄이 정확히 1줄 높이를 갖도록 고정해 한글(.w2.cjk) 인라인 박스 팽창에 따른
+   유령 세로 스크롤을 막고, 줄마다 레이아웃·스타일을 격리해 스크롤 시 이웃 줄 재계산을 줄인다.
    paint 격리는 .blk 의 -0.5px 겹침을 잘라내므로 넣지 않는다. */
 .term:not(.flow) .tl {
+  height: calc(var(--term-line) * 1em);
   contain: layout style;
 }
 
