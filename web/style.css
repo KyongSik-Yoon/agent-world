@@ -1833,6 +1833,10 @@ kbd {
   height: 11px;
 }
 
+.log-search-clear[hidden] {
+  display: none;
+}
+
 .log-filters,
 .log-subfilters {
   display: flex;
@@ -1848,6 +1852,10 @@ kbd {
 .log-subfilters {
   margin-bottom: 6px;
   padding-top: 2px;
+}
+
+.log-subfilters[hidden] {
+  display: none;
 }
 
 .log-chip {

@@ -2384,6 +2384,8 @@ export class DetailPanel {
           return btn;
         }),
       );
+    } else {
+      cache.subBar.replaceChildren();
     }
     cache.resetBtn.hidden = !isFilterActive(f);
   }
