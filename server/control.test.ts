@@ -570,5 +570,74 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
     const backspaces = calls.filter((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys)).flatMap((c) => c.params.keys as string[]);
     expect(backspaces).toEqual(["backspace"]);
   });
+
+  test("/api/term/back 은 Claude·agy·Codex 모두 wheel 을 켜고, ctrlEnd 는 Claude 에만 켠다", async () => {
+    let agyScrolled = true;
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [
+                { pane_id: "p-claude", workspace_id: "w", tab_id: "t" },
+                { pane_id: "p-agy", workspace_id: "w", tab_id: "t" },
+                { pane_id: "p-codex", workspace_id: "w", tab_id: "t" },
+                { pane_id: "p-other", workspace_id: "w", tab_id: "t" },
+              ],
+              agents: [
+                { pane_id: "p-claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" },
+                { pane_id: "p-agy", workspace_id: "w", tab_id: "t", agent: "agy", agent_status: "idle" },
+                { pane_id: "p-codex", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "idle" },
+                { pane_id: "p-other", workspace_id: "w", tab_id: "t", agent: "opencode", agent_status: "idle" },
+              ],
+            },
+          },
+        };
+      }
+      if (method === "pane.send_text" && params.pane_id === "p-agy" && typeof params.text === "string" && params.text.includes("\x1b[6~")) {
+        agyScrolled = false;
+      }
+      if (method === "pane.read") {
+        if (params.pane_id === "p-agy" && params.format === "text") {
+          return {
+            result: {
+              read: {
+                text: agyScrolled ? `line1\n↓ 42 lines · 2 turns\n${"─".repeat(40)}\n> \n` : `line1\n${"─".repeat(40)}\n> \n`,
+              },
+            },
+          };
+        }
+        return { result: { read: { text: "a\nb\nc" } } };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const ask = async (pane: string) =>
+      (await (await routes["/api/term/back"]!.GET!(new Request(`http://localhost/api/term/back?pane=${pane}`))).json()) as {
+        page: boolean;
+        wheel: boolean;
+        ctrlEnd: boolean;
+        below: number;
+      };
+
+    expect(await ask("p-claude")).toMatchObject({ page: true, wheel: true, ctrlEnd: true, below: 0 });
+    expect(await ask("p-agy")).toMatchObject({ page: true, wheel: true, ctrlEnd: false, below: 42 });
+    expect(await ask("p-codex")).toMatchObject({ page: true, wheel: true, ctrlEnd: false, below: 0 });
+    expect(await ask("p-other")).toMatchObject({ page: true, wheel: false, ctrlEnd: false, below: 0 });
+
+    // /api/term/bottom: Claude(ctrlEnd)는 Ctrl+End, agy 는 wheel:true 구클라이언트 요청이어도 PageDown(agyToBottom) 을 보낸다.
+    calls.length = 0;
+    await routes["/api/term/bottom"]!.POST!(new Request("http://localhost/api/term/bottom", { method: "POST", body: JSON.stringify({ paneId: "p-claude", ctrlEnd: true }) }));
+    expect(calls.find((c) => c.method === "pane.send_text")?.params.text).toBe("\x1b[1;5F");
+
+    calls.length = 0;
+    await routes["/api/term/bottom"]!.POST!(new Request("http://localhost/api/term/bottom", { method: "POST", body: JSON.stringify({ paneId: "p-agy", wheel: true }) }));
+    const agySent = calls.filter((c) => c.method === "pane.send_text").map((c) => c.params.text as string);
+    expect(agySent.length).toBeGreaterThan(0);
+    expect(agySent.every((t) => t.includes("\x1b[6~") && !t.includes("\x1b[1;5F"))).toBe(true);
+  });
 });
 

@@ -4741,10 +4741,14 @@ export class TermMouse {
    */
   private stuck = false;
   /**
-   * 휠 신호를 받는 pane(Claude Code)인지 — 굴리거나 끈 만큼 마우스 휠 신호를 보내 앱이 줄 단위로 굴리게 한다. 쪽 단위로
-   * 끊기는 PageUp 보다 손을 잘 따라온다. 이때 paged 는 횟수가 아니라 "올려 두었다"는 표시이고, 돌아갈 때는 Ctrl+End 다.
+   * 휠 신호를 받는 pane(Claude Code·agy·Codex)인지 — 굴리거나 끈 만큼 SGR 마우스 휠 신호를 보내 앱이 줄 단위로 굴리게 한다.
+   * 쪽 단위로 끊기는 PageUp 보다 손을 잘 따라온다.
    */
   private wheels = false;
+  /** 맨 아래 복귀에 Ctrl+End(\x1b[1;5F) 를 쓸 수 있는지(Claude Code). false 면 /api/term/bottom(agyToBottom·PageDown) 을 쓴다. */
+  private ctrlEnd = false;
+  /** ctrlEnd 를 못 쓰는 휠 에이전트에서 위로 굴린 누적 칸 수(복귀 시 대략적인 PageDown 횟수 추정용). */
+  private rolledUp = 0;
   /** 아직 보내지 않은 휠 칸 수(양수 위로), 마지막 휠 좌표(1-based "col;row"), 분할 화면의 어느 쪽인지, 나머지(px). */
   private rollPending = 0;
   private rollRest = 0;
@@ -4952,6 +4956,8 @@ export class TermMouse {
   attach(paneId: string): void {
     this.pages = undefined;
     this.wheels = false;
+    this.ctrlEnd = false;
+    this.rolledUp = 0;
     this.paged = 0;
     this.stuck = false;
     this.rollPending = 0;
@@ -4961,11 +4967,12 @@ export class TermMouse {
     this.wheelCache = null;
     this.clearHover();
     this.hover.reset();
-    void get<{ page: boolean; wheel?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
+    void get<{ page: boolean; wheel?: boolean; ctrlEnd?: boolean; below?: number }>(`/api/term/back?pane=${encodeURIComponent(paneId)}`)
       .then((r) => {
         if (this.screen.pane !== paneId) return;
         this.pages = r.page;
         this.wheels = r.page && r.wheel === true;
+        this.ctrlEnd = this.wheels && (r.ctrlEnd ?? true);
         this.stuck = r.page && (r.below ?? 0) > 0;
         this.host.changed();
       })
@@ -4985,8 +4992,9 @@ export class TermMouse {
     this.wheelCache = null;
     this.clearHover();
     if (this.paged <= 0) return;
-    void post("/api/term/bottom", this.wheels ? { paneId: this.screen.pane, wheel: true } : { paneId: this.screen.pane, pages: this.paged }, true).catch(() => {});
+    void post("/api/term/bottom", this.ctrlEnd ? { paneId: this.screen.pane, ctrlEnd: true } : { paneId: this.screen.pane, pages: this.paged }, true).catch(() => {});
     this.paged = 0;
+    this.rolledUp = 0;
     this.rollPending = 0;
     this.rollRest = 0;
     this.rollAt = "";
@@ -5030,10 +5038,21 @@ export class TermMouse {
         return;
       }
       this.rollPending -= up ? count : -count;
-      // 오른쪽 분할 패널(desk-look 등)은 자체 스크롤이라 왼쪽 대화의 "지난 출력 보기"(Ctrl+End 복귀) 상태를 건드리지 않는다.
-      if (up && this.rollSide !== "r" && this.paged === 0) {
-        this.paged = 1;
-        this.host.changed();
+      // 오른쪽 분할 패널(desk-look 등)은 자체 스크롤이라 왼쪽 대화의 "지난 출력 보기" 복귀 상태를 건드리지 않는다.
+      if (this.rollSide !== "r") {
+        if (up) {
+          const wasZero = this.paged === 0;
+          if (this.ctrlEnd) {
+            this.paged = 1;
+          } else {
+            this.rolledUp += count;
+            const step = Math.max(1, Math.floor((this.host.size().rows || 24) / 2));
+            this.paged = Math.max(1, Math.ceil(this.rolledUp / step));
+          }
+          if (wasZero) this.host.changed();
+        } else if (!this.ctrlEnd) {
+          this.rolledUp = Math.max(0, this.rolledUp - count);
+        }
       }
       const pos = this.rollAt || `${Math.max(1, Math.floor(this.host.size().cols / 2))};${Math.max(1, Math.floor((this.host.size().rows || 10) / 2))}`;
       void sendInput(pane, { text: `\x1b[<${up ? 64 : 65};${pos}M`.repeat(count), raw: true })
@@ -5049,7 +5068,7 @@ export class TermMouse {
 
   /**
    * 넘겨 둔 앱 화면을 맨 아래로 돌린다. 앱이 그새 스스로 내려갔어도 남는 PageDown·Ctrl+End 는 해가 없다.
-   * 휠 신호를 받는 앱(Claude)은 Ctrl+End 로 돌아온다. 그 밖은 서버가 맡는다 — agy 는 넘긴 동안 쌓인 출력만큼 더 내려가야 해서
+   * Ctrl+End 를 받는 앱(Claude)은 Ctrl+End 로 돌아온다. 그 밖은 서버가 맡는다 — agy 는 넘긴 동안 쌓인 출력만큼 더 내려가야 해서
    * 넘긴 횟수로는 못 돌아오고, 서버가 화면의 "↓ N lines" 표시가 사라질 때까지 내린다.
    */
   unpage(): void {
@@ -5057,8 +5076,9 @@ export class TermMouse {
     this.rollRest = 0;
     this.rollAt = "";
     this.rollSide = "";
+    this.rolledUp = 0;
     if (this.paged <= 0 && !this.stuck) return;
-    if (this.wheels) this.keys.send({ text: CTRL_END, raw: true });
+    if (this.ctrlEnd) this.keys.send({ text: CTRL_END, raw: true });
     else void sendToBottom(this.screen.pane, Math.max(0, this.paged)).catch((e: Error) => this.host.error(e.message));
     this.paged = 0;
     this.stuck = false;

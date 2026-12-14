@@ -32,6 +32,7 @@ import {
 import { isLargeText } from "../shared/paste.ts";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
+import { codex } from "./adapters/codex.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
 import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
@@ -771,8 +772,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           // 이미 위로 넘겨져 있는 agy 면 아래에 남은 줄 수 — 화면이 "지금 화면으로"를 띄운다.
           const below = agent && agy.matches(agent) ? agyLinesBelow(await herdrScreen(paneId)) : 0;
           // 휠 신호(SGR 마우스)는 마우스를 받지 않는 앱의 입력창에 글자로 찍힐 수 있다. herdr 는 pane 이 마우스를 켰는지
-          // 알려 주지 않아, 실측한 Claude Code 에만 보낸다(전체 화면이면 줄 단위로 굴리고, 아니면 말없이 버린다).
-          return json({ scrollback: recent > visible, page: Boolean(agent), wheel: /claude/i.test(agent ?? ""), below });
+          // 알려 주지 않아, SGR 마우스(?1006h) 활성화를 실측한 에이전트(Claude Code·agy·Codex)에만 보낸다.
+          // 단, 맨 아래로 복귀하는 Ctrl+End(\x1b[1;5F)는 Claude Code 만 받아 ctrlEnd 로 분리한다(agy 는 PageDown 루프 사용).
+          const isClaude = /claude/i.test(agent ?? "");
+          const wheel = Boolean(agent && (isClaude || agy.matches(agent) || codex.matches(agent)));
+          return json({ scrollback: recent > visible, page: Boolean(agent), wheel, ctrlEnd: isClaude, below });
         } catch (e) {
           return herdrDown(e, req);
         }
@@ -952,16 +956,17 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       },
       () => {},
     ),
-    // 위로 넘겨 둔 앱 화면(스크롤백 없는 에이전트)을 맨 아래로. agy 는 화면의 "↓ N lines" 가 사라질 때까지 내리고(agyscroll.ts),
-    // 넘긴 정도를 화면에서 읽을 수 없는 앱은 화면이 넘긴 쪽 수(pages)보다 조금 더 PageDown 을 보낸다. wheel 은 Claude 의 Ctrl+End.
+    // 위로 넘겨 둔 앱 화면(스크롤백 없는 에이전트)을 맨 아래로. Claude Code(ctrlEnd)는 Ctrl+End 를 보내고,
+    // agy 는 화면의 "↓ N lines" 가 사라질 때까지 내린다(agyscroll.ts). 그 밖은 넘긴 쪽 수(pages)보다 조금 더 PageDown 을 보낸다.
     "/api/term/bottom": mutate(async (body) => {
       const paneId = text(body, "paneId");
       const snap = watched(paneId) ? undefined : await needSnap("pane", paneId);
-      if (body.wheel === true) await herdrRaw(paneId, CTRL_END);
+      if (body.ctrlEnd === true) await herdrRaw(paneId, CTRL_END);
       else {
         const agent = (snap ?? (await herdrSnapshot())).agents.find((p) => p.pane_id === paneId)?.agent ?? "";
         const pages = Math.min(MAX_PAGES, Math.max(0, Math.floor(Number(body.pages) || 0)));
         if (agy.matches(agent)) await agyToBottom(paneId);
+        else if (body.wheel === true) await herdrRaw(paneId, CTRL_END);
         else if (pages > 0) await herdrRaw(paneId, PAGE_DOWN.repeat(pages + 2));
       }
       poke(paneId);
