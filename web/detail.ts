@@ -129,13 +129,15 @@ const LOG_PAGE_SIZE = 40;
 /** 필터 적용 시 표시 건수가 이보다 적으면 과거 로그를 자동으로 불러온다(최대 2회). */
 const LOG_MIN_FILL = 16;
 const LOG_MAX_AUTO_FILLS = 2;
-/** 부분 렌더링(가상화)이 켜지는 최소 건수와 기본 행 높이·오버스캔·재갱신 여유(히스테리시스). */
-const LOG_VIRTUAL_MIN = 60;
+/** 부분 렌더링(가상화)이 켜지는 최소 건수와 기본 행 높이·오버스캔·재갱신 여유(히스테리시스).
+ *  MAX_LOG_ITEMS(500건) 이하에서는 스크롤 중 JS DOM 교체(Layout·Paint·거대 타일 재래스터)를 일으키지 않고
+ *  브라우저 컴포지터 스크롤(Layout 0·Paint 0)을 그대로 타도록 상한과 맞춘다. */
+const LOG_VIRTUAL_MIN = MAX_LOG_ITEMS;
 const LOG_ROW_HEIGHT = 28;
 const LOG_OVERSCAN = 24;
 const LOG_REWINDOW_MARGIN = 10;
-/** 위아래 스크롤 왕복 시 DOM·SVG 재생성을 피하기 위한 행 노드 풀 상한. */
-const LOG_ROW_POOL_MAX = 180;
+/** 위아래 스크롤 왕복·필터 전환 시 DOM·SVG 재생성을 피하기 위한 행 노드 풀 상한. */
+const LOG_ROW_POOL_MAX = MAX_LOG_ITEMS + 40;
 
 function loadLogFilter(): ActivityFilter {
   const raw = stored(LOG_FILTER_KEY);

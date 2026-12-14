@@ -1086,9 +1086,9 @@ kbd {
   overflow-y: auto;
   /* 보던 자리는 다시 그릴 때 스크립트가 붙든다(pinPoint). 브라우저마다 다른 자체 보정이 겹치지 않게 끈다. */
   overflow-anchor: none;
-  /* 스크롤 본문을 독립 페인트·컴포지터 레이어로 격리해 스크롤 중 리페인트와 레이어 재구성을 줄인다. */
+  /* 스크롤 본문을 페인트 경계로 격리한다. will-change: scroll-position 은 확대 상태 창(#detail.wide)에서
+     넓은 고정 백킹 스토어와 타일 무효화 비용을 키우므로 두지 않는다. */
   contain: paint;
-  will-change: scroll-position;
   padding: 0 14px 14px;
   scrollbar-width: thin;
 }
@@ -1962,7 +1962,9 @@ kbd {
   grid-template-columns: 58px 15px 1fr;
   gap: 8px;
   padding: 3px 0;
-  border-bottom: 1px dashed var(--line);
+  /* dashed 패턴은 넓은 폭 스크롤 중 타일 경계 재페인트를 유발하므로 옅은 solid 실선 + 행 단위 레이아웃·스타일 격리를 쓴다. */
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  contain: layout style;
 }
 
 .log > li:last-child {
