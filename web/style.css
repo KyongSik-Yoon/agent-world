@@ -1996,7 +1996,8 @@ kbd {
   border-radius: 6px;
 }
 
-.log > li.more:hover,
+/* 휠 스크롤 중에는 마우스 아래 행의 :hover 가 28px 마다 바뀌며 스크롤 레이어 전체를 리페인트하는 것을 막는다. */
+.d-body:not(.scrolling) .log > li.more:hover,
 .log > li.more:focus-visible {
   background: var(--soft);
   outline: none;

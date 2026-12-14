@@ -688,6 +688,7 @@ export class DetailPanel {
     for (const part of [this.head, this.body]) {
       part.addEventListener("pointerdown", () => {
         this.pressing = true;
+        this.endScrolling();
       });
     }
     const released = (): void => {
@@ -699,7 +700,32 @@ export class DetailPanel {
     window.addEventListener("pointerup", released);
     window.addEventListener("pointercancel", released);
     document.addEventListener("selectionchange", () => this.flushHeld());
-    this.body.addEventListener("scroll", () => this.syncLogWindow(), { passive: true });
+    this.body.addEventListener("scroll", () => {
+      this.noteScrolling();
+      this.syncLogWindow();
+    }, { passive: true });
+    this.body.addEventListener("pointermove", () => this.endScrolling(), { passive: true });
+  }
+
+  /** 휠 스크롤 중 28px 마다 바뀌는 :hover 전체 리페인트를 막기 위해 잠시 scrolling 클래스를 단다. */
+  private scrolling = false;
+  private scrollTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private noteScrolling(): void {
+    if (!this.scrolling) {
+      this.scrolling = true;
+      this.body.classList.add("scrolling");
+    }
+    clearTimeout(this.scrollTimer);
+    this.scrollTimer = setTimeout(() => this.endScrolling(), 140);
+  }
+
+  private endScrolling(): void {
+    clearTimeout(this.scrollTimer);
+    this.scrollTimer = undefined;
+    if (!this.scrolling) return;
+    this.scrolling = false;
+    this.body.classList.remove("scrolling");
   }
 
   /** 타이핑 직후 스냅샷 다시 그리기를 잠시 미뤄 두는 상태. */
