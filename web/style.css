@@ -1792,12 +1792,17 @@ kbd {
 .log-search-input {
   flex: 1;
   min-width: 0;
+  height: 100%;
+  margin: 0;
   border: 0;
   padding: 0;
   background: none;
   color: var(--ink);
-  font: 11px/1.4 inherit;
+  font-size: 11px;
+  line-height: 1;
   outline: none;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .log-search-input::placeholder {
