@@ -1086,6 +1086,9 @@ kbd {
   overflow-y: auto;
   /* 보던 자리는 다시 그릴 때 스크립트가 붙든다(pinPoint). 브라우저마다 다른 자체 보정이 겹치지 않게 끈다. */
   overflow-anchor: none;
+  /* 스크롤 본문을 독립 페인트·컴포지터 레이어로 격리해 스크롤 중 리페인트와 레이어 재구성을 줄인다. */
+  contain: paint;
+  will-change: scroll-position;
   padding: 0 14px 14px;
   scrollbar-width: thin;
 }
@@ -2109,8 +2112,8 @@ kbd {
 .log-detail .prose ul ul { list-style-type: circle; }
 .log-detail .prose ul ul ul { list-style-type: square; }
 
-/* 펼친 줄은 배경으로 묶이므로 바로 위 줄의 점선이 그 위를 지나가지 않게 한다. */
-.log > li:has(+ li.open) {
+/* 펼친 줄은 배경으로 묶이므로 바로 위 줄의 점선이 그 위를 지나가지 않게 한다(:has() 대신 JS 가 prev-open 을 단다). */
+.log > li.prev-open {
   border-bottom-color: transparent;
 }
 

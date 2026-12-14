@@ -129,10 +129,13 @@ const LOG_PAGE_SIZE = 40;
 /** 필터 적용 시 표시 건수가 이보다 적으면 과거 로그를 자동으로 불러온다(최대 2회). */
 const LOG_MIN_FILL = 16;
 const LOG_MAX_AUTO_FILLS = 2;
-/** 부분 렌더링(가상화)이 켜지는 최소 건수와 기본 행 높이·오버스캔. */
-const LOG_VIRTUAL_MIN = 50;
+/** 부분 렌더링(가상화)이 켜지는 최소 건수와 기본 행 높이·오버스캔·재갱신 여유(히스테리시스). */
+const LOG_VIRTUAL_MIN = 60;
 const LOG_ROW_HEIGHT = 28;
-const LOG_OVERSCAN = 15;
+const LOG_OVERSCAN = 24;
+const LOG_REWINDOW_MARGIN = 10;
+/** 위아래 스크롤 왕복 시 DOM·SVG 재생성을 피하기 위한 행 노드 풀 상한. */
+const LOG_ROW_POOL_MAX = 180;
 
 function loadLogFilter(): ActivityFilter {
   const raw = stored(LOG_FILTER_KEY);
@@ -172,6 +175,8 @@ interface LogCache {
   filterSig: string;
   el: HTMLElement;
   list: HTMLOListElement;
+  topSpacer: HTMLLIElement;
+  botSpacer: HTMLLIElement;
   filterBar: HTMLElement;
   subBar: HTMLElement;
   searchInput: HTMLInputElement;
@@ -184,6 +189,9 @@ interface LogCache {
   entries: Array<{ item: ActivityPageItem; n: number; key: string }>;
   entryByKey: Map<string, { item: ActivityPageItem; n: number; key: string }>;
   rows: Map<string, { sig: string; el: HTMLLIElement }>;
+  /** 스크롤 중 getBoundingClientRect() 호출을 피하기 위한 캐시(-1 이면 다음 측정 시 갱신). */
+  listTop: number;
+  clientH: number;
 }
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
 const MAX_INPUT_PX = 220;
@@ -321,6 +329,7 @@ export class DetailPanel {
   private logAutoFills = 0;
   private logAutoPaused = false;
   private logRowHeight = LOG_ROW_HEIGHT;
+  private logRowHeightMeasured = false;
   private logDetailHeight = 0;
   private logWindow: { start: number; end: number } | null = null;
   /** 활동 로그 하단 센티넬이 보이면 과거 페이지를 자동 로드한다. */
@@ -545,6 +554,7 @@ export class DetailPanel {
       requestAnimationFrame(() => {
         capping = false;
         this.capInput();
+        if (this.logCache) this.logCache.listTop = -1;
       });
     });
     for (const el of [this.root, this.head, this.dock]) watch.observe(el);
@@ -1186,6 +1196,8 @@ export class DetailPanel {
     if (this.logReveal?.isConnected) this.logReveal.scrollIntoView({ block: "nearest" });
     this.logReveal = null;
     this.logPin = null;
+
+    if (this.logCache) this.logCache.listTop = -1;
 
     // 에이전트의 미리보기는 상태줄을 접지 않고 보여 준다. 확인 필요일 때도 같다 — 질문 카드는 입력창 위에 떠 상태줄이
     // 그대로 남고, 입력창을 대신해 뜨는 대화상자는 footerStart 가 입력창 모양이 아니라고 보고 평소대로 접는다.
@@ -2220,7 +2232,19 @@ export class DetailPanel {
     this.logAutoFills = 0;
     this.logAutoPaused = false;
     this.logWindow = null;
-    this.rerender();
+    if (this.logCache?.el.isConnected) this.refreshLogSection();
+    else this.rerender();
+  }
+
+  /** 상태 창 전체를 다시 그리지 않고 활동 로그 섹션만 제자리에서 갱신한다(페이징·필터 시 pinPoint/전체 레이아웃 회피). */
+  private refreshLogSection(): void {
+    const agent = this.snapshot?.agents.find((x) => x.id === this.selectedId);
+    if (!agent || !this.logCache?.el.isConnected) {
+      this.lastRender = null;
+      if (this.snapshot) this.render(this.snapshot, this.selectedId);
+      return;
+    }
+    this.logSection(agent);
   }
 
   private applyLogQuery(raw: string): void {
@@ -2341,16 +2365,14 @@ export class DetailPanel {
     if (this.logLoading || !this.logHasMore || this.selectedId !== agentId) return;
     if (this.logLive.length + this.logOlder.length >= MAX_LOG_ITEMS) {
       this.logHasMore = false;
-      this.lastRender = null;
-      if (this.snapshot) this.render(this.snapshot, this.selectedId);
+      this.refreshLogSection();
       return;
     }
     if (manual) this.logAutoPaused = false;
     const epoch = this.logEpoch;
     this.logLoading = true;
     this.logLoadError = null;
-    this.lastRender = null;
-    if (this.snapshot) this.render(this.snapshot, this.selectedId);
+    this.refreshLogSection();
 
     try {
       const query = new URLSearchParams({ agent: agentId, limit: String(LOG_PAGE_SIZE) });
@@ -2387,8 +2409,7 @@ export class DetailPanel {
     } finally {
       if (epoch === this.logEpoch && this.selectedId === agentId) {
         this.logLoading = false;
-        this.lastRender = null;
-        if (this.snapshot) this.render(this.snapshot, this.selectedId);
+        this.refreshLogSection();
       }
     }
   }
@@ -2399,7 +2420,33 @@ export class DetailPanel {
     return Math.round(el.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0));
   }
 
-  /** 현재 뷰포트에 보이는 활동 로그 구간만 DOM 에 마운트한다(50건 초과 시 슬라이딩 윈도우). */
+  /** 캐시된 리스트 시작 위치로 현재 뷰포트에 보이는 행 구간만 빠르게 계산한다(평소 스크롤 중 레이아웃 읽기 0회). */
+  private visibleLogRange(cache: LogCache): { visStart: number; visEnd: number } {
+    if (cache.listTop < 0) {
+      const bodyRect = this.body.getBoundingClientRect();
+      const listRect = cache.list.getBoundingClientRect();
+      cache.listTop = listRect.top - bodyRect.top + this.body.scrollTop;
+      cache.clientH = this.body.clientHeight;
+    }
+    const openIdx = this.logOpen ? cache.entries.findIndex((e) => e.key === this.logOpen) : -1;
+    const extra = openIdx >= 0 ? this.logDetailHeight : 0;
+    const viewTop = this.body.scrollTop - cache.listTop;
+    const viewBottom = viewTop + cache.clientH;
+    const rowH = this.logRowHeight;
+    const indexAt = (y: number): number => {
+      if (extra <= 0) return Math.floor(y / rowH);
+      const detailTop = (openIdx + 1) * rowH;
+      if (y <= detailTop) return Math.floor(y / rowH);
+      if (y < detailTop + extra) return openIdx;
+      return Math.floor((y - extra) / rowH);
+    };
+    const total = cache.entries.length;
+    const visStart = Math.max(0, Math.min(total, indexAt(viewTop)));
+    const visEnd = Math.max(visStart, Math.min(total, indexAt(viewBottom) + 1));
+    return { visStart, visEnd };
+  }
+
+  /** 현재 뷰포트에 보이는 활동 로그 구간 + 여유 오버스캔을 계산한다(80건 초과 시 슬라이딩 윈도우). */
   private computeLogWindow(cache: LogCache): { start: number; end: number } {
     const total = cache.entries.length;
     if (total <= LOG_VIRTUAL_MIN) return { start: 0, end: total };
@@ -2412,22 +2459,9 @@ export class DetailPanel {
         if (hPx > 0) this.logDetailHeight = hPx;
       }
     }
-    const extra = openIdx >= 0 ? this.logDetailHeight : 0;
-    const bodyRect = this.body.getBoundingClientRect();
-    const listRect = cache.list.getBoundingClientRect();
-    const listTop = listRect.top - bodyRect.top + this.body.scrollTop;
-    const viewTop = this.body.scrollTop - listTop;
-    const viewBottom = viewTop + this.body.clientHeight;
-    const rowH = this.logRowHeight;
-    const indexAt = (y: number): number => {
-      if (extra <= 0) return Math.floor(y / rowH);
-      const detailTop = (openIdx + 1) * rowH;
-      if (y <= detailTop) return Math.floor(y / rowH);
-      if (y < detailTop + extra) return openIdx;
-      return Math.floor((y - extra) / rowH);
-    };
-    let start = Math.max(0, indexAt(viewTop) - LOG_OVERSCAN);
-    let end = Math.min(total, indexAt(viewBottom) + 1 + LOG_OVERSCAN);
+    const { visStart, visEnd } = this.visibleLogRange(cache);
+    let start = Math.max(0, visStart - LOG_OVERSCAN);
+    let end = Math.min(total, visEnd + LOG_OVERSCAN);
     if (end <= start) {
       start = 0;
       end = Math.min(total, LOG_OVERSCAN * 2 + 10);
@@ -2438,28 +2472,31 @@ export class DetailPanel {
   private renderLogRows(cache: LogCache, win: { start: number; end: number }): void {
     const total = cache.entries.length;
     const nodes: HTMLElement[] = [];
-    const nextRows = new Map<string, { sig: string; el: HTMLLIElement }>();
+    const pool = cache.rows;
     let openedInList = false;
     const openIdx = this.logOpen ? cache.entries.findIndex((e) => e.key === this.logOpen) : -1;
     const extra = openIdx >= 0 ? this.logDetailHeight : 0;
 
     if (total > LOG_VIRTUAL_MIN && win.start > 0) {
-      const topSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
-      const topPx = win.start * this.logRowHeight + (openIdx >= 0 && openIdx < win.start ? extra : 0);
-      topSpacer.style.height = `${topPx}px`;
-      nodes.push(topSpacer);
+      const topPx = `${win.start * this.logRowHeight + (openIdx >= 0 && openIdx < win.start ? extra : 0)}px`;
+      if (cache.topSpacer.style.height !== topPx) cache.topSpacer.style.height = topPx;
+      nodes.push(cache.topSpacer);
     }
 
     for (let i = win.start; i < win.end; i += 1) {
       const { item, n, key } = cache.entries[i]!;
       const ref = expandable(item) ? key : undefined;
       const open = ref !== undefined && ref === this.logOpen;
-      const cls = [item.error ? "err" : "", i === 0 ? "latest" : "", ref ? "more" : "", open ? "open" : ""].filter(Boolean).join(" ");
+      const prevOpen = openIdx > 0 && i === openIdx - 1;
+      const cls = [item.error ? "err" : "", i === 0 ? "latest" : "", ref ? "more" : "", open ? "open" : "", prevOpen ? "prev-open" : ""].filter(Boolean).join(" ");
       const rowSig = `${item.kind}|${cls}`;
-      const prev = cache.rows.get(key);
+      const prev = pool.get(key);
       let row: HTMLLIElement;
       if (prev && prev.sig === rowSig) {
         row = prev.el;
+        // LRU 갱신(최근에 쓰인 노드를 뒤로 이동).
+        pool.delete(key);
+        pool.set(key, prev);
       } else {
         const { icon: kind, text: line } = activityParts(item);
         const text = h("span", {}, item.error ? t("{line} — 실패", { line }) : line);
@@ -2484,12 +2521,13 @@ export class DetailPanel {
           row.setAttribute("role", "button");
           row.setAttribute("aria-expanded", String(open));
         }
+        pool.delete(key);
+        pool.set(key, { sig: rowSig, el: row });
       }
       if (ref && ref === this.logRevealKey) {
         this.logReveal = row;
         this.logRevealKey = null;
       }
-      nextRows.set(key, { sig: rowSig, el: row });
       nodes.push(row);
       if (open) {
         openedInList = true;
@@ -2498,14 +2536,19 @@ export class DetailPanel {
     }
 
     if (total > LOG_VIRTUAL_MIN && win.end < total) {
-      const botSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
-      const botPx = (total - win.end) * this.logRowHeight + (openIdx >= win.end ? extra : 0);
-      botSpacer.style.height = `${botPx}px`;
-      nodes.push(botSpacer);
+      const botPx = `${(total - win.end) * this.logRowHeight + (openIdx >= win.end ? extra : 0)}px`;
+      if (cache.botSpacer.style.height !== botPx) cache.botSpacer.style.height = botPx;
+      nodes.push(cache.botSpacer);
+    }
+
+    // 풀 크기 상한 유지(오래 안 쓰인 행만 제거).
+    while (pool.size > LOG_ROW_POOL_MAX) {
+      const oldest = pool.keys().next().value;
+      if (oldest === undefined) break;
+      pool.delete(oldest);
     }
 
     if (this.logOpen && !openedInList) this.unwatchLog(this.logOpen);
-    cache.rows = nextRows;
     this.logWindow = win;
 
     const list = cache.list;
@@ -2521,11 +2564,16 @@ export class DetailPanel {
         if (node === at) at = at.nextSibling;
         else list.insertBefore(node, at);
       }
-      // 첫 일반 행 높이로 가상화 행 높이를 보정한다.
-      const sample = list.querySelector<HTMLLIElement>("li:not(.log-spacer):not(.log-detail):not(.open)");
-      if (sample) {
-        const hPx = sample.getBoundingClientRect().height;
-        if (hPx >= 18 && hPx <= 60) this.logRowHeight = Math.round(hPx);
+      // 행 높이는 최초 1회만 측정해 매 리윈도우마다 강제 동기 리플로우를 유발하지 않는다.
+      if (!this.logRowHeightMeasured) {
+        const sample = list.querySelector<HTMLLIElement>("li:not(.log-spacer):not(.log-detail):not(.open)");
+        if (sample) {
+          const hPx = sample.getBoundingClientRect().height;
+          if (hPx >= 18 && hPx <= 60) {
+            this.logRowHeight = Math.round(hPx);
+            this.logRowHeightMeasured = true;
+          }
+        }
       }
       // 펼친 원문 높이를 기억해 오버스캔 밖으로 벗어날 때 topSpacer 로 정확히 보정한다.
       if (openedInList) {
@@ -2541,8 +2589,17 @@ export class DetailPanel {
   private syncLogWindow(): void {
     const cache = this.logCache;
     if (!cache || !cache.el.isConnected || cache.entries.length <= LOG_VIRTUAL_MIN) return;
+    const total = cache.entries.length;
+    const { visStart, visEnd } = this.visibleLogRange(cache);
+    const cur = this.logWindow;
+    if (cur) {
+      const topOk = cur.start === 0 || visStart >= cur.start + LOG_REWINDOW_MARGIN;
+      const botOk = cur.end >= total || visEnd <= cur.end - LOG_REWINDOW_MARGIN;
+      if (topOk && botOk) return;
+    }
+    cache.listTop = -1;
     const win = this.computeLogWindow(cache);
-    if (this.logWindow && this.logWindow.start === win.start && this.logWindow.end === win.end) return;
+    if (cur && cur.start === win.start && cur.end === win.end) return;
     this.renderLogRows(cache, win);
   }
 
@@ -2578,6 +2635,8 @@ export class DetailPanel {
       const toolbar = h("div", { class: "log-toolbar" }, searchBox, filterBar);
       const subBar = h("div", { class: "log-subfilters", role: "group", "aria-label": t("도구 필터"), hidden: "" });
       const list = h("ol", { class: "log" });
+      const topSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
+      const botSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
       const empty = h("div", { class: "log-empty", hidden: "" }, t("조건에 맞는 활동이 없습니다."));
       const foot = h("div", { class: "log-foot" });
       const sentinel = h("div", { class: "log-sentinel", "aria-hidden": "true" });
@@ -2587,6 +2646,8 @@ export class DetailPanel {
         filterSig: "",
         el,
         list,
+        topSpacer,
+        botSpacer,
         filterBar,
         subBar,
         searchInput,
@@ -2599,6 +2660,8 @@ export class DetailPanel {
         entries: [],
         entryByKey: new Map(),
         rows: new Map(),
+        listTop: -1,
+        clientH: 0,
       };
       searchInput.addEventListener("input", () => {
         searchClear.hidden = !searchInput.value;
@@ -2658,6 +2721,7 @@ export class DetailPanel {
       this.logCache = cache;
     }
     cache.agentId = a.id;
+    cache.listTop = -1;
     if (document.activeElement !== cache.searchInput && cache.searchInput.value !== (this.logFilter.query ?? "")) {
       cache.searchInput.value = this.logFilter.query ?? "";
       cache.searchClear.hidden = !cache.searchInput.value;
