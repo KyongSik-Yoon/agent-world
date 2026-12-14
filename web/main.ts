@@ -328,6 +328,9 @@ function act(action: Action): void {
     case "reply":
       planReader.open(action.agent, "reply");
       break;
+    case "activity-view":
+      planReader.openActivity(action.agent, action.target);
+      break;
     case "approve-plan":
       approvePlan(action.agent);
       break;

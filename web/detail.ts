@@ -24,6 +24,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
+import type { ActivityOpen } from "./plan.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
 
 export type TargetKind = "workspace" | "tab" | "pane" | "agent";
@@ -38,6 +39,7 @@ export type Action =
   | { type: "review"; agent: AgentView }
   | { type: "doc"; agent: AgentView }
   | { type: "reply"; agent: AgentView }
+  | { type: "activity-view"; agent: AgentView; target: ActivityOpen }
   | { type: "approve-plan"; agent: AgentView }
   | { type: "new-agent"; workspaceId: string; paneId?: string }
   | { type: "new-tab"; workspaceId: string }
@@ -150,16 +152,20 @@ function loadLogFilter(): ActivityFilter {
 }
 
 function saveLogFilter(f: ActivityFilter): void {
-  store(LOG_FILTER_KEY, isFilterActive(f) ? JSON.stringify(f) : null);
+  const persistent: ActivityFilter = { kinds: f.kinds, tools: f.tools, errorOnly: f.errorOnly };
+  store(LOG_FILTER_KEY, isFilterActive(persistent) ? JSON.stringify(persistent) : null);
 }
 
 function filterSig(f: ActivityFilter): string {
-  return `${f.kinds.join(",")}|${f.tools.join(",")}|${f.errorOnly ? 1 : 0}`;
+  return `${f.kinds.join(",")}|${f.tools.join(",")}|${f.errorOnly ? 1 : 0}|${f.query ?? ""}`;
 }
 
 function activitySig(a: Activity): string {
   return `${a.at}\0${a.kind}\0${a.name}\0${a.text}`;
 }
+
+/** 키워드 검색 입력 디바운스 간격(ms) — 타이핑마다 DOM·서버 스캔을 반복하지 않는다. */
+const LOG_SEARCH_DEBOUNCE_MS = 200;
 
 interface LogCache {
   sig: string;
@@ -168,12 +174,15 @@ interface LogCache {
   list: HTMLOListElement;
   filterBar: HTMLElement;
   subBar: HTMLElement;
+  searchInput: HTMLInputElement;
+  searchClear: HTMLButtonElement;
   resetBtn: HTMLButtonElement;
   empty: HTMLElement;
   foot: HTMLElement;
   sentinel: HTMLElement;
   agentId: string;
   entries: Array<{ item: ActivityPageItem; n: number; key: string }>;
+  entryByKey: Map<string, { item: ActivityPageItem; n: number; key: string }>;
   rows: Map<string, { sig: string; el: HTMLLIElement }>;
 }
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
@@ -295,8 +304,9 @@ export class DetailPanel {
   } | null = null;
   /** 본문 DOM 이 실제로 바뀌기 직전에만 한 번 캡처하는 스크롤 고정 정보. */
   private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
-  /** 활동 로그 필터(로컬 저장소에 기억). */
+  /** 활동 로그 필터(칩 선택은 로컬 저장소에 기억, 검색어는 세션 내 임시 상태). */
   private logFilter: ActivityFilter = loadLogFilter();
+  private logSearchTimer: ReturnType<typeof setTimeout> | undefined;
   /** 현재 선택된 에이전트의 실시간 누적 활동(최신순, SSE 16개 창 밖으로 밀려도 유지). */
   private logLive: Activity[] = [];
   private logLiveRev = 0;
@@ -1084,6 +1094,9 @@ export class DetailPanel {
       this.logText.clear();
       this.stuckWatch.disconnect();
       this.logMoreWatch.disconnect();
+      clearTimeout(this.logSearchTimer);
+      this.logSearchTimer = undefined;
+      this.logFilter.query = "";
       this.logLive = [];
       this.logLiveRev += 1;
       this.logLastRecent = null;
@@ -2196,8 +2209,8 @@ export class DetailPanel {
     }
   }
 
-  private onLogFilterChange(): void {
-    saveLogFilter(this.logFilter);
+  private onLogFilterChange(persist = true): void {
+    if (persist) saveLogFilter(this.logFilter);
     this.logOlder = [];
     this.logCursor = null;
     this.logHasMore = true;
@@ -2208,6 +2221,20 @@ export class DetailPanel {
     this.logAutoPaused = false;
     this.logWindow = null;
     this.rerender();
+  }
+
+  private applyLogQuery(raw: string): void {
+    clearTimeout(this.logSearchTimer);
+    this.logSearchTimer = undefined;
+    const next = raw.trim();
+    if ((this.logFilter.query ?? "") === next) return;
+    this.logFilter.query = next;
+    this.onLogFilterChange(false);
+  }
+
+  private scheduleLogQuery(raw: string): void {
+    clearTimeout(this.logSearchTimer);
+    this.logSearchTimer = setTimeout(() => this.applyLogQuery(raw), LOG_SEARCH_DEBOUNCE_MS);
   }
 
   private toggleLogKind(kind: ActivityKind): void {
@@ -2238,7 +2265,13 @@ export class DetailPanel {
   }
 
   private resetLogFilter(): void {
+    clearTimeout(this.logSearchTimer);
+    this.logSearchTimer = undefined;
     this.logFilter = emptyActivityFilter();
+    if (this.logCache) {
+      this.logCache.searchInput.value = "";
+      this.logCache.searchClear.hidden = true;
+    }
     this.onLogFilterChange();
   }
 
@@ -2325,6 +2358,7 @@ export class DetailPanel {
       if (this.logFilter.kinds.length > 0) query.set("kinds", this.logFilter.kinds.join(","));
       if (this.logFilter.tools.length > 0) query.set("tools", this.logFilter.tools.join(","));
       if (this.logFilter.errorOnly) query.set("error", "1");
+      if (this.logFilter.query) query.set("q", this.logFilter.query);
       const res = await fetch(`/api/activities?${query}`, { headers: headers() });
       if (!res.ok) throw new Error(t("이전 로그를 불러오지 못했습니다."));
       const page = (await res.json()) as ActivityPage;
@@ -2430,21 +2464,25 @@ export class DetailPanel {
         const { icon: kind, text: line } = activityParts(item);
         const text = h("span", {}, item.error ? t("{line} — 실패", { line }) : line);
         text.title = line;
-        row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text);
+        const expandBtn = ref
+          ? h(
+              "button",
+              {
+                class: "log-expand",
+                type: "button",
+                title: t("활동 원문을 큰 창으로 읽고 코멘트를 보냅니다"),
+                "aria-label": t("크게 보기"),
+              },
+              icon("expand"),
+              h("span", {}, t("크게 보기")),
+            )
+          : null;
+        row = h("li", cls ? { class: cls } : {}, h("time", {}, clock(item.at)), kind ? icon(kind) : h("i", {}), text, expandBtn);
         row.dataset.k = `log:${key}`;
         if (ref) {
           row.tabIndex = 0;
           row.setAttribute("role", "button");
           row.setAttribute("aria-expanded", String(open));
-          row.addEventListener("click", () => {
-            if (!window.getSelection()?.isCollapsed) return;
-            this.toggleLog(cache.agentId, item, n);
-          });
-          row.addEventListener("keydown", (e) => {
-            if (e.key !== "Enter" && e.key !== " ") return;
-            e.preventDefault();
-            this.toggleLog(cache.agentId, item, n);
-          });
         }
       }
       if (ref && ref === this.logRevealKey) {
@@ -2522,17 +2560,108 @@ export class DetailPanel {
       const resetBtn = h("button", { class: "log-reset", type: "button", hidden: "" }, t("초기화"));
       resetBtn.addEventListener("click", () => this.resetLogFilter());
       const head = h("div", { class: "log-head" }, h("h3", {}, t("활동 로그")), resetBtn);
+      const searchInput = h("input", {
+        class: "log-search-input",
+        type: "search",
+        placeholder: t("키워드 검색…"),
+        "aria-label": t("활동 로그 검색"),
+        spellcheck: "false",
+        autocomplete: "off",
+      });
+      const searchClear = h(
+        "button",
+        { class: "log-search-clear", type: "button", hidden: "", title: t("검색어 지우기"), "aria-label": t("검색어 지우기") },
+        icon("close"),
+      );
+      const searchBox = h("label", { class: "log-search" }, icon("search"), searchInput, searchClear);
       const filterBar = h("div", { class: "log-filters", role: "group", "aria-label": t("활동 필터") });
+      const toolbar = h("div", { class: "log-toolbar" }, searchBox, filterBar);
       const subBar = h("div", { class: "log-subfilters", role: "group", "aria-label": t("도구 필터"), hidden: "" });
       const list = h("ol", { class: "log" });
       const empty = h("div", { class: "log-empty", hidden: "" }, t("조건에 맞는 활동이 없습니다."));
       const foot = h("div", { class: "log-foot" });
       const sentinel = h("div", { class: "log-sentinel", "aria-hidden": "true" });
-      const el = h("section", {}, head, filterBar, subBar, list, empty, foot, sentinel);
-      cache = { sig: "", filterSig: "", el, list, filterBar, subBar, resetBtn, empty, foot, sentinel, agentId: a.id, entries: [], rows: new Map() };
+      const el = h("section", {}, head, toolbar, subBar, list, empty, foot, sentinel);
+      cache = {
+        sig: "",
+        filterSig: "",
+        el,
+        list,
+        filterBar,
+        subBar,
+        searchInput,
+        searchClear,
+        resetBtn,
+        empty,
+        foot,
+        sentinel,
+        agentId: a.id,
+        entries: [],
+        entryByKey: new Map(),
+        rows: new Map(),
+      };
+      searchInput.addEventListener("input", () => {
+        searchClear.hidden = !searchInput.value;
+        this.scheduleLogQuery(searchInput.value);
+      });
+      searchInput.addEventListener("compositionend", () => {
+        searchClear.hidden = !searchInput.value;
+        this.scheduleLogQuery(searchInput.value);
+      });
+      searchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          this.applyLogQuery(searchInput.value);
+        } else if (e.key === "Escape") {
+          if (searchInput.value) {
+            e.preventDefault();
+            e.stopPropagation();
+            searchInput.value = "";
+            searchClear.hidden = true;
+            this.applyLogQuery("");
+          } else {
+            searchInput.blur();
+          }
+        }
+      });
+      searchClear.addEventListener("click", () => {
+        searchInput.value = "";
+        searchClear.hidden = true;
+        this.applyLogQuery("");
+        searchInput.focus();
+      });
+      // 행별 리스너 대신 목록에 한 번만 위임해 스크롤·가상화 시 클로저 할당을 없앤다.
+      list.addEventListener("click", (e) => {
+        const target = e.target as Element;
+        const expandBtn = target.closest<HTMLButtonElement>(".log-expand");
+        if (expandBtn) {
+          e.stopPropagation();
+          const row = expandBtn.closest<HTMLLIElement>("li[data-k]");
+          const found = row?.dataset.k ? cache!.entryByKey.get(row.dataset.k) : undefined;
+          if (found) this.openActivityModal(cache!.agentId, found.item, found.n, found.key);
+          return;
+        }
+        if (target.closest(".log-detail")) return;
+        if (!window.getSelection()?.isCollapsed) return;
+        const row = target.closest<HTMLLIElement>("li.more[data-k]");
+        const found = row?.dataset.k ? cache!.entryByKey.get(row.dataset.k) : undefined;
+        if (found) this.toggleLog(cache!.agentId, found.item, found.n);
+      });
+      list.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const target = e.target as HTMLElement;
+        if (!target.matches("li.more[data-k]")) return;
+        e.preventDefault();
+        const found = target.dataset.k ? cache!.entryByKey.get(target.dataset.k) : undefined;
+        if (found) this.toggleLog(cache!.agentId, found.item, found.n);
+      });
       this.logCache = cache;
     }
     cache.agentId = a.id;
+    if (document.activeElement !== cache.searchInput && cache.searchInput.value !== (this.logFilter.query ?? "")) {
+      cache.searchInput.value = this.logFilter.query ?? "";
+      cache.searchClear.hidden = !cache.searchInput.value;
+    }
     this.buildLogFilters(cache, fSig);
 
     const filtered: ActivityPageItem[] = [];
@@ -2550,12 +2679,16 @@ export class DetailPanel {
     }
 
     const seen = new Map<string, number>();
+    const entryByKey = new Map<string, { item: ActivityPageItem; n: number; key: string }>();
     cache.entries = filtered.map((item) => {
       const same = `${item.at}\n${item.text}`;
       const n = seen.get(same) ?? 0;
       seen.set(same, n + 1);
-      return { item, n, key: logKey(item, n) };
+      const entry = { item, n, key: logKey(item, n) };
+      entryByKey.set(`log:${entry.key}`, entry);
+      return entry;
     });
+    cache.entryByKey = entryByKey;
 
     cache.empty.hidden = cache.entries.length > 0 || this.logLoading;
     const win = this.computeLogWindow(cache);
@@ -2663,6 +2796,31 @@ export class DetailPanel {
     const got = this.logText.get(ref);
     if (this.logOpen && (!got || got.error)) void this.loadLog(agentId, item, n);
     this.rerender();
+  }
+
+  private openActivityModal(agentId: string, item: ActivityPageItem, n: number, key: string): void {
+    const agent = this.snapshot?.agents.find((x) => x.id === agentId);
+    if (!agent) return;
+    const cached = this.logText.get(key)?.text;
+    this.callbacks.act({
+      type: "activity-view",
+      agent,
+      target: {
+        item,
+        n,
+        key,
+        initialText: cached,
+        onLoaded: (text) => {
+          if (this.selectedId !== agentId) return;
+          const prev = this.logText.get(key);
+          if (prev?.text === text) return;
+          if (prev?.mark) this.stuckWatch.unobserve(prev.mark);
+          this.logText.delete(key);
+          this.logText.set(key, { text });
+          this.pruneLogText();
+        },
+      },
+    });
   }
 
   private async loadLog(agentId: string, item: ActivityPageItem, n: number): Promise<void> {

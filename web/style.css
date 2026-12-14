@@ -1752,15 +1752,98 @@ kbd {
   cursor: pointer;
 }
 
+.log-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.log-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 130px;
+  min-width: 120px;
+  max-width: 240px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-3);
+}
+
+.log-search:focus-within {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.log-search > .ico {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.log-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--ink);
+  font: 11px/1.4 inherit;
+  outline: none;
+}
+
+.log-search-input::placeholder {
+  color: var(--ink-3);
+}
+
+.log-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+.log-search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: -3px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.log-search-clear:hover {
+  color: var(--ink);
+}
+
+.log-search-clear .ico {
+  width: 11px;
+  height: 11px;
+}
+
 .log-filters,
 .log-subfilters {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
-  margin-bottom: 6px;
+}
+
+.log-filters {
+  margin-left: auto;
 }
 
 .log-subfilters {
+  margin-bottom: 6px;
   padding-top: 2px;
 }
 
@@ -1859,7 +1942,8 @@ kbd {
 
 .log > li {
   display: grid;
-  grid-template-columns: 58px 15px 1fr;
+  grid-template-columns: 58px 15px minmax(0, 1fr) auto;
+  align-items: center;
   gap: 8px;
   padding: 3px 0;
   border-bottom: 1px dashed var(--line);
@@ -1877,8 +1961,32 @@ kbd {
 .log > li > .ico {
   width: 15px;
   height: 15px;
-  margin-top: 3px;
   color: var(--ink-3);
+}
+
+.log > li > .log-expand {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: -2px 0 -2px 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.log > li > .log-expand:hover {
+  background: var(--soft-2);
+}
+
+.log > li > .log-expand .ico {
+  width: 13px;
+  height: 13px;
 }
 
 .log > li.latest > .ico {
@@ -2954,6 +3062,15 @@ dialog.dlg.plan-dlg[open] {
 
 .prose.plan-body .plan-wait {
   color: var(--ink-3);
+}
+
+.prose.plan-body pre.plan-raw {
+  margin: 0;
+  padding: 0;
+  background: none;
+  font: 12.5px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 dialog.dlg p.plan-note {

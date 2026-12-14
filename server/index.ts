@@ -679,7 +679,11 @@ const listen = (at: number) =>
             .map((v) => v.trim())
             .filter((v): v is ToolCategory => (TOOL_CATEGORIES as readonly string[]).includes(v));
           const errorOnly = params.get("error") === "1";
-          const filter: ActivityFilter | undefined = kinds.length > 0 || tools.length > 0 || errorOnly ? { kinds, tools, errorOnly } : undefined;
+          const query = (params.get("q") ?? "").trim();
+          const filter: ActivityFilter | undefined =
+            kinds.length > 0 || tools.length > 0 || errorOnly || query
+              ? { kinds, tools, errorOnly, ...(query ? { query } : {}) }
+              : undefined;
           const page = await world.activities(agent, { before, limit, filter });
           return json(page);
         } catch (e) {

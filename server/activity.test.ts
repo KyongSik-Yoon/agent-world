@@ -72,6 +72,15 @@ describe("toolCategory & matchesActivityFilter", () => {
     expect(matchesActivityFilter(user, { kinds: ["user"], tools: [], errorOnly: true })).toBe(true);
     expect(matchesActivityFilter(shellErr, { kinds: ["user"], tools: [], errorOnly: true })).toBe(true);
     expect(matchesActivityFilter(shellOk, { kinds: ["user"], tools: [], errorOnly: true })).toBe(false);
+
+    // 키워드 검색(대소문자 무시, text 및 도구 name 대상, 기존 필터와 AND)
+    expect(matchesActivityFilter(user, { kinds: [], tools: [], errorOnly: false, query: "ELLO" })).toBe(true);
+    expect(matchesActivityFilter(text, { kinds: [], tools: [], errorOnly: false, query: "hello" })).toBe(false);
+    expect(matchesActivityFilter(shellOk, { kinds: [], tools: [], errorOnly: false, query: "bash" })).toBe(true);
+    expect(matchesActivityFilter(shellOk, { kinds: ["tool"], tools: ["shell"], errorOnly: false, query: "ls" })).toBe(true);
+    expect(matchesActivityFilter(shellOk, { kinds: ["tool"], tools: ["read"], errorOnly: false, query: "ls" })).toBe(false);
+    expect(matchesActivityFilter(shellErr, { kinds: [], tools: [], errorOnly: true, query: "BAD" })).toBe(true);
+    expect(matchesActivityFilter(shellErr, { kinds: [], tools: [], errorOnly: true, query: "ls" })).toBe(false);
   });
 });
 

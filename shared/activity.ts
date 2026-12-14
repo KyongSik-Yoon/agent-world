@@ -29,14 +29,15 @@ export interface ActivityFilter {
   kinds: ActivityKind[];
   tools: ToolCategory[];
   errorOnly: boolean;
+  query?: string;
 }
 
 export function emptyActivityFilter(): ActivityFilter {
-  return { kinds: [], tools: [], errorOnly: false };
+  return { kinds: [], tools: [], errorOnly: false, query: "" };
 }
 
 export function isFilterActive(f: ActivityFilter): boolean {
-  return f.kinds.length > 0 || f.tools.length > 0 || f.errorOnly;
+  return f.kinds.length > 0 || f.tools.length > 0 || f.errorOnly || Boolean(f.query?.trim());
 }
 
 /**
@@ -48,22 +49,30 @@ export function isFilterActive(f: ActivityFilter): boolean {
  *   - 대분류가 비어 있으면 실패한 활동만 통과.
  *   - `tool`이 포함되어 있으면 도구 항목에는 실패 조건을 AND로 적용(다른 대분류는 OR로 유지).
  *   - `tool` 없이 다른 대분류만 켜져 있으면 해당 대분류 또는 실패 항목 통과.
+ * - `query`가 있으면 요약(`text`) 또는 도구 이름(`name`)에 대소문자 구분 없이 포함되어야 통과(필터와 AND).
  */
 export function matchesActivityFilter(a: Activity, f: ActivityFilter): boolean {
   const hasTools = f.tools.length > 0;
   const hasKinds = f.kinds.length > 0 || hasTools;
-  if (!hasKinds && !f.errorOnly) return true;
-  if (!hasKinds) return Boolean(a.error);
-
-  const toolSelected = f.kinds.includes("tool") || hasTools;
-  if (a.kind === "tool") {
-    if (!toolSelected) return f.errorOnly && Boolean(a.error);
-    if (hasTools && !f.tools.includes(toolCategory(a.name))) return false;
-    return f.errorOnly ? Boolean(a.error) : true;
+  let kindOk: boolean;
+  if (!hasKinds && !f.errorOnly) {
+    kindOk = true;
+  } else if (!hasKinds) {
+    kindOk = Boolean(a.error);
+  } else {
+    const toolSelected = f.kinds.includes("tool") || hasTools;
+    if (a.kind === "tool") {
+      if (!toolSelected) kindOk = f.errorOnly && Boolean(a.error);
+      else if (hasTools && !f.tools.includes(toolCategory(a.name))) kindOk = false;
+      else kindOk = f.errorOnly ? Boolean(a.error) : true;
+    } else {
+      kindOk = f.kinds.includes(a.kind) || (f.errorOnly && Boolean(a.error));
+    }
   }
-
-  if (f.kinds.includes(a.kind)) return true;
-  return f.errorOnly && Boolean(a.error);
+  if (!kindOk) return false;
+  const q = f.query?.trim().toLowerCase();
+  if (!q) return true;
+  return a.text.toLowerCase().includes(q) || a.name.toLowerCase().includes(q);
 }
 
 /** `/api/activities` 한 항목 — 과거 로그는 원문 조회용 바이트 위치 ref(`pos.nth`)를 함께 싣는다. */

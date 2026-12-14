@@ -3,16 +3,19 @@
 export type Range = { from: number; to: number };
 type Note = Range & { body: string };
 
-/** 줄 댓글과 덧붙인 말을 보낼 글로 합친다. 마지막 응답은 파일명 없이 줄 번호(`L12–14`)로 인용한다. */
-export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply", name: string, text: string, notes: readonly Note[], extra: string): string {
+/** 줄 댓글과 덧붙인 말을 보낼 글로 합친다. 마지막 응답·활동 로그는 파일명 없이 줄 번호(`L12–14`)로 인용한다. */
+export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply" | "activity", name: string, text: string, notes: readonly Note[], extra: string): string {
   const wish = extra.trim();
   if (notes.length === 0) return wish;
   const src = lines(text);
-  const blocks = notes.map((c) => noteBlock(kind === "reply" ? "" : name, c, src.slice(c.from - 1, c.to)));
+  const noFile = kind === "reply" || kind === "activity";
+  const blocks = notes.map((c) => noteBlock(noFile ? "" : name, c, src.slice(c.from - 1, c.to)));
   const header =
     kind === "reply"
       ? "Comments on lines of your last reply (each quoting the lines as they were):"
-      : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
+      : kind === "activity"
+        ? "Comments on lines of the activity log entry (each quoting the lines as they were):"
+        : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
   const body = [header, ...blocks].join("\n\n");
   return wish ? `${body}\n\nAlso:\n\n${wish}` : body;
 }

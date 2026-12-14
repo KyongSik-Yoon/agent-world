@@ -16,9 +16,11 @@
 // 승인을 바란 아티팩트는 아무것도 막고 있지 않고 턴이 끝나 있어 답은 평범한 지시다 — 같은 글 칸과 줄 댓글로 적되, 카드 대신
 // 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
 // 진행하라고 함께 싣는다. 보고서·답한 아티팩트·desk-look 문서·마지막 응답은 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
+import type { ActivityPageItem } from "../shared/activity.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
-import { h, icon, prose } from "./dom.ts";
+import { type IconName, h, icon, prose } from "./dom.ts";
+import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { type Range, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
 
@@ -54,18 +56,27 @@ interface Draft {
   unsent?: boolean;
 }
 
-/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 남긴 아티팩트, desk-look 문서(server/doc.ts), 마지막 응답. */
-export type PlanKind = "plan" | "artifact" | "doc" | "reply";
+/** 활동 로그 한 줄을 크게 보기 창으로 열 때 넘기는 대상 정보. */
+export interface ActivityOpen {
+  item: ActivityPageItem;
+  n: number;
+  key: string;
+  initialText?: string;
+  onLoaded?: (text: string) => void;
+}
+
+/** 읽는 글: Claude 의 승인 카드에 걸린 플랜, AGY 가 남긴 아티팩트, desk-look 문서(server/doc.ts), 마지막 응답, 활동 로그 원문. */
+export type PlanKind = "plan" | "artifact" | "doc" | "reply" | "activity";
 type Kind = PlanKind;
 
-/** 창의 조작 방식: Claude 플랜 카드, AGY 승인 요청, 줄 댓글·코멘트 전용(보고서·답한 아티팩트·문서·마지막 응답), 읽기 전용. */
+/** 창의 조작 방식: Claude 플랜 카드, AGY 승인 요청, 줄 댓글·코멘트 전용(보고서·답한 아티팩트·문서·마지막 응답·활동 로그), 읽기 전용. */
 type Mode = "plan" | "approve" | "comment" | "readonly";
 
-/** 아티팩트·문서·마지막 응답에서 보내는 지시의 성격. */
+/** 아티팩트·문서·마지막 응답·활동 로그에서 보내는 지시의 성격. */
 export type PromptReply = "approve" | "revise" | "comment";
 
 /** 그 글의 판 표식 — 없으면 읽을 것이 없다. */
-function stampOf(a: AgentView, kind: Kind): number | string | undefined {
+function stampOf(a: AgentView, kind: Exclude<Kind, "activity">): number | string | undefined {
   return kind === "plan" ? a.plan : kind === "doc" ? a.doc : kind === "reply" ? a.lastReply || undefined : a.artifact;
 }
 
@@ -81,6 +92,10 @@ export class PlanReader {
   private agentId = "";
   private kind: Kind = "plan";
   private mode: Mode = "readonly";
+  /** 활동 로그 원문을 열었을 때의 줄 열쇠·시각·고정폭 표시 여부. */
+  private activityKey = "";
+  private activityClock = "";
+  private activityPlain = false;
   /** 지금 보여 주는(또는 받아 오는 중인) 글의 판 표식. */
   private at: number | string = 0;
   /** 받아 온 플랜. */
@@ -138,13 +153,28 @@ export class PlanReader {
   }
 
   private draftKey(): string {
-    return `${this.agentId}:${this.kind}`;
+    return this.kind === "activity" ? `${this.agentId}:activity:${this.activityKey}` : `${this.agentId}:${this.kind}`;
   }
 
   /** kind 를 주지 않으면 승인 카드의 플랜이 있으면 그것을, 없으면 AGY 의 글을 연다. */
-  open(a: AgentView, kind: Kind = a.plan ? "plan" : "artifact"): void {
+  open(a: AgentView, kind: Exclude<Kind, "activity"> = a.plan ? "plan" : "artifact"): void {
     const stamp = stampOf(a, kind);
     if (!stamp) return;
+    this.activityKey = "";
+    this.activityClock = "";
+    this.activityPlain = false;
+    this.openDialog(a, kind, stamp);
+  }
+
+  /** 활동 로그 한 줄의 원문을 마지막 응답 크게 보기와 같은 창으로 연다. */
+  openActivity(a: AgentView, target: ActivityOpen): void {
+    this.activityKey = target.key;
+    this.activityClock = clock(target.item.at);
+    this.activityPlain = target.item.kind === "tool";
+    this.openDialog(a, "activity", target.key, target);
+  }
+
+  private openDialog(a: AgentView, kind: Kind, stamp: number | string, activity?: ActivityOpen): void {
     this.dlg?.close();
     this.agentId = a.id;
     this.kind = kind;
@@ -168,7 +198,7 @@ export class PlanReader {
         ? this.canApprove() && this.onApprove !== undefined && this.onRevise !== undefined
           ? "plan"
           : "readonly"
-        : kind === "doc" || kind === "reply"
+        : kind === "doc" || kind === "reply" || kind === "activity"
           ? canSend
             ? "comment"
             : "readonly"
@@ -180,7 +210,7 @@ export class PlanReader {
     this.mode = mode;
     const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
     const copyBtn = h("button", { class: "btn icon", type: "button", title: t("이 글을 클립보드에 복사합니다"), "aria-label": t("복사"), "aria-pressed": "false" }, icon("copy"));
-    copyBtn.disabled = kind !== "reply";
+    copyBtn.disabled = kind !== "reply" && activity?.initialText === undefined;
     copyBtn.addEventListener("click", () => this.copyText());
     const file = h("span", {});
     const body = h("div", { class: "prose plan-body", tabindex: "-1" }, h("p", { class: "plan-wait" }, kind === "plan" ? t("플랜을 읽는 중…") : t("글을 읽는 중…")));
@@ -191,10 +221,24 @@ export class PlanReader {
           ? t("문서 — {title}", { title: a.title })
           : kind === "reply"
             ? t("마지막 응답 — {title}", { title: a.title })
-            : t("아티팩트 — {title}", { title: a.title });
+            : kind === "activity"
+              ? t("활동 로그 — {title}", { title: a.title })
+              : t("아티팩트 — {title}", { title: a.title });
+    const headIcon: IconName =
+      kind === "reply"
+        ? "chat"
+        : kind === "activity"
+          ? activity?.item.kind === "tool"
+            ? "bolt"
+            : activity?.item.kind === "user"
+              ? "person"
+              : activity?.item.kind === "compact"
+                ? "fold"
+                : "chat"
+          : "file";
     // 키 안내는 이름 아래 줄에 둔다 — 바닥 줄에 두면 단추가 둘인 창에서 글 칸이 좁아진다.
     const keys = mode === "readonly" ? null : h("span", { class: "plan-keys" }, t("J K 이동 · C 댓글 · L 줄 보기 · I 글 칸"));
-    const head = h("header", {}, icon(kind === "reply" ? "chat" : "file"), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
+    const head = h("header", {}, icon(headIcon), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (mode !== "readonly") {
       const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다 (L)") }, icon("chat"), h("span", {}, t("줄 댓글")));
@@ -309,7 +353,10 @@ export class PlanReader {
     // 글에 초점을 둔다 — 화살표·PageDown·Space 로 바로 굴릴 수 있다.
     body.focus();
     if (kind === "reply" && typeof stamp === "string") this.applyReply(stamp);
-    else if (typeof stamp === "number") this.load(stamp);
+    else if (kind === "activity" && activity) {
+      if (activity.initialText !== undefined) this.applyActivity(activity.initialText);
+      else this.loadActivity(a.id, activity);
+    } else if (typeof stamp === "number") this.load(stamp);
   }
 
   private footer(a: AgentView, lineBtn: HTMLButtonElement): HTMLElement {
@@ -361,7 +408,13 @@ export class PlanReader {
   /** 현재 글의 판 식별자. */
   private revOf(plan: Plan | undefined): number | string | undefined {
     if (!plan) return undefined;
-    return this.kind === "plan" ? plan.card : this.kind === "reply" ? replyFingerprint(plan.text) : plan.at;
+    return this.kind === "plan"
+      ? plan.card
+      : this.kind === "reply"
+        ? replyFingerprint(plan.text)
+        : this.kind === "activity"
+          ? this.activityKey
+          : plan.at;
   }
 
   /** 이 에이전트·글 종류에 적던 것. 지금 카드(또는 글 판)와 다른 판에 적은 줄 댓글은 버린다. */
@@ -573,8 +626,16 @@ export class PlanReader {
     }
     const top = body.scrollTop;
     body.classList.toggle("plan-src", this.lines);
-    if (this.lines) body.replaceChildren(this.sourceView(plan.text));
-    else body.replaceChildren(prose(plan.text, 0));
+    if (this.lines) {
+      body.replaceChildren(this.sourceView(plan.text));
+    } else if (this.activityPlain) {
+      const src = lines(plan.text);
+      if (src.at(-1) === "") src.pop();
+      const count = Math.max(1, src.length);
+      body.replaceChildren(h("pre", { class: "plan-raw", "data-l": "1", "data-e": String(count) }, plan.text));
+    } else {
+      body.replaceChildren(prose(plan.text, 0));
+    }
     this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];
     this.unitRanges = this.unitEls.map(rangeOf);
     this.painted = [];
@@ -787,7 +848,7 @@ export class PlanReader {
     if (!ui || !plan || !this.onArtifactSend || this.sending || (approve ? ui.approve?.disabled !== false : ui.send.disabled)) return;
     const body = this.compose();
     const text =
-      this.kind === "reply"
+      this.kind === "reply" || this.kind === "activity"
         ? body
         : (() => {
             const head = comment
@@ -834,10 +895,19 @@ export class PlanReader {
     const held = this.dlg && (this.sending || this.locked) ? this.draftKey() : undefined;
     for (const [key, d] of this.drafts) {
       if (d.unsent || key === held) continue;
-      if (!agents.some((a) => a.id === d.agentId && stampOf(a, d.kind) !== undefined)) this.drafts.delete(key);
+      const dKind = d.kind;
+      if (dKind === "activity") {
+        if (!agents.some((a) => a.id === d.agentId)) this.drafts.delete(key);
+        continue;
+      }
+      if (!agents.some((a) => a.id === d.agentId && stampOf(a, dKind) !== undefined)) this.drafts.delete(key);
     }
     if (!this.dlg) return;
     const agent = agents.find((a) => a.id === this.agentId);
+    if (this.kind === "activity") {
+      if (!agent) this.dlg.close();
+      return;
+    }
     const stamp = agent && stampOf(agent, this.kind);
     if (!stamp) {
       this.dlg.close();
@@ -953,6 +1023,42 @@ export class PlanReader {
         if (this.dlg !== dlg || this.at !== at) return;
         // 이미 읽고 있던 글이 있으면 그대로 둔다 — 다음 스냅샷에서 카드가 내려갔으면 창이 닫힌다.
         if (body.querySelector(".plan-wait")) body.replaceChildren(h("p", { class: "plan-wait" }, this.kind === "plan" ? t("플랜을 읽지 못했습니다.") : t("글을 읽지 못했습니다."), " ", e.message));
+      });
+  }
+
+  private applyActivity(raw: string): void {
+    const text = raw;
+    this.at = this.activityKey;
+    this.plan = { name: "", text, at: Date.now() };
+    if (this.file) {
+      const src = lines(text);
+      if (src.at(-1) === "") src.pop();
+      const n = src.length;
+      const lineLabel = n === 1 ? t("1줄") : t("{n}줄", { n });
+      this.file.textContent = this.activityClock ? `${this.activityClock} · ${lineLabel}` : lineLabel;
+    }
+    if (this.copyBtn) this.copyBtn.disabled = false;
+    this.render(false);
+    this.updateFoot();
+  }
+
+  private loadActivity(agentId: string, target: ActivityOpen): void {
+    const { dlg, body } = this;
+    if (!dlg || !body) return;
+    const key = target.key;
+    this.at = key;
+    const query = new URLSearchParams({ agent: agentId, at: target.item.at, text: target.item.text, n: String(target.n) });
+    if (target.item.ref) query.set("ref", target.item.ref);
+    void get<{ text?: string }>(`/api/activity?${query}`)
+      .then((res) => {
+        if (this.dlg !== dlg || this.at !== key) return;
+        const raw = typeof res.text === "string" ? res.text : "";
+        target.onLoaded?.(raw);
+        this.applyActivity(raw || target.item.name || target.item.text);
+      })
+      .catch((e: Error) => {
+        if (this.dlg !== dlg || this.at !== key) return;
+        if (body.querySelector(".plan-wait")) body.replaceChildren(h("p", { class: "plan-wait" }, t("원문을 불러오지 못했습니다."), " ", e.message));
       });
   }
 }

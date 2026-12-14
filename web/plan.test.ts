@@ -27,6 +27,12 @@ describe("마지막 응답 줄 댓글 조합", () => {
     expect(out).toContain("plan.md:1–2\n```");
   });
 
+  test("활동 로그 원문도 파일명 없이 L줄 형식으로 인용한다", () => {
+    const out = composeNotes("activity", "", reply, [{ from: 2, to: 3, body: "이 부분 확인" }], "");
+    expect(out).toContain("Comments on lines of the activity log entry (each quoting the lines as they were):");
+    expect(out).toContain("L2–3\n```");
+  });
+
   test("원문에 코드 울타리가 들어 있으면 더 긴 백틱으로 감싼다", () => {
     const out = noteBlock("", { from: 1, to: 2, body: "코드 확인" }, ["```ts", "const x = 1;"]);
     expect(out).toStartWith("L1–2\n````\n");
