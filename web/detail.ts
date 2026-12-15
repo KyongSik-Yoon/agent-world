@@ -19,6 +19,7 @@ import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, typ
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
+import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
@@ -273,6 +274,8 @@ export class DetailPanel {
   private asked: { sig: string; pending: PendingRequest | undefined; el: HTMLElement } | undefined;
   /** 질문 양식에서 고른 것과 쓴 글 — 카드(pane 과 뜬 시각)마다. 스냅샷이 다시 오거나 다른 주민을 보다 돌아와도 남는다. */
   private readonly askDrafts = new Map<string, AskDraft>();
+  /** 세션(paneId)별 대화창 작성 초안 — 다른 세션을 다녀오거나 새로고침해도 복원된다. */
+  private readonly composeDrafts = new ComposeDraftStore();
   /** 지어 둔 질문 양식. 카드의 다른 것이 바뀌어 카드를 다시 지어도 글 칸의 초점과 커서를 잃지 않게 그대로 옮겨 붙인다. */
   private askFormed: { key: string; el: HTMLElement } | undefined;
   /** 지어 둔 터미널 화면 칸(screenSection). */
@@ -582,12 +585,14 @@ export class DetailPanel {
           return;
         }
       }
+      this.saveComposeDraft();
       this.noteTyping();
       this.updateSkills();
     });
     this.input.addEventListener("compositionstart", () => this.noteTyping());
     this.input.addEventListener("compositionupdate", () => this.noteTyping());
     this.input.addEventListener("blur", () => {
+      this.saveComposeDraft();
       this.endTyping();
       this.closeSkills();
     });
@@ -894,16 +899,24 @@ export class DetailPanel {
     return grip;
   }
 
-  /** 지금 그 pane 의 입력창이 열려 있으면 보낼 말을 적어 둔다. */
+  /** 그 pane 의 입력 초안을 적어 두고, 지금 열려 있으면 입력창에도 반영한다. */
   setDraft(paneId: string, text: string): void {
-    if (this.docked?.paneId === paneId) this.setInput(text);
+    this.composeDrafts.set(paneId, text);
+    if (this.docked?.paneId === paneId) this.setInput(text, false);
   }
 
-  /** 입력창 글을 바꾸고 높이를 글에 맞춘다. */
-  private setInput(text: string): void {
+  /** 현재 도크의 입력창 내용을 초안 저장소에 반영한다. 비었거나 공백뿐이면 지운다. */
+  private saveComposeDraft(): void {
+    if (!this.docked) return;
+    this.composeDrafts.set(this.docked.paneId, this.input.value);
+  }
+
+  /** 입력창 글을 바꾸고 높이를 글에 맞춘다. persist 가 true 면 현재 도크의 초안도 갱신한다. */
+  private setInput(text: string, persist = true): void {
     this.input.value = text;
-    fitCompose(this.input);
+    fitCompose(this.input, true);
     this.capInput();
+    if (persist) this.saveComposeDraft();
   }
 
   /**
@@ -1259,19 +1272,21 @@ export class DetailPanel {
   // ── 도크 ───────────────────────────────────────────────────────────────────────────────────
 
   private setDock(target: { paneId: string; agent: boolean } | null): void {
-    const same = target?.paneId === this.docked?.paneId && target?.agent === this.docked?.agent;
+    const prev = this.docked;
+    const same = target?.paneId === prev?.paneId && target?.agent === prev?.agent;
+    if (!same && prev) this.composeDrafts.set(prev.paneId, this.input.value);
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
     if (same || !target) return;
     this.closeSkills();
-    this.setInput("");
     this.clearShots();
     const touch = target.agent && touchFirst.matches;
     this.input.placeholder = !target.agent ? t("Enter 실행") : touch ? t("Enter 줄바꿈 · 보내기 단추로 전송") : t("Enter 전송 · Shift+Enter 줄바꿈");
     this.input.enterKeyHint = touch ? "enter" : target.agent ? "send" : "go";
     this.sendBtn.textContent = target.agent ? t("보내기") : t("실행");
     this.setNote("", "");
+    this.setInput(this.composeDrafts.get(target.paneId) ?? "", false);
   }
 
   // ── 스킬 고르기 ────────────────────────────────────────────────────────────────────────────
@@ -1542,8 +1557,9 @@ export class DetailPanel {
         this.setNote("", "");
         this.open.screen = true;
       }
-      // 보내는 사이에 이어서 친 글이 있으면 그것은 남긴다.
-      if (still()) this.setInput(this.input.value.startsWith(text) ? this.input.value.slice(text.length) : this.input.value);
+      // 보내는 사이에 이어서 친 글이 있으면 그것은 남긴다. 전송 중 다른 세션으로 옮겼더라도 보낸 몫은 초안에서 덜어 낸다.
+      if (still()) this.setInput(remainingAfterSubmit(this.input.value, text));
+      else this.composeDrafts.consumeSent(target.paneId, text);
     } catch (e) {
       if (e instanceof ApiError && e.code === "agent_blocked") {
         this.setNote(t("에이전트가 질문에 대한 답을 기다리는 중입니다. 화면의 선택지를 위 키로 먼저 눌러 주세요."), "err");
