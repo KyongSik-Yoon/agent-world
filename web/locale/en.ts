@@ -552,4 +552,8 @@ export const en: Record<string, string> = {
   "끄면 /twin 자동 접두사를 해제합니다": "Turn off automatic /twin prefix",
   "켜면 보내는 지시 앞에 자동으로 /twin 을 붙입니다": "Turn on automatic /twin prefix for prompts",
   "Twin 모드 변경 실패": "Could not change Twin mode",
+
+  // ── 읽기·리뷰 창 슬래시 스킬 맨 앞 전송 ──
+  "스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다": "Placed at the very top of the prompt so the skill is invoked",
+  "{cmd} 맨 앞 전송": "{cmd} sent first",
 };

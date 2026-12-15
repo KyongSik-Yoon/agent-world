@@ -480,6 +480,20 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
       const codexSent = calls.find((c) => c.method === "agent.prompt")?.params.text as string;
       expect(codexSent.endsWith("-pasted-prompt.txt")).toBe(true);
       expect(await Bun.file(codexSent).text()).toBe(bigLog);
+
+      // 슬래시 스킬로 시작하는 대용량 프롬프트는 `/스킬 <파일경로>` 로 보내 호출이 유지된다.
+      calls.length = 0;
+      const slashBig = `/kickoff 댓글 반영\n\n${bigLog}`;
+      const resSlash = await routes["/api/prompt"]!.POST!(
+        new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "codex", text: slashBig }) }),
+      );
+      expect(resSlash.status).toBe(200);
+      expect((await resSlash.json()) as { convertedFile?: boolean }).toMatchObject({ ok: true, convertedFile: true });
+      const slashSent = calls.find((c) => c.method === "agent.prompt")?.params.text as string;
+      expect(slashSent.startsWith("/kickoff ")).toBe(true);
+      const slashPath = slashSent.slice("/kickoff ".length);
+      expect(slashPath.endsWith("-pasted-prompt.txt")).toBe(true);
+      expect(await Bun.file(slashPath).text()).toBe(`댓글 반영\n\n${bigLog}`);
     } finally {
       if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = prevCache;

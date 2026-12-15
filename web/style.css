@@ -3158,12 +3158,18 @@ dialog.dlg p.plan-note {
 }
 
 .plan-foot {
+  position: relative;
   display: flex;
   flex: none;
   align-items: center;
   gap: 12px;
   padding: 10px 12px 10px 16px;
   border-top: 1px solid var(--line);
+}
+
+.plan-foot .skill-pop {
+  left: 12px;
+  right: 12px;
 }
 
 .plan-foot .plan-note {
@@ -3199,6 +3205,20 @@ dialog.dlg p.plan-note {
 }
 
 .plan-count[hidden] {
+  display: none;
+}
+
+.plan-slash {
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  font: 600 11px var(--mono);
+  white-space: nowrap;
+}
+
+.plan-slash[hidden] {
   display: none;
 }
 

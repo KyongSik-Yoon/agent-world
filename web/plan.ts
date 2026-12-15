@@ -17,12 +17,14 @@
 // 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
 // 진행하라고 함께 싣는다. 보고서·답한 아티팩트·desk-look 문서·마지막 응답은 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
 import type { ActivityPageItem } from "../shared/activity.ts";
+import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { type Range, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
+import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
+import { SkillPicker, supportsSkills } from "./skills.ts";
 
 interface Plan {
   name: string;
@@ -134,7 +136,8 @@ export class PlanReader {
   private locked = false;
   /** 에이전트·글 종류마다 적던 것 — 창을 닫았다 열어도 남는다. 다른 카드나 새 판이면 줄 댓글은 버린다(줄 번호가 옛 글의 것이다). */
   private readonly drafts = new Map<string, Draft>();
-  private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve?: HTMLButtonElement; count: HTMLElement; error: HTMLElement } | undefined;
+  private skills: SkillPicker | undefined;
+  private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve?: HTMLButtonElement; count: HTMLElement; slash: HTMLElement; error: HTMLElement } | undefined;
   /** 닫힌 뒤에 부른다 — 전체 화면이 열려 있으면 입력을 다시 그리로 돌린다. */
   onClose: (() => void) | undefined;
   /** 이 월드가 pane 을 조작할 수 있는지(보기 전용이 아닌지). */
@@ -291,8 +294,13 @@ export class PlanReader {
       e.stopPropagation();
       this.onKey(e, a);
     });
-    // 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
+    // 스킬 목록이나 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
     dlg.addEventListener("cancel", (e) => {
+      if (this.skills?.isOpen) {
+        e.preventDefault();
+        this.skills.close();
+        return;
+      }
       if (!this.pick) return;
       e.preventDefault();
       this.setPick(undefined);
@@ -345,6 +353,8 @@ export class PlanReader {
       this.cmtEls = [];
       this.editRow = undefined;
       this.hot = this.gut = undefined;
+      this.skills?.close();
+      this.skills = undefined;
       this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
       this.onClose?.();
     });
@@ -370,13 +380,30 @@ export class PlanReader {
       "aria-label": comment ? t("코멘트") : t("고칠 점"),
     });
     note.value = this.draft().text;
+    const skills =
+      !plan && supportsSkills(a.vendor)
+        ? new SkillPicker(note, {
+            availableHeight: () => (this.body?.clientHeight ?? 280) - 16,
+            onPick: (value) => {
+              note.value = value;
+              this.draft().text = value;
+              this.updateFoot();
+            },
+          })
+        : undefined;
+    skills?.setAgent(a.id);
+    this.skills = skills;
     note.addEventListener("input", () => {
       this.draft().text = note.value;
+      this.skills?.update();
       this.updateFoot();
     });
+    note.addEventListener("blur", () => this.skills?.close());
     // Ctrl/⌘+Enter 로 보낸다. 그냥 Enter 는 줄바꿈이다 — 여러 줄로 적는 일이 많다.
     note.addEventListener("keydown", (e) => {
+      if (this.skills?.onKey(e)) return;
       if ((e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter") && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+        this.skills?.close();
         e.preventDefault();
         void this.send(a);
       }
@@ -399,10 +426,11 @@ export class PlanReader {
         : h("button", { class: "btn primary", type: "button", title: t("승인한다는 지시를 보냅니다. 적은 것이 있으면 반영해 진행하라고 함께 보냅니다") }, icon("check"), h("span", {}, t("승인하고 진행")));
     approve?.addEventListener("click", () => (plan ? this.onApprove?.(a) : void this.send(a, true)));
     const count = h("span", { class: "plan-count", hidden: "" });
+    const slash = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
     const error = h("p", { class: "rv-error", role: "alert", hidden: "" });
-    this.ui = { lineBtn, note, send, approve, count, error };
+    this.ui = { lineBtn, note, send, approve, count, slash, error };
     this.updateFoot();
-    return h("footer", { class: "plan-foot rv-foot" }, error, note, h("div", { class: "plan-acts" }, count, send, approve ?? null));
+    return h("footer", { class: "plan-foot rv-foot" }, skills?.el ?? null, error, note, h("div", { class: "plan-acts" }, slash, count, send, approve ?? null));
   }
 
   /** 현재 글의 판 식별자. */
@@ -440,6 +468,10 @@ export class PlanReader {
     const ready = this.mode === "plan" ? this.plan?.card !== undefined : this.plan !== undefined;
     ui.count.hidden = n === 0;
     ui.count.textContent = t("줄 댓글 {n}개", { n });
+    const slash = this.mode !== "plan" ? parseLeadingSlash(d.text) : undefined;
+    const promoted = slash !== undefined && (n > 0 || this.kind === "doc" || this.kind === "artifact");
+    ui.slash.hidden = !promoted;
+    if (promoted) ui.slash.textContent = t("{cmd} 맨 앞 전송", { cmd: slash.command });
     ui.send.disabled = this.locked || this.sending || !ready || (!d.text.trim() && n === 0);
     ui.send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : this.mode === "comment" ? t("코멘트 보내기") : t("고쳐 달라고 하기");
     // 승인 카드의 승인은 키 하나라 글을 기다리지 않는다. AGY 의 승인은 지시라 받은 글이 있어야 무엇을 승인하는지 안다.
@@ -846,20 +878,19 @@ export class PlanReader {
     const plan = this.plan;
     const comment = this.mode === "comment";
     if (!ui || !plan || !this.onArtifactSend || this.sending || (approve ? ui.approve?.disabled !== false : ui.send.disabled)) return;
-    const body = this.compose();
-    const text =
+    const d = this.draft();
+    const hasContent = d.notes.length > 0 || d.text.trim().length > 0;
+    const head =
       this.kind === "reply" || this.kind === "activity"
-        ? body
-        : (() => {
-            const head = comment
-              ? t("{name} 에 대한 코멘트입니다.", { name: plan.name })
-              : approve
-                ? body
-                  ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
-                  : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
-                : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
-            return body ? `${head}\n\n${body}` : head;
-          })();
+        ? undefined
+        : comment
+          ? t("{name} 에 대한 코멘트입니다.", { name: plan.name })
+          : approve
+            ? hasContent
+              ? t("{name} 확인했습니다. 승인합니다 — 아래를 반영해 진행해 주세요.", { name: plan.name })
+              : t("{name} 확인했습니다. 승인합니다 — 이대로 진행해 주세요.", { name: plan.name })
+            : t("{name} 에 고칠 점이 있습니다. 아래를 반영해 글을 고친 뒤 다시 승인을 청해 주세요.", { name: plan.name });
+    const text = composeArtifactPrompt(this.kind, plan.name, plan.text, d.notes, d.text, head);
     if (!text) return;
     if (text.length > MAX_REVISE) {
       this.showError(t("고칠 점이 너무 깁니다."));
@@ -993,6 +1024,7 @@ export class PlanReader {
     const ui = this.ui;
     if (!ui) return;
     this.locked = true;
+    this.skills?.setAgent(null);
     ui.note.readOnly = true;
     ui.lineBtn.disabled = true;
     ui.note.closest("footer")?.before(h("p", { class: "plan-note", role: "status" }, t("다른 곳에서 이미 답한 글입니다. 적은 것은 복사해 두고, 닫은 뒤 입력줄로 보내세요.")));

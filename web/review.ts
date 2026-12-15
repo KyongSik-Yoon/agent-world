@@ -3,10 +3,12 @@
 // desk-review 의 simplify-review 는 결과를 터미널 옆 패널에 그린다 — 휴대폰에서는 그 패널을 볼 수 없다. 보고는 로그에
 // 도구 입력으로 남으므로(server/review.ts) 받아서 따로 그린다. 위에서부터 사람이 정할 것(남은 결함) → 이미 된 것 →
 // 버린 것 순이다. 남은 결함과 넘긴 정리는 골라서 "고쳐 줘" 지시로 그 pane 에 보낸다.
+import { composeWithLeadingSlash, parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView, ReviewItem, ReviewReport } from "../shared/types.ts";
 import { get } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
 import { t } from "./i18n.ts";
+import { SkillPicker, supportsSkills } from "./skills.ts";
 
 /** 의견을 다는 자리: 보고 안의 항목 차례, 또는 글 묶음. */
 type NoteKey = number | "unverified" | "next";
@@ -48,6 +50,8 @@ export class ReviewReader {
   private sending = false;
   private sendBtn: HTMLButtonElement | undefined;
   private note: HTMLTextAreaElement | undefined;
+  private slashBadge: HTMLElement | undefined;
+  private skills: SkillPicker | undefined;
   private report: ReviewReport | undefined;
   private error: HTMLElement | undefined;
   /** 닫힌 뒤에 부른다. */
@@ -68,7 +72,7 @@ export class ReviewReader {
     // 앞 창에서 적던 말·보내던 상태는 이 창의 것이 아니다 — 다른 에이전트에게 새어 가지 않게 비운다.
     this.pickedFor = 0;
     this.sending = false;
-    this.note = this.sendBtn = this.error = this.report = undefined;
+    this.note = this.sendBtn = this.error = this.report = this.slashBadge = this.skills = undefined;
     const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
     const body = h("div", { class: "plan-body rv-body", tabindex: "-1" }, h("p", { class: "plan-wait" }, t("리뷰 보고를 읽는 중…")));
     const foot = h("footer", { class: "plan-foot rv-foot" });
@@ -86,15 +90,22 @@ export class ReviewReader {
     dlg.addEventListener("keydown", (e) => {
       e.stopPropagation();
       if ((e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter") && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+        this.skills?.close();
         e.preventDefault();
         void this.send();
       }
     });
+    dlg.addEventListener("cancel", (e) => {
+      if (!this.skills?.isOpen) return;
+      e.preventDefault();
+      this.skills.close();
+    });
     dlg.addEventListener("close", () => {
       dlg.remove();
       if (this.dlg !== dlg) return;
+      this.skills?.close();
       this.dlg = this.body = this.foot = this.agent = undefined;
-      this.note = this.sendBtn = this.error = this.report = undefined;
+      this.note = this.sendBtn = this.error = this.report = this.slashBadge = this.skills = undefined;
       this.onClose?.();
     });
     document.body.append(dlg);
@@ -258,7 +269,8 @@ export class ReviewReader {
     if (!foot) return;
     this.report = report;
     if (!canPick) {
-      this.sendBtn = this.note = this.error = undefined;
+      this.skills?.close();
+      this.sendBtn = this.note = this.error = this.slashBadge = this.skills = undefined;
       foot.replaceChildren(h("span", { class: "plan-note" }, t("읽기만 하는 창입니다. 고치게 하려면 터미널에서 답하세요.")));
       return;
     }
@@ -266,13 +278,45 @@ export class ReviewReader {
     const draft = this.note?.value ?? "";
     const note = h("textarea", { class: "rv-note", rows: "1", placeholder: t("덧붙일 말 (선택)"), "aria-label": t("덧붙일 말 (선택)") });
     note.value = draft;
+    const agent = this.agent;
+    const skills =
+      agent && supportsSkills(agent.vendor)
+        ? new SkillPicker(note, {
+            availableHeight: () => (this.body?.clientHeight ?? 280) - 16,
+            onPick: (value) => {
+              note.value = value;
+              this.updateSlash();
+            },
+          })
+        : undefined;
+    if (agent) skills?.setAgent(agent.id);
+    note.addEventListener("input", () => {
+      this.skills?.update();
+      this.updateSlash();
+    });
+    note.addEventListener("blur", () => this.skills?.close());
+    note.addEventListener("keydown", (e) => {
+      if (this.skills?.onKey(e)) return;
+    });
     const send = h("button", { class: "btn primary", type: "button" }, icon("enter"), h("span", {}));
     send.addEventListener("click", () => void this.send());
+    const slashBadge = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
     this.note = note;
     this.sendBtn = send;
+    this.slashBadge = slashBadge;
+    this.skills = skills;
     this.error = h("p", { class: "rv-error", role: "alert", hidden: "" });
-    foot.replaceChildren(this.error, note, send);
+    foot.replaceChildren(...(skills ? [skills.el] : []), this.error, note, h("div", { class: "plan-acts" }, slashBadge, send));
     this.updateSend();
+    this.updateSlash();
+  }
+
+  private updateSlash(): void {
+    const badge = this.slashBadge;
+    if (!badge) return;
+    const slash = parseLeadingSlash(this.note?.value ?? "");
+    badge.hidden = !slash;
+    if (slash) badge.textContent = t("{cmd} 맨 앞 전송", { cmd: slash.command });
   }
 
   private updateSend(): void {
@@ -307,8 +351,9 @@ export class ReviewReader {
     const note = this.note?.value.trim();
     const out = picked.length > 0 ? [t("방금 리뷰 보고에서 아래 {n}건을 고쳐 줘.", { n: picked.length }), ...lines] : [];
     if (others.length > 0) out.push(...(out.length > 0 ? ["", t("아래는 고치라는 게 아니라 항목에 단 의견이야.")] : [t("방금 리뷰 보고의 항목에 의견을 달았어.")]), ...others);
-    if (note) out.push("", note);
-    return out.join("\n");
+    const base = out.join("\n");
+    if (!note) return base;
+    return composeWithLeadingSlash(note, base) ?? (base ? `${base}\n\n${note}` : note);
   }
 
   private async send(): Promise<void> {

@@ -30,6 +30,7 @@ import {
   type Kind,
 } from "./herdr.ts";
 import { isLargeText } from "../shared/paste.ts";
+import { parseLeadingSlash, splitLargeSlashPrompt } from "../shared/slash.ts";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { agy } from "./adapters/agy.ts";
 import { codex } from "./adapters/codex.ts";
@@ -833,14 +834,16 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (!prompt.trim() && files.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
       let convertedFile = false;
       // 모바일 키보드·모달·구버전 탭 등 어떤 경로로든 긴 평문이 들어오면 서버가 직접 .txt 파일로 저장해 PTY 병목을 막는다.
+      // 맨 앞이 슬래시 스킬 호출이면 스킬 토큰은 파일 밖으로 남겨 호출이 깨지지 않게 한다.
       if (isLargeText(prompt)) {
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
         await refuseIfAsking(paneId);
-        const saved = await saveFile(ENCODER.encode(prompt), "pasted-prompt.txt");
+        const split = splitLargeSlashPrompt(prompt);
+        const saved = await saveFile(ENCODER.encode(split ? split.body : prompt), "pasted-prompt.txt");
         const resolved = await filePath(saved.id);
         if (resolved) {
           files.push(resolved);
-          prompt = "";
+          prompt = split ? split.prefix : "";
           convertedFile = true;
         }
       }
@@ -853,7 +856,18 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
         await refuseIfAsking(paneId);
         // 경로를 글 끝에 실으면 에이전트가 제 도구로 그 파일을 연다.
-        const withPaths = (paths: string[]): string => (paths.length > 0 ? [prompt.trim(), ...paths].filter(Boolean).join("\n") : prompt);
+        // 단독 `/스킬` 뒤에는 공백 한 칸으로 첫 경로를 이어 슬래시 인자 파싱이 깨지지 않게 한다.
+        const withPaths = (paths: string[]): string => {
+          if (paths.length === 0) return prompt;
+          const head = prompt.trim();
+          if (!head) return paths.join("\n");
+          const slash = parseLeadingSlash(head);
+          if (slash && !slash.inlineArgs && !slash.tail) {
+            const [first, ...rest] = paths;
+            return rest.length > 0 ? `${head} ${first}\n${rest.join("\n")}` : `${head} ${first}`;
+          }
+          return [head, ...paths].join("\n");
+        };
         if (pane?.agent === "claude") {
           // Claude Code 는 이미지 경로만 붙여넣으면 그 파일을 읽어 [Image #N] 으로 단다. 새 번호가 장수만큼 보인 뒤에만 보낸다 —
           // 붙지 않았다면 입력창이 아닌 무언가(herdr 가 못 알아본 대화상자 등)가 떠 있는 것이라, Enter 가 엉뚱한 것을 누른다.

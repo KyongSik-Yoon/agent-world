@@ -1,4 +1,5 @@
 // 읽기 창(plan.ts)의 글 조립 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
+import { composeWithLeadingSlash } from "../shared/slash.ts";
 
 export type Range = { from: number; to: number };
 type Note = Range & { body: string };
@@ -17,7 +18,32 @@ export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply" | "acti
         ? "Comments on lines of the activity log entry (each quoting the lines as they were):"
         : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
   const body = [header, ...blocks].join("\n\n");
-  return wish ? `${body}\n\nAlso:\n\n${wish}` : body;
+  if (!wish) return body;
+  return composeWithLeadingSlash(wish, body, "Also:") ?? `${body}\n\nAlso:\n\n${wish}`;
+}
+
+/**
+ * 아티팩트·문서·마지막 응답·활동 로그의 최종 지시 글을 조립한다.
+ * 문서·아티팩트는 머리말(`head`)이 붙지만, 덧붙인 말이 `/스킬` 로 시작하면 머리말과 줄 댓글보다 맨 앞에 배치해 스킬 호출이 작동하게 한다.
+ */
+export function composeArtifactPrompt(
+  kind: "plan" | "artifact" | "doc" | "reply" | "activity",
+  name: string,
+  text: string,
+  notes: readonly Note[],
+  extra: string,
+  head?: string,
+): string {
+  if (!head || kind === "reply" || kind === "activity") return composeNotes(kind, name, text, notes, extra);
+  const wish = extra.trim();
+  const notesBody = composeNotes(kind, name, text, notes, "");
+  const context = notesBody ? `${head}\n\n${notesBody}` : head;
+  if (wish) {
+    const promoted = composeWithLeadingSlash(wish, context, "Also:");
+    if (promoted !== undefined) return promoted;
+  }
+  const body = composeNotes(kind, name, text, notes, extra);
+  return body ? `${head}\n\n${body}` : head;
 }
 
 export function lines(text: string): string[] {

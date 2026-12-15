@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composeNotes, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
+import { composeArtifactPrompt, composeNotes, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 
 describe("마지막 응답 줄 댓글 조합", () => {
   const reply = [
@@ -37,6 +37,38 @@ describe("마지막 응답 줄 댓글 조합", () => {
     const out = noteBlock("", { from: 1, to: 2, body: "코드 확인" }, ["```ts", "const x = 1;"]);
     expect(out).toStartWith("L1–2\n````\n");
     expect(out).toContain("\n````\n코드 확인");
+  });
+
+  test("추가 의견이 슬래시 스킬로 시작하면 줄 댓글보다 맨 앞에 배치한다", () => {
+    const note = [{ from: 3, to: 3, body: "40%로 낮춰 줘" }];
+    const solo = composeNotes("reply", "", reply, note, "/kickoff");
+    expect(solo).toStartWith("/kickoff Comments on lines of your last reply (each quoting the lines as they were):\n\nL3\n");
+    expect(solo).not.toContain("Also:");
+
+    const withArgs = composeNotes("reply", "", reply, note, "/kickoff 댓글 반영해서 브리프 잡아 줘");
+    expect(withArgs).toStartWith("/kickoff 댓글 반영해서 브리프 잡아 줘\n\nComments on lines of your last reply");
+
+    const multi = composeNotes("reply", "", reply, note, "/kickoff\n- NATS 는 그대로");
+    expect(multi).toStartWith("/kickoff Comments on lines of your last reply");
+    expect(multi).toEndWith("Also:\n\n- NATS 는 그대로");
+
+    // 파일 경로는 스킬로 오인하지 않고 기존처럼 Also: 뒤에 둔다.
+    const pathComment = composeNotes("reply", "", reply, note, "/etc/hosts 도 확인해 줘");
+    expect(pathComment).toStartWith("Comments on lines of your last reply");
+    expect(pathComment).toEndWith("Also:\n\n/etc/hosts 도 확인해 줘");
+  });
+
+  test("문서·아티팩트 코멘트에 슬래시 스킬을 쓰면 문서 머리말보다도 맨 앞에 배치한다", () => {
+    const head = "plan.md 에 대한 코멘트입니다.";
+    const solo = composeArtifactPrompt("doc", "plan.md", reply, [], "/sam-deslop", head);
+    expect(solo).toBe("/sam-deslop plan.md 에 대한 코멘트입니다.");
+
+    const withNotes = composeArtifactPrompt("doc", "plan.md", reply, [{ from: 2, to: 2, body: "명확히" }], "/sam-deslop 톤 부드럽게", head);
+    expect(withNotes).toStartWith("/sam-deslop 톤 부드럽게\n\nplan.md 에 대한 코멘트입니다.\n\nComments on lines of plan.md");
+
+    const normal = composeArtifactPrompt("doc", "plan.md", reply, [{ from: 2, to: 2, body: "명확히" }], "나머지 확인", head);
+    expect(normal).toStartWith("plan.md 에 대한 코멘트입니다.\n\nComments on lines of plan.md");
+    expect(normal).toEndWith("Also:\n\n나머지 확인");
   });
 });
 
