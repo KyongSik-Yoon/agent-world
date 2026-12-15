@@ -181,6 +181,8 @@ interface LogCache {
   botSpacer: HTMLLIElement;
   filterBar: HTMLElement;
   subBar: HTMLElement;
+  searchToggle: HTMLButtonElement;
+  searchBox: HTMLLabelElement;
   searchInput: HTMLInputElement;
   searchClear: HTMLButtonElement;
   resetBtn: HTMLButtonElement;
@@ -316,6 +318,8 @@ export class DetailPanel {
   private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
   /** 활동 로그 필터(칩 선택은 로컬 저장소에 기억, 검색어는 세션 내 임시 상태). */
   private logFilter: ActivityFilter = loadLogFilter();
+  /** 활동 로그 검색창을 사용자가 펼쳐 두었는지. 평소엔 닫아 대화창 외 입력란 노출을 피한다. */
+  private logSearchOpen = false;
   private logSearchTimer: ReturnType<typeof setTimeout> | undefined;
   /** 현재 선택된 에이전트의 실시간 누적 활동(최신순, SSE 16개 창 밖으로 밀려도 유지). */
   private logLive: Activity[] = [];
@@ -1135,6 +1139,7 @@ export class DetailPanel {
       clearTimeout(this.logSearchTimer);
       this.logSearchTimer = undefined;
       this.logFilter.query = "";
+      this.logSearchOpen = false;
       this.logLive = [];
       this.logLiveRev += 1;
       this.logLastRecent = null;
@@ -2320,11 +2325,20 @@ export class DetailPanel {
     clearTimeout(this.logSearchTimer);
     this.logSearchTimer = undefined;
     this.logFilter = emptyActivityFilter();
+    this.logSearchOpen = false;
     if (this.logCache) {
       this.logCache.searchInput.value = "";
       this.logCache.searchClear.hidden = true;
+      this.syncLogSearchOpen(this.logCache);
     }
     this.onLogFilterChange();
+  }
+
+  private syncLogSearchOpen(cache: LogCache): void {
+    const open = this.logSearchOpen || Boolean(this.logFilter.query) || Boolean(cache.searchInput.value);
+    cache.searchBox.hidden = !open;
+    cache.searchToggle.hidden = open;
+    cache.searchToggle.setAttribute("aria-expanded", String(open));
   }
 
   private buildLogFilters(cache: LogCache, fSig: string): void {
@@ -2627,7 +2641,7 @@ export class DetailPanel {
     const openState = this.logOpen ? `${this.logOpen}:${openGot?.text !== undefined ? "ok" : openGot?.error ? `err:${openGot.error}` : "wait"}` : "";
     const fSig = filterSig(this.logFilter);
     const olderSig = `${this.logOlder.length}:${this.logCursor ?? ""}:${this.logHasMore ? 1 : 0}:${this.logLoading ? 1 : 0}:${this.logLoadError ?? ""}:${this.logAutoPaused ? 1 : 0}`;
-    const sig = `${a.id}|${fSig}|${openState}|${this.logRevealKey ?? ""}|${olderSig}|${this.logLiveRev}`;
+    const sig = `${a.id}|${fSig}|${openState}|${this.logRevealKey ?? ""}|${olderSig}|${this.logLiveRev}|${this.logSearchOpen ? 1 : 0}`;
     if (this.logCache?.sig === sig) return this.logCache.el;
 
     let cache = this.logCache;
@@ -2635,6 +2649,17 @@ export class DetailPanel {
       const resetBtn = h("button", { class: "log-reset", type: "button", hidden: "" }, t("초기화"));
       resetBtn.addEventListener("click", () => this.resetLogFilter());
       const head = h("div", { class: "log-head" }, h("h3", {}, t("활동 로그")), resetBtn);
+      const searchToggle = h(
+        "button",
+        {
+          class: "log-search-toggle",
+          type: "button",
+          title: t("활동 로그 검색"),
+          "aria-label": t("활동 로그 검색"),
+          "aria-expanded": "false",
+        },
+        icon("search"),
+      );
       const searchInput = h("input", {
         class: "log-search-input",
         type: "search",
@@ -2648,9 +2673,9 @@ export class DetailPanel {
         { class: "log-search-clear", type: "button", hidden: "", title: t("검색어 지우기"), "aria-label": t("검색어 지우기") },
         icon("close"),
       );
-      const searchBox = h("label", { class: "log-search" }, icon("search"), searchInput, searchClear);
+      const searchBox = h("label", { class: "log-search", hidden: "" }, icon("search"), searchInput, searchClear);
       const filterBar = h("div", { class: "log-filters", role: "group", "aria-label": t("활동 필터") });
-      const toolbar = h("div", { class: "log-toolbar" }, searchBox, filterBar);
+      const toolbar = h("div", { class: "log-toolbar" }, searchToggle, searchBox, filterBar);
       const subBar = h("div", { class: "log-subfilters", role: "group", "aria-label": t("도구 필터"), hidden: "" });
       const list = h("ol", { class: "log" });
       const topSpacer = h("li", { class: "log-spacer", "aria-hidden": "true" });
@@ -2668,6 +2693,8 @@ export class DetailPanel {
         botSpacer,
         filterBar,
         subBar,
+        searchToggle,
+        searchBox,
         searchInput,
         searchClear,
         resetBtn,
@@ -2681,6 +2708,11 @@ export class DetailPanel {
         listTop: -1,
         clientH: 0,
       };
+      searchToggle.addEventListener("click", () => {
+        this.logSearchOpen = true;
+        this.syncLogSearchOpen(cache!);
+        searchInput.focus();
+      });
       searchInput.addEventListener("input", () => {
         searchClear.hidden = !searchInput.value;
         this.scheduleLogQuery(searchInput.value);
@@ -2689,22 +2721,31 @@ export class DetailPanel {
         searchClear.hidden = !searchInput.value;
         this.scheduleLogQuery(searchInput.value);
       });
+      searchInput.addEventListener("blur", () => {
+        if (!searchInput.value && !this.logFilter.query) {
+          this.logSearchOpen = false;
+          this.syncLogSearchOpen(cache!);
+        }
+      });
       searchInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.isComposing) {
           e.preventDefault();
           this.applyLogQuery(searchInput.value);
         } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
           if (searchInput.value) {
-            e.preventDefault();
-            e.stopPropagation();
             searchInput.value = "";
             searchClear.hidden = true;
             this.applyLogQuery("");
           } else {
-            searchInput.blur();
+            this.logSearchOpen = false;
+            this.syncLogSearchOpen(cache!);
+            searchToggle.focus();
           }
         }
       });
+      searchClear.addEventListener("pointerdown", (e) => e.preventDefault());
       searchClear.addEventListener("click", () => {
         searchInput.value = "";
         searchClear.hidden = true;
@@ -2736,6 +2777,7 @@ export class DetailPanel {
       cache.searchInput.value = this.logFilter.query ?? "";
       cache.searchClear.hidden = !cache.searchInput.value;
     }
+    this.syncLogSearchOpen(cache);
     this.buildLogFilters(cache, fSig);
 
     const filtered: ActivityPageItem[] = [];
