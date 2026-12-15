@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { claudeReader } from "./claude.ts";
+import { claudeReader, resolveContextWindow } from "./claude.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -238,5 +238,72 @@ describe("claudeReader 컴팩션 요약 및 다중 텍스트", () => {
       0,
     );
     expect(s.lastReply).toBe("첫 문단\n\n둘째 문단");
+  });
+});
+
+describe("resolveContextWindow", () => {
+  const dirs: string[] = [];
+  const prefix = "9f99b81506ec67cd";
+  const s1 = "12938b25-9edf-4ea0-9fc3-6e9fd5d6004e";
+  const s2 = "0a8031ae-42d3-4a90-bc12-7de6a59a02c6";
+  const s3 = "2d0c7a43-2952-425a-b7be-cb3021b07a8e";
+
+  afterEach(async () => {
+    while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  async function makeDir(files: Record<string, { model: string; window: number }>): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-ctx-"));
+    dirs.push(dir);
+    for (const [id, data] of Object.entries(files)) {
+      await writeFile(join(dir, `${prefix}-${id}.json`), JSON.stringify({ session_id: id, ...data }), "utf8");
+    }
+    return dir;
+  }
+
+  test("세션 파일 모델과 로그 모델이 같거나 [1m] 접미사만 다르면 세션 파일 창 크기를 쓴다", async () => {
+    const dir = await makeDir({
+      [s1]: { model: "claude-opus-5-5", window: 1_000_000 },
+      [s2]: { model: "claude-sonnet-4-6[1m]", window: 1_000_000 },
+    });
+    expect(await resolveContextWindow(s1, "claude-opus-5-5", { dir, prefix })).toBe(1_000_000);
+    expect(await resolveContextWindow(s2, "claude-sonnet-4-6", { dir, prefix })).toBe(1_000_000);
+  });
+
+  test("턴 단위 모델 덮어쓰기로 세션 모델과 로그 모델이 다르면 프로필 내 해당 모델 창 크기를 우선 사용한다", async () => {
+    const dir = await makeDir({
+      [s1]: { model: "claude-opus-5-5", window: 1_000_000 },
+      [s2]: { model: "claude-haiku-4-5", window: 200_000 },
+      [s3]: { model: "claude-fable-5-2", window: 1_000_000 },
+    });
+    expect(await resolveContextWindow(s1, "claude-haiku-4-5", { dir, prefix })).toBe(200_000);
+    expect(await resolveContextWindow(s1, "claude-fable-5-2", { dir, prefix })).toBe(1_000_000);
+  });
+
+  test("프로필에 아직 기록되지 않은 모델로 턴이 덮어쓰여도 이 세션의 statusLine 창 크기를 따른다", async () => {
+    const dir = await makeDir({
+      [s1]: { model: "claude-opus-5-5", window: 1_000_000 },
+    });
+    expect(await resolveContextWindow(s1, "claude-fable-5-2", { dir, prefix })).toBe(1_000_000);
+  });
+
+  test("세션 파일이 없으면 프로필의 정확히 일치하는 모델 창 크기만 쓰며 [1m]·충돌 값은 섞지 않는다", async () => {
+    const dir = await makeDir({
+      [s1]: { model: "claude-fable-5-2", window: 1_000_000 },
+      [s2]: { model: "claude-sonnet-4-6[1m]", window: 1_000_000 },
+    });
+    expect(await resolveContextWindow(s3, "claude-fable-5-2", { dir, prefix })).toBe(1_000_000);
+    expect(await resolveContextWindow(s3, "claude-sonnet-4-6", { dir, prefix })).toBeUndefined();
+
+    const conflictDir = await makeDir({
+      [s1]: { model: "claude-sonnet-4-6", window: 200_000 },
+      [s2]: { model: "claude-sonnet-4-6", window: 1_000_000 },
+    });
+    expect(await resolveContextWindow(s3, "claude-sonnet-4-6", { dir: conflictDir, prefix })).toBeUndefined();
+  });
+
+  test("statusline 파일이 전혀 없으면 undefined 를 돌려준다", async () => {
+    const dir = await makeDir({});
+    expect(await resolveContextWindow(s1, "claude-fable-5-2", { dir, prefix })).toBeUndefined();
   });
 });

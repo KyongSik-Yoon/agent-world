@@ -504,19 +504,33 @@ async function findSessionFile(sessionId: string): Promise<string | null> {
 
 /**
  * 문맥 창 크기. 로그에는 쓴 토큰만 있고 창 크기(20만·100만)는 없다. herdr 웹 UI 의 statusLine tee 를 깔아 두었으면,
- * Claude Code 가 statusLine 에 넘기는 창 크기를 세션마다 `~/.herdr/statusline-context/<프로필>-<세션>.json` 에 남긴다
- * (프로필은 Claude 설정 폴더 실경로의 sha256 앞 16자리). 없으면 모르는 채로 둔다 — 토큰 수만 보인다.
- * 이 파일은 세션의 첫 statusLine 때 한 번 쓰이고 덮어쓰이지 않는다. 세션 중에 /model 로 바꾸면 낡으므로, 적힌 모델이
- * 지금 모델과 다르면 믿지 않는다. 파일 부재는 짧게(5초), 성공한 값은 30초 간격으로만 다시 확인한다.
+ * Claude Code 가 statusLine 을 그릴 때마다 세션 파일 `~/.herdr/statusline-context/<프로필>-<세션>.json` 에
+ * 모델과 창 크기를 갱신한다(프로필은 Claude 설정 폴더 실경로의 sha256 앞 16자리).
+ *
+ * 다만 스킬 frontmatter 나 `skill-knobs` 같은 턴 단위 모델 덮어쓰기가 걸리면, 로그의 응답 모델은 덮어쓴 모델이지만
+ * statusLine 은 세션 기본 모델을 그대로 보고한다. 모델이 어긋날 때는:
+ *   1) `/model` 전환 직후일 수 있으므로 세션 파일 재확인 간격을 5초로 줄이고,
+ *   2) 같은 프로필의 다른 statusline 파일에서 그 모델의 창 크기가 한 값으로 확인되면 그 값을 쓰고,
+ *   3) 아직 단독 세션으로 본 적 없는 모델이면 이 세션의 live statusLine 창 크기를 그대로 따른다(터미널 상태줄과 같다).
  */
 const WINDOW_FILE_MAX = 4096;
+const WINDOW_SCAN_MAX = 128;
 interface WindowCacheEntry {
   checkedAt: number;
   mtimeMs?: number;
   value: { model: string; window: number } | null;
 }
 const windows = new Map<string, WindowCacheEntry>();
+interface ProfileWindowScan {
+  checkedAt: number;
+  models: Map<string, number | null>;
+}
+const profileWindowScans = new Map<string, ProfileWindowScan>();
 let profile: string | null | undefined;
+
+function statuslineDir(): string {
+  return join(homedir(), ".herdr", "statusline-context");
+}
 
 function claudeProfile(): string | null {
   if (profile !== undefined) return profile;
@@ -532,17 +546,33 @@ function claudeProfile(): string | null {
 /** `claude-opus-5-5[1m]` 와 `claude-opus-5-5` 를 같은 모델로 본다. */
 const baseModel = (model: string): string => model.replace(/\[[^\]]*\]$/, "");
 
-async function readStatusline(sessionId: string): Promise<{ model: string; window: number } | undefined> {
-  const prefix = SESSION_ID.test(sessionId) ? claudeProfile() : null;
+async function parseStatuslineFile(path: string): Promise<{ model: string; window: number } | null> {
+  try {
+    const body: unknown = JSON.parse(await readFile(path, "utf8"));
+    const w = isRecord(body) ? num(body.window) : undefined;
+    const m = isRecord(body) ? str(body.model) : undefined;
+    if (w && Number.isSafeInteger(w) && w > 0 && m) return { model: m, window: w };
+  } catch {
+    // 쓰는 중이거나 깨진 파일이면 모르는 것으로 둔다.
+  }
+  return null;
+}
+
+async function readStatusline(
+  sessionId: string,
+  opts?: { dir?: string; prefix?: string; expectedModel?: string },
+): Promise<{ model: string; window: number } | undefined> {
+  const prefix = opts?.prefix ?? (SESSION_ID.test(sessionId) ? claudeProfile() : null);
   if (!prefix) return undefined;
-  const path = join(homedir(), ".herdr", "statusline-context", `${prefix}-${sessionId}.json`);
+  const path = join(opts?.dir ?? statuslineDir(), `${prefix}-${sessionId}.json`);
   const now = Date.now();
   const cached = windows.get(path);
   if (cached) {
     if (cached.value === null) {
       if (now - cached.checkedAt < WINDOW_MISS_MS) return undefined;
-    } else if (now - cached.checkedAt < WINDOW_RECHECK_MS) {
-      return cached.value;
+    } else {
+      const mismatch = Boolean(opts?.expectedModel && baseModel(opts.expectedModel) !== baseModel(cached.value.model));
+      if (now - cached.checkedAt < (mismatch ? WINDOW_MISS_MS : WINDOW_RECHECK_MS)) return cached.value;
     }
   }
   let mtimeMs: number;
@@ -561,17 +591,44 @@ async function readStatusline(sessionId: string): Promise<{ model: string; windo
     cached.checkedAt = now;
     return cached.value;
   }
-  let value: { model: string; window: number } | null = null;
-  try {
-    const body: unknown = JSON.parse(await readFile(path, "utf8"));
-    const w = isRecord(body) ? num(body.window) : undefined;
-    const m = isRecord(body) ? str(body.model) : undefined;
-    if (w && Number.isSafeInteger(w) && w > 0 && m) value = { model: m, window: w };
-  } catch {
-    // 쓰는 중이거나 깨진 파일이면 모르는 것으로 둔다.
-  }
+  const value = await parseStatuslineFile(path);
   setBounded(windows, path, { checkedAt: now, mtimeMs, value }, WINDOW_CACHE_MAX);
   return value ?? undefined;
+}
+
+async function profileModelWindow(dir: string, prefix: string, model: string): Promise<number | undefined> {
+  const key = `${dir}\0${prefix}`;
+  const now = Date.now();
+  let scan = profileWindowScans.get(key);
+  if (!scan || now - scan.checkedAt >= WINDOW_RECHECK_MS) {
+    const models = new Map<string, number | null>();
+    try {
+      const names = (await readdir(dir))
+        .filter((n) => n.startsWith(`${prefix}-`) && n.endsWith(".json"))
+        .slice(0, WINDOW_SCAN_MAX);
+      await mapLimited(names, DISCOVER_CONCURRENCY, async (name) => {
+        const path = join(dir, name);
+        try {
+          const st = await stat(path);
+          if (!st.isFile() || st.size > WINDOW_FILE_MAX) return;
+        } catch {
+          return;
+        }
+        const entry = await parseStatuslineFile(path);
+        if (!entry) return;
+        // 정확한 모델 id 로만 묶는다 — `[1m]` 세션이 일반 모델의 기본 창 크기를 덮어쓰지 않게.
+        const prev = models.get(entry.model);
+        if (prev === undefined) models.set(entry.model, entry.window);
+        else if (prev !== entry.window) models.set(entry.model, null);
+      });
+    } catch {
+      // 디렉터리가 없거나 읽지 못하면 빈 캐시로 둔다.
+    }
+    scan = { checkedAt: now, models };
+    setBounded(profileWindowScans, key, scan, 16);
+  }
+  const known = scan.models.get(model);
+  return typeof known === "number" ? known : undefined;
 }
 
 interface SubagentDirCache {
@@ -581,10 +638,25 @@ interface SubagentDirCache {
 }
 const subagentCache = new Map<string, SubagentDirCache>();
 
+export async function resolveContextWindow(
+  sessionId: string,
+  model: string | undefined,
+  opts?: { dir?: string; prefix?: string },
+): Promise<number | undefined> {
+  const prefix = opts?.prefix ?? (SESSION_ID.test(sessionId) ? claudeProfile() : null);
+  if (!prefix) return undefined;
+  const dir = opts?.dir ?? statuslineDir();
+  const got = await readStatusline(sessionId, { dir, prefix, expectedModel: model });
+  if (got && (!model || baseModel(model) === baseModel(got.model))) return got.window;
+  if (model) {
+    const known = await profileModelWindow(dir, prefix, model);
+    if (known !== undefined) return known;
+  }
+  return got?.window;
+}
+
 async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
-  const got = await readStatusline(sessionId);
-  if (!got || (model && baseModel(model) !== baseModel(got.model))) return undefined;
-  return got.window;
+  return resolveContextWindow(sessionId, model);
 }
 
 async function sessionModel(sessionId: string): Promise<string | undefined> {
