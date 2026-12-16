@@ -17,7 +17,7 @@ import type { AskedQuestion } from "./ask.ts";
 import { AskingPanes, answerCard, type Card } from "./asking.ts";
 import { checkedOutBranch } from "./branch.ts";
 import { AgyDialogs } from "./dialog.ts";
-import { herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
+import { herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
 import { asText, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
@@ -79,6 +79,37 @@ const LOCAL_COMMAND =
 const STARTED_GRACE_MS = 15_000;
 /** 셸 실행 폴백으로 띄운 에이전트가 세션 파일을 끝내 만들지 못했을 때 빈 셸로 되돌리는 상한. */
 const SHELL_BOOT_TIMEOUT_MS = 65_000;
+/** 셸 폴백 pane 의 신뢰 프롬프트 감지를 위한 화면 폴링 간격(screenReader 미연결 시). */
+const SHELL_SCREEN_POLL_MS = 1_000;
+const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const SAKANA_TRUST_PROMPT = /Trust the contents of .+\?\s*\[y\/N\]/i;
+const SAKANA_TRUST_REJECTED = /repository prompts in .+ were not trusted/i;
+
+/**
+ * Sakana Code 최초 실행 시 신뢰하지 않은 저장소에서 띄우는 `[y/N]` 프롬프트와 거절 종료를 터미널 화면에서 판별한다.
+ */
+export function sakanaTrustState(screen: string): { state: "prompt"; detail: string } | { state: "rejected" } | undefined {
+  const lines = screen
+    .replace(ANSI_CSI, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return undefined;
+  const tail = lines.slice(-15);
+  let idx = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (SAKANA_TRUST_PROMPT.test(tail[i]!)) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return undefined;
+  const after = tail.slice(idx + 1);
+  if (after.some((line) => SAKANA_TRUST_REJECTED.test(line))) return { state: "rejected" };
+  // 프롬프트 뒤에 다른 출력이 많이 쌓였다면 프롬프트는 이미 지나간 것이다.
+  if (after.length > 2) return undefined;
+  return { state: "prompt", detail: tail[idx]! };
+}
 
 /**
  * 월드에서 멈춘 pane 이 이 안에 완료로 내려오면 확인한 것으로 적는다(stopRequested 참고). Esc 뒤 완료는 1초 안에 오고,
@@ -235,6 +266,8 @@ export class World {
   private readonly shellStoppedAt = new Map<string, number>();
   /** 셸 폴백 에이전트의 직전 계산 상태(`/api/stop` 확인용). */
   private readonly shellStatuses = new Map<string, AgentStatus>();
+  /** 셸 폴백 pane 의 최근 화면 캐시(세션 생성 전 신뢰 프롬프트 감지용). */
+  private readonly shellScreenCache = new Map<string, { at: number; screen: string }>();
   /** herdr 는 working 이라 하지만 카드를 띄워 답을 기다리는 pane 들. */
   private readonly asking = new AskingPanes();
   /** herdr 는 쉰다고 하지만 화면에 확인 창을 띄워 답을 기다리는 agy pane 들. */
@@ -665,12 +698,23 @@ export class World {
    * herdr 매니페스트가 없어 셸 실행 폴백으로 띄운 pane(예: Sakana Code)의 AgentView 를 조립한다.
    * 상태와 대화 요약은 세션 로그에서 읽고, 추후 herdr 가 네이티브로 인식하면 build() 에서 자동 전환한다.
    */
+  private async readShellScreen(paneId: string): Promise<string> {
+    const cached = this.screenReader?.(paneId);
+    if (cached !== undefined) return cached;
+    const now = Date.now();
+    const prev = this.shellScreenCache.get(paneId);
+    if (prev && now - prev.at < SHELL_SCREEN_POLL_MS) return prev.screen;
+    const screen = await herdrScreen(paneId).catch(() => "");
+    this.shellScreenCache.set(paneId, { at: now, screen });
+    return screen;
+  }
+
   private async shellPaneView(
     pane: HerdrPane,
     mark: ShellAgentMark,
     snap: HerdrSnapshot,
     usedSessions: Set<string>,
-  ): Promise<AgentView> {
+  ): Promise<AgentView | undefined> {
     const ws = snap.workspaces.find((w) => w.workspace_id === pane.workspace_id);
     const tab = snap.tabs.find((t) => t.tab_id === pane.tab_id);
     const vendor = mark.vendor.toLowerCase();
@@ -706,6 +750,17 @@ export class World {
         this.shellAgents.bindSession(pane.pane_id, sessionId);
         usedSessions.add(sessionId);
       }
+    }
+    let trustPrompt: string | undefined;
+    if (!sessionId && vendor === "sakana") {
+      const trust = sakanaTrustState(await this.readShellScreen(pane.pane_id));
+      if (trust?.state === "rejected") {
+        this.shellAgents.set(pane.pane_id, null);
+        this.shellStatuses.delete(pane.pane_id);
+        this.shellScreenCache.delete(pane.pane_id);
+        return undefined;
+      }
+      if (trust?.state === "prompt") trustPrompt = trust.detail;
     }
 
     let summary: LogSummary | undefined;
@@ -785,6 +840,10 @@ export class World {
         status = "idle";
         this.doneSeq.delete(pane.pane_id);
       }
+    } else if (trustPrompt) {
+      status = "blocked";
+      view.statusSource = "dialog";
+      view.pending = { tool: "Trust", detail: trustPrompt, asksUser: true, at: "" };
     }
     if (status !== "done") this.doneSeq.delete(pane.pane_id);
     view.status = status;
@@ -965,7 +1024,7 @@ export class World {
         if (nativeHosts.has(pane.pane_id)) continue;
         const mark = this.shellAgents.get(pane.pane_id);
         if (!mark) continue;
-        if (!mark.sessionId && shellNow - mark.startedAt > SHELL_BOOT_TIMEOUT_MS) {
+        if (!mark.sessionId && this.shellStatuses.get(pane.pane_id) !== "blocked" && shellNow - mark.startedAt > SHELL_BOOT_TIMEOUT_MS) {
           this.shellAgents.set(pane.pane_id, null);
           continue;
         }
@@ -976,6 +1035,7 @@ export class World {
       const shellViews: AgentView[] = [];
       for (const { pane, mark } of shellTargets) {
         const view = await this.shellPaneView(pane, mark, snap, usedSakana);
+        if (!view) continue;
         shellViews.push(view);
         agents.push(view);
         if (view.sessionId) {
@@ -1009,6 +1069,7 @@ export class World {
       this.dialogs.prune(alive);
       for (const id of this.shellStoppedAt.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellStoppedAt.delete(id);
       for (const id of this.shellStatuses.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellStatuses.delete(id);
+      for (const id of this.shellScreenCache.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellScreenCache.delete(id);
       for (const id of this.doneSeq.keys()) if (!alive.has(id)) this.doneSeq.delete(id);
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
       for (const id of this.firstPrompt.keys()) if (!alive.has(id)) this.firstPrompt.delete(id);

@@ -850,6 +850,9 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const files: Array<{ path: string; image: boolean }> = [];
       for (const id of ids) files.push((typeof id === "string" && (await filePath(id))) || reject(L("붙인 파일을 찾지 못했습니다. 다시 붙여 주세요.", "The attached file is gone. Attach it again."), 400));
       if (!prompt.trim() && files.length === 0) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
+      if (!pane && world.shellStatus?.(paneId) === "blocked") {
+        throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+      }
       let convertedFile = false;
       // 모바일 키보드·모달·구버전 탭 등 어떤 경로로든 긴 평문이 들어오면 서버가 직접 .txt 파일로 저장해 PTY 병목을 막는다.
       // 맨 앞이 슬래시 스킬 호출이면 스킬 토큰은 파일 밖으로 남겨 호출이 깨지지 않게 한다.
@@ -1208,6 +1211,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
       // Twin 모드는 Antigravity 전용이다 — 켜 두면 보내는 지시 앞에 `/twin ` 을 자동으로 붙인다.
       const twin = kind === "agy" && body.twin === true;
+      // Sakana Code 는 기본 전체 권한이 없어 사용자가 선택했을 때만 --yolo 를 넘긴다.
+      const yolo = kind === "sakana" && body.yolo === true;
+      if (yolo && !(args as string[]).some((a) => a === "--yolo" || a === "--permission-mode" || a.startsWith("--permission-mode="))) {
+        flags.push("--yolo");
+      }
       const fullArgs = [...flags, ...(args as string[])];
       const useShellFallback = SHELL_FALLBACK_KINDS.has(kind) && !(await herdrAgentKinds().catch((): string[] => [])).includes(kind);
       if (useShellFallback && (snap.agents.some((p) => p.pane_id === paneId && p.agent) || world.shellAgent?.(paneId))) {

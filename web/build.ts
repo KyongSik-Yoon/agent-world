@@ -104,6 +104,8 @@ interface FormParts {
   codeMode: HTMLInputElement;
   /** Antigravity 를 Twin 모드(`/twin ` 자동 접두사)로 띄울지. 다른 하네스에서는 꺼진 채 숨는다. */
   twin: HTMLInputElement;
+  /** Sakana Code 를 전체 권한(`--yolo`)으로 띄울지. 다른 하네스에서는 꺼진 채 숨는다. */
+  yolo: HTMLInputElement;
   pick: ModelPick;
   prompt: HTMLTextAreaElement;
   promptId: string;
@@ -499,6 +501,7 @@ export class Builder {
     const args = h("input", { type: "text", autocomplete: "off", spellcheck: "false", placeholder: t("예: --add-dir ~/notes") });
     const codeMode = h("input", { type: "checkbox" });
     const twin = h("input", { type: "checkbox" });
+    const yolo = h("input", { type: "checkbox" });
     const pick = this.modelPick("start");
     const promptId = `first-prompt-${++promptSeq}`;
     // 한 줄 칸에서 단추 옆에 서므로 안내는 짧게 쓰고, 긴 설명은 title 에 둔다.
@@ -514,6 +517,7 @@ export class Builder {
       // 하네스 전용 옵션은 다른 주민으로 바꾸면 켜 둔 것을 푼다.
       if (kind.value !== "claude") codeMode.checked = false;
       if (kind.value !== "agy") twin.checked = false;
+      if (kind.value !== "sakana") yolo.checked = false;
       void pick.load(kind.value);
       renamed.forEach((f) => f());
     };
@@ -542,7 +546,7 @@ export class Builder {
     prompt.addEventListener("input", () => box.scrollIntoView({ block: "nearest" }));
     return {
       box,
-      parts: { kind, name, args, codeMode, twin, pick, prompt, promptId, box, renamed: (f) => renamed.push(f) },
+      parts: { kind, name, args, codeMode, twin, yolo, pick, prompt, promptId, box, renamed: (f) => renamed.push(f) },
       chosen: () => kind.value !== "",
       steps: () => [starting(), t("에이전트가 준비되기를 기다리는 중…"), ...(prompt.value.trim() ? [t("첫 지시를 보내는 중…")] : [])],
       // 탭이나 스페이스를 열기 전에 부른다 — 이름이 틀렸는데 탭부터 열리지 않게.
@@ -551,7 +555,7 @@ export class Builder {
       },
       start: async (paneId, step) => {
         step(starting());
-        await post("/api/agent/start", { paneId, kind: kind.value, name: name.value, model: pick.model(), effort: pick.effort(), args: splitArgs(args.value), codeMode: codeMode.checked, twin: twin.checked });
+        await post("/api/agent/start", { paneId, kind: kind.value, name: name.value, model: pick.model(), effort: pick.effort(), args: splitArgs(args.value), codeMode: codeMode.checked, twin: twin.checked, yolo: yolo.checked });
         step(t("에이전트가 준비되기를 기다리는 중…"));
         const agent = await this.waitFor((s) => s.agents.find((a) => a.id === paneId && a.status !== "unknown"), READY_TIMEOUT_MS);
         if (!agent) throw new Error(t("에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요."));
@@ -589,9 +593,11 @@ export class Builder {
     // 그 세션에만 켠다 — 실행 인자로 넘기므로 하네스의 설정은 그대로다(server/models.ts codeModeFlags).
     const codeCheck = h("label", { class: "check", title: t("이 세션만 Code Mode 로 띄웁니다 — 하네스의 설정은 그대로입니다. Code Mode 에서는 Remote Control 이 연결되지 않습니다.") }, p.codeMode, t("Code Mode (실험 기능)"));
     const twinCheck = h("label", { class: "check", title: t("이 세션에 보내는 지시 앞에 자동으로 /twin 을 붙입니다 — 원격 Gemini 세션으로 보낼 때 씁니다.") }, p.twin, t("Twin 모드 (/twin)"));
+    const yoloCheck = h("label", { class: "check", title: t("이 세션에 --yolo 를 넘겨 확인 없이 모든 도구와 명령을 바로 실행합니다.") }, p.yolo, t("전체 권한 (--yolo)"));
     const syncCode = () => {
       codeCheck.hidden = p.kind.value !== "claude";
       twinCheck.hidden = p.kind.value !== "agy";
+      yoloCheck.hidden = p.kind.value !== "sakana";
     };
     p.renamed(syncCode);
     syncCode();
@@ -632,6 +638,7 @@ export class Builder {
       from ? field(t("새 브랜치"), p.branch!) : null,
       field(t("주민 (에이전트)"), p.kind),
       p.pick.el,
+      yoloCheck,
       more.btn,
       body,
       h("div", { class: "field" }, h("label", { for: p.promptId }, t("첫 지시")), p.box),

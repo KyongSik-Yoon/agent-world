@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { controlRoutes, shellQuote, withTwinPrefix } from "./control.ts";
 import type { ShellAgentMark } from "./seen.ts";
-import { World } from "./world.ts";
+import { sakanaTrustState, World } from "./world.ts";
 
 interface RpcCall {
   method: string;
@@ -924,5 +924,162 @@ describe("Sakana Code 셸 실행 폴백 및 자동 네이티브 전환", () => {
     expect(s5.agents[0]).toMatchObject({ id: "p1", vendor: "sakana", statusSource: "herdr" });
     expect(world.shellAgent("p1")).toBeUndefined();
   });
-});
 
+  test("sakanaTrustState 는 저장소 신뢰 프롬프트와 거절 종료를 정확히 구분한다", () => {
+    const promptScreen = [
+      "sam-p14s agent-world main > sakana",
+      "Sakana Code may behave in ways you do not intend because of this directory's settings (such as AGENTS.md).",
+      "Trust the contents of /home/sam/dev/git-repo/agent-world? [y/N]",
+    ].join("\n");
+    expect(sakanaTrustState(promptScreen)).toEqual({
+      state: "prompt",
+      detail: "Trust the contents of /home/sam/dev/git-repo/agent-world? [y/N]",
+    });
+
+    const rejectedScreen = [
+      promptScreen,
+      "hi",
+      "Error: repository prompts in /home/sam/dev/git-repo/agent-world were not trusted",
+      "sam-p14s agent-world main ×",
+    ].join("\n");
+    expect(sakanaTrustState(rejectedScreen)).toEqual({ state: "rejected" });
+
+    expect(sakanaTrustState("sam-p14s agent-world main > sakana\n")).toBeUndefined();
+  });
+
+  test("sakana --yolo 옵션은 선택 시에만 전달되고, 중복/permission-mode 지정 시 덮어쓰지 않으며, blocked 중 /api/prompt 를 막는다", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "agent-world-sakana-yolo-bin-"));
+    const sakanaBin = join(binDir, "sakana");
+    await writeFile(sakanaBin, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(sakanaBin, 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+    cleanups.push(async () => {
+      process.env.PATH = prevPath;
+      await rm(binDir, { recursive: true, force: true });
+    });
+
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "agent.list_manifests") return { result: { manifests: [{ agent: "claude" }] } };
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+              tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+              panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp/proj" }],
+              agents: [],
+            },
+          },
+        };
+      }
+      if (method === "pane.get_screen") return { result: { text: "sam > " } };
+      return { result: {} };
+    });
+
+    const shellMap = new Map<string, ShellAgentMark>();
+    let shellStatus: "unknown" | "blocked" | "idle" = "unknown";
+    const worldStub = {
+      isTwin: () => false,
+      setTwin: () => {},
+      agentStarted: () => {},
+      markSeen: () => false,
+      promptSent: () => {},
+      shellAgent: (id: string) => shellMap.get(id),
+      shellAgentStarted: (id: string, mark: ShellAgentMark) => shellMap.set(id, mark),
+      shellAgentRemoved: (id: string) => shellMap.delete(id),
+      shellStatus: () => shellStatus,
+    } as unknown as World;
+
+    const routes = makeRoutes(worldStub);
+
+    // 1) yolo: true → --yolo 포함
+    const r1 = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p1", kind: "sakana", name: "sakana-1", model: "fugu-max", effort: "high", args: [], yolo: true }),
+      }),
+    );
+    expect(r1.status).toBe(200);
+    expect(calls.find((c) => c.method === "pane.send_input" && typeof c.params.text === "string")?.params.text).toBe(
+      "sakana --model fugu-max --effort high --yolo",
+    );
+
+    // 2) 셸 폴백 에이전트가 신뢰 프롬프트(blocked) 대기 중이면 /api/prompt 를 409 agent_blocked 로 거절
+    shellStatus = "blocked";
+    const blockedPrompt = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "hi" }) }),
+    );
+    expect(blockedPrompt.status).toBe(409);
+    expect((await blockedPrompt.json()) as { code?: string }).toMatchObject({ code: "agent_blocked" });
+
+    // 3) 이미 --permission-mode=... 가 args 에 있으면 --yolo 를 중복 추가하지 않는다
+    shellMap.clear();
+    calls.length = 0;
+    const r2 = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p1", kind: "sakana", name: "sakana-2", args: ["--permission-mode=accept-edits"], yolo: true }),
+      }),
+    );
+    expect(r2.status).toBe(200);
+    expect(calls.find((c) => c.method === "pane.send_input" && typeof c.params.text === "string")?.params.text).toBe(
+      "sakana --permission-mode=accept-edits",
+    );
+  });
+
+  test("World 는 Sakana 저장소 신뢰 프롬프트를 blocked 로 감지하고, 거절 종료 시 셸 폴백을 정리한다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-trust-"));
+    const state = await mkdtemp(join(tmpdir(), "agent-world-state-"));
+    const project = await mkdtemp(join(tmpdir(), "agent-world-proj-"));
+    const prevHome = process.env.SAKANA_HOME;
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.SAKANA_HOME = home;
+    process.env.XDG_STATE_HOME = state;
+    cleanups.push(async () => {
+      if (prevHome === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevHome;
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await rm(home, { recursive: true, force: true });
+      await rm(state, { recursive: true, force: true });
+      await rm(project, { recursive: true, force: true });
+    });
+
+    await startMockHerdr(() => ({
+      result: {
+        snapshot: {
+          workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+          tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+          panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: project }],
+          agents: [],
+        },
+      },
+    }));
+
+    let screen = [
+      "Sakana Code may behave in ways you do not intend because of this directory's settings (such as AGENTS.md).",
+      `Trust the contents of ${project}? [y/N]`,
+    ].join("\n");
+    const world = new World(true);
+    world.setScreenReader((id) => (id === "p1" ? screen : undefined));
+    world.shellAgentStarted("p1", { vendor: "sakana", name: "sakana-1", startedAt: Date.now() });
+
+    const s1 = await world.snapshot();
+    expect(s1.agents).toHaveLength(1);
+    expect(s1.agents[0]).toMatchObject({
+      id: "p1",
+      vendor: "sakana",
+      status: "blocked",
+      statusSource: "dialog",
+      pending: { tool: "Trust", detail: `Trust the contents of ${project}? [y/N]`, asksUser: true },
+    });
+    expect(world.shellStatus("p1")).toBe("blocked");
+
+    // 사용자가 신뢰를 거절해 종료되면 셸 폴백 기록이 정리된다.
+    screen += `\nhi\nError: repository prompts in ${project} were not trusted\n`;
+    const s2 = await world.snapshot();
+    expect(s2.agents).toHaveLength(0);
+    expect(world.shellAgent("p1")).toBeUndefined();
+  });
+});

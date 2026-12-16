@@ -556,4 +556,8 @@ export const en: Record<string, string> = {
   // ── 읽기·리뷰 창 슬래시 스킬 맨 앞 전송 ──
   "스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다": "Placed at the very top of the prompt so the skill is invoked",
   "{cmd} 맨 앞 전송": "{cmd} sent first",
+
+  // ── Sakana Code 옵션 ──
+  "전체 권한 (--yolo)": "Full access (--yolo)",
+  "이 세션에 --yolo 를 넘겨 확인 없이 모든 도구와 명령을 바로 실행합니다.": "Passes --yolo to this session to run all tools and commands without confirmation.",
 };
