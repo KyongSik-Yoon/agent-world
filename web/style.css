@@ -1705,17 +1705,28 @@ kbd {
   flex: none;
   display: grid;
   place-items: center;
-  /* 한 줄짜리 블록의 높이를 다 쓴다 — 엄지로 누를 자리다. */
-  width: 34px;
-  height: 34px;
+  /* 한 줄짜리 블록의 높이에 맞춰 안쪽 여백·둥근 모서리를 둔다 — 포커스 테두리가 바깥 모서리에 잘리지 않게. */
+  width: 32px;
+  height: 32px;
+  margin: 4px 4px 4px 0;
   padding: 0;
   border: 0;
+  border-radius: 6px;
   background: none;
   color: var(--accent);
   cursor: pointer;
   user-select: none;
 }
-.prose .code.has-lang .code-copy { width: 30px; height: 28px; }
+.prose .code-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .prose .code-copy:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+}
+.prose .code.has-lang .code-copy { width: 28px; height: 24px; margin: 0; border-radius: 5px; }
 .prose .code-copy[data-copied="1"] { color: var(--done); }
 .prose .code-copy .ico { width: 14px; height: 14px; }
 
