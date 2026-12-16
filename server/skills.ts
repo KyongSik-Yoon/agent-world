@@ -415,10 +415,21 @@ export async function agySkills(cwd: string | undefined, lang?: Lang): Promise<S
 }
 
 const SAKANA_BUILTINS: Array<{ name: string; description: Text; hint?: Text }> = [
-  { name: "clear", description: L("대화를 비우고 새 대화를 시작합니다. 지금까지의 맥락은 사라집니다.", "Clear the conversation and start a new one. The context so far is dropped.") },
-  { name: "compact", description: L("대화를 요약해 맥락을 줄이고 이어서 일합니다.", "Summarize the conversation to free up context and keep going.") },
-  { name: "rename", description: L("이 대화의 이름을 바꿉니다.", "Rename this conversation."), hint: L("[이름]", "[name]") },
-  { name: "fork", description: L("현재 세션을 복제해 새 세션으로 이어 갑니다.", "Fork the current session into a new copy and continue.") },
+  { name: "help", description: L("명령어와 단축키 목록을 보여 줍니다.", "List the commands and keys.") },
+  { name: "status", description: L("세션·모델·작업 공간·권한 상태를 보여 줍니다.", "Show the session, model, workspace, and permissions.") },
+  { name: "usage", description: L("요금제 사용량과 초기화 시각을 보여 줍니다.", "Show plan usage and when the limits reset.") },
+  { name: "model", description: L("모델과 추론 수준을 바꿉니다.", "Switch the model and reasoning effort."), hint: L("[모델]", "[name]") },
+  { name: "effort", description: L("추론 수준을 바꿉니다.", "Switch the reasoning effort."), hint: L("[수준]", "[level]") },
+  { name: "compact", description: L("대화를 요약해 맥락을 줄이고 이어서 일합니다.", "Compact the conversation to free up context.") },
+  { name: "copy", description: L("마지막 응답을 클립보드에 복사합니다.", "Copy the last response to the clipboard.") },
+  { name: "edit", description: L("$VISUAL 또는 $EDITOR 로 프롬프트를 편집합니다.", "Edit the prompt in $VISUAL or $EDITOR."), hint: L("[초안]", "[seed]") },
+  { name: "clear", description: L("대화를 비우고 새 대화를 시작합니다. 지금까지의 맥락은 사라집니다.", "Clear the screen and start a new chat.") },
+  { name: "resume", description: L("이 작업 공간의 지난 세션을 다시 엽니다.", "Reopen a past session in this workspace.") },
+  { name: "fork", description: L("현재 세션을 복제해 새 세션으로 이어 갑니다.", "Continue in a copy of this session.") },
+  { name: "rename", description: L("이 대화의 이름을 바꿉니다.", "Name this session so /resume can find it."), hint: L("[이름]", "[name]") },
+  { name: "login", description: L("로그인하고 이 PC 에 API 키를 저장합니다.", "Sign in and store an API key on this machine.") },
+  { name: "logout", description: L("로그아웃하고 저장된 API 키를 지웁니다.", "Sign out and remove the stored API key.") },
+  { name: "exit", description: L("Sakana Code 를 종료합니다(별칭: /quit).", "Quit Sakana Code (alias: /quit).") },
 ];
 
 const SAKANA_PROJECT_DIRS = [".sakana", ".agents"];

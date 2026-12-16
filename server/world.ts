@@ -73,7 +73,7 @@ const FIRST_PROMPT_HOLD_MS = 45_000;
  * 특히 `/clear` 는 기존 세션에서도 응답 없는 새 빈 세션을 열어 그 함정에 바로 걸린다.
  */
 const LOCAL_COMMAND =
-  /^(\s*!|\s*\/(clear|reset|new|context|cost|status|model|effort|help|memory|config|mcp|doctor|permissions|login|logout|rename|copy|export|exit|quit|theme|vim|ide|hooks|agents|skills|plugin|plugins|stats|usage|fast|plan|voice|rc|remote-control|resume|rewind|tasks|todos|add-dir|color|keybindings|statusline|output-style)(\s|$))/i;
+  /^(\s*!|\s*\/(clear|reset|new|context|cost|status|model|effort|help|memory|config|mcp|doctor|permissions|login|logout|rename|copy|export|exit|quit|theme|vim|ide|hooks|agents|skills|plugin|plugins|stats|usage|fast|plan|voice|rc|remote-control|resume|fork|edit|rewind|tasks|todos|add-dir|color|keybindings|statusline|output-style)(\s|$))/i;
 
 /** 에이전트 시작 직후 herdr 감지 전환 중 스냅샷에서 잠깐 빠져도 고른 모델·수준을 지우지 않는 여유. */
 const STARTED_GRACE_MS = 15_000;

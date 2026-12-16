@@ -113,8 +113,9 @@ describe("sakanaSkills", () => {
     const list = await sakanaSkills(sub, "ko");
     const byName = new Map(list.map((s) => [s.name, s]));
 
-    expect(byName.has("clear")).toBe(true);
-    expect(byName.has("fork")).toBe(true);
+    for (const cmd of ["help", "status", "usage", "model", "effort", "compact", "copy", "edit", "clear", "resume", "fork", "rename", "login", "logout", "exit"]) {
+      expect(byName.has(cmd)).toBe(true);
+    }
     expect(byName.get("overlap")?.description).toBe("프로젝트 sakana 버전");
     expect(byName.get("personal")?.description).toBe("개인 sakana 스킬");
     expect(byName.get("global-shared")?.description).toBe("전역 공용 스킬");
