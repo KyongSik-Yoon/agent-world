@@ -13,7 +13,7 @@ const skillLoading = new Set<string>();
 
 /** 빗금(`/이름`) 스킬 자동완성을 지원하는 하네스인지. */
 export function supportsSkills(vendor: string): boolean {
-  return vendor === "claude" || vendor === "agy";
+  return vendor === "claude" || vendor === "agy" || vendor === "sakana";
 }
 
 /** 사라진 에이전트의 스킬 캐시를 비운다. */

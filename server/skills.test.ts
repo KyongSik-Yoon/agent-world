@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agySkills } from "./skills.ts";
+import { agySkills, sakanaSkills } from "./skills.ts";
 
 async function writeSkill(root: string, dir: string, body: string): Promise<void> {
   const full = join(root, "skills", dir);
@@ -79,5 +79,44 @@ describe("agySkills", () => {
 
     expect(names.has("fake-skill")).toBe(true);
     expect(names.has("global-shared")).toBe(false);
+  });
+});
+
+describe("sakanaSkills", () => {
+  const prevHome = process.env.HOME;
+  const prevSakanaHome = process.env.SAKANA_HOME;
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevSakanaHome === undefined) delete process.env.SAKANA_HOME;
+    else process.env.SAKANA_HOME = prevSakanaHome;
+    while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  test("프로젝트(.sakana/.agents)·개인(~/.sakana)·전역 공용(~/.agents) 우선순위로 스킬과 내장 명령을 모은다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-skills-"));
+    dirs.push(home);
+    const project = join(home, "repo");
+    const sub = join(project, "sub");
+    await mkdir(sub, { recursive: true });
+
+    await writeSkill(join(project, ".sakana"), "overlap", "---\nname: overlap\ndescription: 프로젝트 sakana 버전\n---\n");
+    await writeSkill(join(project, ".agents"), "overlap", "---\nname: overlap\ndescription: 프로젝트 agents 버전\n---\n");
+    await writeSkill(join(home, ".sakana"), "personal", "---\nname: personal\ndescription: 개인 sakana 스킬\n---\n");
+    await writeSkill(join(home, ".agents"), "global-shared", "---\nname: global-shared\ndescription: 전역 공용 스킬\n---\n");
+
+    process.env.HOME = home;
+    delete process.env.SAKANA_HOME;
+
+    const list = await sakanaSkills(sub, "ko");
+    const byName = new Map(list.map((s) => [s.name, s]));
+
+    expect(byName.has("clear")).toBe(true);
+    expect(byName.has("fork")).toBe(true);
+    expect(byName.get("overlap")?.description).toBe("프로젝트 sakana 버전");
+    expect(byName.get("personal")?.description).toBe("개인 sakana 스킬");
+    expect(byName.get("global-shared")?.description).toBe("전역 공용 스킬");
   });
 });
