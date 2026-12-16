@@ -11,13 +11,15 @@ const CLAWD_BODY = "M8 11H34V19H38V23H34V31H31.5V27H30V31H27.5V27H14.5V31H12V27H
 const AGY_ARCH =
   "M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z";
 const SAKANA_BODY =
-  "M56.5 34C53.2 24.4 43.2 19.2 31.8 20.6C24.8 21.5 20.2 26.8 18.2 31.4C17.4 33.1 17.4 34.9 18.2 36.6C20.2 41.2 24.8 46.5 31.8 47.4C43.2 48.8 53.2 43.6 56.5 34Z";
+  "M53.5 34.5C53.5 24.5 45.2 17.5 34.8 17.5C24.4 17.5 16.5 24.8 16.5 34.5C16.5 44.2 24.6 50.8 35.2 50.8C45.8 50.8 53.5 44.2 53.5 34.5Z";
 const SAKANA_TAIL =
-  "M19.8 34C15.8 30.8 11.4 23.6 7.4 21.6C9.6 26.8 10.6 30.8 10.8 34C10.6 37.2 9.6 41.2 7.4 46.4C11.4 44.4 15.8 37.2 19.8 34Z";
+  "M18.2 34.5C14.6 31.4 11.4 26.2 8.2 26.6C6.8 29.8 6.8 39.2 8.2 42.4C11.4 42.8 14.6 37.6 18.2 34.5Z";
 const SAKANA_DORSAL =
-  "M27.4 21.8C30.8 13.6 39.2 12.6 44.6 19.8C39.2 19.4 33 20.2 27.4 21.8Z";
+  "M26.2 19.6C27.6 13.4 34.4 12.4 38.4 17.8C34.4 17.4 30 18.2 26.2 19.6Z";
 const SAKANA_FIN =
-  "M36.6 36.8C32.4 37.2 28.4 40.2 27.6 43.8C31.4 44.2 35.6 41.4 36.6 36.8Z";
+  "M33.8 36.4C29.4 34.8 25.2 36.8 25.2 40.4C25.2 43.2 29.8 43.2 33.8 39.2Z";
+const SAKANA_SPINES =
+  "M42.8 18.8L45.4 15.6L46.8 20.2M22.2 22.8L19.4 19.8L24.4 20.2M18.8 28.6L15.2 27.2L19.4 25.6M20.8 43.8L17.4 45.8L22.2 46.2";
 
 /** 모든 로고가 같이 쓰는 그라디언트·필터·오려 내기. 문서에 한 번만 둔다. */
 const DEFS = `
@@ -63,7 +65,7 @@ const DEFS = `
 <linearGradient id="lg-sakana-namazu-fin" x1="8" y1="22" x2="36" y2="46" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="60%" stop-color="#E10600"/><stop offset="100%" stop-color="#7F1D1D"/></linearGradient>
 <linearGradient id="lg-sakana-marlin" x1="20" y1="18" x2="50" y2="49" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="50%" stop-color="#1D4ED8"/><stop offset="100%" stop-color="#1E3A8A"/></linearGradient>
 <linearGradient id="lg-sakana-marlin-fin" x1="8" y1="22" x2="36" y2="46" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="58%" stop-color="#E10600"/><stop offset="100%" stop-color="#991B1B"/></linearGradient>
-<linearGradient id="lg-sakana-belly" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFF5F5" stop-opacity="0"/><stop offset="55%" stop-color="#FFE4E6" stop-opacity="0.34"/><stop offset="100%" stop-color="#FFF1F2" stop-opacity="0.62"/></linearGradient>
+<linearGradient id="lg-sakana-belly" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFF5EB" stop-opacity="0.12"/><stop offset="28%" stop-color="#FFF5EB" stop-opacity="0.92"/><stop offset="100%" stop-color="#FFEAD5" stop-opacity="0.98"/></linearGradient>
 <linearGradient id="lg-sakana-sheen" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="36%" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.72"/><stop offset="66%" stop-color="#FFE4E6" stop-opacity="0.2"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>`;
 
 const CLAWD = `
@@ -259,47 +261,51 @@ const SAKANA_THEMES: Record<string, SakanaTileTheme> = {
 
 const SAKANA_SPARK = `<path d="M36 4.8L37.9 9.1L42.2 11L37.9 12.9L36 17.2L34.1 12.9L29.8 11L34.1 9.1Z" fill="#FFD766" stroke="#780712" stroke-opacity="0.24" stroke-width="0.6"/><path d="M47.6 6.8L48.7 9.4L51.3 10.5L48.7 11.6L47.6 14.2L46.5 11.6L43.9 10.5L46.5 9.4Z" fill="#FFF0B3" stroke="#780712" stroke-opacity="0.2" stroke-width="0.5"/>`;
 
-/** Sakana AI 시그니처 크림슨 물고기 로고. 꼬리·등·가슴지느러미·눈·물방울·광택이 함께 유영한다. */
+/** Sakana Code 복어(Fugu) 2D 로고. 3D 복어 아바타와 같은 크림슨·크림 투톤, 돌기, 볼터치, 오므린 입, 파닥이는 지느러미를 쓴다. */
 function sakanaLogo(key: string): { viewBox: string; body: string } {
   const [, tier] = key.split("+");
   const theme = (tier && SAKANA_THEMES[tier]) || SAKANA_THEMES.default!;
   const hasSpark = tier === "ultra";
   const body = `
-<ellipse class="logo-sakana-shadow" cx="33" cy="54.2" rx="17" ry="2.7" fill="#3B080A" opacity="0.22"/>
-<g class="logo-sakana-halo" opacity="0.4" filter="url(#lg-sakana-glow)">
+<ellipse class="logo-sakana-shadow" cx="35" cy="56" rx="16.5" ry="2.6" fill="#3B080A" opacity="0.22"/>
+<g class="logo-sakana-halo" opacity="0.38" filter="url(#lg-sakana-glow)">
   <path d="${SAKANA_BODY}" fill="${theme.glow}"/>
   <path d="${SAKANA_TAIL}" fill="${theme.glow}"/>
 </g>
-<circle class="logo-sakana-bubble-a" opacity="0" cx="53.5" cy="24" r="2.1" fill="${theme.bubbleA}"/>
-<circle class="logo-sakana-bubble-b" opacity="0" cx="48.5" cy="20" r="1.5" fill="${theme.bubbleB}"/>
+<circle class="logo-sakana-bubble-a" opacity="0" cx="55.5" cy="24" r="2.2" fill="${theme.bubbleA}"/>
+<circle class="logo-sakana-bubble-b" opacity="0" cx="51" cy="18.5" r="1.5" fill="${theme.bubbleB}"/>
 <g class="logo-sakana-swim">
   <g class="logo-sakana-tail">
     <path d="${SAKANA_TAIL}" fill="url(#${theme.fin})"/>
-    <path d="M18.4 34C15.4 31.8 12.4 27.2 9.8 24.4" fill="none" stroke="#FFF1F2" stroke-opacity="0.4" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M16.4 34.5C13.6 32.5 11.4 29.4 9.6 28.4" fill="none" stroke="#FFF5EB" stroke-opacity="0.45" stroke-width="1" stroke-linecap="round"/>
   </g>
   <g class="logo-sakana-dorsal">
     <path d="${SAKANA_DORSAL}" fill="url(#${theme.fin})"/>
-    <path d="M30.5 19.6C33.4 15.6 38.4 15 42 18.6" fill="none" stroke="#FFF1F2" stroke-opacity="0.45" stroke-width="1" stroke-linecap="round"/>
+    <path d="M29 18C31.2 14.8 34.6 14.6 36.8 17.2" fill="none" stroke="#FFF5EB" stroke-opacity="0.45" stroke-width="1" stroke-linecap="round"/>
   </g>
+  <path d="${SAKANA_SPINES}" fill="url(#${theme.fin})" stroke="${theme.stroke}" stroke-opacity="0.35" stroke-width="0.6" stroke-linejoin="round"/>
   <g clip-path="url(#lg-sakana-body)">
-    <rect x="16" y="18" width="42" height="32" fill="url(#${theme.body})"/>
-    <path d="M18 35C24 44.5 41 47.5 55.5 35.5V49H18Z" fill="url(#lg-sakana-belly)"/>
-    <path d="M23 25.5C30 21 43 21.5 52.5 29.2" fill="none" stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="2" stroke-linecap="round"/>
-    <path d="M30.5 28.5C32.4 31.2 32.4 35.8 30.5 38.5M35.8 29.2C37.4 31.6 37.4 35.4 35.8 37.8" fill="none" stroke="#FFF1F2" stroke-opacity="0.28" stroke-width="1.4" stroke-linecap="round"/>
-    <g transform="rotate(-24 37 34)"><rect class="logo-sakana-sheen" opacity="0" x="-14" y="10" width="18" height="48" fill="url(#lg-sakana-sheen)"/></g>
+    <rect x="15" y="16" width="40" height="36" fill="url(#${theme.body})"/>
+    <path d="M15 37.5C24 40.5 41 40.8 55 34.5V52H15Z" fill="url(#lg-sakana-belly)"/>
+    <path d="M23 23.8C29.5 19.2 41.5 19.6 49.2 26.2" fill="none" stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="2.2" stroke-linecap="round"/>
+    <g transform="rotate(-24 35 34)"><rect class="logo-sakana-sheen" opacity="0" x="-14" y="10" width="18" height="48" fill="url(#lg-sakana-sheen)"/></g>
   </g>
-  <path d="${SAKANA_BODY}" fill="none" stroke="${theme.stroke}" stroke-opacity="0.34" stroke-width="1.1"/>
+  <path d="${SAKANA_BODY}" fill="none" stroke="${theme.stroke}" stroke-opacity="0.36" stroke-width="1.15"/>
+  <ellipse cx="42.2" cy="38.2" rx="3.4" ry="2.1" fill="#FF8FA3" opacity="0.62"/>
+  <ellipse cx="52.6" cy="36.2" rx="2.3" ry="1.8" fill="#FF7B7B" stroke="#96060B" stroke-opacity="0.28" stroke-width="0.7"/>
+  <circle cx="52.8" cy="36.2" r="0.8" fill="#7F1D1D" opacity="0.65"/>
   <g class="logo-sakana-fin">
-    <path d="${SAKANA_FIN}" fill="url(#${theme.fin})" stroke="#FFF1F2" stroke-opacity="0.32" stroke-width="0.7"/>
+    <path d="${SAKANA_FIN}" fill="url(#${theme.fin})" stroke="#FFF5EB" stroke-opacity="0.45" stroke-width="0.8"/>
   </g>
   <g class="logo-sakana-eye">
-    <circle cx="45.2" cy="31.2" r="4.1" fill="#FFFFFF"/>
-    <circle cx="46.0" cy="31.2" r="2.35" fill="#111827"/>
-    <circle cx="47.0" cy="30.0" r="0.95" fill="#FFFFFF"/>
+    <circle cx="43.8" cy="31.2" r="4.8" fill="#FFFFFF"/>
+    <circle cx="44.8" cy="31.2" r="2.95" fill="#111827"/>
+    <circle cx="46.0" cy="29.8" r="1.15" fill="#FFFFFF"/>
+    <circle cx="43.6" cy="32.6" r="0.55" fill="#FFFFFF" opacity="0.85"/>
   </g>
   ${hasSpark ? SAKANA_SPARK : ""}
 </g>`;
-  return { viewBox: hasSpark ? "3 2 58 58" : "3 6 58 54", body };
+  return { viewBox: hasSpark ? "3 2 57 58" : "3 6 57 54", body };
 }
 
 /**
@@ -343,22 +349,22 @@ const MOTION: Record<string, string> = {
 @keyframes mote{0%{transform:translateY(4px);opacity:0}30%{opacity:.85}100%{transform:translateY(-24px);opacity:0}}`,
   sakana: `
 *{animation-play-state:paused!important}
-.logo-sakana-shadow{transform-box:view-box;transform-origin:33px 54.2px;animation:s-shadow 1.8s ease-in-out var(--t) infinite}
-.logo-sakana-halo{transform-box:view-box;transform-origin:34px 34px;animation:s-halo 1.8s ease-in-out var(--t) infinite}
-.logo-sakana-swim{transform-box:view-box;transform-origin:34px 34px;animation:s-swim 1.8s ease-in-out var(--t) infinite}
-.logo-sakana-tail{transform-box:view-box;transform-origin:19px 34px;animation:s-tail .9s ease-in-out var(--t) infinite}
-.logo-sakana-dorsal{transform-box:view-box;transform-origin:35px 21px;animation:s-dorsal 1.8s ease-in-out var(--t) infinite}
-.logo-sakana-fin{transform-box:view-box;transform-origin:36px 37px;animation:s-fin .9s ease-in-out var(--t) infinite}
-.logo-sakana-eye{transform-box:view-box;transform-origin:45.2px 31.2px;animation:s-eye 3.6s ease-in-out var(--t) infinite}
+.logo-sakana-shadow{transform-box:view-box;transform-origin:35px 56px;animation:s-shadow 1.8s ease-in-out var(--t) infinite}
+.logo-sakana-halo{transform-box:view-box;transform-origin:35px 34.5px;animation:s-halo 1.8s ease-in-out var(--t) infinite}
+.logo-sakana-swim{transform-box:view-box;transform-origin:35px 34.5px;animation:s-swim 1.8s ease-in-out var(--t) infinite}
+.logo-sakana-tail{transform-box:view-box;transform-origin:18px 34.5px;animation:s-tail .9s ease-in-out var(--t) infinite}
+.logo-sakana-dorsal{transform-box:view-box;transform-origin:32px 19px;animation:s-dorsal 1.8s ease-in-out var(--t) infinite}
+.logo-sakana-fin{transform-box:view-box;transform-origin:33.5px 38px;animation:s-fin .6s ease-in-out var(--t) infinite}
+.logo-sakana-eye{transform-box:view-box;transform-origin:43.8px 31.2px;animation:s-eye 3.6s ease-in-out var(--t) infinite}
 .logo-sakana-sheen{transform-box:view-box;opacity:1;animation:s-sheen 3.6s cubic-bezier(.4,0,.2,1) var(--t) infinite}
 .logo-sakana-bubble-a,.logo-sakana-bubble-b{transform-box:view-box;animation:s-bubble 1.8s ease-out var(--t) infinite}
 .logo-sakana-bubble-b{animation-delay:calc(var(--t) - .9s)}
 @keyframes s-shadow{0%,100%{transform:scaleX(1);opacity:.24}50%{transform:scaleX(.84);opacity:.14}}
 @keyframes s-halo{0%,100%{opacity:.34;transform:scale(.96)}50%{opacity:.66;transform:scale(1.06)}}
-@keyframes s-swim{0%,100%{transform:translateY(1.6px) rotate(1.8deg)}50%{transform:translateY(-2.4px) rotate(-2.2deg)}}
-@keyframes s-tail{0%,100%{transform:rotate(-8.5deg) scaleX(.93)}50%{transform:rotate(8.5deg) scaleX(1.04)}}
-@keyframes s-dorsal{0%,100%{transform:rotate(-3deg)}50%{transform:rotate(3deg)}}
-@keyframes s-fin{0%,100%{transform:rotate(-11deg)}50%{transform:rotate(10deg)}}
+@keyframes s-swim{0%,100%{transform:translateY(1.6px) rotate(1.6deg) scale(1)}50%{transform:translateY(-2.4px) rotate(-2deg) scale(1.035)}}
+@keyframes s-tail{0%,100%{transform:rotate(-9deg) scaleX(.92)}50%{transform:rotate(9deg) scaleX(1.05)}}
+@keyframes s-dorsal{0%,100%{transform:rotate(-3.5deg)}50%{transform:rotate(3.5deg)}}
+@keyframes s-fin{0%,100%{transform:rotate(-16deg)}50%{transform:rotate(14deg)}}
 @keyframes s-eye{0%,28%,66%,100%{transform:translate(0,0) scaleY(1)}33.33%{transform:translate(0,0) scaleY(.12)}40%,56%{transform:translate(.8px,-.5px) scaleY(1)}73.33%{transform:translate(0,0) scaleY(.12)}}
 @keyframes s-sheen{0%{transform:translateX(0)}48%,100%{transform:translateX(108px)}}
 @keyframes s-bubble{0%{transform:translate(0,4px) scale(.7);opacity:0}28%{opacity:.92}100%{transform:translate(4px,-16px) scale(1.15);opacity:0}}`,
