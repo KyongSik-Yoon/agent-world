@@ -594,6 +594,92 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
     expect(backspaces).toEqual(["backspace"]);
   });
 
+  test("submitToClaude 는 여러 줄·긴 슬래시 스킬 프롬프트를 `/스킬 ` 과 본문으로 나눠 전송한다", async () => {
+    let box = "";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [{ pane_id: "claude", workspace_id: "w", tab_id: "t" }],
+              agents: [{ pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" }],
+            },
+          },
+        };
+      }
+      if (method === "pane.send_input") {
+        const typed = typeof params.text === "string" ? params.text : "";
+        // 여러 줄·긴 붙여넣기는 실제 Claude Code 처럼 [Pasted text #1] 로 접히는 동작을 흉내 낸다.
+        if (typed) box += typed.includes("\n") || typed.length >= 200 ? "[Pasted text #1 +10 lines]" : typed;
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) box = "";
+      }
+      if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const body = "Comments on lines of your last reply:\n\nL17\n```\n17 foo\n```\nok";
+    const res = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: `/build ${body}` }) }),
+    );
+    expect(res.status).toBe(200);
+    const sent = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+    expect(sent).toEqual(["/build ", body, ["enter"]]);
+
+    // 줄바꿈 없는 긴 단일 줄 슬래시 프롬프트도 나눠 보낸다.
+    calls.length = 0;
+    const longBody = "긴 인자 내용 ".repeat(40).trim();
+    const resLong = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: `/build ${longBody}` }) }),
+    );
+    expect(resLong.status).toBe(200);
+    const sentLong = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+    expect(sentLong).toEqual(["/build ", longBody, ["enter"]]);
+
+    // 짧은 한 줄 슬래시 명령은 기존처럼 한 번에 보낸다.
+    calls.length = 0;
+    const resShort = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "/build ok" }) }),
+    );
+    expect(resShort.status).toBe(200);
+    const sentShort = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+    expect(sentShort).toEqual(["/build ok", ["enter"]]);
+  });
+
+  test("submitToClaude 의 슬래시 분할 전송 중 기존 초안이 있으면 본문을 보내지 않고 `/스킬 ` 만 롤백한다", async () => {
+    let box = "[Pasted text #1 +5 lines] ";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [{ pane_id: "claude", workspace_id: "w", tab_id: "t" }],
+              agents: [{ pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" }],
+            },
+          },
+        };
+      }
+      if (method === "pane.send_input" && typeof params.text === "string") box += params.text;
+      if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const res = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "/build\n1.ok\n2.ok" }) }),
+    );
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { code?: string }).toMatchObject({ code: "composer_draft" });
+    const texts = calls.filter((c) => c.method === "pane.send_input" && typeof c.params.text === "string").map((c) => c.params.text);
+    expect(texts).toEqual(["/build "]);
+    const backspaces = calls.filter((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys)).flatMap((c) => c.params.keys as string[]);
+    expect(backspaces).toHaveLength("/build ".length);
+  });
+
   test("/api/term/back 은 Claude·agy·Codex 모두 wheel 을 켜고, ctrlEnd 는 Claude 에만 켠다", async () => {
     let agyScrolled = true;
     const { calls } = await startMockHerdr((method, params) => {

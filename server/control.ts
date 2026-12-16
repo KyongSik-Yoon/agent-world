@@ -132,6 +132,12 @@ const CTRL_END = "\x1b[1;5F";
 const MAX_PAGES = 200;
 /** Claude Code 는 긴 붙여넣기를 입력창에 이 표시로 접어 둔다. */
 const PASTED_MARK = /\[Pasted text #\d+/;
+/**
+ * Claude Code 는 여러 줄이거나 긴(약 800자 이상) 단일 붙여넣기를 `[Pasted text #N]`(`<pasted_content>`) 으로
+ * 접어 버리며, 접힌 블록 맨 앞의 `/스킬` 은 사용자 슬래시 명령으로 해석하지 않는다(2.1.348 실측).
+ * 이 길이 이상이거나 줄바꿈이 있는 슬래시 프롬프트는 `/스킬 ` 토큰과 나머지 인자를 두 번에 나눠 넣는다.
+ */
+const CLAUDE_SLASH_SPLIT_CHARS = 200;
 
 type Handler = (req: Request) => Response | Promise<Response>;
 type Body = Record<string, unknown>;
@@ -637,32 +643,24 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   const submitToClaude = async (paneId: string, prompt: string, status: string | undefined): Promise<void> => {
     // agent.prompt 가 해 주던 거절. 질문이 떠 있으면 글이 대화상자로 들어간다.
     if (status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
-    const mark = squash(prompt.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
-    const holds = (box: string | undefined): boolean => box !== undefined && ((mark !== "" && squash(box).includes(mark)) || PASTED_MARK.test(box));
     // ANSI 로 읽어 추천 답변 같은 흐린(SGR dim) 고스트 텍스트를 빼고 사용자가 친 글만 본다.
     const composer = async () => claudeComposer(await herdrTerm(paneId, "visible", 200));
     const until = Date.now() + SUBMIT_CHECK_MS;
-    await herdrInput(paneId, prompt, undefined);
-    let box: string | undefined;
-    while (!holds((box = await composer()))) {
-      if (Date.now() > until) {
-        throw new Reject(
-          L("지시가 에이전트의 입력창에 나타나지 않았습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "The prompt did not show up in the agent's input. Check the terminal before sending it again."),
-          504,
-          "prompt_unconfirmed",
-        );
+    const waitComposer = async (ready: (box: string | undefined) => boolean): Promise<string | undefined> => {
+      let box: string | undefined;
+      while (!ready((box = await composer()))) {
+        if (Date.now() > until) {
+          throw new Reject(
+            L("지시가 에이전트의 입력창에 나타나지 않았습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "The prompt did not show up in the agent's input. Check the terminal before sending it again."),
+            504,
+            "prompt_unconfirmed",
+          );
+        }
+        await Bun.sleep(SUBMIT_POLL_MS);
       }
-      await Bun.sleep(SUBMIT_POLL_MS);
-    }
-    // 입력창에 쓰던 글이 있었으면 넣은 글이 그 뒤에 붙는다. 그대로 Enter 를 누르면 둘이 한 지시로 들어가고, 화면은 보낸 글로
-    // 시작하는 지시를 기다리다 "받은 흔적이 없다"고 한다(응답 전에 끊은 지시를 Claude Code 가 입력창에 되돌려 놓았을 때 그랬다).
-    // 넣은 글만 지우고 알린다 — 쓰던 글은 사람이 터미널에서 치던 것일 수 있어 건드리지 않는다.
-    if (box !== undefined && composerDraft(box, mark)) {
-      // 긴 붙여넣기가 [Pasted text #N] 으로 접혔으면 Backspace 한 번으로 통째로 지워진다.
-      // 평문이어도 수백 회 연속 RPC 를 막기 위해 롤백 Backspace 횟수에 상한을 둔다.
-      const pasted = PASTED_MARK.test(box);
-      const typed = !pasted && mark !== "" && squash(box).includes(mark);
-      const chars = typed ? Math.min(256, [...new Intl.Segmenter().segment(prompt.trimEnd())].length) : 1;
+      return box;
+    };
+    const rejectDraft = async (chars: number): Promise<never> => {
       for (let left = chars; left > 0; left -= 64) await herdrInput(paneId, undefined, Array<string>(Math.min(64, left)).fill("backspace"));
       throw new Reject(
         L(
@@ -672,6 +670,49 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         409,
         "composer_draft",
       );
+    };
+
+    const slashSplit = /[\r\n]/.test(prompt) || prompt.length >= CLAUDE_SLASH_SPLIT_CHARS ? splitLargeSlashPrompt(prompt) : undefined;
+    let holds: (box: string | undefined) => boolean;
+    if (slashSplit) {
+      // 여러 줄·긴 슬래시 프롬프트를 한 번에 붙여넣으면 Claude Code 가 전체를 [Pasted text #N](<pasted_content>) 으로
+      // 접어 `/스킬` 호출이 무시된다. `/스킬 ` 을 먼저 넣어 입력창 맨 앞에 평문으로 자리 잡게 한 뒤 인자 본문을 붙인다.
+      const head = `${slashSplit.prefix} `;
+      const fullHead = squash(slashSplit.prefix);
+      const bodyMark = squash(slashSplit.body.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
+      const holdsHead = (box: string | undefined): boolean => box !== undefined && squash(box).includes(fullHead);
+      const holdsBody = (box: string | undefined): boolean => {
+        if (box === undefined) return false;
+        if (PASTED_MARK.test(box)) return true;
+        const flat = squash(box);
+        const idx = flat.indexOf(fullHead);
+        return idx >= 0 && bodyMark !== "" && flat.slice(idx + fullHead.length).includes(bodyMark);
+      };
+      await herdrInput(paneId, head, undefined);
+      const headBox = await waitComposer(holdsHead);
+      // 짧은 `/스킬 ` 자체는 [Pasted text #N] 으로 접히지 않으므로, 이 시점에 PASTED_MARK 가 보이면 기존 초안이 있던 것이다.
+      if (headBox !== undefined && (composerDraft(headBox, fullHead) || PASTED_MARK.test(headBox))) {
+        await rejectDraft(Math.min(256, [...new Intl.Segmenter().segment(head)].length));
+      }
+      await herdrInput(paneId, slashSplit.body, undefined);
+      await waitComposer(holdsBody);
+      holds = (box) => holdsHead(box) || holdsBody(box);
+    } else {
+      const mark = squash(prompt.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
+      holds = (box: string | undefined): boolean => box !== undefined && ((mark !== "" && squash(box).includes(mark)) || PASTED_MARK.test(box));
+      await herdrInput(paneId, prompt, undefined);
+      const box = await waitComposer(holds);
+      // 입력창에 쓰던 글이 있었으면 넣은 글이 그 뒤에 붙는다. 그대로 Enter 를 누르면 둘이 한 지시로 들어가고, 화면은 보낸 글로
+      // 시작하는 지시를 기다리다 "받은 흔적이 없다"고 한다(응답 전에 끊은 지시를 Claude Code 가 입력창에 되돌려 놓았을 때 그랬다).
+      // 넣은 글만 지우고 알린다 — 쓰던 글은 사람이 터미널에서 치던 것일 수 있어 건드리지 않는다.
+      if (box !== undefined && composerDraft(box, mark)) {
+        // 긴 붙여넣기가 [Pasted text #N] 으로 접혔으면 Backspace 한 번으로 통째로 지워진다.
+        // 평문이어도 수백 회 연속 RPC 를 막기 위해 롤백 Backspace 횟수에 상한을 둔다.
+        const pasted = PASTED_MARK.test(box);
+        const typed = !pasted && mark !== "" && squash(box).includes(mark);
+        const chars = typed ? Math.min(256, [...new Intl.Segmenter().segment(prompt.trimEnd())].length) : 1;
+        await rejectDraft(chars);
+      }
     }
     for (let press = 1; ; press++) {
       await herdrInput(paneId, undefined, ["enter"]);
