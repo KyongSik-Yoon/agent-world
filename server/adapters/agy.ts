@@ -478,6 +478,79 @@ function openSummaryDb(dbPath: string): SummaryDbHandle {
   return handle;
 }
 
+function readVarint(buf: Uint8Array, offset: number): { value: number; next: number } | null {
+  let value = 0;
+  let factor = 1;
+  let i = offset;
+  while (i < buf.length && i - offset < 10) {
+    const byte = buf[i++]!;
+    value += (byte & 0x7f) * factor;
+    if ((byte & 0x80) === 0) return { value, next: i };
+    factor *= 128;
+  }
+  return null;
+}
+
+/**
+ * `conversations/<id>.db` 의 `parent_references.data` protobuf 에서 부모 `cascade_id`(field 6, string)를 꺼낸다.
+ * `/btw` 처럼 `conversation_summaries.db` 에 행을 남기지 않는 일회성 자식 대화도 여기에는 부모 대화 id 가 바로 적힌다.
+ */
+function parseParentCascadeId(data: Uint8Array): string | undefined {
+  let i = 0;
+  while (i < data.length) {
+    const tag = readVarint(data, i);
+    if (!tag) return undefined;
+    i = tag.next;
+    const field = Math.floor(tag.value / 8);
+    const wire = tag.value & 7;
+    if (wire === 0) {
+      const v = readVarint(data, i);
+      if (!v) return undefined;
+      i = v.next;
+    } else if (wire === 1) {
+      i += 8;
+    } else if (wire === 2) {
+      const len = readVarint(data, i);
+      if (!len || i + len.value > data.length) return undefined;
+      const start = len.next;
+      const end = start + len.value;
+      if (field === 6) {
+        const id = new TextDecoder().decode(data.subarray(start, end)).trim();
+        if (SESSION_ID.test(id)) return id;
+      }
+      i = end;
+    } else if (wire === 5) {
+      i += 4;
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function readConversationParent(sessionId: string): string | undefined {
+  const dbPath = join(root(), "conversations", `${sessionId}.db`);
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const refs = db.query("select data from parent_references order by idx asc limit 4").all() as { data?: Uint8Array }[];
+    for (const ref of refs) {
+      if (!(ref.data instanceof Uint8Array)) continue;
+      const parent = parseParentCascadeId(ref.data);
+      if (parent && parent !== sessionId) return parent;
+    }
+  } catch {
+    // DB 파일이나 테이블이 없으면 무시한다.
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 이미 닫힌 핸들은 무시한다.
+    }
+  }
+  return undefined;
+}
+
 function readRow(sessionId: string): SummaryRow | null | undefined {
   const hit = rows.get(sessionId);
   if (hit && Date.now() - hit.at < (hit.row === null ? MISSING_TTL_MS : TITLE_TTL_MS)) return hit.row;
@@ -494,6 +567,12 @@ function readRow(sessionId: string): SummaryRow | null | undefined {
       // 재사용하던 핸들이 낡았을 때만 1회 닫고 다시 열어 본다. DB 자체가 없으면 바로 빠져나간다.
       if (!reused) break;
     }
+  }
+  // `/btw` 같은 일회성 분기 대화는 `conversation_summaries.db` 에 행이 생기지 않는다.
+  // 요약 DB 에 행이 없을 때만 대화 DB 의 `parent_references` 를 폴백으로 읽어 부모 대화를 찾는다.
+  if (row === null || row === undefined) {
+    const parent = readConversationParent(sessionId);
+    if (parent) row = { parent };
   }
   setBounded(rows, sessionId, { at: Date.now(), row }, ROWS_CACHE_MAX);
   return row;

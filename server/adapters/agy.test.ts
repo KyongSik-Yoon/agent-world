@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -167,6 +168,53 @@ describe("agyReader 컴팩션 요약", () => {
       const typed = await agy.typed!(sid, "/repo", { prompt: "이전 지시", at: new Date(now - 10_000).toISOString() });
       expect(typed?.command?.text).toBe("/twin");
       expect(typed?.queued).toEqual(["대기 순서가 꼬인 듯", "다음 단계 정리"]);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("/btw 처럼 conversation_summaries.db 에 없는 자식 대화도 conversations DB 의 parent_references 로 부모 세션을 찾고 discover 에서 제외한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-btw-"));
+    dirs.push(dir);
+    const parentId = "539cc42a-755b-43c6-bff3-039043d9afde";
+    const btwId = "31a5341e-c9d1-45f8-a8fb-2b8dde183d2c";
+    const parentTrajId = "923d5a3d-cac5-43fa-8105-ebe76db80d86";
+
+    const summaryDb = new Database(join(dir, "conversation_summaries.db"));
+    summaryDb.exec("create table conversation_summaries (conversation_id text primary key, title text, parent_conversation_id text)");
+    summaryDb.query("insert into conversation_summaries values (?, ?, ?)").run(parentId, "원본 작업", "");
+    summaryDb.close();
+
+    const convDir = join(dir, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const enc = new TextEncoder();
+    const trajBytes = enc.encode(parentTrajId);
+    const parentBytes = enc.encode(parentId);
+    // field 1 (traj_id), field 2 (step=238), field 3 (type=4), field 6 (cascade_id=parentId)
+    const payload = new Uint8Array([
+      0x0a, trajBytes.length, ...trajBytes,
+      0x10, 0xee, 0x01,
+      0x18, 0x04,
+      0x32, parentBytes.length, ...parentBytes,
+    ]);
+    const btwDb = new Database(join(convDir, `${btwId}.db`));
+    btwDb.exec("create table parent_references (idx integer primary key, data blob)");
+    btwDb.query("insert into parent_references values (?, ?)").run(0, payload);
+    btwDb.close();
+
+    for (const sid of [parentId, btwId]) {
+      const logDir = join(dir, "brain", sid, ".system_generated", "logs");
+      await mkdir(logDir, { recursive: true });
+      await writeFile(join(logDir, "transcript_full.jsonl"), `${JSON.stringify(userRow("test", "2026-12-16T08:25:41Z"))}\n`, "utf8");
+    }
+
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      expect(await agy.mainSession!(btwId)).toBe(parentId);
+      const discovered = await agy.discover!(0);
+      expect(discovered.map((f) => f.sessionId)).toEqual([parentId]);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_HOME;
       else process.env.AGY_HOME = prevHome;
