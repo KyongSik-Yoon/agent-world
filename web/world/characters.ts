@@ -998,7 +998,7 @@ function robot(vendor: string, seed: number): Rig {
 }
 
 
-// ── Sakana Code (시그니처 크림슨 사카나 물고기) ─────────────────────────────────────────────────
+// ── Sakana Code (시그니처 크림슨 복어 Fugu) ─────────────────────────────────────────────────────
 type SakanaThemeKey = "default" | Exclude<SakanaTier, "max">;
 
 interface SakanaTheme3D {
@@ -1006,6 +1006,8 @@ interface SakanaTheme3D {
   mid: string;
   belly: string;
   fin: string;
+  spine: string;
+  cheek: string;
   bubble: string;
   emissive: string;
   emissiveIntensity: number;
@@ -1013,11 +1015,11 @@ interface SakanaTheme3D {
 }
 
 const SAKANA_3D_THEMES: Record<SakanaThemeKey, SakanaTheme3D> = {
-  default: { top: "#FF5A5F", mid: "#E10600", belly: "#FFD8DC", fin: "#F43F3B", bubble: "#FFE4E6", emissive: "#E10600", emissiveIntensity: 0.14, scale: 1 },
-  ultra: { top: "#FF7B54", mid: "#E10600", belly: "#FFF1C9", fin: "#F97316", bubble: "#FEF08A", emissive: "#E10600", emissiveIntensity: 0.22, scale: 1.05 },
-  cyber: { top: "#FB3B5B", mid: "#C8102E", belly: "#C7D2FE", fin: "#6366F1", bubble: "#67E8F9", emissive: "#6366F1", emissiveIntensity: 0.24, scale: 1 },
-  namazu: { top: "#64748B", mid: "#334155", belly: "#CBD5E1", fin: "#E10600", bubble: "#E2E8F0", emissive: "#334155", emissiveIntensity: 0.12, scale: 1 },
-  marlin: { top: "#38BDF8", mid: "#1D4ED8", belly: "#E0F2FE", fin: "#E10600", bubble: "#BAE6FD", emissive: "#2563EB", emissiveIntensity: 0.18, scale: 1.02 },
+  default: { top: "#FF5A5F", mid: "#E10600", belly: "#FFF5EB", fin: "#FF756B", spine: "#FF9B93", cheek: "#FF8FA3", bubble: "#E0F2FE", emissive: "#E10600", emissiveIntensity: 0.12, scale: 1 },
+  ultra: { top: "#FF7B54", mid: "#E10600", belly: "#FFF8E1", fin: "#FFB347", spine: "#FFD166", cheek: "#FF9E80", bubble: "#FEF08A", emissive: "#E10600", emissiveIntensity: 0.2, scale: 1.05 },
+  cyber: { top: "#FB3B5B", mid: "#C8102E", belly: "#E0E7FF", fin: "#6366F1", spine: "#38BDF8", cheek: "#F472B6", bubble: "#67E8F9", emissive: "#6366F1", emissiveIntensity: 0.22, scale: 1 },
+  namazu: { top: "#64748B", mid: "#334155", belly: "#F1F5F9", fin: "#E10600", spine: "#94A3B8", cheek: "#FCA5A5", bubble: "#E2E8F0", emissive: "#334155", emissiveIntensity: 0.1, scale: 1 },
+  marlin: { top: "#38BDF8", mid: "#1D4ED8", belly: "#F0F9FF", fin: "#E10600", spine: "#7DD3FC", cheek: "#93C5FD", bubble: "#BAE6FD", emissive: "#2563EB", emissiveIntensity: 0.16, scale: 1.02 },
 };
 
 const sakanaBodyGeos = new Map<SakanaThemeKey, THREE.BufferGeometry>();
@@ -1027,19 +1029,21 @@ function sakanaBodyGeometry(key: SakanaThemeKey = "default"): THREE.BufferGeomet
   const hit = sakanaBodyGeos.get(key);
   if (hit) return hit;
   if (!sakanaBaseBody) {
-    // 앞(+Z)이 매끈하게 둥글고 뒤(-Z)로 갈수록 날렵하게 좁아지는 유선형 물고기 몸통.
-    const g = new THREE.SphereGeometry(0.42, 20, 14);
+    // 둥글고 통통한 복어(Fugu) 체형: 정면(+Z)이 둥근 볼살이고 뒤(-Z) 꼬리 쪽만 살짝 좁아진다.
+    const g = new THREE.SphereGeometry(0.43, 24, 18);
     const pos = g.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pos.count; i += 1) {
       let x = pos.getX(i);
       let y = pos.getY(i);
       let z = pos.getZ(i);
-      // 길이(+Z 앞, -Z 꼬리)를 늘리고 옆폭(X)은 날렵하게 줄인다.
-      z *= 1.32;
-      const t = (z + 0.55) / 1.1; // 0(꼬리쪽) .. 1(주둥이)
-      const taper = t < 0.45 ? 0.34 + (t / 0.45) * 0.66 : 1 - Math.max(0, t - 0.72) * 0.55;
-      x *= 0.62 * taper;
-      y *= 0.84 * (t < 0.45 ? 0.36 + (t / 0.45) * 0.64 : 1 - Math.max(0, t - 0.76) * 0.45);
+      // 좌우는 복어답게 통통하게, 위아래는 살짝 포동하게, 꼬리쪽(-Z)만 살짝 모은다.
+      const back = Math.max(0, -z / 0.43);
+      const pinch = 1 - back * back * 0.24;
+      x *= 1.04 * pinch;
+      y *= 0.94 * (1 - back * back * 0.18);
+      z *= 1.08;
+      // 배(y < 0)를 약간 더 둥글게 부풀려 귀여운 복어 실루엣을 만든다.
+      if (y < 0) y *= 1.05;
       pos.setXYZ(i, x, y, z);
     }
     g.computeVertexNormals();
@@ -1054,9 +1058,19 @@ function sakanaBodyGeometry(key: SakanaThemeKey = "default"): THREE.BufferGeomet
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
   for (let i = 0; i < pos.count; i += 1) {
-    const yn = THREE.MathUtils.clamp((pos.getY(i) + 0.32) / 0.64, 0, 1);
-    if (yn >= 0.5) c.copy(midC).lerp(topC, (yn - 0.5) * 2);
-    else c.copy(bellyC).lerp(midC, yn * 2);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    // 복어 특유의 투톤: 위·등은 크림슨, 아래 배(앞쪽일수록 더 높게)는 따뜻한 크림색으로 매끈하게 넘어간다.
+    const bellyLine = -0.05 + Math.max(0, z) * 0.12;
+    if (y >= bellyLine + 0.12) {
+      const t = THREE.MathUtils.clamp((y - (bellyLine + 0.12)) / 0.28, 0, 1);
+      c.copy(midC).lerp(topC, t);
+    } else if (y >= bellyLine - 0.06) {
+      const t = THREE.MathUtils.clamp((y - (bellyLine - 0.06)) / 0.18, 0, 1);
+      c.copy(bellyC).lerp(midC, t);
+    } else {
+      c.copy(bellyC);
+    }
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
@@ -1067,12 +1081,15 @@ function sakanaBodyGeometry(key: SakanaThemeKey = "default"): THREE.BufferGeomet
 }
 
 interface SakanaPartGeos {
+  spines: THREE.BufferGeometry;
   tail: THREE.BufferGeometry;
   dorsal: THREE.BufferGeometry;
   pectoral: THREE.BufferGeometry;
-  eyes: THREE.BufferGeometry;
+  whites: THREE.BufferGeometry;
   pupils: THREE.BufferGeometry;
   glints: THREE.BufferGeometry;
+  cheeks: THREE.BufferGeometry;
+  mouth: THREE.BufferGeometry;
   bubble: THREE.BufferGeometry;
 }
 
@@ -1081,46 +1098,86 @@ let sakanaPartsCache: SakanaPartGeos | undefined;
 function sakanaPartGeos(): SakanaPartGeos {
   if (sakanaPartsCache) return sakanaPartsCache;
 
-  // 두 갈래 초승달 꼬리지느러미 (YZ 평면에 세워 X 축으로 얇게 압출, 원점이 꼬리 관절)
+  // 둥글고 귀여운 복어 가시 돌기(10개)를 단일 지오메트리로 합쳐 드로우콜 1회로 그린다.
+  const spineDirs: Array<[number, number, number]> = [
+    [0, 0.96, 0.22],
+    [-0.45, 0.84, 0.16],
+    [0.45, 0.84, 0.16],
+    [-0.78, 0.56, -0.08],
+    [0.78, 0.56, -0.08],
+    [-0.86, 0.18, -0.34],
+    [0.86, 0.18, -0.34],
+    [-0.42, 0.68, -0.52],
+    [0.42, 0.68, -0.52],
+    [0, 0.52, -0.76],
+  ];
+  const up = new THREE.Vector3(0, 1, 0);
+  const spines = mergeOwned(
+    spineDirs.map(([dx, dy, dz]) => {
+      const dir = new THREE.Vector3(dx, dy, dz).normalize();
+      const cone = new THREE.ConeGeometry(0.042, 0.095, 7);
+      cone.translate(0, 0.032, 0);
+      const q = new THREE.Quaternion().setFromUnitVectors(up, dir);
+      const m = new THREE.Matrix4().compose(
+        new THREE.Vector3(dir.x * 0.42, dir.y * 0.39, dir.z * 0.43),
+        q,
+        new THREE.Vector3(1, 1, 1),
+      );
+      cone.applyMatrix4(m);
+      return cone;
+    }),
+  );
+
+  // 둥근 부채꼴 복어 꼬리지느러미 (YZ 평면, 원점이 꼬리 관절)
   const tailShape = new THREE.Shape();
-  tailShape.moveTo(0, 0.05);
-  tailShape.quadraticCurveTo(-0.16, 0.24, -0.36, 0.34);
-  tailShape.quadraticCurveTo(-0.24, 0.1, -0.22, 0);
-  tailShape.quadraticCurveTo(-0.24, -0.1, -0.36, -0.34);
-  tailShape.quadraticCurveTo(-0.16, -0.24, 0, -0.05);
+  tailShape.moveTo(0, 0.045);
+  tailShape.quadraticCurveTo(-0.12, 0.2, -0.28, 0.22);
+  tailShape.quadraticCurveTo(-0.34, 0, -0.28, -0.22);
+  tailShape.quadraticCurveTo(-0.12, -0.2, 0, -0.045);
   tailShape.closePath();
-  const tail = new THREE.ExtrudeGeometry(tailShape, { depth: 0.045, bevelEnabled: true, bevelThickness: 0.015, bevelSize: 0.015, bevelSegments: 2 });
-  tail.translate(0, 0, -0.0225);
+  const tail = new THREE.ExtrudeGeometry(tailShape, { depth: 0.04, bevelEnabled: true, bevelThickness: 0.014, bevelSize: 0.014, bevelSegments: 2 });
+  tail.translate(0, 0, -0.02);
   tail.rotateY(Math.PI / 2);
 
-  // 등지느러미
+  // 아담하고 둥근 등지느러미
   const dorsalShape = new THREE.Shape();
-  dorsalShape.moveTo(-0.18, 0);
-  dorsalShape.quadraticCurveTo(-0.08, 0.26, 0.14, 0.16);
-  dorsalShape.quadraticCurveTo(0.24, 0.08, 0.26, 0);
+  dorsalShape.moveTo(-0.12, 0);
+  dorsalShape.quadraticCurveTo(-0.08, 0.17, 0.08, 0.13);
+  dorsalShape.quadraticCurveTo(0.15, 0.07, 0.14, 0);
   dorsalShape.closePath();
-  const dorsal = new THREE.ExtrudeGeometry(dorsalShape, { depth: 0.04, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.012, bevelSegments: 2 });
-  dorsal.translate(0, 0, -0.02);
+  const dorsal = new THREE.ExtrudeGeometry(dorsalShape, { depth: 0.036, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.012, bevelSegments: 2 });
+  dorsal.translate(0, 0, -0.018);
   dorsal.rotateY(Math.PI / 2);
 
-  // 가슴지느러미 (좌우 대칭으로 회전 배치)
+  // 복어 특유의 동글동글한 작은 가슴지느러미 (XY 평면으로 바깥쪽을 향해 파닥인다)
   const pecShape = new THREE.Shape();
-  pecShape.moveTo(0, 0);
-  pecShape.quadraticCurveTo(-0.08, -0.14, -0.24, -0.16);
-  pecShape.quadraticCurveTo(-0.16, -0.02, 0, 0.04);
+  pecShape.moveTo(0, 0.04);
+  pecShape.quadraticCurveTo(0.14, 0.11, 0.2, 0.01);
+  pecShape.quadraticCurveTo(0.16, -0.1, 0, -0.05);
   pecShape.closePath();
-  const pectoral = new THREE.ExtrudeGeometry(pecShape, { depth: 0.028, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.008, bevelSegments: 2 });
-  pectoral.translate(0, 0, -0.014);
-  pectoral.rotateY(Math.PI / 2);
+  const pectoral = new THREE.ExtrudeGeometry(pecShape, { depth: 0.026, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.008, bevelSegments: 2 });
+  pectoral.translate(0, 0, -0.013);
 
-  // 양쪽 옆면 눈 (로고처럼 또렷한 흰자 + 잉크 눈동자 + 하이라이트)
-  const eyeXs = [-0.215, 0.215];
-  const eyes = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.072, 12, 10).translate(x, 0.085, 0.275)));
-  const pupils = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.042, 10, 8).translate(x + Math.sign(x) * 0.04, 0.085, 0.295)));
-  const glints = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.018, 8, 6).translate(x + Math.sign(x) * 0.062, 0.106, 0.312)));
-  const bubble = new THREE.SphereGeometry(0.036, 8, 6);
+  // 정면(+Z)을 향하는 크고 또렷한 눈: 얼굴 앞면에 자연스럽게 밀착되도록 배치해 옆으로 튀어나오지 않는다.
+  const eyeXs = [-0.155, 0.155];
+  const whites = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.095, 14, 12).scale(1, 1.05, 0.62).translate(x, 0.09, 0.385)));
+  const pupils = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.064, 12, 10).scale(1, 1.06, 0.55).translate(x * 0.96, 0.09, 0.422)));
+  const glints = mergeOwned([
+    ...eyeXs.map((x) => new THREE.SphereGeometry(0.022, 8, 6).translate(x * 0.96 + 0.024, 0.118, 0.45)),
+    ...eyeXs.map((x) => new THREE.SphereGeometry(0.011, 6, 5).translate(x * 0.96 - 0.018, 0.072, 0.448)),
+  ]);
 
-  sakanaPartsCache = { tail, dorsal, pectoral, eyes, pupils, glints, bubble };
+  // 발그레한 양쪽 볼터치
+  const cheeks = mergeOwned([-0.245, 0.245].map((x) => new THREE.SphereGeometry(0.055, 10, 8).scale(1.15, 0.72, 0.35).translate(x, -0.01, 0.375)));
+
+  // 복어 특유의 귀여운 'ㅗ'/'o' 오므린 입술
+  const mouth = new THREE.TorusGeometry(0.046, 0.021, 10, 16);
+  mouth.scale(1.18, 0.82, 0.7);
+  mouth.translate(0, -0.04, 0.452);
+
+  const bubble = new THREE.SphereGeometry(0.034, 8, 6);
+
+  sakanaPartsCache = { spines, tail, dorsal, pectoral, whites, pupils, glints, cheeks, mouth, bubble };
   return sakanaPartsCache;
 }
 
@@ -1131,11 +1188,14 @@ function sakana(seed: number): Rig {
   const root = new THREE.Group();
   group.add(root);
 
-  const bodyMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.3, metalness: 0.08, emissive: "#E10600", emissiveIntensity: 0.14 });
-  const finMat = paint.mat("#F43F3B", { flatShading: false, roughness: 0.34, metalness: 0.06, emissive: "#E10600", emissiveIntensity: 0.12 });
-  const eyeMat = paint.mat("#FFFFFF", { roughness: 0.24, flatShading: false });
-  const pupilMat = paint.mat("#111827", { roughness: 0.2, flatShading: false });
-  const glintMat = paint.mat("#FFFFFF", { emissive: "#FFFFFF", emissiveIntensity: 0.6, flatShading: false });
+  const bodyMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.32, metalness: 0.06, emissive: "#E10600", emissiveIntensity: 0.12 });
+  const finMat = paint.mat("#FF756B", { flatShading: false, roughness: 0.34, metalness: 0.04, emissive: "#E10600", emissiveIntensity: 0.1 });
+  const spineMat = paint.mat("#FF9B93", { flatShading: false, roughness: 0.38 });
+  const cheekMat = paint.mat("#FF8FA3", { flatShading: false, roughness: 0.55 });
+  const mouthMat = paint.mat("#FF7B7B", { flatShading: false, roughness: 0.35 });
+  const eyeMat = paint.mat("#FFFFFF", { roughness: 0.2, flatShading: false });
+  const pupilMat = paint.mat("#111827", { roughness: 0.15, flatShading: false });
+  const glintMat = paint.mat("#FFFFFF", { emissive: "#FFFFFF", emissiveIntensity: 0.75, flatShading: false });
 
   const fish = new THREE.Group();
   fish.position.y = 0.56;
@@ -1145,51 +1205,60 @@ function sakana(seed: number): Rig {
   bodyMesh.castShadow = true;
   fish.add(bodyMesh);
 
+  const spineMesh = new THREE.Mesh(parts.spines, spineMat);
+  fish.add(spineMesh);
+
   const dorsal = new THREE.Mesh(parts.dorsal, finMat);
-  dorsal.position.set(0, 0.28, -0.02);
+  dorsal.position.set(0, 0.35, -0.14);
   dorsal.castShadow = true;
   fish.add(dorsal);
 
   const tail = new THREE.Group();
-  tail.position.set(0, 0, -0.45);
+  tail.position.set(0, 0.01, -0.42);
   const tailMesh = new THREE.Mesh(parts.tail, finMat);
   tailMesh.castShadow = true;
   tail.add(tailMesh);
   fish.add(tail);
 
   const finL = new THREE.Group();
-  finL.position.set(-0.22, -0.07, 0.1);
+  finL.position.set(-0.42, -0.02, 0.06);
   const finLMesh = new THREE.Mesh(parts.pectoral, finMat);
-  finLMesh.rotation.set(0.2, -0.55, 0.35);
+  finLMesh.scale.x = -1;
   finL.add(finLMesh);
   fish.add(finL);
 
   const finR = new THREE.Group();
-  finR.position.set(0.22, -0.07, 0.1);
+  finR.position.set(0.42, -0.02, 0.06);
   const finRMesh = new THREE.Mesh(parts.pectoral, finMat);
-  finRMesh.rotation.set(0.2, 0.55, -0.35);
   finR.add(finRMesh);
   fish.add(finR);
 
+  // 눈은 눈높이(0.09)를 기준으로 깜빡여야 위아래로 어긋나지 않는다.
   const eyes = new THREE.Group();
-  eyes.add(new THREE.Mesh(parts.eyes, eyeMat), new THREE.Mesh(parts.pupils, pupilMat), new THREE.Mesh(parts.glints, glintMat));
+  eyes.position.y = 0.09;
+  const eyeInner = new THREE.Group();
+  eyeInner.position.y = -0.09;
+  eyeInner.add(new THREE.Mesh(parts.whites, eyeMat), new THREE.Mesh(parts.pupils, pupilMat), new THREE.Mesh(parts.glints, glintMat));
+  eyes.add(eyeInner);
   fish.add(eyes);
 
-  // 물방울 입자 3개: 유영할 때 주둥이 주변에서 위로 떠오른다.
-  const bubbleMat = paint.mat("#FFE4E6", { emissive: "#FCA5A5", emissiveIntensity: 0.85, flatShading: false });
+  fish.add(new THREE.Mesh(parts.cheeks, cheekMat), new THREE.Mesh(parts.mouth, mouthMat));
+
+  // 물방울 입자 3개: 유영할 때 머리 위쪽으로 부드럽게 떠오른다.
+  const bubbleMat = paint.mat("#E0F2FE", { emissive: "#BAE6FD", emissiveIntensity: 0.75, flatShading: false });
   const bubbles = [0, 1, 2].map((i) => {
     const b = new THREE.Mesh(parts.bubble, bubbleMat);
     b.userData.phase = i / 3;
-    b.userData.x = (i - 1) * 0.18;
-    b.userData.z = 0.25 + (i % 2) * 0.14;
+    b.userData.x = (i - 1) * 0.2;
+    b.userData.z = 0.2 + (i % 2) * 0.14;
     group.add(b);
     return b;
   });
 
-  const SPARK_Y = 1.18;
+  const SPARK_Y = 1.24;
   let scale = 1;
   let dimAmount = 0;
-  let baseEmissive = 0.14;
+  let baseEmissive = 0.12;
   let lastLookKey = "";
   let spark: THREE.Group | undefined;
   const sparkOf = (): THREE.Group => {
@@ -1213,7 +1282,7 @@ function sakana(seed: number): Rig {
 
   const rig: Rig = {
     group,
-    height: 1.05 + 0.42,
+    height: 1.1 + 0.42,
     animate(pose, t) {
       const tt = t + seed;
       if (spark?.visible) {
@@ -1222,62 +1291,70 @@ function sakana(seed: number): Rig {
         spark.position.y = SPARK_Y + Math.sin(t * 2.2 + seed) * 0.035;
       }
 
-      let hover = 0.14 + Math.sin(tt * 2.1) * 0.06;
-      let pitch = Math.sin(tt * 2.1 - 0.6) * 0.06;
-      let yaw = Math.sin(tt * 1.4) * 0.07;
-      let roll = Math.sin(tt * 2.1) * 0.05;
-      let tailWag = Math.sin(tt * 4.4) * 0.28;
-      let finFlap = Math.sin(tt * 4.4 + 0.7) * 0.22;
+      let hover = 0.14 + Math.sin(tt * 2.2) * 0.055;
+      let pitch = Math.sin(tt * 2.2 - 0.5) * 0.05;
+      let yaw = Math.sin(tt * 1.4) * 0.06;
+      let roll = Math.sin(tt * 2.2) * 0.04;
+      let puff = 1 + Math.sin(tt * 2.2) * 0.02;
+      let tailWag = Math.sin(tt * 5.2) * 0.28;
+      // 복어 특유의 작은 가슴지느러미 파닥임
+      let finFlap = Math.sin(tt * 11) * 0.32;
       let eyeY = blink(tt, seed);
       let bubbleSpeed = 0.35;
 
       if (pose === "walk") {
         hover = 0.2 + Math.sin(tt * 6.5) * 0.045;
-        pitch = 0.08;
-        yaw = Math.sin(tt * 9.2) * 0.12;
-        roll = Math.sin(tt * 9.2) * 0.08;
-        tailWag = Math.sin(tt * 12) * 0.56;
-        finFlap = Math.sin(tt * 12 + 0.8) * 0.42;
+        pitch = 0.1;
+        yaw = Math.sin(tt * 8.5) * 0.1;
+        roll = Math.sin(tt * 8.5) * 0.08;
+        tailWag = Math.sin(tt * 13) * 0.52;
+        finFlap = Math.sin(tt * 18) * 0.52;
         bubbleSpeed = 1.1;
       } else if (pose === "work") {
-        hover = 0.2 + Math.sin(tt * 5.2) * 0.06;
-        pitch = 0.12 + Math.sin(tt * 5.2) * 0.05;
-        yaw = Math.sin(tt * 3.4) * 0.24;
-        tailWag = Math.sin(tt * 9.5) * 0.46;
-        finFlap = Math.sin(tt * 9.5 + 0.6) * 0.36;
+        hover = 0.2 + Math.sin(tt * 5.2) * 0.055;
+        pitch = 0.12 + Math.sin(tt * 5.2) * 0.04;
+        yaw = Math.sin(tt * 3.4) * 0.2;
+        puff = 1.03 + Math.sin(tt * 5.2) * 0.025;
+        tailWag = Math.sin(tt * 10) * 0.44;
+        finFlap = Math.sin(tt * 16) * 0.48;
         bubbleSpeed = 1.45;
       } else if (pose === "cheer") {
-        hover = 0.28 + Math.abs(Math.sin(tt * 4.6)) * 0.28;
-        pitch = -0.22 + Math.sin(tt * 9.2) * 0.12;
-        yaw = Math.sin(tt * 6.2) * 0.36;
-        roll = Math.sin(tt * 8.4) * 0.22;
-        tailWag = Math.sin(tt * 16) * 0.65;
-        finFlap = Math.sin(tt * 14) * 0.5;
+        hover = 0.28 + Math.abs(Math.sin(tt * 4.8)) * 0.28;
+        pitch = -0.18 + Math.sin(tt * 9.6) * 0.1;
+        yaw = Math.sin(tt * 6.2) * 0.32;
+        roll = Math.sin(tt * 8.4) * 0.18;
+        puff = 1.08 + Math.abs(Math.sin(tt * 4.8)) * 0.06;
+        tailWag = Math.sin(tt * 16) * 0.62;
+        finFlap = Math.sin(tt * 22) * 0.58;
         bubbleSpeed = 1.8;
       } else if (pose === "alert") {
-        hover = 0.22 + Math.abs(Math.sin(tt * 8)) * 0.16;
-        pitch = -0.14;
-        roll = Math.sin(tt * 14) * 0.14;
-        tailWag = Math.sin(tt * 14) * 0.48;
-        finFlap = Math.sin(tt * 14) * 0.44;
+        // 확인 대기(blocked)일 때는 놀란 복어처럼 통통하게 부풀어 오른다.
+        hover = 0.22 + Math.abs(Math.sin(tt * 8)) * 0.14;
+        pitch = -0.1;
+        roll = Math.sin(tt * 14) * 0.12;
+        puff = 1.13 + Math.sin(tt * 10) * 0.03;
+        tailWag = Math.sin(tt * 14) * 0.45;
+        finFlap = Math.sin(tt * 20) * 0.55;
         bubbleSpeed = 1.2;
       } else if (pose === "sleep") {
         hover = -0.12 + Math.sin(tt * 1.1) * 0.015;
-        pitch = 0.08;
+        pitch = 0.06;
         yaw = 0;
-        roll = 0.18;
+        roll = 0.14;
+        puff = 0.96 + Math.sin(tt * 1.1) * 0.02;
         tailWag = Math.sin(tt * 1.1) * 0.06;
-        finFlap = 0;
+        finFlap = Math.sin(tt * 1.1) * 0.06;
         eyeY = 0.12;
         bubbleSpeed = 0;
       }
 
       root.position.y = hover;
       fish.rotation.set(pitch, yaw, roll);
+      fish.scale.setScalar(puff);
       tail.rotation.y = tailWag;
-      dorsal.rotation.z = -tailWag * 0.22;
-      finL.rotation.z = finFlap;
-      finR.rotation.z = -finFlap;
+      dorsal.rotation.z = -tailWag * 0.2;
+      finL.rotation.set(0, -0.25 + finFlap * 0.6, finFlap * 0.5);
+      finR.rotation.set(0, 0.25 - finFlap * 0.6, -finFlap * 0.5);
       eyes.scale.y = eyeY;
 
       for (const b of bubbles) {
@@ -1289,7 +1366,7 @@ function sakana(seed: number): Rig {
         const life = (tt * bubbleSpeed * 0.48 + (b.userData.phase as number)) % 1;
         b.position.set(
           (b.userData.x as number) + Math.sin(life * Math.PI * 2) * 0.04,
-          (0.68 + life * 0.56) * scale,
+          (0.76 + life * 0.56) * scale,
           (b.userData.z as number) * scale,
         );
         b.scale.setScalar(Math.sin(life * Math.PI) * scale);
@@ -1313,6 +1390,8 @@ function sakana(seed: number): Rig {
       bodyMat.emissiveIntensity = baseEmissive * (1 - dimAmount * 0.7);
       paint.recolor(finMat, theme.fin);
       finMat.emissive.set(theme.emissive);
+      paint.recolor(spineMat, theme.spine);
+      paint.recolor(cheekMat, theme.cheek);
       paint.recolor(bubbleMat, theme.bubble);
       bubbleMat.emissive.set(theme.bubble);
 
@@ -1323,7 +1402,7 @@ function sakana(seed: number): Rig {
       if (isUltra) sparkOf().visible = true;
       else if (spark) spark.visible = false;
 
-      rig.height = (1.05 + (isUltra ? 0.34 : 0)) * scale + 0.42;
+      rig.height = (1.1 + (isUltra ? 0.34 : 0)) * scale + 0.42;
     },
     dispose: () => paint.dispose(),
   };
