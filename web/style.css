@@ -3400,13 +3400,6 @@ dialog.dlg p.plan-note {
   position: relative;
 }
 
-/* 데스크톱에서는 왼쪽 댓글 단추(.plan-gut) 전용 여백을 확보해 강조 배경·세로선(::before, -10px)과 겹치지 않게 한다. */
-@media (hover: hover) and (pointer: fine) and (min-width: 761px) {
-  .prose.plan-body.plan-has-gut:not(.plan-src) {
-    padding-left: 44px;
-  }
-}
-
 .plan-body:not(.plan-src) .plan-cmt {
   margin: 6px 0 10px;
 }
@@ -3426,19 +3419,21 @@ dialog.dlg p.plan-note {
   pointer-events: none;
 }
 
+/* 본문 좌우 여백(24px)을 유지하고, 강조 세로선 위로 깔끔하게 얹히는 불투명 플로팅 칩으로 띄운다. */
 .plan-gut {
   display: grid;
   place-items: center;
   position: absolute;
   top: 0;
-  left: 6px;
+  left: 2px;
   z-index: 2;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   padding: 0;
-  border: 0;
+  border: 1px solid var(--line);
   border-radius: 6px;
-  background: none;
+  background: var(--panel-solid);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
   color: var(--ink-3);
   cursor: pointer;
 }
@@ -3448,8 +3443,8 @@ dialog.dlg p.plan-note {
 }
 
 .plan-gut svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 
 .plan-dlg .names .sub {
@@ -3466,7 +3461,8 @@ dialog.dlg p.plan-note {
 
 @media (hover: hover) {
   .plan-gut:hover {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+    background: color-mix(in srgb, var(--accent) 12%, var(--panel-solid));
     color: var(--accent);
   }
 }

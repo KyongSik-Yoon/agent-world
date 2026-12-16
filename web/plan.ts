@@ -249,7 +249,6 @@ export class PlanReader {
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
       const gut = h("button", { class: "plan-gut", type: "button", hidden: "", title: t("이 대목에 댓글 (C)"), "aria-label": t("이 대목에 댓글") }, icon("chat"));
-      body.classList.add("plan-has-gut");
       gut.addEventListener("click", () => {
         if (this.hot && !this.locked) this.setPick(rangeOf(this.hot));
       });
@@ -274,7 +273,7 @@ export class PlanReader {
             hot.tagName === "TR" || hot.tagName === "PRE" || hot.classList.contains("code")
               ? Math.min(hotRect.height, 30)
               : Math.min(hotRect.height, parseFloat(getComputedStyle(hot).lineHeight) || 23);
-          const y = Math.round(hotRect.top - bodyRect.top + body.scrollTop + Math.max(0, (blockH - 22) / 2));
+          const y = Math.round(hotRect.top - bodyRect.top + body.scrollTop + Math.max(0, (blockH - 20) / 2));
           gut.style.transform = `translateY(${y}px)`;
           gut.hidden = false;
         });
