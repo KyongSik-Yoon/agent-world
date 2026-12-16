@@ -273,7 +273,7 @@ export class PlanReader {
             hot.tagName === "TR" || hot.tagName === "PRE" || hot.classList.contains("code")
               ? Math.min(hotRect.height, 30)
               : Math.min(hotRect.height, parseFloat(getComputedStyle(hot).lineHeight) || 23);
-          const y = Math.round(hotRect.top - bodyRect.top + body.scrollTop + Math.max(0, (blockH - 20) / 2));
+          const y = Math.round(hotRect.top - bodyRect.top + body.scrollTop + Math.max(0, (blockH - 22) / 2));
           gut.style.transform = `translateY(${y}px)`;
           gut.hidden = false;
         });

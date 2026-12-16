@@ -3419,7 +3419,7 @@ dialog.dlg p.plan-note {
   pointer-events: none;
 }
 
-/* 본문 좌우 여백(24px)을 유지하고, 강조 세로선 위로 깔끔하게 얹히는 불투명 플로팅 칩으로 띄운다. */
+/* 본문 좌우 여백(24px)을 유지하고, 강조 세로선 위로 자연스럽게 떠 있는 원형 플로팅 버튼으로 띄운다. */
 .plan-gut {
   display: grid;
   place-items: center;
@@ -3427,15 +3427,19 @@ dialog.dlg p.plan-note {
   top: 0;
   left: 2px;
   z-index: 2;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 999px;
   background: var(--panel-solid);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-  color: var(--ink-3);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: var(--ink-2);
   cursor: pointer;
+}
+
+.plan-gut:focus-visible {
+  outline-offset: 2px;
 }
 
 .plan-gut[hidden] {
@@ -3443,8 +3447,8 @@ dialog.dlg p.plan-note {
 }
 
 .plan-gut svg {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
 }
 
 .plan-dlg .names .sub {
@@ -3461,9 +3465,10 @@ dialog.dlg p.plan-note {
 
 @media (hover: hover) {
   .plan-gut:hover {
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-    background: color-mix(in srgb, var(--accent) 12%, var(--panel-solid));
-    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent);
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 38%, rgba(0, 0, 0, 0.18));
+    color: #fff;
   }
 }
 
