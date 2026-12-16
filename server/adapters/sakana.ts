@@ -26,6 +26,16 @@ function isoAt(ts: unknown): string {
   return str(ts) ?? "";
 }
 
+const SAKANA_PRAGMA = /[ \t]*<!--\s*pragma\[[^\]]+\][\s\S]*?-->[ \t]*\n?/g;
+
+/**
+ * Sakana Code 미들웨어가 모델 응답에 심는 숨김 지시 주석(`<!--pragma[@std/session-title] {...}-->` 등)을 걷어낸다.
+ */
+export function stripSakanaPragmas(text: string): string {
+  if (!text.includes("pragma[")) return text;
+  return text.replace(SAKANA_PRAGMA, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -74,7 +84,7 @@ export const sakanaReader: LogReader<LogSummary> = {
           s.sawAssistant = true;
           s.compacted = false;
           const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
-          const text = messageText(row.content).trim();
+          const text = stripSakanaPragmas(messageText(row.content)).trim();
           if (calls.length === 0 && !text && hasReasoning(row.response_items)) {
             pushActivity(s, "thinking", "", "", at);
             break;

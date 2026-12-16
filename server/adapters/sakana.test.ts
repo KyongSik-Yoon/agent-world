@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { findSakanaSession, sakana, sakanaReader } from "./sakana.ts";
+import { findSakanaSession, sakana, sakanaReader , stripSakanaPragmas } from "./sakana.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -125,5 +125,19 @@ describe("sakanaReader", () => {
     expect(await findSakanaSession(project, now - 5_000)).toBe(sessionId);
     expect(await findSakanaSession(project, now + 5_000)).toBeUndefined();
     expect(await findSakanaSession(project, now - 5_000, new Set([sessionId]))).toBeUndefined();
+  });
+
+  test("응답에 포함된 Sakana 숨김 pragma 주석(<!--pragma[...]-->)을 걷어낸다", () => {
+    const raw = [
+      "안녕하세요! 작업 공간에서 대기 중입니다.",
+      "",
+      '<!--pragma[@std/session-title] {"title":"새 세션 시작"}-->',
+    ].join("\n");
+    expect(stripSakanaPragmas(raw)).toBe("안녕하세요! 작업 공간에서 대기 중입니다.");
+
+    const s = sakanaReader.init();
+    sakanaReader.feed(s, { type: "message", ts: 1700000000000, role: "assistant", content: raw }, 0);
+    expect(s.lastReply).toBe("안녕하세요! 작업 공간에서 대기 중입니다.");
+    expect(s.recent.at(-1)?.text).toBe("안녕하세요! 작업 공간에서 대기 중입니다.");
   });
 });
