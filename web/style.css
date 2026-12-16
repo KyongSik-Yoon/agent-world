@@ -3419,34 +3419,40 @@ dialog.dlg p.plan-note {
   pointer-events: none;
 }
 
-/* 본문 좌우 여백(24px)을 유지하고, 강조 세로선 위로 자연스럽게 떠 있는 원형 플로팅 버튼으로 띄운다. */
-.plan-gut {
-  display: grid;
-  place-items: center;
+/* 본문에서 고른 블록(.cur)의 오른쪽 상단 경계에 띄우는 인라인 댓글 단추. 레이아웃을 밀지 않고 데스크톱·모바일 모두 동작한다. */
+.plan-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   position: absolute;
   top: 0;
-  left: 2px;
-  z-index: 2;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  right: 18px;
+  z-index: 3;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
   border-radius: 999px;
   background: var(--panel-solid);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
-  color: var(--ink-2);
+  color: var(--accent);
+  font: 600 11.5px/1 var(--font);
   cursor: pointer;
+  user-select: none;
 }
 
-.plan-gut:focus-visible {
+.plan-pick-btn.near-copy {
+  right: 64px;
+}
+
+.plan-pick-btn:focus-visible {
   outline-offset: 2px;
 }
 
-.plan-gut[hidden] {
+.plan-pick-btn[hidden] {
   display: none;
 }
 
-.plan-gut svg {
+.plan-pick-btn svg {
   width: 12px;
   height: 12px;
 }
@@ -3464,7 +3470,7 @@ dialog.dlg p.plan-note {
 }
 
 @media (hover: hover) {
-  .plan-gut:hover {
+  .plan-pick-btn:hover {
     border-color: var(--accent);
     background: var(--accent);
     box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 38%, rgba(0, 0, 0, 0.18));
@@ -3473,16 +3479,31 @@ dialog.dlg p.plan-note {
 }
 
 @media (hover: none), (pointer: coarse), (max-width: 760px) {
-  .plan-gut,
   .plan-dlg .names .plan-keys {
     display: none;
   }
 }
 
-/* 손가락으로 줄 번호를 누르기 쉽게 줄 간격을 넓힌다. */
+/* 손가락으로 누르기 쉽게 줄 번호 간격과 인라인 댓글 단추 높이를 넓힌다. */
 @media (pointer: coarse) {
   .plan-lines {
     line-height: 2;
+  }
+
+  .plan-pick-btn {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+}
+
+@media (max-width: 760px) {
+  .plan-pick-btn {
+    right: 12px;
+  }
+
+  .plan-pick-btn.near-copy {
+    right: 56px;
   }
 }
 
