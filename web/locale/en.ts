@@ -523,6 +523,8 @@ export const en: Record<string, string> = {
   "{when} 기준": "as of {when}",
   "{n}% 사용": "{n}% used",
   "{n}% 남음": "{n}% left",
+  "잔액": "Balance",
+  "종량제 크레딧": "Pay-as-you-go credit",
   "Claude Code·Sakana Code 는 계정 전체 사용량을 3분마다 물어 옵니다. 다른 하네스는 이 PC 에 남긴 값이라, 다른 기기에서 쓴 만큼은 그 하네스를 여기서 다시 쓸 때 반영됩니다.": "Claude Code and Sakana Code usage is asked for the whole account every 3 minutes. Other harnesses show what they left on this machine, so usage from other devices shows up the next time that harness runs here.",
 
   // ── 전체 보기(/all) ──

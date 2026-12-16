@@ -645,6 +645,18 @@ dialog.dlg.usage-dlg::backdrop {
   background: var(--blocked);
 }
 
+.usage-row.usage-credit .sub {
+  grid-column: 2;
+}
+
+.usage-row.usage-credit[data-level="warn"] .v {
+  color: var(--working);
+}
+
+.usage-row.usage-credit[data-level="full"] .v {
+  color: var(--blocked);
+}
+
 .usage-card[data-stale] .meter i {
   opacity: 0.5;
 }

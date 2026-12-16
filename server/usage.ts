@@ -31,6 +31,7 @@ const SMALL_FILE_MAX = 256 * 1024;
 interface Reading {
   plan?: string;
   windows: UsageWindow[];
+  creditUsd?: number;
   /** 이 값을 읽은(적힌) 시각. */
   at: number;
 }
@@ -554,22 +555,24 @@ function parseResetMs(v: unknown): number | undefined {
 }
 
 function sakanaPlanLabel(body: Record<string, unknown>): string | undefined {
+  const plan = str(body.plan)?.trim();
+  if (plan) return plan;
   const mode = str(body.billing_mode)?.trim();
-  const payg = isRecord(body.pay_as_you_go) ? num(body.pay_as_you_go.available_amount_micro_usd) : undefined;
-  const credit = payg !== undefined && payg >= 0 ? `$${(payg / 1_000_000).toFixed(2)}` : undefined;
   if (mode === "subscription") return "Subscription";
-  if (mode === "subscription_then_payasyougo") return credit ? `Subscription · ${credit}` : "Subscription + PAYG";
-  if (mode === "payasyougo") return credit ? `PAYG · ${credit}` : "PAYG";
+  if (mode === "subscription_then_payasyougo") return "Subscription + PAYG";
+  if (mode === "payasyougo") return "PAYG";
   if (mode === "postpaid_invoice") return "Postpaid";
   return mode || undefined;
 }
 
-/** Sakana Code `/v1/usage` 응답을 Reading 으로 바꾼다. 한도 창이 하나도 없으면 표시하지 않는다. */
+/** Sakana Code `/v1/usage` 응답을 Reading 으로 바꾼다. 한도 창과 종량제 잔액이 모두 없으면 표시하지 않는다. */
 export function sakanaUsage(body: Record<string, unknown>, at = Date.now()): Reading | undefined {
   const windows: UsageWindow[] = [];
+  const topWinSec = num(body.window_seconds);
+  const topWinMin = topWinSec !== undefined && topWinSec > 0 ? Math.round(topWinSec / 60) : undefined;
   const win = isRecord(body.window_usage) ? body.window_usage : undefined;
   if (win) {
-    const mins = num(win.window_minutes) ?? (num(win.window_seconds) !== undefined ? Math.round(num(win.window_seconds)! / 60) : undefined);
+    const mins = num(win.window_minutes) ?? (num(win.window_seconds) !== undefined ? Math.round(num(win.window_seconds)! / 60) : topWinMin);
     const made = window(num(win.usage_percent), parseResetMs(win.reset_at), mins);
     if (made) windows.push(made);
   }
@@ -578,8 +581,10 @@ export function sakanaUsage(body: Record<string, unknown>, at = Date.now()): Rea
     const made = window(num(weekly.usage_percent), parseResetMs(weekly.reset_at), 7 * 1440);
     if (made) windows.push(made);
   }
-  if (windows.length === 0) return undefined;
-  return { plan: sakanaPlanLabel(body), windows, at };
+  const micro = isRecord(body.pay_as_you_go) ? num(body.pay_as_you_go.available_amount_micro_usd) : undefined;
+  const creditUsd = micro !== undefined && micro >= 0 ? Math.round(micro / 10_000) / 100 : undefined;
+  if (windows.length === 0 && creditUsd === undefined) return undefined;
+  return { plan: sakanaPlanLabel(body), windows, ...(creditUsd !== undefined ? { creditUsd } : {}), at };
 }
 
 let sakanaApi: { key: string; reading: Reading } | undefined;
@@ -644,6 +649,7 @@ function view(vendor: string, reading: Reading | undefined, now: number): UsageV
       vendor,
       ...(reading.plan ? { plan: reading.plan } : {}),
       windows: reading.windows.map((w) => settle(w, reading.at, now)),
+      ...(reading.creditUsd !== undefined ? { creditUsd: reading.creditUsd } : {}),
       ...(now - reading.at > FRESH_MS ? { asOf: Math.round(reading.at) } : {}),
     },
   ];

@@ -12,6 +12,8 @@ const WARN_PCT = 70;
 const FULL_PCT = 90;
 
 const level = (pct: number): "ok" | "warn" | "full" => (pct >= FULL_PCT ? "full" : pct >= WARN_PCT ? "warn" : "ok");
+const creditText = (usd: number): string => `$${usd.toFixed(2)}`;
+const creditLevel = (usd: number): "ok" | "warn" | "full" => (usd <= 0 ? "full" : usd < 2 ? "warn" : "ok");
 
 /** 가장 많이 쓴 창. 단추에는 이것 하나만 보인다. */
 function tightest(view: UsageView): UsageWindow | undefined {
@@ -74,17 +76,19 @@ export class UsageChip {
     this.drawn = stamp;
     this.views = views;
     this.btn.hidden = views.length === 0;
-    const most = Math.max(...views.map((v) => tightest(v)?.usedPct ?? 0));
+    const most = Math.max(...views.map((v) => tightest(v)?.usedPct ?? -1));
     let marked = false;
     this.btn.replaceChildren(
       ...views.map((view) => {
         const top = tightest(view);
-        const pct = top?.usedPct ?? 0;
-        const seg = h("span", { class: "usage-seg" }, brandTile(view.vendor, 16), h("b", {}, `${pct}%`));
-        seg.dataset.level = level(pct);
+        const pct = top?.usedPct;
+        const text = pct !== undefined ? `${pct}%` : view.creditUsd !== undefined ? creditText(view.creditUsd) : "0%";
+        const lv = pct !== undefined ? level(pct) : view.creditUsd !== undefined ? creditLevel(view.creditUsd) : "ok";
+        const seg = h("span", { class: "usage-seg" }, brandTile(view.vendor, 16), h("b", {}, text));
+        seg.dataset.level = lv;
         if (view.asOf !== undefined) seg.dataset.stale = "";
         // 좁은 화면에는 가장 많이 쓴 하네스 하나만 남긴다.
-        if (!marked && pct === most) {
+        if (!marked && (most >= 0 ? pct === most : true)) {
           seg.dataset.top = "";
           marked = true;
         }
@@ -101,7 +105,11 @@ export class UsageChip {
   /** 말풍선 한 줄: "Claude Code · Max — 7일 54%". */
   private line(view: UsageView): string {
     const name = [brandFor(view.vendor).name, view.plan && planLabel(view.plan)].filter(Boolean).join(" · ");
-    return `${name} — ${view.windows.map((w) => `${windowLabel(w)} ${w.usedPct}%`).join(", ")}`;
+    const parts = [
+      ...view.windows.map((w) => `${windowLabel(w)} ${w.usedPct}%`),
+      ...(view.creditUsd !== undefined ? [`${t("잔액")} ${creditText(view.creditUsd)}`] : []),
+    ];
+    return `${name} — ${parts.join(", ")}`;
   }
 
   private open(): void {
@@ -160,6 +168,17 @@ export class UsageChip {
           if (w.resetsAt !== undefined && w.resetsAt > now) row.title = t("{when} 에 초기화", { when: resetClock(w.resetsAt) });
           return row;
         });
+        if (view.creditUsd !== undefined) {
+          const row = h(
+            "div",
+            { class: "usage-row usage-credit" },
+            h("span", { class: "k" }, t("잔액")),
+            h("span", { class: "sub" }, t("종량제 크레딧")),
+            h("span", { class: "v" }, creditText(view.creditUsd)),
+          );
+          row.dataset.level = creditLevel(view.creditUsd);
+          rows.push(row);
+        }
         const card = h("section", { class: "usage-card" }, head, ...rows);
         if (view.asOf !== undefined) card.dataset.stale = "";
         return card;

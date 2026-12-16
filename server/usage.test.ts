@@ -284,26 +284,28 @@ describe("sakanaUsage", () => {
   const resetWindow = "2026-12-16T10:00:00Z";
   const resetWeekly = "2026-12-22T00:00:00Z";
 
-  test("subscription 응답에서 단기·주간 창과 요금제를 파싱한다", () => {
+  test("subscription 응답에서 단기(window_seconds)·주간 창과 요금제를 파싱한다", () => {
     const got = sakanaUsage(
       {
         billing_mode: "subscription",
+        plan: "Pro",
+        window_seconds: 18000,
         window_usage: { usage_percent: 24.6, reset_at: resetWindow },
         weekly_usage: { usage_percent: 61.2, reset_at: resetWeekly },
       },
       1_000,
     );
     expect(got).toEqual({
-      plan: "Subscription",
+      plan: "Pro",
       windows: [
-        { usedPct: 25, resetsAt: Date.UTC(2026, 11, 16, 10, 0) },
+        { usedPct: 25, resetsAt: Date.UTC(2026, 11, 16, 10, 0), minutes: 300 },
         { usedPct: 61, resetsAt: Date.UTC(2026, 11, 22, 0, 0), minutes: 7 * 1440 },
       ],
       at: 1_000,
     });
   });
 
-  test("subscription_then_payasyougo 응답은 잔액을 요금제에 함께 싣는다", () => {
+  test("subscription_then_payasyougo 응답은 창과 종량제 잔액을 함께 싣는다", () => {
     const got = sakanaUsage(
       {
         billing_mode: "subscription_then_payasyougo",
@@ -312,27 +314,46 @@ describe("sakanaUsage", () => {
       },
       2_000,
     );
-    expect(got?.plan).toBe("Subscription · $12.50");
+    expect(got?.plan).toBe("Subscription + PAYG");
     expect(got?.windows).toHaveLength(1);
+    expect(got?.creditUsd).toBe(12.5);
   });
 
-  test("한도 창이 없는 payasyougo 응답은 표시하지 않는다", () => {
-    const got = sakanaUsage({
-      billing_mode: "payasyougo",
-      pay_as_you_go: { available_amount_micro_usd: 5_000_000 },
+  test("한도 창이 없는 payasyougo 응답도 잔액(creditUsd)으로 표시한다", () => {
+    const got = sakanaUsage(
+      {
+        billing_mode: "payasyougo",
+        plan: null,
+        window_seconds: 18000,
+        window_usage: null,
+        weekly_usage: null,
+        pay_as_you_go: { available_amount_micro_usd: 1_544_268 },
+      },
+      3_000,
+    );
+    expect(got).toEqual({
+      plan: "PAYG",
+      windows: [],
+      creditUsd: 1.54,
+      at: 3_000,
     });
-    expect(got).toBeUndefined();
   });
 
-  test("AGENT_WORLD_SAKANA_USAGE 파일을 통해 UsageWatch 가 sakana 사용량을 노출한다", async () => {
+  test("창과 잔액이 모두 비어 있는 응답은 표시하지 않는다", () => {
+    expect(sakanaUsage({ billing_mode: "postpaid_invoice" })).toBeUndefined();
+  });
+
+  test("AGENT_WORLD_SAKANA_USAGE 파일을 통해 UsageWatch 가 sakana 종량제 잔액을 노출한다", async () => {
     const usagePath = join(tempDir, "sakana-usage.json");
-    const future = new Date(Date.now() + 2 * 3600_000).toISOString();
     await writeFile(
       usagePath,
       JSON.stringify({
-        billing_mode: "subscription",
-        window_usage: { usage_percent: 18, reset_at: future },
-        weekly_usage: { usage_percent: 42, reset_at: future },
+        billing_mode: "payasyougo",
+        plan: null,
+        window_seconds: 18000,
+        window_usage: null,
+        weekly_usage: null,
+        pay_as_you_go: { available_amount_micro_usd: 1_544_268 },
       }),
     );
     process.env.AGENT_WORLD_SAKANA_USAGE = usagePath;
@@ -342,10 +363,8 @@ describe("sakanaUsage", () => {
     for (let i = 0; i < 40 && watch.current(() => [], true).length === 0; i++) await Bun.sleep(10);
     const views = watch.current(() => [], true);
     const sakana = views.find((v) => v.vendor === "sakana");
-    expect(sakana?.plan).toBe("Subscription");
-    expect(sakana?.windows.map((w) => [w.minutes ?? 0, w.usedPct])).toEqual([
-      [0, 18],
-      [7 * 1440, 42],
-    ]);
+    expect(sakana?.plan).toBe("PAYG");
+    expect(sakana?.windows).toEqual([]);
+    expect(sakana?.creditUsd).toBe(1.54);
   });
 });

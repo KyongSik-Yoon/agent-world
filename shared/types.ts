@@ -274,6 +274,8 @@ export interface UsageView {
   /** 하네스가 부르는 요금제 이름 그대로. */
   plan?: string;
   windows: UsageWindow[];
+  /** 종량제(PAYG) 남은 크레딧(USD). 정액 창 없이 종량제만 쓰는 하네스도 표시한다. */
+  creditUsd?: number;
   /** 방금 읽은 값이 아니면 그 값이 적힌 시각(ms). */
   asOf?: number;
 }
