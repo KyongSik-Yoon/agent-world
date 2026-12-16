@@ -1,11 +1,13 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { controlRoutes, withTwinPrefix } from "./control.ts";
-import type { World } from "./world.ts";
+import { controlRoutes, shellQuote, withTwinPrefix } from "./control.ts";
+import type { ShellAgentMark } from "./seen.ts";
+import { World } from "./world.ts";
 
 interface RpcCall {
   method: string;
@@ -60,6 +62,13 @@ function makeRoutes(worldOverrides: Partial<World> = {}, extra: { registerScreen
     stopCancelled: () => {},
     isTwin: () => false,
     setTwin: () => {},
+    agentStarted: () => {},
+    shellAgent: () => undefined,
+    shellAgentStarted: () => {},
+    shellAgentRemoved: () => {},
+    renameShellAgent: () => {},
+    shellStatus: () => undefined,
+    shellStopped: () => {},
     ...worldOverrides,
   } as unknown as World;
   return controlRoutes({
@@ -653,6 +662,267 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
     const agySent = calls.filter((c) => c.method === "pane.send_text").map((c) => c.params.text as string);
     expect(agySent.length).toBeGreaterThan(0);
     expect(agySent.every((t) => t.includes("\x1b[6~") && !t.includes("\x1b[1;5F"))).toBe(true);
+  });
+});
+
+describe("Sakana Code 셸 실행 폴백 및 자동 네이티브 전환", () => {
+  test("shellQuote 는 안전한 단어는 그대로 두고 공백·메타문자는 POSIX 작은따옴표로 안전하게 인용한다", () => {
+    expect(shellQuote("fugu-max")).toBe("fugu-max");
+    expect(shellQuote("--model")).toBe("--model");
+    expect(shellQuote("hello world")).toBe("'hello world'");
+    expect(shellQuote("a'b;rm -rf /")).toBe("'a'\\''b;rm -rf /'");
+    expect(shellQuote("")).toBe("''");
+  });
+
+  test("/api/kinds 는 herdr 매니페스트에 없어도 PATH 에 sakana 가 있으면 포함하고, 매니페스트에 있으면 중복하지 않는다", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "agent-world-bin-"));
+    const emptyBin = await mkdtemp(join(tmpdir(), "agent-world-empty-bin-"));
+    const prevPath = process.env.PATH;
+    cleanups.push(async () => {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      await rm(binDir, { recursive: true, force: true });
+      await rm(emptyBin, { recursive: true, force: true });
+    });
+    const fakeSakana = join(binDir, "sakana");
+    await writeFile(fakeSakana, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(fakeSakana, 0o755);
+
+    let manifests: Array<{ agent: string }> = [{ agent: "claude" }];
+    await startMockHerdr((method) => {
+      if (method === "server.agent_manifests") return { result: { manifests } };
+      return { result: {} };
+    });
+    const routes = makeRoutes();
+
+    // 매니페스트에 없고 PATH 에 있을 때 → sakana 추가
+    process.env.PATH = binDir;
+    const res1 = (await (await routes["/api/kinds"]!.GET!(new Request("http://localhost/api/kinds"))).json()) as { kinds: Array<{ kind: string; installed: boolean }> };
+    expect(res1.kinds.filter((k) => k.kind === "sakana")).toEqual([{ kind: "sakana", installed: true }]);
+
+    // 매니페스트에 이미 있을 때 → 중복 없이 1건만
+    manifests = [{ agent: "claude" }, { agent: "sakana" }];
+    const res2 = (await (await routes["/api/kinds"]!.GET!(new Request("http://localhost/api/kinds"))).json()) as { kinds: Array<{ kind: string; installed: boolean }> };
+    expect(res2.kinds.filter((k) => k.kind === "sakana")).toEqual([{ kind: "sakana", installed: true }]);
+
+    // 매니페스트에 없고 PATH 에도 없을 때 → 미포함
+    manifests = [{ agent: "claude" }];
+    process.env.PATH = emptyBin;
+    const res3 = (await (await routes["/api/kinds"]!.GET!(new Request("http://localhost/api/kinds"))).json()) as { kinds: Array<{ kind: string; installed: boolean }> };
+    expect(res3.kinds.some((k) => k.kind === "sakana")).toBe(false);
+  });
+
+  test("/api/agent/start 는 herdr 매니페스트에 sakana 가 없으면 셸 실행 폴백을, 있으면 네이티브 agent.start 를 탄다", async () => {
+    const sakanaHome = await mkdtemp(join(tmpdir(), "agent-world-sakana-models-"));
+    const prevHome = process.env.SAKANA_HOME;
+    process.env.SAKANA_HOME = sakanaHome;
+    cleanups.push(async () => {
+      if (prevHome === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevHome;
+      await rm(sakanaHome, { recursive: true, force: true });
+    });
+    await writeFile(
+      join(sakanaHome, "models.json"),
+      JSON.stringify({ providers: [{ models: [{ id: "fugu-max", display_name: "Fugu Max v2", is_preferred: true }] }] }),
+      "utf8",
+    );
+
+    let manifests: Array<{ agent: string }> = [{ agent: "claude" }];
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "server.agent_manifests") return { result: { manifests } };
+      if (method === "pane.read") return { result: { read: { text: "sam@host ~/proj ❯ " } } };
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+              tabs: [{ tab_id: "t1", workspace_id: "w1" }],
+              panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" }],
+              agents: [],
+            },
+          },
+        };
+      }
+      return { result: {} };
+    });
+
+    const shellMap = new Map<string, ShellAgentMark>();
+    let stopped = false;
+    const routes = makeRoutes({
+      shellAgent: (id) => shellMap.get(id),
+      shellAgentStarted: (id, mark) => shellMap.set(id, mark),
+      shellAgentRemoved: (id) => shellMap.delete(id),
+      renameShellAgent: (id, name) => {
+        const cur = shellMap.get(id);
+        if (cur) shellMap.set(id, { ...cur, name });
+      },
+      shellStatus: () => "working",
+      shellStopped: () => {
+        stopped = true;
+      },
+    });
+
+    // 1) 매니페스트 없음 → 셸 실행 폴백
+    const startRes = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p1", kind: "sakana", name: "sakana-1", model: "fugu-max", effort: "xhigh", args: ["--yolo", "my note"] }),
+      }),
+    );
+    expect(startRes.status).toBe(200);
+    expect(calls.some((c) => c.method === "agent.start")).toBe(false);
+    const launchCall = calls.find((c) => c.method === "pane.send_input");
+    expect(launchCall?.params).toEqual({
+      pane_id: "p1",
+      text: "sakana --model fugu-max --effort xhigh --yolo 'my note'",
+      keys: ["enter"],
+    });
+    expect(shellMap.get("p1")).toMatchObject({ vendor: "sakana", name: "sakana-1" });
+
+    // 2) 셸 폴백 에이전트에 /api/prompt, /api/stop, /api/rename 동작
+    calls.length = 0;
+    const promptRes = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "안녕" }) }),
+    );
+    expect(promptRes.status).toBe(200);
+    expect(calls.some((c) => c.method === "agent.prompt")).toBe(false);
+    expect(calls.filter((c) => c.method === "pane.send_input").map((c) => c.params)).toEqual([
+      { pane_id: "p1", text: "안녕" },
+      { pane_id: "p1", keys: ["enter"] },
+    ]);
+
+    calls.length = 0;
+    const stopRes = await routes["/api/stop"]!.POST!(
+      new Request("http://localhost/api/stop", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }),
+    );
+    expect(stopRes.status).toBe(200);
+    expect(stopped).toBe(true);
+    expect(calls.find((c) => c.method === "pane.send_input")?.params).toEqual({ pane_id: "p1", keys: ["esc"] });
+
+    calls.length = 0;
+    const renameRes = await routes["/api/rename"]!.POST!(
+      new Request("http://localhost/api/rename", { method: "POST", body: JSON.stringify({ kind: "agent", id: "p1", label: "fish-bot" }) }),
+    );
+    expect(renameRes.status).toBe(200);
+    expect(shellMap.get("p1")?.name).toBe("fish-bot");
+    expect(calls.find((c) => c.method === "pane.rename")?.params).toEqual({ pane_id: "p1", label: "fish-bot" });
+
+    // 3) 추후 herdr 매니페스트에 sakana 가 추가되면 자동으로 네이티브 agent.start 경로를 탄다
+    shellMap.clear();
+    manifests = [{ agent: "claude" }, { agent: "sakana" }];
+    calls.length = 0;
+    const nativeRes = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p1", kind: "sakana", name: "sakana-2", model: "fugu-max", effort: "high", args: [] }),
+      }),
+    );
+    expect(nativeRes.status).toBe(200);
+    expect(calls.find((c) => c.method === "agent.start")?.params).toEqual({
+      pane_id: "p1",
+      kind: "sakana",
+      name: "sakana-2",
+      args: ["--model", "fugu-max", "--effort", "high"],
+    });
+  });
+
+  test("World 는 셸 폴백 sakana pane 을 세션 생성 시 준비 완료(idle)로 올리고, herdr 네이티브 인식 시 자동 전환한다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-world-"));
+    const state = await mkdtemp(join(tmpdir(), "agent-world-state-"));
+    const project = await mkdtemp(join(tmpdir(), "agent-world-proj-"));
+    const prevHome = process.env.SAKANA_HOME;
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.SAKANA_HOME = home;
+    process.env.XDG_STATE_HOME = state;
+    cleanups.push(async () => {
+      if (prevHome === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevHome;
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await rm(home, { recursive: true, force: true });
+      await rm(state, { recursive: true, force: true });
+      await rm(project, { recursive: true, force: true });
+    });
+
+    let nativeAgents: Array<Record<string, unknown>> = [];
+    await startMockHerdr(() => ({
+      result: {
+        snapshot: {
+          workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+          tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+          panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: project }],
+          agents: nativeAgents,
+        },
+      },
+    }));
+
+    const world = new World(true);
+    const startedAt = Date.now();
+    world.shellAgentStarted("p1", { vendor: "sakana", name: "sakana-1", startedAt });
+
+    // 세션 DB 생성 전: unknown(준비 대기)
+    const s0 = await world.snapshot();
+    expect(s0.agents).toHaveLength(1);
+    expect(s0.agents[0]).toMatchObject({ id: "p1", vendor: "sakana", name: "sakana-1", status: "unknown", statusSource: "log" });
+    expect(s0.panes[0]?.agentId).toBe("p1");
+
+    // sakana 기동으로 sessions.db + 초기 JSONL 생성 → idle(준비 완료)
+    const sessionId = `${startedAt + 10}-abcd1234`;
+    const sessDir = join(project, ".sakana", "sessions");
+    await mkdir(sessDir, { recursive: true });
+    const logFile = join(sessDir, `${sessionId}.jsonl`);
+    await writeFile(logFile, `${JSON.stringify({ type: "message", ts: startedAt + 10, role: "system", content: "You are SakanaCode." })}\n`, "utf8");
+    const db = new Database(join(home, "sessions.db"));
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        name TEXT,
+        model TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    db.query("INSERT INTO sessions (id, project, title, name, model, reasoning_effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      sessionId,
+      project,
+      "",
+      null,
+      "fugu-max",
+      "high",
+      startedAt + 10,
+    );
+    db.close();
+
+    const s1 = await world.snapshot();
+    expect(s1.agents[0]).toMatchObject({ id: "p1", vendor: "sakana", sessionId, model: "fugu-max", effort: "high", status: "idle", statusSource: "log" });
+
+    // 사용자 지시 기록 → working, 응답 완료 기록 → done
+    await writeFile(
+      logFile,
+      `${JSON.stringify({ type: "message", ts: startedAt + 10, role: "system", content: "You are SakanaCode." })}\n${JSON.stringify({ type: "message", ts: startedAt + 100, role: "user", content: "헬로" })}\n`,
+      "utf8",
+    );
+    const s2 = await world.snapshot();
+    expect(s2.agents[0]?.status).toBe("working");
+
+    await writeFile(
+      logFile,
+      `${JSON.stringify({ type: "message", ts: startedAt + 10, role: "system", content: "You are SakanaCode." })}\n${JSON.stringify({ type: "message", ts: startedAt + 100, role: "user", content: "헬로" })}\n${JSON.stringify({ type: "message", ts: startedAt + 200, role: "assistant", content: "안녕하세요" })}\n`,
+      "utf8",
+    );
+    const s3 = await world.snapshot();
+    expect(s3.agents[0]?.status).toBe("done");
+    expect(world.markSeen("p1", false)).toBe(true);
+    const s4 = await world.snapshot();
+    expect(s4.agents[0]).toMatchObject({ status: "idle", seen: true });
+
+    // 추후 herdr 가 네이티브로 인식하면 셸 폴백 기록이 자동 정리되고 herdr 경로로 넘어간다.
+    nativeAgents = [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: project, agent: "sakana", agent_status: "idle", name: "sakana-1" }];
+    const s5 = await world.snapshot();
+    expect(s5.agents[0]).toMatchObject({ id: "p1", vendor: "sakana", statusSource: "herdr" });
+    expect(world.shellAgent("p1")).toBeUndefined();
   });
 });
 

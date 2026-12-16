@@ -95,6 +95,19 @@ export function withTwinPrefix(prompt: string): string {
   if (!prompt.trim() || /^\s*[/!]/.test(prompt)) return prompt;
   return `/twin ${prompt}`;
 }
+
+/** POSIX 셸 한 단어 인용. 안전한 문자만 있으면 그대로 두고, 나머지는 작은따옴표로 감싼다. */
+export function shellQuote(arg: string): string {
+  if (arg.length > 0 && /^[a-zA-Z0-9_./:=,@+-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/** herdr 매니페스트에 아직 없어도 로컬 바이너리가 있으면 셸 폴백으로 띄울 수 있는 하네스. */
+const SHELL_FALLBACK_KINDS = new Set(["sakana"]);
+/** 방금 연 셸 pane 의 프롬프트가 화면에 나타나길 기다리는 상한. */
+const SHELL_BOOT_MS = 2_000;
+/** 셸 폴백 에이전트에 지시를 넣은 뒤 Enter 를 누르기 전 짧은 여유(bracketed paste 끝 처리). */
+const SHELL_SUBMIT_DELAY_MS = 80;
 /** 플랜 카드가 내려간 뒤 고칠 점이 세션 로그에 실리기를 기다리는 시간. */
 const REVISE_LANDED_MS = 3_000;
 /** 플랜 카드의 고칠 점 — 줄 댓글을 원문과 함께 싣는다. 파이프 한 번에 들어가야 한다(asking.ts MAX_ANSWER_BYTES). */
@@ -493,7 +506,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         : kind === "tab"
           ? snap.tabs.some((t) => t.tab_id === id)
           : kind === "agent"
-            ? snap.agents.some((p) => p.pane_id === id && p.agent)
+            ? snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && Boolean(world.shellAgent?.(id)))
             : snap.panes.some((p) => p.pane_id === id);
     if (!ok) throw new Reject(L(`지금 herdr 에 없는 대상입니다: ${id}`, `No longer in herdr: ${id}`), 404);
     return snap;
@@ -589,7 +602,12 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     try {
       const pane = knownPane ?? (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
       if (pane?.agent === "claude") await submitToClaude(paneId, prompt, pane.agent_status);
-      else {
+      else if (!pane && world.shellAgent?.(paneId)) {
+        // herdr 가 에이전트로 모르는 셸 폴백 pane 은 agent.prompt 대신 일반 입력으로 넣고 제출한다.
+        await herdrInput(paneId, prompt, undefined);
+        await Bun.sleep(SHELL_SUBMIT_DELAY_MS);
+        await herdrInput(paneId, undefined, ["enter"]);
+      } else {
         // 위로 넘겨 둔 agy 는 지시를 받아도 그 자리에 머물러, 보낸 지시와 그 답이 pane 화면에도 미리보기에도 안 보인다.
         if (agy.matches(pane?.agent ?? "")) await agyToBottom(paneId).catch(() => {});
         await herdrPrompt(paneId, prompt);
@@ -1005,6 +1023,14 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       await refuseIfAsking(paneId);
       const agent = async () => (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
       const now = snap.agents.find((p) => p.pane_id === paneId);
+      if (!now && world.shellAgent?.(paneId)) {
+        const working = world.shellStatus?.(paneId) === "working";
+        if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
+        await herdrInput(paneId, undefined, ["esc"]);
+        world.shellStopped?.(paneId);
+        poke(paneId);
+        return;
+      }
       if (now?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
       const working = now?.agent_status === "working";
       if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
@@ -1165,7 +1191,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       return herdrSplit(await need("pane", text(body, "paneId")), direction);
     }),
     "/api/agent/start": mutate(async (body) => {
-      const paneId = await need("pane", text(body, "paneId"));
+      const paneId = text(body, "paneId");
+      const snap = await needSnap("pane", paneId);
       const kind = text(body, "kind", 40);
       const name = text(body, "name", 40);
       if (!/^[a-z][a-z0-9_-]*$/.test(kind)) throw new Reject(L("에이전트 종류가 올바르지 않습니다.", "That agent kind is not valid."), 400);
@@ -1181,14 +1208,33 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
       // Twin 모드는 Antigravity 전용이다 — 켜 두면 보내는 지시 앞에 `/twin ` 을 자동으로 붙인다.
       const twin = kind === "agy" && body.twin === true;
+      const fullArgs = [...flags, ...(args as string[])];
+      const useShellFallback = SHELL_FALLBACK_KINDS.has(kind) && !(await herdrAgentKinds().catch((): string[] => [])).includes(kind);
+      if (useShellFallback && (snap.agents.some((p) => p.pane_id === paneId && p.agent) || world.shellAgent?.(paneId))) {
+        throw new Reject(L("이 pane 에는 이미 에이전트가 떠 있습니다.", "An agent is already running in this pane."), 409, "agent_pane_busy");
+      }
       world.setTwin(paneId, twin);
       // 첫 응답 전에는 로그에 모델도 Code Mode 도 없다. 고른 값을 상세·차림에 바로 보이게 적어 둔다(world.started).
       world.agentStarted(paneId, { model, effort, codeMode });
       try {
-        await herdrStartAgent(paneId, kind, name, [...flags, ...(args as string[])]);
+        if (useShellFallback) {
+          // 방금 만든 pane 은 셸 프롬프트가 뜨기 전에 입력을 넣으면 씹힐 수 있어 화면에 글자가 보일 때까지 잠깐 기다린다.
+          for (const until = Date.now() + SHELL_BOOT_MS; Date.now() < until; await Bun.sleep(100)) {
+            const screen = await herdrScreen(paneId).catch(() => "");
+            if (screen.trim().length > 0) break;
+          }
+          const cmd = [kind, ...fullArgs].map(shellQuote).join(" ");
+          const startedAt = Date.now();
+          await herdrInput(paneId, cmd, ["enter"]);
+          world.shellAgentStarted?.(paneId, { vendor: kind, name, startedAt });
+          poke(paneId);
+        } else {
+          await herdrStartAgent(paneId, kind, name, fullArgs);
+        }
       } catch (e) {
         world.agentStarted(paneId, {});
         world.setTwin(paneId, false);
+        if (useShellFallback) world.shellAgentRemoved?.(paneId);
         throw e;
       }
     }),
@@ -1223,7 +1269,13 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const label = text(body, "label", 120).trim();
       if (kind === "agent" && label && !AGENT_NAME.test(label)) throw new Reject(L("에이전트 이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 쓸 수 있습니다.", "An agent name starts with a lowercase letter and may use lowercase letters, digits, - and _."), 400);
       if ((kind === "workspace" || kind === "tab") && !label) throw new Reject(L("이름이 비어 있습니다.", "The name is empty."), 400);
-      const id = await need(kind, text(body, "id"));
+      const id = text(body, "id");
+      const snap = await needSnap(kind, id);
+      if (kind === "agent" && !snap.agents.some((p) => p.pane_id === id && p.agent) && world.shellAgent?.(id)) {
+        world.renameShellAgent?.(id, label);
+        await herdrRename("pane", id, label);
+        return;
+      }
       await herdrRename(kind, id, label);
       if (kind === "pane") world.named(id, label);
     }),
@@ -1241,7 +1293,13 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     "/api/kinds": {
       GET: guarded(async () => {
         try {
-          const kinds = (await herdrAgentKinds()).map((kind) => ({ kind, installed: Bun.which(kind) !== null }));
+          const pathEnv = { PATH: process.env.PATH ?? "" };
+          const native = await herdrAgentKinds();
+          const seen = new Set(native);
+          const kinds = native.map((kind) => ({ kind, installed: Bun.which(kind, pathEnv) !== null }));
+          for (const kind of SHELL_FALLBACK_KINDS) {
+            if (!seen.has(kind) && Bun.which(kind, pathEnv) !== null) kinds.push({ kind, installed: true });
+          }
           return json({ kinds: kinds.sort((a, b) => Number(b.installed) - Number(a.installed)) });
         } catch (e) {
           return json({ error: (e as Error).message }, 502);

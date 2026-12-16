@@ -3,7 +3,7 @@
 // 세션 목록·프로젝트 경로·제목·모델·사고 수준은 `$SAKANA_HOME/sessions.db`(SQLite)에 있고,
 // 대화와 도구 호출·토큰 사용량은 프로젝트 안의 `.sakana/sessions/<id>.jsonl` 에 행 단위로 적힌다.
 import { Database } from "bun:sqlite";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -152,6 +152,7 @@ interface DbHandle {
   db: Database;
   byId: ReturnType<Database["query"]>;
   recent: ReturnType<Database["query"]>;
+  byProject: ReturnType<Database["query"]>;
 }
 
 const dbs = new Map<string, DbHandle>();
@@ -177,7 +178,8 @@ function openDb(dbPath: string): DbHandle {
   const db = new Database(dbPath, { readonly: true });
   const byId = db.query("select project, name, title, model, reasoning_effort from sessions where id = ?");
   const recent = db.query("select id, project, updated_at from sessions where updated_at >= ? order by updated_at desc limit ?");
-  const handle = { db, byId, recent };
+  const byProject = db.query("select id from sessions where project = ? and updated_at >= ? order by updated_at asc limit 16");
+  const handle = { db, byId, recent, byProject };
   dbs.set(dbPath, handle);
   return handle;
 }
@@ -218,6 +220,46 @@ function readSession(sessionId: string): SessionRow | null | undefined {
 
 function logPath(project: string, sessionId: string): string {
   return join(project, ".sakana", "sessions", `${sessionId}.jsonl`);
+}
+
+function trimSlash(path: string): string {
+  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+}
+
+/**
+ * 셸 실행 폴백으로 띄운 pane 의 Sakana 세션을 `$SAKANA_HOME/sessions.db` 에서 찾는다.
+ * `sakana` 는 시작 직후 `sessions.db` 와 빈 `.jsonl` 을 곧바로 생성하므로, 프로젝트 경로와 시작 시각으로
+ * 다른 pane 에 아직 배정되지 않은 새 세션을 특정할 수 있다.
+ */
+export async function findSakanaSession(project: string, sinceMs: number, exclude?: ReadonlySet<string>): Promise<string | undefined> {
+  if (!project) return undefined;
+  const norm = trimSlash(project);
+  const real = await realpath(norm).then(trimSlash, () => norm);
+  const candidates = real !== norm ? [norm, real] : [norm];
+  const path = dbPath();
+  for (const dir of candidates) {
+    let rows: Array<{ id?: string }> = [];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const reused = dbs.has(path);
+      try {
+        rows = openDb(path).byProject.all(dir, sinceMs) as Array<{ id?: string }>;
+        break;
+      } catch {
+        closeDb(path);
+        if (!reused) return undefined;
+      }
+    }
+    for (const r of rows) {
+      if (typeof r.id !== "string" || !SESSION_ID.test(r.id) || exclude?.has(r.id)) continue;
+      try {
+        await stat(logPath(dir, r.id));
+        return r.id;
+      } catch {
+        // 아직 JSONL 파일이 없으면 다음 후보를 본다.
+      }
+    }
+  }
+  return undefined;
 }
 
 async function discover(sinceMs: number): Promise<LogFile[]> {

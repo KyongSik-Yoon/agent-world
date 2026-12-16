@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { sakana, sakanaReader } from "./sakana.ts";
+import { findSakanaSession, sakana, sakanaReader } from "./sakana.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -120,5 +120,10 @@ describe("sakanaReader", () => {
     const found = await sakana.discover!(now - 60_000);
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({ sessionId, path: logFile, cwd: project });
+
+    // findSakanaSession: 프로젝트·시각 필터와 exclude 중복 배정 방지를 확인한다.
+    expect(await findSakanaSession(project, now - 5_000)).toBe(sessionId);
+    expect(await findSakanaSession(project, now + 5_000)).toBeUndefined();
+    expect(await findSakanaSession(project, now - 5_000, new Set([sessionId]))).toBeUndefined();
   });
 });

@@ -192,3 +192,59 @@ export class TwinStore extends PaneStore<true> {
     return this.marks.get(paneId) === true;
   }
 }
+
+export interface ShellAgentMark {
+  vendor: string;
+  name: string;
+  startedAt: number;
+  sessionId?: string;
+}
+
+const isShellAgentMark = (v: unknown): v is ShellAgentMark => {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as Record<string, unknown>;
+  return (
+    typeof m.vendor === "string" &&
+    m.vendor !== "" &&
+    typeof m.name === "string" &&
+    typeof m.startedAt === "number" &&
+    Number.isFinite(m.startedAt) &&
+    (m.sessionId === undefined || typeof m.sessionId === "string")
+  );
+};
+
+/**
+ * herdr 매니페스트에 아직 없는 하네스를 셸 폴백으로 띄운 pane 기록.
+ * 서버를 다시 띄워도 살아 있는 pane 은 그대로 주민으로 이어 붙이고, herdr 가 네이티브로 인식하거나 pane 이 닫히면 지운다.
+ */
+export class ShellAgentStore extends PaneStore<ShellAgentMark> {
+  constructor() {
+    super("shell-agents", isShellAgentMark, L("셸 에이전트 기록 저장 실패:", "Could not save the shell agent marks:"));
+  }
+
+  get(paneId: string): ShellAgentMark | undefined {
+    return this.marks.get(paneId);
+  }
+
+  has(paneId: string): boolean {
+    return this.marks.has(paneId);
+  }
+
+  entries(): IterableIterator<[string, ShellAgentMark]> {
+    return this.marks.entries();
+  }
+
+  bindSession(paneId: string, sessionId: string): void {
+    const cur = this.marks.get(paneId);
+    if (!cur || cur.sessionId === sessionId) return;
+    this.marks.set(paneId, { ...cur, sessionId });
+    this.save();
+  }
+
+  rename(paneId: string, name: string): void {
+    const cur = this.marks.get(paneId);
+    if (!cur || cur.name === name) return;
+    this.marks.set(paneId, { ...cur, name });
+    this.save();
+  }
+}

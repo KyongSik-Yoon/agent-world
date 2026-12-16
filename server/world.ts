@@ -10,7 +10,7 @@ import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillVie
 import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
-import { sakana } from "./adapters/sakana.ts";
+import { findSakanaSession, sakana } from "./adapters/sakana.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
 import { agyAnswerLandedStep, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
@@ -23,7 +23,7 @@ import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
-import { ClosedStore, NameStore, SeenStore, TwinStore, type CardKind } from "./seen.ts";
+import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, refOf, refPos, type LogSummary } from "./summary.ts";
@@ -77,6 +77,8 @@ const LOCAL_COMMAND =
 
 /** 에이전트 시작 직후 herdr 감지 전환 중 스냅샷에서 잠깐 빠져도 고른 모델·수준을 지우지 않는 여유. */
 const STARTED_GRACE_MS = 15_000;
+/** 셸 실행 폴백으로 띄운 에이전트가 세션 파일을 끝내 만들지 못했을 때 빈 셸로 되돌리는 상한. */
+const SHELL_BOOT_TIMEOUT_MS = 65_000;
 
 /**
  * 월드에서 멈춘 pane 이 이 안에 완료로 내려오면 확인한 것으로 적는다(stopRequested 참고). Esc 뒤 완료는 1초 안에 오고,
@@ -227,6 +229,12 @@ export class World {
   private readonly names = new NameStore();
   /** Twin 모드(Antigravity 전용)를 켠 pane 들. 지시 앞에 `/twin ` 을 자동으로 붙인다. */
   private readonly twins = new TwinStore();
+  /** herdr 매니페스트가 없어 셸 폴백으로 띄운 에이전트 pane 들. */
+  private readonly shellAgents = new ShellAgentStore();
+  /** 셸 폴백 에이전트를 멈췄을 때의 마지막 로그 시각 — 그 뒤로 로그가 움직이지 않으면 turnOpen 을 무시한다. */
+  private readonly shellStoppedAt = new Map<string, number>();
+  /** 셸 폴백 에이전트의 직전 계산 상태(`/api/stop` 확인용). */
+  private readonly shellStatuses = new Map<string, AgentStatus>();
   /** herdr 는 working 이라 하지만 카드를 띄워 답을 기다리는 pane 들. */
   private readonly asking = new AskingPanes();
   /** herdr 는 쉰다고 하지만 화면에 확인 창을 띄워 답을 기다리는 agy pane 들. */
@@ -653,6 +661,138 @@ export class World {
     return reported;
   }
 
+  /**
+   * herdr 매니페스트가 없어 셸 실행 폴백으로 띄운 pane(예: Sakana Code)의 AgentView 를 조립한다.
+   * 상태와 대화 요약은 세션 로그에서 읽고, 추후 herdr 가 네이티브로 인식하면 build() 에서 자동 전환한다.
+   */
+  private async shellPaneView(
+    pane: HerdrPane,
+    mark: ShellAgentMark,
+    snap: HerdrSnapshot,
+    usedSessions: Set<string>,
+  ): Promise<AgentView> {
+    const ws = snap.workspaces.find((w) => w.workspace_id === pane.workspace_id);
+    const tab = snap.tabs.find((t) => t.tab_id === pane.tab_id);
+    const vendor = mark.vendor.toLowerCase();
+    const harness = harnessFor(vendor);
+    const cwd = pane.foreground_cwd || pane.cwd || "";
+    const view: AgentView = {
+      id: pane.pane_id,
+      vendor,
+      paneId: pane.pane_id,
+      workspaceId: pane.workspace_id,
+      workspaceLabel: ws?.label ?? pane.workspace_id,
+      workspaceNumber: ws?.number ?? 0,
+      tabId: pane.tab_id,
+      tabLabel: tab?.label,
+      paneLabel: pane.label,
+      name: mark.name || pane.label,
+      title: "",
+      status: "unknown",
+      statusSource: "log",
+      focused: pane.focused === true,
+      cwd,
+      readable: harness !== undefined,
+      hasLog: false,
+      recent: [],
+      statusSince: 0,
+      subagents: 0,
+    };
+
+    let sessionId = mark.sessionId;
+    if (!sessionId && vendor === "sakana" && cwd) {
+      sessionId = await findSakanaSession(cwd, mark.startedAt - 2_000, usedSessions);
+      if (sessionId) {
+        this.shellAgents.bindSession(pane.pane_id, sessionId);
+        usedSessions.add(sessionId);
+      }
+    }
+
+    let summary: LogSummary | undefined;
+    let harnessTitle: string | undefined;
+    if (harness && sessionId) {
+      view.sessionId = sessionId;
+      summary = await this.fromLog(view, harness, sessionId, undefined, true);
+      harnessTitle = await harness.title?.(view.sessionId ?? sessionId);
+    }
+
+    const loggedModel = view.model;
+    const started = this.started.get(pane.pane_id);
+    if (started) {
+      started.seen = true;
+      if (loggedModel) this.started.delete(pane.pane_id);
+      else {
+        view.model ??= started.model;
+        view.effort ??= started.effort;
+      }
+    }
+    if (!loggedModel && harness) {
+      if (!view.model && view.sessionId && harness.sessionModel) view.model = await harness.sessionModel(view.sessionId);
+      if (!view.effort && view.sessionId && harness.sessionEffort) view.effort = await harness.sessionEffort(view.sessionId);
+      if (!view.model || !view.effort) {
+        const def = await defaultModel(harness.vendor, view.cwd, view.model);
+        if (def) {
+          view.model ??= def.model;
+          view.effort ??= def.effort;
+        }
+      }
+    }
+
+    const terminalTitle = (pane.terminal_title_stripped ?? "").trim();
+    view.title =
+      this.names.check(pane.pane_id, pane.label) ||
+      (isGenericTitle(terminalTitle) ? "" : terminalTitle) ||
+      summary?.title ||
+      harnessTitle ||
+      (view.lastPrompt ? oneLine(view.lastPrompt, 60) : "") ||
+      ws?.tokens?.topic ||
+      view.workspaceLabel;
+    view.title = markCut(view.title, view.lastPrompt);
+
+    const now = Date.now();
+    const sentAt = this.firstPrompt.get(pane.pane_id);
+    if (sentAt !== undefined) {
+      const promptAt = summary?.lastPromptAt ? Date.parse(summary.lastPromptAt) : NaN;
+      const recorded = Number.isFinite(promptAt) && promptAt >= sentAt - 2_000;
+      if (recorded || now - sentAt > FIRST_PROMPT_HOLD_MS) this.firstPrompt.delete(pane.pane_id);
+    }
+    const stoppedAt = this.shellStoppedAt.get(pane.pane_id);
+    if (stoppedAt !== undefined && (view.logUpdatedAt ?? 0) > stoppedAt + 1_000) this.shellStoppedAt.delete(pane.pane_id);
+
+    let status: AgentStatus = "unknown";
+    if (sessionId) {
+      const quiet = now - (view.logUpdatedAt ?? 0);
+      if (this.firstPrompt.has(pane.pane_id)) {
+        status = "working";
+        view.statusSource = "prompt";
+      } else if (summary?.turnOpen && !this.shellStoppedAt.has(pane.pane_id) && quiet < EXTERNAL_WORKING_MS) {
+        status = "working";
+      } else if (summary?.sawAssistant) {
+        const seq = Math.floor(view.logUpdatedAt ?? 0);
+        const stop = this.stopped.get(pane.pane_id);
+        if (stop && now - stop.at > STOP_SEEN_MS) this.stopped.delete(pane.pane_id);
+        else if (stop && seq > stop.seq) this.seen.set(pane.pane_id, seq);
+        const seen = this.seen.check(pane.pane_id, seq);
+        if (!seen && quiet < EXTERNAL_DONE_MS) {
+          status = "done";
+          this.doneSeq.set(pane.pane_id, seq);
+        } else {
+          status = "idle";
+          if (seen) view.seen = true;
+          this.doneSeq.delete(pane.pane_id);
+        }
+      } else {
+        status = "idle";
+        this.doneSeq.delete(pane.pane_id);
+      }
+    }
+    if (status !== "done") this.doneSeq.delete(pane.pane_id);
+    view.status = status;
+    view.statusSince = this.statusSince(view.id, status, view.logUpdatedAt);
+    this.shellStatuses.set(pane.pane_id, status);
+    return view;
+  }
+
   private async externalView(file: LogFile & { harness: Harness }): Promise<AgentView | undefined> {
     const view: AgentView = {
       id: `log:${file.harness.vendor}:${file.sessionId}`,
@@ -752,7 +892,7 @@ export class World {
 
   private async build(active: boolean): Promise<WorldSnapshot> {
     this.used = new Set();
-    await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load()]);
+    await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load(), this.shellAgents.load()]);
     let snap: HerdrSnapshot | undefined;
     let herdrError: Text | undefined;
     try {
@@ -799,18 +939,54 @@ export class World {
       for (const paneId of this.plans.keys()) if (!asking.get(paneId)?.plan) this.plans.delete(paneId);
       const panesWithAgent = snap.agents.filter((p) => p.agent);
       const views = await mapConcurrent(panesWithAgent, PANE_CONCURRENCY, (p) => this.paneView(p, snap, asking));
+      const nativeHosts = new Set<string>();
+      const usedSakana = new Set<string>();
       for (let i = 0; i < views.length; i += 1) {
         const view = views[i]!;
         const pane = panesWithAgent[i]!;
         const vKey = harnessFor(view.vendor)?.vendor ?? view.vendor;
+        nativeHosts.add(view.id);
+        // 추후 herdr 가 정식 매니페스트로 인식하기 시작하면 셸 폴백 기록은 즉시 내려 네이티브 경로로 넘긴다.
+        if (this.shellAgents.has(view.id)) this.shellAgents.set(view.id, null);
         agents.push(view);
-        if (view.sessionId) inHerdr.add(`${vKey}:${view.sessionId}`);
-        if (pane.agent_session?.kind === "id" && pane.agent_session.value) inHerdr.add(`${vKey}:${pane.agent_session.value}`);
+        if (view.sessionId) {
+          inHerdr.add(`${vKey}:${view.sessionId}`);
+          if (vKey === "sakana") usedSakana.add(view.sessionId);
+        }
+        if (pane.agent_session?.kind === "id" && pane.agent_session.value) {
+          inHerdr.add(`${vKey}:${pane.agent_session.value}`);
+          if (vKey === "sakana") usedSakana.add(pane.agent_session.value);
+        }
+      }
+
+      const shellTargets: Array<{ pane: HerdrPane; mark: ShellAgentMark }> = [];
+      const shellNow = Date.now();
+      for (const pane of snap.panes) {
+        if (nativeHosts.has(pane.pane_id)) continue;
+        const mark = this.shellAgents.get(pane.pane_id);
+        if (!mark) continue;
+        if (!mark.sessionId && shellNow - mark.startedAt > SHELL_BOOT_TIMEOUT_MS) {
+          this.shellAgents.set(pane.pane_id, null);
+          continue;
+        }
+        if (mark.vendor === "sakana" && mark.sessionId) usedSakana.add(mark.sessionId);
+        shellTargets.push({ pane, mark });
+      }
+      // 같은 프로젝트에 셸 폴백 pane 이 여럿일 때 세션이 중복 배정되지 않도록 순차로 매칭한다.
+      const shellViews: AgentView[] = [];
+      for (const { pane, mark } of shellTargets) {
+        const view = await this.shellPaneView(pane, mark, snap, usedSakana);
+        shellViews.push(view);
+        agents.push(view);
+        if (view.sessionId) {
+          const vKey = harnessFor(view.vendor)?.vendor ?? view.vendor;
+          inHerdr.add(`${vKey}:${view.sessionId}`);
+        }
       }
 
       const sizes = new Map<string, { width: number; height: number }>();
       for (const layout of snap.layouts ?? []) for (const p of layout.panes) sizes.set(p.pane_id, p.rect);
-      const hosts = new Set(views.map((v) => v.id));
+      const hosts = new Set([...views.map((v) => v.id), ...shellViews.map((v) => v.id)]);
       for (const pane of snap.panes) {
         const size = sizes.get(pane.pane_id);
         panes.push({
@@ -829,7 +1005,10 @@ export class World {
       this.names.prune(alive);
       this.closed.prune(alive);
       this.twins.prune(alive);
+      this.shellAgents.prune(alive);
       this.dialogs.prune(alive);
+      for (const id of this.shellStoppedAt.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellStoppedAt.delete(id);
+      for (const id of this.shellStatuses.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellStatuses.delete(id);
       for (const id of this.doneSeq.keys()) if (!alive.has(id)) this.doneSeq.delete(id);
       for (const id of this.unread.keys()) if (!alive.has(id)) this.unread.delete(id);
       for (const id of this.firstPrompt.keys()) if (!alive.has(id)) this.firstPrompt.delete(id);
@@ -929,6 +1108,44 @@ export class World {
     else this.started.delete(paneId);
   }
 
+  /** 그 pane 이 셸 폴백 에이전트로 등록돼 있으면 기록을 돌려준다. */
+  shellAgent(paneId: string): ShellAgentMark | undefined {
+    return this.shellAgents.get(paneId);
+  }
+
+  /** 셸 폴백으로 에이전트를 띄웠다고 적는다. */
+  shellAgentStarted(paneId: string, mark: ShellAgentMark): void {
+    this.shellStoppedAt.delete(paneId);
+    this.shellAgents.set(paneId, mark);
+  }
+
+  /** 셸 폴백 에이전트 기록을 지운다. */
+  shellAgentRemoved(paneId: string): void {
+    this.shellAgents.set(paneId, null);
+    this.shellStoppedAt.delete(paneId);
+    this.shellStatuses.delete(paneId);
+  }
+
+  /** 셸 폴백 에이전트의 주민 이름을 바꾼다. */
+  renameShellAgent(paneId: string, name: string): void {
+    this.shellAgents.rename(paneId, name);
+  }
+
+  /** 셸 폴백 에이전트의 최근 로그 기반 상태. */
+  shellStatus(paneId: string): AgentStatus | undefined {
+    return this.shellStatuses.get(paneId);
+  }
+
+  /** 셸 폴백 에이전트를 멈췄다고 적는다. 다음 로그 갱신 전까지 working 으로 되돌아가지 않게 한다. */
+  shellStopped(paneId: string): void {
+    const key = this.logOf.get(paneId);
+    const updatedAt = key ? this.tracked.get(key)?.tail.mtimeMs : undefined;
+    const at = updatedAt ?? Date.now();
+    this.shellStoppedAt.set(paneId, at);
+    this.stopped.set(paneId, { seq: Math.floor(at), at: Date.now() });
+    this.firstPrompt.delete(paneId);
+  }
+
   /** 그 pane 에 Twin 모드가 켜져 있는지. */
   isTwin(paneId: string): boolean {
     return this.twins.has(paneId);
@@ -947,8 +1164,13 @@ export class World {
   /** 지시를 보냈다고 적는다. 그 세션의 첫 지시였으면 첫 응답까지 쉬는 것으로 보지 않는다(paneView 참고). */
   promptSent(paneId: string, prompt?: string): void {
     this.stopped.delete(paneId);
+    this.shellStoppedAt.delete(paneId);
     if (prompt && LOCAL_COMMAND.test(prompt)) {
       this.firstPrompt.delete(paneId);
+      return;
+    }
+    if (this.shellAgents.has(paneId)) {
+      this.firstPrompt.set(paneId, Date.now());
       return;
     }
     // 이미 응답을 담은 세션(이어 쓰는 세션)은 첫 지시 붙들기가 필요 없다 — 기존 세션에서 로컬 명령을 보내
@@ -989,7 +1211,7 @@ export class World {
     const snap = await herdrSnapshot();
     if (kind === "workspace") return snap.workspaces.some((w) => w.workspace_id === id);
     if (kind === "tab") return snap.tabs.some((t) => t.tab_id === id);
-    if (kind === "agent") return snap.agents.some((p) => p.pane_id === id && p.agent);
+    if (kind === "agent") return snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && this.shellAgents.has(id));
     return snap.panes.some((p) => p.pane_id === id);
   }
 
@@ -1166,11 +1388,17 @@ export class World {
     if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd, lang);
     if (entry?.harness.vendor === "sakana") return sakanaSkills(entry.tail.state.cwd, lang);
     // 첫 지시 전에는 로그가 없다 — AGY 는 디스크에서, Claude 는 같은 폴더의 다른 로그나 디스크에서 목록을 얻으니 pane 의 폴더만 있으면 된다.
-    const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === agentId);
+    const snap = await herdrSnapshot();
+    const pane = snap.agents.find((p) => p.pane_id === agentId);
     const vendor = pane && harnessFor((pane.agent ?? "").toLowerCase())?.vendor;
     if (pane && vendor === "agy") return agySkills(pane.foreground_cwd || pane.cwd, lang);
     if (pane && vendor === "claude") return claudeSkills(undefined, pane.foreground_cwd || pane.cwd, lang);
     if (pane && vendor === "sakana") return sakanaSkills(pane.foreground_cwd || pane.cwd, lang);
+    const shell = this.shellAgents.get(agentId);
+    if (shell?.vendor === "sakana") {
+      const bare = snap.panes.find((p) => p.pane_id === agentId);
+      return sakanaSkills(bare?.foreground_cwd || bare?.cwd, lang);
+    }
     return undefined;
   }
 
