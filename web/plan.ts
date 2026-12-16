@@ -120,8 +120,8 @@ export class PlanReader {
   private painted: HTMLElement[] = [];
   private onEls: HTMLElement[] = [];
   private cmtEls: HTMLElement[] = [];
-  /** 그린 글에서 고른 블록(.cur) 위에 띄우는 인라인 댓글 단추(하나를 옮겨 쓴다). */
-  private pickBar: HTMLButtonElement | undefined;
+  /** 다중 선택 범위 안을 더블클릭할 때 첫 클릭이 접은 직전 범위를 dblclick 에서 복원하기 위해 잠깐 기억한다. */
+  private prevMulti: { anchor: number; cur: number; at: number } | undefined;
   /** 마지막 응답 스트리밍 병합 타이머와 대기 중인 최신 원문·마지막 렌더 시각. */
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingReply: string | undefined;
@@ -183,7 +183,8 @@ export class PlanReader {
     this.lines = false;
     this.pick = undefined;
     this.editRow = undefined;
-    this.cur = this.anchor = this.pickBar = undefined;
+    this.cur = this.anchor = undefined;
+    this.prevMulti = undefined;
     this.unitEls = [];
     this.unitRanges = [];
     this.painted = [];
@@ -246,26 +247,16 @@ export class PlanReader {
       lineBtn.addEventListener("click", () => this.toggleLines());
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
-      const pickBar = h(
-        "button",
-        { class: "plan-pick-btn", type: "button", hidden: "", title: t("이 대목에 댓글 (C)"), "aria-label": t("이 대목에 댓글") },
-        icon("chat"),
-        h("span", {}, t("댓글")),
-      );
-      pickBar.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (!this.locked) this.openAtCursor();
-      });
-      this.pickBar = pickBar;
-      // 그린 글에서 블록을 클릭하면 선택(.cur)하고 인라인 댓글 단추를 띄운다. Shift+클릭은 범위를 넓힌다.
+      // 그린 글에서 블록을 클릭하면 선택(.cur)한다. Shift+클릭은 범위를 넓힌다.
       body.addEventListener("click", (e) => {
         if (this.lines || this.locked) return;
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed) return;
         const over = e.target as Element;
-        if (over.closest("a, button, input, textarea, select, .plan-cmt, .plan-pick-btn")) return;
+        if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
         const el = this.blockAt(over);
         if (!el) {
+          this.prevMulti = undefined;
           if (this.cur !== undefined) {
             this.cur = this.anchor = undefined;
             this.paintCursor();
@@ -273,22 +264,41 @@ export class PlanReader {
           return;
         }
         const line = rangeOf(el).from;
-        if (e.shiftKey && this.cur !== undefined) this.anchor ??= this.cur;
-        else this.anchor = undefined;
+        if (e.shiftKey && this.cur !== undefined) {
+          this.prevMulti = undefined;
+          this.anchor ??= this.cur;
+        } else {
+          // 다중 선택 범위 안을 더블클릭할 때 첫 클릭이 범위를 접어도 dblclick 에서 복원할 수 있게 직전 범위를 기억한다.
+          if (e.detail === 1 && this.painted.length > 1 && this.painted.includes(el) && this.anchor !== undefined && this.cur !== undefined) {
+            this.prevMulti = { anchor: this.anchor, cur: this.cur, at: performance.now() };
+          } else if (e.detail === 1) {
+            this.prevMulti = undefined;
+          }
+          this.anchor = undefined;
+        }
         this.cur = line;
         this.paintCursor();
       });
-      // 블록을 더블클릭하면 선택된 단어 드래그를 비우고 곧바로 댓글 입력 칸을 연다.
+      // 블록을 더블클릭하면 선택된 단어 드래그를 비우고 곧바로 댓글 입력 칸을 연다. 다중 선택 범위 안이면 범위를 유지한다.
       body.addEventListener("dblclick", (e) => {
         if (this.lines || this.locked) return;
         const over = e.target as Element;
-        if (over.closest("a, button, input, textarea, select, .plan-cmt, .plan-pick-btn")) return;
+        if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
         const el = this.blockAt(over);
         if (!el) return;
         window.getSelection()?.removeAllRanges();
-        this.anchor = undefined;
-        this.cur = rangeOf(el).from;
-        this.paintCursor();
+        const prev = this.prevMulti;
+        this.prevMulti = undefined;
+        if (prev && performance.now() - prev.at < 600) {
+          this.anchor = prev.anchor;
+          this.cur = prev.cur;
+          this.paintCursor();
+        }
+        if (!(this.painted.length > 1 && this.painted.includes(el))) {
+          this.anchor = undefined;
+          this.cur = rangeOf(el).from;
+          this.paintCursor();
+        }
         this.openAtCursor();
       });
     } else if (kind === "plan") {
@@ -333,7 +343,6 @@ export class PlanReader {
       const shrank = lastBodyH > 0 && h < lastBodyH - 1;
       lastBodyH = h;
       if (shrank) this.revealEdit();
-      this.positionPickBar();
     });
     ro.observe(body);
     let lastVvH = visualViewport?.height ?? 0;
@@ -368,7 +377,7 @@ export class PlanReader {
       this.onEls = [];
       this.cmtEls = [];
       this.editRow = undefined;
-      this.pickBar = undefined;
+      this.prevMulti = undefined;
       this.skills?.close();
       this.skills = undefined;
       this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
@@ -643,38 +652,15 @@ export class PlanReader {
     return over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
   }
 
-  /** 고른 블록(.cur)의 오른쪽 상단 경계에 인라인 댓글 단추를 맞춘다. 레이아웃을 밀지 않도록 absolute 로 띄운다. */
-  private positionPickBar(): void {
-    const bar = this.pickBar;
-    const body = this.body;
-    if (!bar || !body || !bar.isConnected) return;
-    const first = this.painted[0];
-    if (this.lines || this.locked || this.mode === "readonly" || this.pick || !first || !first.isConnected) {
-      bar.hidden = true;
-      return;
-    }
-    const firstRect = first.getBoundingClientRect();
-    const bodyRect = body.getBoundingClientRect();
-    const barH = bar.offsetHeight || 26;
-    const y = Math.max(4, Math.round(firstRect.top - bodyRect.top + body.scrollTop - barH / 2));
-    bar.classList.toggle("near-copy", first.classList.contains("code"));
-    bar.style.transform = `translateY(${y}px)`;
-    bar.hidden = false;
-  }
-
   /** 커서(와 넓힌 범위)를 칠한다 — 다시 그리지 않고 클래스만 옮긴다. */
   private paintCursor(): void {
     for (const el of this.painted) el.classList.remove("cur");
     this.painted = [];
-    if (this.cur === undefined || !this.unitEls.length) {
-      this.positionPickBar();
-      return;
-    }
+    if (this.cur === undefined || !this.unitEls.length) return;
     const b = this.index(this.cur);
     const a = this.anchor !== undefined ? this.index(this.anchor) : b;
     this.painted = this.unitEls.slice(Math.min(a, b), Math.max(a, b) + 1);
     for (const el of this.painted) el.classList.add("cur");
-    this.positionPickBar();
   }
 
   /** 커서 자리(넓혔으면 그 범위)에 댓글 칸을 연다. */
@@ -713,10 +699,6 @@ export class PlanReader {
     this.onEls = [];
     this.cmtEls = [];
     this.decorate();
-    if (!this.lines && this.pickBar) {
-      this.pickBar.hidden = true;
-      body.append(this.pickBar);
-    }
     this.paintCursor();
     body.scrollTop = keep ? top : 0;
   }
@@ -728,18 +710,12 @@ export class PlanReader {
     this.editRow = undefined;
     for (const el of this.onEls) el.classList.remove("on");
     this.onEls = [];
-    if (this.mode === "readonly") {
-      this.positionPickBar();
-      return;
-    }
+    if (this.mode === "readonly") return;
     const d = this.draft();
     const pick = this.pick;
     const u = this.unitEls;
     const rs = this.unitRanges;
-    if (!u.length || (!pick && !d.notes.length)) {
-      this.positionPickBar();
-      return;
-    }
+    if (!u.length || (!pick && !d.notes.length)) return;
     const hit = (r: Range, c: Range): boolean => r.from <= c.to && r.to >= c.from;
     for (let i = 0; i < u.length; i += 1) {
       const r = rs[i]!;
@@ -765,7 +741,6 @@ export class PlanReader {
     };
     d.notes.forEach((c) => put(c.to, this.noteRow(c)));
     if (pick) put(pick.to, this.pickRow(pick));
-    this.positionPickBar();
   }
 
   /** 원문 줄 보기: 줄마다 번호 단추와 글. 단 댓글과 강조(.on)는 decorate() 가 증분 반영한다. */
@@ -1073,7 +1048,6 @@ export class PlanReader {
     ui.note.closest("footer")?.before(h("p", { class: "plan-note", role: "status" }, t("다른 곳에서 이미 답한 글입니다. 적은 것은 복사해 두고, 닫은 뒤 입력줄로 보내세요.")));
     this.showError("");
     if (this.pick) this.setPick(undefined);
-    this.positionPickBar();
     this.updateFoot();
   }
 
