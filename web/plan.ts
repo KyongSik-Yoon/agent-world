@@ -249,6 +249,7 @@ export class PlanReader {
       head.append(lineBtn);
       dlg.append(this.footer(a, lineBtn));
       const gut = h("button", { class: "plan-gut", type: "button", hidden: "", title: t("이 대목에 댓글 (C)"), "aria-label": t("이 대목에 댓글") }, icon("chat"));
+      body.classList.add("plan-has-gut");
       gut.addEventListener("click", () => {
         if (this.hot && !this.locked) this.setPick(rangeOf(this.hot));
       });
@@ -267,10 +268,24 @@ export class PlanReader {
           this.gutRaf = 0;
           const hot = this.hot;
           if (!hot || !hot.isConnected || !gut.isConnected || this.lines || this.locked) return;
-          const y = hot.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+          const hotRect = hot.getBoundingClientRect();
+          const bodyRect = body.getBoundingClientRect();
+          const blockH =
+            hot.tagName === "TR" || hot.tagName === "PRE" || hot.classList.contains("code")
+              ? Math.min(hotRect.height, 30)
+              : Math.min(hotRect.height, parseFloat(getComputedStyle(hot).lineHeight) || 23);
+          const y = Math.round(hotRect.top - bodyRect.top + body.scrollTop + Math.max(0, (blockH - 22) / 2));
           gut.style.transform = `translateY(${y}px)`;
           gut.hidden = false;
         });
+      });
+      body.addEventListener("mouseleave", () => {
+        if (this.gutRaf) {
+          cancelAnimationFrame(this.gutRaf);
+          this.gutRaf = 0;
+        }
+        this.hot = undefined;
+        gut.hidden = true;
       });
     } else if (kind === "plan") {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다. 승인하거나 고치려면 닫고 터미널에서 답하세요.")));

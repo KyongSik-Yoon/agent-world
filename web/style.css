@@ -3389,6 +3389,13 @@ dialog.dlg p.plan-note {
   position: relative;
 }
 
+/* 데스크톱에서는 왼쪽 댓글 단추(.plan-gut) 전용 여백을 확보해 강조 배경·세로선(::before, -10px)과 겹치지 않게 한다. */
+@media (hover: hover) and (pointer: fine) and (min-width: 761px) {
+  .prose.plan-body.plan-has-gut:not(.plan-src) {
+    padding-left: 44px;
+  }
+}
+
 .plan-body:not(.plan-src) .plan-cmt {
   margin: 6px 0 10px;
 }
@@ -3412,10 +3419,11 @@ dialog.dlg p.plan-note {
   display: grid;
   place-items: center;
   position: absolute;
-  top: 1px;
-  left: 2px;
-  width: 20px;
-  height: 20px;
+  top: 0;
+  left: 6px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 0;
   border-radius: 6px;
