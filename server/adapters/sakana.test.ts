@@ -1,0 +1,124 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { sakana, sakanaReader } from "./sakana.ts";
+import { activityText, refOf } from "../summary.ts";
+import { TailedLog } from "../tail.ts";
+
+const dirs: string[] = [];
+const prevHome = process.env.SAKANA_HOME;
+
+afterEach(async () => {
+  if (prevHome === undefined) delete process.env.SAKANA_HOME;
+  else process.env.SAKANA_HOME = prevHome;
+  while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe("sakanaReader", () => {
+  test("사용자·도구 호출·에러·최종 응답·토큰·세션 제목을 요약한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-sakana-"));
+    dirs.push(dir);
+    const path = join(dir, "session.jsonl");
+    const bigSystemPrompt = "x".repeat(5000);
+    const rows = [
+      { type: "message", ts: 1797394813231, role: "system", content: "You are SakanaCode." },
+      { type: "message", ts: 1797394827999, role: "user", content: "테스트를 돌려 줘" },
+      {
+        type: "middleware",
+        ts: 1797394828044,
+        point: "model.before_call",
+        applied: [{ module_id: "@std/base-system-prompt", action: "model.system.replace", after: bigSystemPrompt }],
+      },
+      {
+        type: "message",
+        ts: 1797394833176,
+        role: "assistant",
+        tool_calls: [{ id: "call-1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "bun test" }) } }],
+      },
+      { type: "message", ts: 1797394833289, role: "tool", tool_call_id: "call-1", exit_code: 1, content: "exit code 1\nfailed" },
+      { type: "message", ts: 1797394856989, role: "assistant", content: "테스트 1건이 실패했습니다." },
+      {
+        type: "middleware",
+        ts: 1797394856993,
+        point: "turn.end",
+        applied: [{ module_id: "@std/session-title", action: "session.title.set", after: "테스트 실패 원인 확인" }],
+      },
+      { type: "token_usage", ts: 1797394856994, context_tokens: 27649, context_window: 1000000 },
+    ];
+    await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    expect(sakanaReader.want!(JSON.stringify(rows[2]))).toBe(false);
+    expect(sakanaReader.want!(JSON.stringify(rows[6]))).toBe(true);
+
+    const tail = new TailedLog(path, sakanaReader);
+    await tail.refresh();
+    const s = tail.state;
+
+    expect(s.sawAssistant).toBe(true);
+    expect(s.turnOpen).toBe(false);
+    expect(s.open.size).toBe(0);
+    expect(s.lastPrompt).toBe("테스트를 돌려 줘");
+    expect(s.lastReply).toBe("테스트 1건이 실패했습니다.");
+    expect(s.title).toBe("테스트 실패 원인 확인");
+    expect(s.contextTokens).toBe(27649);
+    expect(s.contextWindow).toBe(1000000);
+
+    const toolAct = s.recent.find((a) => a.kind === "tool");
+    expect(toolAct).toMatchObject({ kind: "tool", name: "bash", error: true });
+    const ref = refOf(toolAct!);
+    expect(ref).toBeDefined();
+    expect(await activityText(path, sakanaReader, ref!, toolAct!.at)).toContain("bun test");
+  });
+
+  test("sessions.db 로 resolve·discover·제목·모델·수준을 읽는다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-home-"));
+    const project = await mkdtemp(join(tmpdir(), "agent-world-sakana-proj-"));
+    dirs.push(home, project);
+    process.env.SAKANA_HOME = home;
+
+    const sessionId = "1797394813221-1db43bff";
+    const sessionsDir = join(project, ".sakana", "sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    const logFile = join(sessionsDir, `${sessionId}.jsonl`);
+    await writeFile(logFile, `${JSON.stringify({ type: "message", ts: Date.now(), role: "assistant", content: "완료" })}\n`, "utf8");
+
+    const db = new Database(join(home, "sessions.db"));
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        name TEXT,
+        model TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    db.query("INSERT INTO sessions (id, project, title, name, model, reasoning_effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      sessionId,
+      project,
+      "첫 질문",
+      "Sakana 지원 작업",
+      "fugu-max",
+      "xhigh",
+      now,
+    );
+    db.close();
+
+    expect(sakana.matches("sakana")).toBe(true);
+    expect(sakana.matches("sakanacode")).toBe(true);
+    expect(sakana.matches("codex")).toBe(false);
+    expect(await sakana.resolve(sessionId)).toBe(logFile);
+    expect(await sakana.title!(sessionId)).toBe("Sakana 지원 작업");
+    expect(await sakana.sessionModel!(sessionId)).toBe("fugu-max");
+    expect(await sakana.sessionEffort!(sessionId)).toBe("xhigh");
+
+    const found = await sakana.discover!(now - 60_000);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ sessionId, path: logFile, cwd: project });
+  });
+});

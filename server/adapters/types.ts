@@ -5,6 +5,8 @@ export interface LogFile {
   sessionId: string;
   path: string;
   mtimeMs: number;
+  /** 로그 본문에 작업 폴더가 없는 하네스(Sakana Code)가 DB 에서 함께 넘기는 프로젝트 경로. */
+  cwd?: string;
 }
 
 /** 로그 밖에서 읽은 입력: 마지막 명령(`/clear`, `!pwd`)과, 보냈지만 아직 로그에 지시로 적히지 않은 글들. */
@@ -27,8 +29,10 @@ export interface Harness {
   subagents?(path: string): Promise<number>;
   /** 로그에 없는 문맥 창 크기(토큰)를 다른 곳에서 읽는다. model 은 로그가 말하는 지금의 모델. */
   contextWindow?(sessionId: string, model: string | undefined): Promise<number | undefined>;
-  /** 첫 응답 전이라 로그에 모델이 없을 때, 하네스가 따로 남긴 세션의 모델(Claude statusLine tee 등)을 읽는다. */
+  /** 첫 응답 전이라 로그에 모델이 없을 때, 하네스가 따로 남긴 세션의 모델(Claude statusLine tee, Sakana sessions.db 등)을 읽는다. */
   sessionModel?(sessionId: string): Promise<string | undefined>;
+  /** 로그에 사고 수준(effort)이 없을 때, 하네스가 따로 남긴 세션의 수준(Sakana sessions.db 등)을 읽는다. */
+  sessionEffort?(sessionId: string): Promise<string | undefined>;
   /** 로그에 없는 제목을 다른 곳에서 읽는다(AGY 의 대화 요약 DB). */
   title?(sessionId: string): Promise<string | undefined>;
   /**

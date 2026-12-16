@@ -1,6 +1,7 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 // 가짜 agy: 부를 때마다 횟수를 적고 1초 뒤에 목록을 낸다.
@@ -16,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { modelCatalog, parseKeptAgyModels } = await import("./models.ts");
+const { defaultModel, modelCatalog, parseKeptAgyModels, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -49,4 +50,40 @@ test("적어 둔 목록을 기다리지 않고 내주고, 뒤에서 다시 물�
     await Bun.sleep(50);
   }
   expect(parseKeptAgyModels(await Bun.file(join(state, "agent-world", "agy-models.json")).text())).toEqual(second!.models);
+});
+
+describe("sakana 모델", () => {
+  test("models.json 에서 목록·기본 모델과 시작 인자를 만든다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-sakana-models-"));
+    const prev = process.env.SAKANA_HOME;
+    process.env.SAKANA_HOME = dir;
+    try {
+      await writeFile(
+        join(dir, "models.json"),
+        JSON.stringify({
+          providers: [
+            {
+              id: "sakana",
+              models: [
+                { id: "fugu-max", is_preferred: true, disabled: false },
+                { id: "sakana-namazu", disabled: false },
+                { id: "old-disabled", disabled: true },
+              ],
+            },
+          ],
+        }),
+        "utf8",
+      );
+      const cat = await modelCatalog("sakana");
+      expect(cat).not.toBeNull();
+      expect(cat!.live).toBe(false);
+      expect(cat!.models.map((m) => m.id)).toEqual(["fugu-max", "sakana-namazu"]);
+      expect(await defaultModel("sakana")).toEqual({ model: "fugu-max", effort: "high" });
+      expect(await startFlags("sakana", "fugu-max", "xhigh")).toEqual(["--model", "fugu-max", "--effort", "xhigh"]);
+    } finally {
+      if (prev === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prev;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

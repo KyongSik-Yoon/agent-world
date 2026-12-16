@@ -417,7 +417,7 @@ function writeClaudeLogs(configDir: string): void {
 async function startServer(dir: string, label: string, socket: string, extra: Record<string, string> = {}): Promise<string> {
   const port = freePort();
   const home = join(tmp, label);
-  for (const sub of ["state", "config", "claude", "codex", "agy"]) mkdirSync(join(home, sub), { recursive: true });
+  for (const sub of ["state", "config", "claude", "codex", "agy", "sakana"]) mkdirSync(join(home, sub), { recursive: true });
   writeClaudeLogs(join(home, "claude"));
   const log = join(home, "server.log");
   children.push(
@@ -432,6 +432,7 @@ async function startServer(dir: string, label: string, socket: string, extra: Re
         CLAUDE_CONFIG_DIR: join(home, "claude"),
         CODEX_HOME: join(home, "codex"),
         AGY_HOME: join(home, "agy"),
+        SAKANA_HOME: join(home, "sakana"),
         AGENT_WORLD_PORT: String(port),
         AGENT_WORLD_READONLY: "1",
         AGENT_WORLD_RAISE: "0",

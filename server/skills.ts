@@ -413,3 +413,39 @@ export async function agySkills(cwd: string | undefined, lang?: Lang): Promise<S
   for (const skill of await agyDiskOf(cwd)) if (!taken.has(skill.name)) out.push(skill);
   return out;
 }
+
+const SAKANA_BUILTINS: Array<{ name: string; description: Text; hint?: Text }> = [
+  { name: "clear", description: L("대화를 비우고 새 대화를 시작합니다. 지금까지의 맥락은 사라집니다.", "Clear the conversation and start a new one. The context so far is dropped.") },
+  { name: "compact", description: L("대화를 요약해 맥락을 줄이고 이어서 일합니다.", "Summarize the conversation to free up context and keep going.") },
+  { name: "rename", description: L("이 대화의 이름을 바꿉니다.", "Rename this conversation."), hint: L("[이름]", "[name]") },
+  { name: "fork", description: L("현재 세션을 복제해 새 세션으로 이어 갑니다.", "Fork the current session into a new copy and continue.") },
+];
+
+const SAKANA_PROJECT_DIRS = [".sakana", ".agents"];
+const sakanaDisks = new Map<string, { at: number; skills: Skill[] }>();
+
+async function sakanaDiskOf(cwd: string | undefined): Promise<Skill[]> {
+  const home = userHome();
+  const sakanaDir = process.env.SAKANA_HOME || join(home, ".sakana");
+  const key = `${sakanaDir}\0${home}\0${cwd ?? ""}`;
+  const cached = sakanaDisks.get(key);
+  if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
+  const found = new Map<string, Skill>();
+  for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
+    for (const name of SAKANA_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
+    if (dirname(dir) === dir) break;
+  }
+  await scanAgyRoot(sakanaDir, "", found);
+  if (!process.env.SAKANA_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
+  const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+  setBounded(sakanaDisks, key, { at: Date.now(), skills }, CACHE_MAX);
+  return skills;
+}
+
+/** Sakana Code 세션에서 빗금으로 부를 수 있는 명령과 스킬. */
+export async function sakanaSkills(cwd: string | undefined, lang?: Lang): Promise<Skill[]> {
+  const out: Skill[] = SAKANA_BUILTINS.map((b) => ({ name: b.name, description: say(b.description, lang), hint: b.hint && say(b.hint, lang) }));
+  const taken = new Set(out.map((s) => s.name));
+  for (const skill of await sakanaDiskOf(cwd)) if (!taken.has(skill.name)) out.push(skill);
+  return out;
+}

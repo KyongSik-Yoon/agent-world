@@ -11,7 +11,7 @@
 [![최신 릴리스](https://img.shields.io/github/v/release/KyongSik-Yoon/agent-world?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4&color=3B6EF5&style=flat-square)](https://github.com/KyongSik-Yoon/agent-world/releases/latest)
 [![플랫폼](https://img.shields.io/badge/%ED%94%8C%EB%9E%AB%ED%8F%BC-Linux%20%C2%B7%20macOS-1A2238?style=flat-square)](#herdr-플러그인으로-쓰기)
 [![런타임](https://img.shields.io/badge/%EB%9F%B0%ED%83%80%EC%9E%84-Bun%20%2B%20herdr%200.9.5%2B-D77757?style=flat-square)](#herdr-플러그인으로-쓰기)
-[![에이전트](https://img.shields.io/badge/%EC%97%90%EC%9D%B4%EC%A0%84%ED%8A%B8-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-4A4F8C?style=flat-square)](#동작-원리)
+[![에이전트](https://img.shields.io/badge/%EC%97%90%EC%9D%B4%EC%A0%84%ED%8A%B8-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity%20%C2%B7%20Sakana%20Code-4A4F8C?style=flat-square)](#동작-원리)
 [![홈페이지](https://img.shields.io/badge/%ED%99%88%ED%8E%98%EC%9D%B4%EC%A7%80-agent--world.ksyoon.com-2FBF71?style=flat-square)](https://agent-world.ksyoon.com/)
 [![라이선스: MIT](https://img.shields.io/github/license/KyongSik-Yoon/agent-world?color=2FBF71&style=flat-square)](LICENSE)
 
@@ -239,6 +239,7 @@ AGENT_WORLD_ALL=https://desk.<tailnet>.ts.net:4780/all bun start
 | **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | 로그인 토큰으로 3분마다 `api.anthropic.com/api/oauth/usage` 조회(읽기 전용, 오류 시 백오프, `AGENT_WORLD_CLAUDE_USAGE_API=0` 로 끔). statusLine 스크립트가 남긴 같은 API 응답(`$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`)이 더 새것이면 그것을 쓰고, API 값이 없을 때만 `~/.herdr/statusline-last.json` 의 값을 씁니다. 요금제는 `~/.claude.json`, 컨텍스트 창 크기는 `~/.herdr/statusline-context/`. |
 | **Codex** | `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl` | 가장 최근 세션 로그 `token_count` 행의 `rate_limits`. |
 | **Antigravity** | `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript_full.jsonl` | statusLine 스크립트가 남긴 `/tmp/agy-statusline-<uid>/last-payload.json` (모델별 컨텍스트 창 크기도 함께 참조). |
+| **Sakana Code** | `<project>/.sakana/sessions/<session>.jsonl` (`~/.sakana/sessions.db` 로 색인) | 종량제(세션 로그의 `token_usage` 로 컨텍스트 크기 표시). |
 
 그 밖의 하네스는 herdr 제목과 상태만으로 캐릭터가 서며, `server/adapters/` 에 어댑터를 추가하면 로그까지 읽습니다. herdr 가 꺼져 있을 때는 최근 30분 내 갱신된 로그로 세션을 추정합니다.
 

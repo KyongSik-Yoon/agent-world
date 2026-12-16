@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 
 import { LIVE_MODEL_KINDS, type ModelCatalog, type ModelChoice } from "../shared/types.ts";
 import { claudeModelId } from "./adapters/claude.ts";
+import { sakanaHome } from "./adapters/sakana.ts";
 import { claudeComposer, squash } from "./composer.ts";
 import { herdrInput, herdrRaw, herdrScreen, herdrTerm } from "./herdr.ts";
 import { stateDir, writePrivate } from "./key.ts";
@@ -182,6 +183,72 @@ async function askAgyModels(): Promise<ModelChoice[]> {
     agyLoading = undefined;
   });
   return agyLoading;
+}
+
+const SAKANA_EFFORTS = ["high", "xhigh"];
+let sakanaModelsCache: { path: string; mtimeMs: number; size: number; models: ModelChoice[]; preferred?: string } | undefined;
+let sakanaModelsMiss: { path: string; at: number } | undefined;
+
+async function sakanaModelsRaw(): Promise<{ models: ModelChoice[]; preferred?: string }> {
+  const path = join(sakanaHome(), "models.json");
+  const now = Date.now();
+  if (sakanaModelsMiss && sakanaModelsMiss.path === path && now - sakanaModelsMiss.at < CONFIG_MISS_MS) return { models: [] };
+  let mtimeMs: number;
+  let size: number;
+  try {
+    const st = await stat(path);
+    if (!st.isFile()) {
+      sakanaModelsMiss = { path, at: now };
+      sakanaModelsCache = undefined;
+      return { models: [] };
+    }
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+  } catch {
+    sakanaModelsMiss = { path, at: now };
+    sakanaModelsCache = undefined;
+    return { models: [] };
+  }
+  if (sakanaModelsCache && sakanaModelsCache.path === path && sakanaModelsCache.mtimeMs === mtimeMs && sakanaModelsCache.size === size) {
+    return { models: sakanaModelsCache.models, preferred: sakanaModelsCache.preferred };
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    sakanaModelsMiss = { path, at: now };
+    return { models: [] };
+  }
+  const providers = (body as { providers?: unknown }).providers;
+  if (!Array.isArray(providers)) {
+    sakanaModelsCache = { path, mtimeMs, size, models: [] };
+    sakanaModelsMiss = undefined;
+    return { models: [] };
+  }
+  const out: ModelChoice[] = [];
+  let preferred: string | undefined;
+  const seen = new Set<string>();
+  for (const prov of providers as Array<{ models?: unknown }>) {
+    if (!Array.isArray(prov?.models)) continue;
+    for (const m of prov.models as Array<Record<string, unknown>>) {
+      if (m.disabled === true || typeof m.id !== "string" || !m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      if (m.is_preferred === true && !preferred) preferred = m.id;
+      out.push({
+        id: m.id,
+        label: typeof m.display_name === "string" && m.display_name ? m.display_name : m.id,
+        efforts: SAKANA_EFFORTS,
+        defaultEffort: "high",
+      });
+    }
+  }
+  sakanaModelsCache = { path, mtimeMs, size, models: out, preferred };
+  sakanaModelsMiss = undefined;
+  return { models: out, preferred };
+}
+
+async function sakanaModels(): Promise<ModelChoice[]> {
+  return (await sakanaModelsRaw()).models;
 }
 
 async function agyModels(): Promise<ModelChoice[]> {
@@ -384,17 +451,39 @@ async function codexDefault(chosenModel: string | undefined): Promise<{ model?: 
   return model || effort ? { model, effort } : undefined;
 }
 
+async function sakanaDefault(): Promise<{ model?: string; effort?: string } | undefined> {
+  const raw = await cachedConfig(join(sakanaHome(), "config.toml"));
+  let model: string | undefined;
+  let effort: string | undefined;
+  if (raw) {
+    for (const line of raw.split(/\r?\n/)) {
+      const m = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
+      if (m && !model) model = m[1]!.trim();
+      const e = /^\s*(?:reasoning_effort|effort)\s*=\s*"([^"]+)"/.exec(line);
+      if (e && !effort) effort = e[1]!.trim().toLowerCase();
+    }
+  }
+  if (!model) {
+    const listed = await sakanaModelsRaw();
+    model = listed.preferred ?? listed.models[0]?.id;
+  }
+  effort ??= model ? "high" : undefined;
+  return model || effort ? { model, effort } : undefined;
+}
+
 /** 하네스 설정 파일의 기본 모델·수준. chosenModel 은 이미 정해진 모델이 있을 때 그 모델의 기본 수준을 고르는 데 쓴다. */
 export async function defaultModel(kind: string, cwd?: string, chosenModel?: string): Promise<{ model?: string; effort?: string } | undefined> {
   if (kind === "claude") return claudeDefault(cwd, chosenModel);
   if (kind === "agy") return agyDefault(chosenModel);
   if (kind === "codex") return codexDefault(chosenModel);
+  if (kind === "sakana") return sakanaDefault();
   return undefined;
 }
 
 /** 그 하네스에서 고를 수 있는 모델들. 모델을 고를 줄 모르는 하네스면 null. */
 export async function modelCatalog(kind: string): Promise<ModelCatalog | null> {
-  const models = kind === "claude" ? CLAUDE : kind === "codex" ? await codexModels() : kind === "agy" ? await agyModels() : null;
+  const models =
+    kind === "claude" ? CLAUDE : kind === "codex" ? await codexModels() : kind === "agy" ? await agyModels() : kind === "sakana" ? await sakanaModels() : null;
   return models ? { kind, models, efforts: anyEfforts(models), live: LIVE_MODEL_KINDS.includes(kind) } : null;
 }
 
@@ -428,6 +517,8 @@ export async function startFlags(kind: string, model: string, effort: string): P
     case "agy":
       // 수준이 붙은 id 를 그대로 넘긴다 — 목록이 말하는 이름이라 agy 가 다르게 풀 일이 없다.
       if (choice && effort && choice.efforts.includes(effort)) return ["--model", `${choice.id}-${effort}`];
+      return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+    case "sakana":
       return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
     default:
       return [];

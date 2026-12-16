@@ -10,6 +10,7 @@ import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillVie
 import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
+import { sakana } from "./adapters/sakana.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
 import { agyAnswerLandedStep, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
@@ -24,12 +25,12 @@ import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, TwinStore, type CardKind } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
-import { agySkills, claudeSkills } from "./skills.ts";
+import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, refOf, refPos, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
 import { UsageWatch } from "./usage.ts";
 
-const HARNESSES: Harness[] = [claude, agy, codex];
+const HARNESSES: Harness[] = [claude, agy, codex, sakana];
 
 const RESOLVE_RETRY_MS = 5_000;
 /** 첫 지시 직후(eager)에도 매초 전체 프로젝트 디렉터리를 다시 훑지 않도록 최소 쿨다운을 둔다. */
@@ -104,7 +105,7 @@ function harnessFor(agent: string): Harness | undefined {
 
 /** 터미널 제목이 에이전트가 붙인 이름이 아니라 셸 프롬프트나 하네스 기본값인지. */
 function isGenericTitle(title: string): boolean {
-  return title === "" || /^[\w.-]+@[\w.-]+:/.test(title) || /^(claude code|codex|agy|antigravity|opencode)$/i.test(title);
+  return title === "" || /^[\w.-]+@[\w.-]+:/.test(title) || /^(claude code|codex|agy|antigravity|opencode|sakana|sakana code|sakanacode)$/i.test(title);
 }
 
 /**
@@ -524,6 +525,7 @@ export class World {
     // 첫 응답 전(또는 `/clear` 직후)에는 로그에 모델·수준이 없다. 세션별 statusLine 기록과 하네스 기본 설정에서 채운다.
     if (!loggedModel && harness) {
       if (!view.model && view.sessionId && harness.sessionModel) view.model = await harness.sessionModel(view.sessionId);
+      if (!view.effort && view.sessionId && harness.sessionEffort) view.effort = await harness.sessionEffort(view.sessionId);
       if (!view.model || !view.effort) {
         const def = await defaultModel(harness.vendor, view.cwd, view.model);
         if (def) {
@@ -679,7 +681,9 @@ export class World {
     else if (!summary.turnOpen && quiet < EXTERNAL_DONE_MS) view.status = "done";
     else view.status = "idle";
 
-    view.cwd = summary.cwd ?? "";
+    view.cwd = summary.cwd ?? file.cwd ?? "";
+    if (!view.model && file.harness.sessionModel) view.model = await file.harness.sessionModel(file.sessionId);
+    if (!view.effort && file.harness.sessionEffort) view.effort = await file.harness.sessionEffort(file.sessionId);
     const place = view.cwd ? basename(view.cwd) : file.harness.vendor;
     view.workspaceId = `ext:${view.cwd || file.harness.vendor}`;
     view.workspaceLabel = place;
@@ -1160,11 +1164,13 @@ export class World {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
     if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd, lang);
+    if (entry?.harness.vendor === "sakana") return sakanaSkills(entry.tail.state.cwd, lang);
     // 첫 지시 전에는 로그가 없다 — AGY 는 디스크에서, Claude 는 같은 폴더의 다른 로그나 디스크에서 목록을 얻으니 pane 의 폴더만 있으면 된다.
     const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === agentId);
     const vendor = pane && harnessFor((pane.agent ?? "").toLowerCase())?.vendor;
     if (pane && vendor === "agy") return agySkills(pane.foreground_cwd || pane.cwd, lang);
     if (pane && vendor === "claude") return claudeSkills(undefined, pane.foreground_cwd || pane.cwd, lang);
+    if (pane && vendor === "sakana") return sakanaSkills(pane.foreground_cwd || pane.cwd, lang);
     return undefined;
   }
 

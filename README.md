@@ -11,7 +11,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/KyongSik-Yoon/agent-world?label=Release&color=3B6EF5&style=flat-square)](https://github.com/KyongSik-Yoon/agent-world/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS-1A2238?style=flat-square)](#use-as-a-herdr-plugin)
 [![Runtime](https://img.shields.io/badge/Runtime-Bun%20%2B%20herdr%200.9.5%2B-D77757?style=flat-square)](#use-as-a-herdr-plugin)
-[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-4A4F8C?style=flat-square)](#how-it-knows)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity%20%C2%B7%20Sakana%20Code-4A4F8C?style=flat-square)](#how-it-knows)
 [![Homepage](https://img.shields.io/badge/Homepage-agent--world.ksyoon.com-2FBF71?style=flat-square)](https://agent-world.ksyoon.com/)
 [![License: MIT](https://img.shields.io/github/license/KyongSik-Yoon/agent-world?color=2FBF71&style=flat-square)](LICENSE)
 
@@ -239,6 +239,7 @@ Agent World installs **no hooks** into coding harnesses and leaves your harness 
 | **Claude Code** | `~/.claude/projects/*/<session>.jsonl` | Polls `api.anthropic.com/api/oauth/usage` every 3 min using Claude's local sign-in token (read-only, backs off on 429/errors; disable via `AGENT_WORLD_CLAUDE_USAGE_API=0`). A newer copy of the same API response left by a statusLine script (`$XDG_RUNTIME_DIR/claude-statusline/statusline-usage-cache.json`) takes precedence; `~/.herdr/statusline-last.json` is used only when no API value is available. Plan name from `~/.claude.json`; context window size from `~/.herdr/statusline-context/`. |
 | **Codex** | `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl` | `rate_limits` in session log `token_count` rows (latest session). |
 | **Antigravity** | `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript_full.jsonl` | `/tmp/agy-statusline-<uid>/last-payload.json` (if written by your statusLine script; also supplies per-model context window size). |
+| **Sakana Code** | `<project>/.sakana/sessions/<session>.jsonl` (indexed via `~/.sakana/sessions.db`) | Pay-as-you-go (token usage & context window from session log). |
 
 Other harnesses still appear as characters from herdr's title and status — add a log reader under `server/adapters/` for full detail. When herdr is not running, Agent World discovers sessions from logs active within the last 30 minutes.
 
