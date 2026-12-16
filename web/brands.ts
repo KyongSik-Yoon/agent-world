@@ -78,11 +78,10 @@ const BRANDS: Record<string, Brand> = {
   },
   "sakana": {
     "name": "Sakana Code",
-    "bg": "#0B6E75",
+    "bg": "#E10600",
     "fg": "#FFFFFF",
-    "accent": "#14B8A6",
-    "mode": "fill",
-    "d": "M22 12C19.2 7.5 14 5.8 8.8 8.4L4.2 5.4L5.6 10.6L2 12L5.6 13.4L4.2 18.6L8.8 15.6C14 18.2 19.2 16.5 22 12ZM17 10.7A1.3 1.3 0 1 0 17 13.3A1.3 1.3 0 1 0 17 10.7Z"
+    "accent": "#E10600",
+    "mode": "fill"
   },
   "muse": {
     "name": "Muse",
@@ -143,6 +142,18 @@ export function agyLook(model: string | undefined): AgyLook {
   return { tier: found ?? (orchestrator ? "carbon" : undefined), orchestrator };
 }
 
+/** Sakana Code 모델 계열 — 시그니처 크림슨(fugu/max), 금빛 쌍별의 ultra, 사이버(cyber), 나마즈(namazu), 말린(marlin). */
+export type SakanaTier = "ultra" | "max" | "cyber" | "namazu" | "marlin";
+export function sakanaTier(model: string | undefined): SakanaTier | undefined {
+  const m = model?.toLowerCase() ?? "";
+  if (m.includes("ultra")) return "ultra";
+  if (m.includes("cyber")) return "cyber";
+  if (m.includes("namazu")) return "namazu";
+  if (m.includes("marlin")) return "marlin";
+  if (m.includes("max")) return "max";
+  return undefined;
+}
+
 /** 캐릭터의 차림을 가르는 것: Code Mode·Twin 모드 여부, 어느 모델인지. AgentView 를 그대로 넘기면 된다. */
 export interface Look {
   vendor: string;
@@ -162,6 +173,11 @@ export function tileLook(a: Look): string {
   if (key === "agy") {
     const { tier, orchestrator } = agyLook(a.model);
     return `agy${orchestrator ? "-orch" : ""}${a.twin ? "-twin" : ""}${tier ? `+${tier}` : ""}`;
+  }
+  if (key === "sakana") {
+    const tier = sakanaTier(a.model);
+    // max 는 기본 시그니처 크림슨 모습과 같다.
+    return `sakana${tier && tier !== "max" ? `+${tier}` : ""}`;
   }
   return key;
 }
