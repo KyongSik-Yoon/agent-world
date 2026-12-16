@@ -102,6 +102,21 @@ export function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
+/** 사용 중인 이름 집합을 피해 에이전트 이름을 고른다. preferred 가 겹치지 않으면 그대로 쓴다. */
+export function pickFreeAgentName(kind: string, used: ReadonlySet<string>, preferred?: string): string {
+  if (preferred && !used.has(preferred)) return preferred;
+  const base = (kind.replace(/[^a-z0-9_-]/g, "") || "agent").slice(0, 24);
+  for (let i = 1; ; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
+function isAgentNameUsedError(e: unknown): boolean {
+  if (!(e instanceof HerdrError)) return false;
+  return e.code === "agent_name_in_use" || e.code === "agent_name_already_used" || /agent name .+ is already used/i.test(e.message);
+}
+
 /** herdr 매니페스트에 아직 없어도 로컬 바이너리가 있으면 셸 폴백으로 띄울 수 있는 하네스. */
 const SHELL_FALLBACK_KINDS = new Set(["sakana"]);
 /** 방금 연 셸 pane 의 프롬프트가 화면에 나타나길 기다리는 상한. */
@@ -1238,9 +1253,21 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const paneId = text(body, "paneId");
       const snap = await needSnap("pane", paneId);
       const kind = text(body, "kind", 40);
-      const name = text(body, "name", 40);
+      let name = text(body, "name", 40);
+      const autoName = body.autoName === true;
       if (!/^[a-z][a-z0-9_-]*$/.test(kind)) throw new Reject(L("에이전트 종류가 올바르지 않습니다.", "That agent kind is not valid."), 400);
       if (!AGENT_NAME.test(name)) throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
+      const collectUsedNames = (s: HerdrSnapshot): Set<string> => {
+        const used = new Set<string>();
+        for (const a of s.agents) if (a.name) used.add(a.name);
+        for (const p of s.panes) {
+          const shell = world.shellAgent?.(p.pane_id);
+          if (shell?.name) used.add(shell.name);
+        }
+        return used;
+      };
+      const usedNames = autoName ? collectUsedNames(snap) : undefined;
+      if (usedNames) name = pickFreeAgentName(kind, usedNames, name);
       const args = Array.isArray(body.args) ? body.args : [];
       if (args.length > 32 || args.some((a) => typeof a !== "string" || a.length > 2000)) throw new Reject(L("args 가 올바르지 않습니다.", "args is not valid."), 400);
       // 고른 모델·수준은 실행 인자로 넘긴다 — 그 세션에만 적용되고 하네스의 기본값은 그대로다(models.ts).
@@ -1278,7 +1305,20 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           world.shellAgentStarted?.(paneId, { vendor: kind, name, startedAt });
           poke(paneId);
         } else {
-          await herdrStartAgent(paneId, kind, name, fullArgs);
+          // 자동 추천 이름이 경합으로 이미 점유됐으면 herdr 거절을 보고 다음 빈 번호로 다시 시도한다.
+          const MAX_NAME_RETRIES = 5;
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              await herdrStartAgent(paneId, kind, name, fullArgs);
+              break;
+            } catch (e) {
+              if (!autoName || !isAgentNameUsedError(e) || attempt >= MAX_NAME_RETRIES) throw e;
+              usedNames!.add(name);
+              const latest = await herdrSnapshot().catch(() => undefined);
+              if (latest) for (const n of collectUsedNames(latest)) usedNames!.add(n);
+              name = pickFreeAgentName(kind, usedNames!);
+            }
+          }
         }
       } catch (e) {
         world.agentStarted(paneId, {});
@@ -1286,6 +1326,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         if (useShellFallback) world.shellAgentRemoved?.(paneId);
         throw e;
       }
+      return { name };
     }),
     "/api/twin": mutate(async (body) => {
       const paneId = text(body, "paneId");

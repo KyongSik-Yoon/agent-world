@@ -1168,4 +1168,104 @@ describe("Sakana Code 셸 실행 폴백 및 자동 네이티브 전환", () => {
     expect(s2.agents).toHaveLength(0);
     expect(world.shellAgent("p1")).toBeUndefined();
   });
+
+  test("World.snapshot() 은 에이전트가 꺼진 pane 에 남은 herdr 이름까지 reservedNames 로 내보낸다", async () => {
+    const state = await mkdtemp(join(tmpdir(), "agent-world-reserved-state-"));
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    cleanups.push(async () => {
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await rm(state, { recursive: true, force: true });
+    });
+
+    await startMockHerdr(() => ({
+      result: {
+        snapshot: {
+          workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+          tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+          panes: [
+            { pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" },
+            { pane_id: "p2", workspace_id: "w1", tab_id: "t1", cwd: "/tmp/deleted (deleted)" },
+          ],
+          agents: [
+            { pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "agy", name: "agy-1", agent_status: "idle" },
+            // 에이전트 프로세스가 종료돼 agent 필드가 비었지만 herdr 가 이름을 여전히 점유 중인 pane
+            { pane_id: "p2", workspace_id: "w1", tab_id: "t1", name: "agy-2", agent_status: "unknown" },
+          ],
+        },
+      },
+    }));
+
+    const world = new World(true);
+    const snap = await world.snapshot();
+    expect(snap.agents.map((a) => a.name)).toEqual(["agy-1"]);
+    expect(snap.reservedNames).toEqual(["agy-1", "agy-2"]);
+  });
+
+  test("/api/agent/start 는 autoName 충돌 시 스냅샷·RPC 거절을 피해 다음 빈 이름으로 시작하고, 수동 이름은 바꾸지 않는다", async () => {
+    let agy3Taken = true;
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "w1", number: 1, label: "proj" }],
+              tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+              panes: [{ pane_id: "p-new", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" }],
+              agents: [
+                { pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "agy", name: "agy-1", agent_status: "idle" },
+                { pane_id: "p2", workspace_id: "w1", tab_id: "t1", name: "agy-2", agent_status: "unknown" },
+              ],
+            },
+          },
+        };
+      }
+      if (method === "agent.start") {
+        // agy-3 은 스냅샷 직후 경합으로 선점된 상황을 흉내 낸다.
+        if (params.name === "agy-3" && agy3Taken) {
+          return {
+            error: {
+              code: "invalid_request",
+              message: "agent name agy-3 is already used; candidates: terminal_id=term_1 pane_id=wX:p1 status=Unknown",
+            },
+          };
+        }
+        if (params.name === "agy-2") {
+          return {
+            error: {
+              code: "invalid_request",
+              message: "agent name agy-2 is already used; candidates: terminal_id=term_2 pane_id=p2 status=Unknown",
+            },
+          };
+        }
+        return { result: {} };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    // 1) autoName: true — 스냅샷에 있는 agy-2 를 건너뛰어 agy-3 시도, RPC 거절 후 agy-4 로 성공
+    const autoRes = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p-new", kind: "agy", name: "agy-2", autoName: true }),
+      }),
+    );
+    expect(autoRes.status).toBe(200);
+    expect(await autoRes.json()).toEqual({ ok: true, name: "agy-4" });
+    expect(calls.filter((c) => c.method === "agent.start").map((c) => c.params.name)).toEqual(["agy-3", "agy-4"]);
+
+    // 2) autoName: false — 사용자가 직접 지정한 agy-2 는 바꾸지 않고 그대로 에러를 돌려준다
+    agy3Taken = false;
+    const manualRes = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p-new", kind: "agy", name: "agy-2", autoName: false }),
+      }),
+    );
+    expect(manualRes.status).toBe(502);
+    const manualBody = (await manualRes.json()) as { error: string };
+    expect(manualBody.error).toContain("agent name agy-2 is already used");
+  });
 });

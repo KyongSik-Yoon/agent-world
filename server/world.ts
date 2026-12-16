@@ -1113,6 +1113,12 @@ export class World {
     for (const key of this.tracked.keys()) if (!this.used.has(key)) this.tracked.delete(key);
     for (const key of this.unresolved.keys()) if (!this.used.has(key)) this.unresolved.delete(key);
 
+    const reserved = new Set<string>();
+    if (snap) {
+      for (const p of snap.agents) if (p.name) reserved.add(p.name);
+    }
+    for (const a of agents) if (a.name) reserved.add(a.name);
+
     this.builtAt = Date.now();
     return {
       at: this.builtAt,
@@ -1124,6 +1130,7 @@ export class World {
       tabs,
       panes,
       agents,
+      reservedNames: [...reserved].sort(),
       usage: this.usage.current(() => [...this.tracked.values()].filter((t) => t.harness.vendor === "codex").map((t) => t.path), active),
     };
   }

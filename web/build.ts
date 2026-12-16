@@ -394,8 +394,16 @@ export class Builder {
     };
   }
 
+  private usedNames(): Set<string> {
+    const snap = this.deps.snapshot();
+    const used = new Set<string>();
+    for (const a of snap?.agents ?? []) if (a.name) used.add(a.name);
+    for (const n of snap?.reservedNames ?? []) if (n) used.add(n);
+    return used;
+  }
+
   private freeName(kind: string): string {
-    const used = new Set((this.deps.snapshot()?.agents ?? []).map((a) => a.name).filter(Boolean));
+    const used = this.usedNames();
     const base = kind.replace(/[^a-z0-9_-]/g, "") || "agent";
     for (let i = 1; ; i += 1) {
       const name = `${base}-${i}`;
@@ -554,8 +562,16 @@ export class Builder {
         if (!AGENT_NAME.test(name.value)) throw new Error(t("주민 이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다."));
       },
       start: async (paneId, step) => {
+        if (!touched && kind.value && this.usedNames().has(name.value)) {
+          name.value = this.freeName(kind.value);
+          renamed.forEach((f) => f());
+        }
         step(starting());
-        await post("/api/agent/start", { paneId, kind: kind.value, name: name.value, model: pick.model(), effort: pick.effort(), args: splitArgs(args.value), codeMode: codeMode.checked, twin: twin.checked, yolo: yolo.checked });
+        const started = await post<{ name?: string }>("/api/agent/start", { paneId, kind: kind.value, name: name.value, autoName: !touched, model: pick.model(), effort: pick.effort(), args: splitArgs(args.value), codeMode: codeMode.checked, twin: twin.checked, yolo: yolo.checked });
+        if (!touched && started?.name) {
+          name.value = started.name;
+          renamed.forEach((f) => f());
+        }
         step(t("에이전트가 준비되기를 기다리는 중…"));
         const agent = await this.waitFor((s) => s.agents.find((a) => a.id === paneId && a.status !== "unknown"), READY_TIMEOUT_MS);
         if (!agent) throw new Error(t("에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요."));

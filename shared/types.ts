@@ -294,6 +294,8 @@ export interface WorldSnapshot {
   tabs: TabView[];
   panes: PaneView[];
   agents: AgentView[];
+  /** herdr 에 등록되어 점유 중인 에이전트 이름(에이전트가 꺼진 pane 에 남은 이름 포함). 새 주민 기본 이름을 고를 때 피한다. */
+  reservedNames?: string[];
   /** 하네스별 사용량. 남긴 것이 없는 하네스는 빠진다. */
   usage: UsageView[];
 }
