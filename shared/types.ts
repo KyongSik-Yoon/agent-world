@@ -269,7 +269,7 @@ export interface UsageWindow {
 
 /** 하네스 하나의 요금제와 한도 사용량. 계정을 가리키는 것(메일·id)은 싣지 않는다. */
 export interface UsageView {
-  /** AgentView.vendor 와 같은 이름(claude, codex, agy). */
+  /** AgentView.vendor 와 같은 이름(claude, codex, agy, sakana). */
   vendor: string;
   /** 하네스가 부르는 요금제 이름 그대로. */
   plan?: string;

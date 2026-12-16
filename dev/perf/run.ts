@@ -433,6 +433,7 @@ async function startServer(dir: string, label: string, socket: string, extra: Re
         CODEX_HOME: join(home, "codex"),
         AGY_HOME: join(home, "agy"),
         SAKANA_HOME: join(home, "sakana"),
+        AGENT_WORLD_SAKANA_USAGE_API: "0",
         AGENT_WORLD_PORT: String(port),
         AGENT_WORLD_READONLY: "1",
         AGENT_WORLD_RAISE: "0",

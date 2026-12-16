@@ -3,16 +3,21 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { UsageWatch, agyStatusPayload, claudeWindows, usageWindows } from "./usage.ts";
+import { UsageWatch, agyStatusPayload, claudeWindows, sakanaUsage, usageWindows } from "./usage.ts";
 
 const SAVED_ENV_KEYS = [
   "AGENT_WORLD_AGY_PAYLOAD",
   "AGENT_WORLD_CLAUDE_LIMITS",
   "AGENT_WORLD_CLAUDE_USAGE",
   "AGENT_WORLD_CLAUDE_USAGE_API",
+  "AGENT_WORLD_SAKANA_USAGE",
+  "AGENT_WORLD_SAKANA_USAGE_API",
   "AGY_HOME",
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
+  "SAKANA_API_KEY",
+  "SAKANA_BASE_URL",
+  "SAKANA_HOME",
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -24,12 +29,17 @@ beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "aw-usage-test-"));
   // 테스트 중 실제 PC 의 자격증명·API·로그를 건드리지 않도록 격리한다.
   process.env.AGENT_WORLD_CLAUDE_USAGE_API = "0";
+  process.env.AGENT_WORLD_SAKANA_USAGE_API = "0";
   process.env.AGENT_WORLD_CLAUDE_LIMITS = join(tempDir, "no-claude-limits.json");
   process.env.CLAUDE_CONFIG_DIR = join(tempDir, "claude-config");
   process.env.CODEX_HOME = join(tempDir, "codex-home");
+  process.env.SAKANA_HOME = join(tempDir, "sakana-home");
   delete process.env.AGENT_WORLD_CLAUDE_USAGE;
+  delete process.env.AGENT_WORLD_SAKANA_USAGE;
   delete process.env.AGENT_WORLD_AGY_PAYLOAD;
   delete process.env.AGY_HOME;
+  delete process.env.SAKANA_API_KEY;
+  delete process.env.SAKANA_BASE_URL;
 });
 
 afterEach(async () => {
@@ -267,5 +277,75 @@ describe("usageWindows", () => {
   test("소수 값이 없는 응답은 정수 값을 그대로 쓴다", () => {
     const got = usageWindows({ five_hour: { utilization: 40, resets_at }, seven_day: { utilization: 59, resets_at } });
     expect(got.map((w) => `${w.minutes} ${w.usedPct}`)).toEqual(["300 40", "10080 59"]);
+  });
+});
+
+describe("sakanaUsage", () => {
+  const resetWindow = "2026-12-16T10:00:00Z";
+  const resetWeekly = "2026-12-22T00:00:00Z";
+
+  test("subscription 응답에서 단기·주간 창과 요금제를 파싱한다", () => {
+    const got = sakanaUsage(
+      {
+        billing_mode: "subscription",
+        window_usage: { usage_percent: 24.6, reset_at: resetWindow },
+        weekly_usage: { usage_percent: 61.2, reset_at: resetWeekly },
+      },
+      1_000,
+    );
+    expect(got).toEqual({
+      plan: "Subscription",
+      windows: [
+        { usedPct: 25, resetsAt: Date.UTC(2026, 11, 16, 10, 0) },
+        { usedPct: 61, resetsAt: Date.UTC(2026, 11, 22, 0, 0), minutes: 7 * 1440 },
+      ],
+      at: 1_000,
+    });
+  });
+
+  test("subscription_then_payasyougo 응답은 잔액을 요금제에 함께 싣는다", () => {
+    const got = sakanaUsage(
+      {
+        billing_mode: "subscription_then_payasyougo",
+        window_usage: { usage_percent: 10, reset_at: resetWindow },
+        pay_as_you_go: { available_amount_micro_usd: 12_500_000 },
+      },
+      2_000,
+    );
+    expect(got?.plan).toBe("Subscription · $12.50");
+    expect(got?.windows).toHaveLength(1);
+  });
+
+  test("한도 창이 없는 payasyougo 응답은 표시하지 않는다", () => {
+    const got = sakanaUsage({
+      billing_mode: "payasyougo",
+      pay_as_you_go: { available_amount_micro_usd: 5_000_000 },
+    });
+    expect(got).toBeUndefined();
+  });
+
+  test("AGENT_WORLD_SAKANA_USAGE 파일을 통해 UsageWatch 가 sakana 사용량을 노출한다", async () => {
+    const usagePath = join(tempDir, "sakana-usage.json");
+    const future = new Date(Date.now() + 2 * 3600_000).toISOString();
+    await writeFile(
+      usagePath,
+      JSON.stringify({
+        billing_mode: "subscription",
+        window_usage: { usage_percent: 18, reset_at: future },
+        weekly_usage: { usage_percent: 42, reset_at: future },
+      }),
+    );
+    process.env.AGENT_WORLD_SAKANA_USAGE = usagePath;
+    const watch = new UsageWatch();
+    watch.wake();
+    watch.current(() => [], true);
+    for (let i = 0; i < 40 && watch.current(() => [], true).length === 0; i++) await Bun.sleep(10);
+    const views = watch.current(() => [], true);
+    const sakana = views.find((v) => v.vendor === "sakana");
+    expect(sakana?.plan).toBe("Subscription");
+    expect(sakana?.windows.map((w) => [w.minutes ?? 0, w.usedPct])).toEqual([
+      [0, 18],
+      [7 * 1440, 42],
+    ]);
   });
 });

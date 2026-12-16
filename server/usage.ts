@@ -1,11 +1,12 @@
 // 하네스별 요금제와 한도 사용량. 위 막대의 사용량 칩이 쓴다.
 //
-// 하네스에 훅을 걸지 않는다 — 각 하네스가 이 PC 에 남겨 둔 것을 읽고, Claude Code 만 사용량 API 에 한 번 묻는다.
+// 하네스에 훅을 걸지 않는다 — 각 하네스가 이 PC 에 남겨 둔 것을 읽고, Claude Code 와 Sakana Code 는 사용량 API 에 3분마다 묻는다.
 //  - Claude Code: Claude Code 가 남긴 로그인 토큰으로 사용량 API(`/api/oauth/usage`)를 3분마다 부른다(5시간·7일·모델별 창).
 //    토큰은 읽기만 하고 갱신하지 않는다. herdr 웹 UI 의 statusLine tee 가 남기는 `~/.herdr/statusline-last.json` 의
 //    값은 API 값을 받지 못했을 때만 쓴다. 요금제 이름은 Claude 설정(`.claude.json`)의 계정 정보에서.
 //  - Codex: 세션 로그의 token_count 행에 실려 오는 rate_limits(창과 요금제).
 //  - Antigravity: statusLine 스크립트가 받은 것을 `/tmp/agy-statusline-<uid>/last-payload.json` 에 남겨 두었을 때만.
+//  - Sakana Code: `~/.sakana/credentials.json`(또는 `SAKANA_API_KEY`)의 API 키로 `/v1/usage` 를 3분마다 부른다.
 // 읽을 것이 없는 하네스는 칩이 없다. 계정 메일·id·토큰은 읽어도 화면으로 내보내지 않는다.
 //
 // 값은 드물게 바뀐다(퍼센트 한 칸). 스냅샷마다 읽지 않고 CHECK_MS 마다 파일 시각만 보고, 바뀐 파일만 다시 읽는다.
@@ -521,6 +522,109 @@ async function readAgy(): Promise<Reading | undefined> {
   return reading;
 }
 
+// ── Sakana Code ─────────────────────────────────────────────────────────────────────────────
+
+const SAKANA_API_EVERY_MS = 3 * 60_000;
+const SAKANA_API_BACKOFF_MS = 10 * 60_000;
+const SAKANA_DEFAULT_BASE_URL = "https://api.sakana.ai";
+
+const sakanaHome = (): string => process.env.SAKANA_HOME || join(homedir(), ".sakana");
+const sakanaApiOn = (): boolean => process.env.AGENT_WORLD_SAKANA_USAGE_API !== "0" && !process.env.AGENT_WORLD_SAKANA_USAGE;
+
+function sakanaUsageUrl(): string {
+  const base = (process.env.SAKANA_BASE_URL?.trim() || SAKANA_DEFAULT_BASE_URL).replace(/\/+$/, "");
+  return base.endsWith("/v1") ? `${base}/usage` : `${base}/v1/usage`;
+}
+
+async function sakanaToken(): Promise<string | undefined> {
+  const fromEnv = !process.env.SAKANA_HOME ? process.env.SAKANA_API_KEY?.trim() : undefined;
+  if (fromEnv) return fromEnv;
+  const got = await smallJson(join(sakanaHome(), "credentials.json"));
+  const creds = got && isRecord(got.body.credentials) ? got.body.credentials : undefined;
+  return str(creds?.["system/api_key"])?.trim() || undefined;
+}
+
+function parseResetMs(v: unknown): number | undefined {
+  const n = num(v);
+  if (n !== undefined && n > 0) return n < 1e12 ? n * 1000 : n;
+  const s = str(v)?.trim();
+  if (!s) return undefined;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : undefined;
+}
+
+function sakanaPlanLabel(body: Record<string, unknown>): string | undefined {
+  const mode = str(body.billing_mode)?.trim();
+  const payg = isRecord(body.pay_as_you_go) ? num(body.pay_as_you_go.available_amount_micro_usd) : undefined;
+  const credit = payg !== undefined && payg >= 0 ? `$${(payg / 1_000_000).toFixed(2)}` : undefined;
+  if (mode === "subscription") return "Subscription";
+  if (mode === "subscription_then_payasyougo") return credit ? `Subscription · ${credit}` : "Subscription + PAYG";
+  if (mode === "payasyougo") return credit ? `PAYG · ${credit}` : "PAYG";
+  if (mode === "postpaid_invoice") return "Postpaid";
+  return mode || undefined;
+}
+
+/** Sakana Code `/v1/usage` 응답을 Reading 으로 바꾼다. 한도 창이 하나도 없으면 표시하지 않는다. */
+export function sakanaUsage(body: Record<string, unknown>, at = Date.now()): Reading | undefined {
+  const windows: UsageWindow[] = [];
+  const win = isRecord(body.window_usage) ? body.window_usage : undefined;
+  if (win) {
+    const mins = num(win.window_minutes) ?? (num(win.window_seconds) !== undefined ? Math.round(num(win.window_seconds)! / 60) : undefined);
+    const made = window(num(win.usage_percent), parseResetMs(win.reset_at), mins);
+    if (made) windows.push(made);
+  }
+  const weekly = isRecord(body.weekly_usage) ? body.weekly_usage : undefined;
+  if (weekly) {
+    const made = window(num(weekly.usage_percent), parseResetMs(weekly.reset_at), 7 * 1440);
+    if (made) windows.push(made);
+  }
+  if (windows.length === 0) return undefined;
+  return { plan: sakanaPlanLabel(body), windows, at };
+}
+
+let sakanaApi: { key: string; reading: Reading } | undefined;
+let sakanaApiNextAt = 0;
+
+async function readSakana(): Promise<Reading | undefined> {
+  if (process.env.AGENT_WORLD_SAKANA_USAGE) {
+    const got = await smallJson(process.env.AGENT_WORLD_SAKANA_USAGE);
+    return got ? sakanaUsage(got.body, got.mtimeMs) : undefined;
+  }
+  if (!sakanaApiOn()) return undefined;
+  const token = await sakanaToken();
+  if (!token) {
+    sakanaApi = undefined;
+    sakanaApiNextAt = 0;
+    return undefined;
+  }
+  if (sakanaApi && sakanaApi.key !== token) {
+    sakanaApi = undefined;
+    sakanaApiNextAt = 0;
+  }
+  const now = Date.now();
+  if (now < sakanaApiNextAt) return sakanaApi?.reading;
+  sakanaApiNextAt = now + SAKANA_API_EVERY_MS;
+  try {
+    const res = await fetch(sakanaUsageUrl(), {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      if (res.status === 429 || res.status >= 500) {
+        const retry = Number(res.headers.get("retry-after")) * 1000;
+        sakanaApiNextAt = now + Math.min(60 * 60_000, Math.max(SAKANA_API_BACKOFF_MS, Number.isFinite(retry) ? retry : 0));
+      }
+      return sakanaApi?.reading;
+    }
+    const body: unknown = await res.json();
+    const reading = isRecord(body) ? sakanaUsage(body, Date.now()) : undefined;
+    if (reading) sakanaApi = { key: token, reading };
+  } catch {
+    sakanaApiNextAt = now + SAKANA_API_BACKOFF_MS;
+  }
+  return sakanaApi?.reading;
+}
+
 // ── 합치기 ──────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -568,8 +672,13 @@ export class UsageWatch {
   }
 
   private async refresh(codexLogs: string[]): Promise<void> {
-    const [c, x, a] = await Promise.all([readClaude().catch(() => undefined), readCodex(codexLogs).catch(() => undefined), readAgy().catch(() => undefined)]);
+    const [c, x, a, s] = await Promise.all([
+      readClaude().catch(() => undefined),
+      readCodex(codexLogs).catch(() => undefined),
+      readAgy().catch(() => undefined),
+      readSakana().catch(() => undefined),
+    ]);
     const now = Date.now();
-    this.views = [...view("claude", c, now), ...view("codex", x, now), ...view("agy", a, now)];
+    this.views = [...view("claude", c, now), ...view("codex", x, now), ...view("agy", a, now), ...view("sakana", s, now)];
   }
 }
