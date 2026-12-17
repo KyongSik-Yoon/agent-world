@@ -287,7 +287,7 @@ export class DetailPanel {
   private actionsCache: { sig: string; el: HTMLElement } | undefined;
   private reviewCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private artifactCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
-  private docCache: { sig: string; el: HTMLElement; sub: HTMLElement } | undefined;
+  private docCache: { sig: string; el: HTMLElement; sub: HTMLElement; note: string } | undefined;
   private logCache: LogCache | undefined;
   private shellCache: { sig: string; parts: Child[] } | undefined;
   private houseCache: { sig: string; parts: Child[]; ages: Array<{ el: HTMLElement; agentId: string }> } | undefined;
@@ -1036,7 +1036,7 @@ export class DetailPanel {
         if (this.artifactCache.sub.textContent !== next) this.artifactCache.sub.textContent = next;
       }
       if (this.docCache && agent.doc) {
-        const next = this.aged(agent.doc, t("desk-look 미리보기에 뜬 문서"));
+        const next = this.aged(agent.doc, this.docCache.note);
         if (this.docCache.sub.textContent !== next) this.docCache.sub.textContent = next;
       }
       return;
@@ -1704,16 +1704,18 @@ export class DetailPanel {
    * 문서가 올 때까지 남으므로 눈에 덜 띄게 둔다.
    */
   private docCard(a: AgentView): HTMLElement {
-    const sig = `${a.id}|${a.docName ?? ""}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
-    const subText = this.aged(a.doc, t("desk-look 미리보기에 뜬 문서"));
+    const note = a.vendor === "claude" ? t("desk-look 미리보기에 뜬 문서") : t("세션에서 작성한 문서");
+    const sig = `${a.id}|${a.vendor}|${a.docName ?? ""}|${a.paneId ?? ""}|${this.snapshot?.control ? 1 : 0}`;
+    const subText = this.aged(a.doc, note);
     if (this.docCache?.sig === sig) {
       if (this.docCache.sub.textContent !== subText) this.docCache.sub.textContent = subText;
+      this.docCache.note = note;
       return this.docCache.el;
     }
     const read = this.button(t("읽기"), () => this.callbacks.act({ type: "doc", agent: this.latestAgent(a) }), { cls: "btn", icon: "file", title: t("에이전트가 쓴 문서를 읽습니다 (M)") });
     const sub = h("span", {}, subText);
     const el = h("section", { class: "review-card sent" }, h("div", { class: "rv-card-text" }, h("b", { class: "rv-file", title: a.docName ?? "" }, a.docName ?? t("문서")), sub), this.cardButtons(read, a, "doc"));
-    this.docCache = { sig, el, sub };
+    this.docCache = { sig, el, sub, note };
     return el;
   }
 

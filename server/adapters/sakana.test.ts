@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { findSakanaSession, sakana, sakanaReader , stripSakanaPragmas } from "./sakana.ts";
+import { findSakanaSession, sakana, sakanaReader, stripSakanaPragmas } from "./sakana.ts";
+import { findSakanaDoc, sakanaDocOfCall } from "../doc.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -139,5 +140,85 @@ describe("sakanaReader", () => {
     sakanaReader.feed(s, { type: "message", ts: 1700000000000, role: "assistant", content: raw }, 0);
     expect(s.lastReply).toBe("안녕하세요! 작업 공간에서 대기 중입니다.");
     expect(s.recent.at(-1)?.text).toBe("안녕하세요! 작업 공간에서 대기 중입니다.");
+  });
+
+  test("apply_patch·write_file 로 작성·수정한 마크다운 문서를 s.doc 에 기록하고 실패 호출과 내부 경로는 무시한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-sakana-doc-"));
+    dirs.push(dir);
+    const path = join(dir, "session.jsonl");
+    const rows = [
+      {
+        type: "message",
+        ts: 1797481490864,
+        role: "assistant",
+        tool_calls: [
+          {
+            id: "call-add",
+            type: "function",
+            function: {
+              name: "apply_patch",
+              arguments: JSON.stringify({
+                input: "*** Begin Patch\n*** Add File: /tmp/proj/docs/plans/2026-12-17-plan.md\n+# 계획\n*** End Patch",
+              }),
+            },
+          },
+        ],
+      },
+      { type: "message", ts: 1797481490883, role: "tool", tool_call_id: "call-add", exit_code: 0, content: "Success." },
+      {
+        type: "message",
+        ts: 1797481500000,
+        role: "assistant",
+        tool_calls: [
+          {
+            id: "call-fail",
+            type: "function",
+            function: {
+              name: "apply_patch",
+              arguments: JSON.stringify({
+                input: "*** Begin Patch\n*** Update File: docs/plans/failed.md\n@@\n+x\n*** End Patch",
+              }),
+            },
+          },
+        ],
+      },
+      { type: "message", ts: 1797481500020, role: "tool", tool_call_id: "call-fail", exit_code: 1, content: "patch failed" },
+      {
+        type: "message",
+        ts: 1797481510000,
+        role: "assistant",
+        tool_calls: [
+          {
+            id: "call-priv",
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({ path: ".sakana/skills/foo/SKILL.md", content: "# skill" }),
+            },
+          },
+        ],
+      },
+      { type: "message", ts: 1797481510010, role: "tool", tool_call_id: "call-priv", exit_code: 0, content: "ok" },
+    ];
+    await writeFile(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    const tail = new TailedLog(path, sakanaReader);
+    await tail.refresh();
+    expect(tail.state.doc).toEqual({
+      path: "/tmp/proj/docs/plans/2026-12-17-plan.md",
+      at: new Date(1797481490864).toISOString(),
+      shown: true,
+    });
+
+    const size = Buffer.byteLength(`${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+    expect(await findSakanaDoc(path, size)).toEqual({
+      path: "/tmp/proj/docs/plans/2026-12-17-plan.md",
+      at: new Date(1797481490864).toISOString(),
+      shown: true,
+    });
+
+    expect(
+      sakanaDocOfCall("apply_patch", { input: "*** Begin Patch\n*** Update File: docs/plans/a.md\n*** Move to: docs/plans/b.md\n*** Delete File: docs/plans/c.md\n*** End Patch" }, "2026-12-17T00:00:00.000Z"),
+    ).toEqual({ path: "docs/plans/b.md", at: "2026-12-17T00:00:00.000Z", shown: true });
   });
 });

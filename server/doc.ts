@@ -20,6 +20,9 @@ const MAX_DOC_BYTES = 512 * 1024;
 const MARKDOWN = /\.(md|markdown|mdx)$/i;
 /** Claude 가 스스로 쓰는 파일(메모리·설정·스킬·플랜)은 desk-look 도 저절로 열지 않는다. */
 const PRIVATE = /(^|\/)\.claude\//;
+/** Sakana 내부 설정·세션·스킬·의존성 폴더의 마크다운은 문서 카드로 띄우지 않는다. */
+const SAKANA_PRIVATE = /(^|\/)(?:\.(?:sakana|claude|agents|git)|node_modules)\//;
+const PATCH_TARGET = /^\*\*\* (?:Add File|Update File|Move to):[ \t]+(.+)$/gm;
 
 /** 패널에 뜬 문서. */
 export interface DocMark {
@@ -43,6 +46,35 @@ export function docOfCall(name: string, input: unknown, cwd: string | undefined,
   if (name !== "Write") return undefined;
   const path = str(input.file_path);
   return path && path.startsWith("/") && MARKDOWN.test(path) && !PRIVATE.test(path) ? { path: resolve(path), at } : undefined;
+}
+
+/**
+ * Sakana Code 도구 호출이 마크다운 문서를 새로 쓰거나 고치는 것이면 그 문서를 반환한다.
+ * `apply_patch` 의 상대 경로는 로그 행에 cwd 가 없어 그대로 남기고, world.ts 에서 프로젝트 폴더 기준으로 풀어 쓴다.
+ */
+export function sakanaDocOfCall(name: string, input: unknown, at: string): DocMark | undefined {
+  if (name === PREVIEW_TOOL && isRecord(input)) {
+    const path = str(input.path)?.trim();
+    return path && MARKDOWN.test(path) ? { path, at, shown: true } : undefined;
+  }
+  if (name === "apply_patch") {
+    const patch = typeof input === "string" ? input : isRecord(input) ? (str(input.input) ?? str(input.patch)) : undefined;
+    if (!patch) return undefined;
+    let picked: string | undefined;
+    PATCH_TARGET.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = PATCH_TARGET.exec(patch)) !== null) {
+      const path = m[1]!.trim();
+      if (path && MARKDOWN.test(path) && !SAKANA_PRIVATE.test(path)) picked = path;
+    }
+    return picked ? { path: picked, at, shown: true } : undefined;
+  }
+  if (name === "write_file" || name === "edit_file" || name === "create_file") {
+    if (!isRecord(input)) return undefined;
+    const path = (str(input.path) ?? str(input.file_path))?.trim();
+    return path && MARKDOWN.test(path) && !SAKANA_PRIVATE.test(path) ? { path, at, shown: true } : undefined;
+  }
+  return undefined;
 }
 
 /** 첨부 행이 이 세션에 desk-look 이 붙었다고 알리는가. */
@@ -222,6 +254,71 @@ export async function deskLookIn(path: string, before: number): Promise<boolean>
       if (row && row.isSidechain !== true && announcesDeskLook(row.attachment)) return true;
     }
     return false;
+  } finally {
+    await file.close();
+  }
+}
+
+const SAKANA_CALL_MARKS = [
+  Buffer.from('"apply_patch"'),
+  Buffer.from('"write_file"'),
+  Buffer.from('"edit_file"'),
+  Buffer.from('"create_file"'),
+  Buffer.from(`"${PREVIEW_TOOL}"`),
+];
+
+function sakanaArgs(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function sakanaIso(ts: unknown): string {
+  if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) return new Date(ts).toISOString();
+  return str(ts) ?? "";
+}
+
+function isSakanaBeforeCall(line: string): boolean {
+  return line.length >= 4096 && line.slice(0, 160).includes('"point":"model.before_call"');
+}
+
+async function sakanaSucceeded(file: Handle, after: number, size: number, id: string): Promise<boolean> {
+  for await (const { line } of markedLines(file, after, Math.min(size, after + MAX_RESULT), [Buffer.from(`"${id}"`)], false)) {
+    if (isSakanaBeforeCall(line)) continue;
+    const row = parse(line);
+    if (row && row.type === "message" && row.role === "tool" && row.tool_call_id === id) {
+      return !((typeof row.exit_code === "number" && row.exit_code !== 0) || row.is_error === true);
+    }
+  }
+  return false;
+}
+
+/** 꼬리 창(before 부터) 앞에 놓인 Sakana 세션의 마지막 마크다운 문서. */
+export async function findSakanaDoc(path: string, before: number): Promise<DocMark | undefined> {
+  const file = await open(path, "r");
+  try {
+    const size = (await file.stat()).size;
+    for await (const { pos, line } of markedLines(file, Math.max(0, before - MAX_BACK), before, SAKANA_CALL_MARKS, true)) {
+      if (isSakanaBeforeCall(line)) continue;
+      const row = parse(line);
+      if (!row || row.type !== "message" || row.role !== "assistant" || !Array.isArray(row.tool_calls)) continue;
+      const at = sakanaIso(row.ts);
+      const after = pos + Buffer.byteLength(line) + 1;
+      for (const tc of [...row.tool_calls].reverse()) {
+        if (!isRecord(tc)) continue;
+        const id = str(tc.id);
+        if (!id) continue;
+        const fn = isRecord(tc.function) ? tc.function : undefined;
+        const name = str(fn?.name) ?? str(tc.name) ?? "";
+        const input = sakanaArgs(fn?.arguments ?? tc.arguments ?? tc.input);
+        const mark = sakanaDocOfCall(name, input, at);
+        if (mark && (await sakanaSucceeded(file, after, size, id))) return mark;
+      }
+    }
+    return undefined;
   } finally {
     await file.close();
   }

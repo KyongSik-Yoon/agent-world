@@ -7,6 +7,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { sakanaDocOfCall } from "../doc.ts";
 import type { LogReader } from "../tail.ts";
 import { beginRow, emptySummary, isRecord, markLastToolError, num, pendingRequest, pushActivity, setPrompt, setReply, str, summarizeToolInput, type LogSummary } from "../summary.ts";
 import type { Harness, LogFile } from "./types.ts";
@@ -76,6 +77,7 @@ export const sakanaReader: LogReader<LogSummary> = {
           s.compacted = false;
           s.turnOpen = true;
           s.open.clear();
+          s.docCalls = undefined;
           s.sawPromptRow = true;
           setPrompt(s, text);
           s.lastPromptAt = at;
@@ -97,6 +99,8 @@ export const sakanaReader: LogReader<LogSummary> = {
             pushActivity(s, "tool", name, summarizeToolInput(input), at, input);
             const id = str(tc.id);
             if (id) s.open.set(id, pendingRequest(name, input, at));
+            const doc = id ? sakanaDocOfCall(name, input, at) : undefined;
+            if (id && doc) (s.docCalls ??= new Map()).set(id, doc);
           }
           if (calls.length > 0) s.turnOpen = true;
           if (text) {
@@ -107,9 +111,13 @@ export const sakanaReader: LogReader<LogSummary> = {
         } else if (role === "tool") {
           const id = str(row.tool_call_id);
           if (id) s.open.delete(id);
-          if ((typeof row.exit_code === "number" && row.exit_code !== 0) || row.is_error === true) {
-            markLastToolError(s);
+          const failed = (typeof row.exit_code === "number" && row.exit_code !== 0) || row.is_error === true;
+          const doc = id ? s.docCalls?.get(id) : undefined;
+          if (id && doc) {
+            s.docCalls?.delete(id);
+            if (!failed) s.doc = doc;
           }
+          if (failed) markLastToolError(s);
         }
         break;
       }

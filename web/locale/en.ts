@@ -73,6 +73,7 @@ export const en: Record<string, string> = {
   "{n}줄": "{n} lines",
   "에이전트가 쓴 문서를 읽습니다 (M)": "Reads the document the agent wrote (M)",
   "desk-look 미리보기에 뜬 문서": "Shown in the desk-look preview pane",
+  "세션에서 작성한 문서": "Written in this session",
   "리뷰 보고 카드 닫기": "Close the review card",
   "문서 카드 닫기": "Close the document card",
   "아티팩트 카드 닫기": "Close the artifact card",

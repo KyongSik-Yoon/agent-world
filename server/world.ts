@@ -3,7 +3,7 @@
 // 누가 있고 어떤 상태인지는 herdr 가 정본이고, 무엇을 하고 있는지·모델·effort 는 로그에서 읽는다.
 // herdr 에 없는 세션(다른 터미널, 데스크톱 앱)은 로그만으로 찾아 상태를 추정한다.
 import { stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
@@ -21,7 +21,7 @@ import { herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Ki
 import { asText, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
-import { deskLookIn, docMtime, findDoc, readDoc, type DocText } from "./doc.ts";
+import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
@@ -206,11 +206,28 @@ function innerSize(rect: { width: number; height: number } | undefined, viewport
 }
 
 
+function sakanaProjectOf(logPath: string): string | undefined {
+  const sessionsDir = dirname(logPath);
+  const sakanaDir = dirname(sessionsDir);
+  return basename(sessionsDir) === "sessions" && basename(sakanaDir) === ".sakana" ? dirname(sakanaDir) : undefined;
+}
+
+function resolveDocPath(entry: Tracked, cwd?: string): string | undefined {
+  const raw = entry.tail.state.doc?.path;
+  if (!raw) return undefined;
+  if (isAbsolute(raw)) return resolve(raw);
+  const base = entry.tail.state.cwd || sakanaProjectOf(entry.path) || cwd;
+  return base ? resolve(base, raw) : undefined;
+}
+
 /** 카드가 가리키는 보고·문서·아티팩트의 표식 — 다시 띄운 서버도 같은 값을 읽는다. */
 function cardStamp(entry: Tracked, kind: CardKind): string | undefined {
   const s = entry.tail.state;
   if (kind === "review") return s.review?.at;
-  if (kind === "doc") return s.doc ? `${s.doc.path}@${s.doc.at}` : undefined;
+  if (kind === "doc") {
+    const path = resolveDocPath(entry);
+    return s.doc && path ? `${path}@${s.doc.at}` : undefined;
+  }
   const mark = entry.artifact?.mark;
   return mark ? `${mark.path}@${mark.at}:${mark.asked}` : undefined;
 }
@@ -387,11 +404,11 @@ export class World {
           if (found && !tail.state.review) tail.state.review = found;
         }
       }
-      // 앞 턴에 desk-look 이 띄운 문서도 같다.
-      if (harness.vendor === "claude" && entry.docScan !== tail.loads) {
+      // 앞 턴에 desk-look 이 띄운 문서나 Sakana 가 쓴 문서도 같다.
+      if ((harness.vendor === "claude" || harness.vendor === "sakana") && entry.docScan !== tail.loads) {
         entry.docScan = tail.loads;
         if (!tail.state.doc && tail.start > 0) {
-          const found = await findDoc(entry.path, tail.start);
+          const found = harness.vendor === "sakana" ? await findSakanaDoc(entry.path, tail.start) : await findDoc(entry.path, tail.start);
           if (found && !tail.state.doc) tail.state.doc = found;
         }
       }
@@ -487,11 +504,12 @@ export class World {
       view.review = reviewAt;
       if (s.review?.sent) view.reviewSent = true;
     }
-    if (s.doc && (s.doc.shown || s.deskLook) && !shut("doc")) {
-      if (entry.doc?.scan !== entry.tail.mtimeMs || entry.doc.path !== s.doc.path) entry.doc = { scan: entry.tail.mtimeMs, path: s.doc.path, at: await docMtime(s.doc.path) };
+    const docPath = s.doc && (s.doc.shown || s.deskLook) ? resolveDocPath(entry, view.cwd) : undefined;
+    if (docPath && !shut("doc")) {
+      if (entry.doc?.scan !== entry.tail.mtimeMs || entry.doc.path !== docPath) entry.doc = { scan: entry.tail.mtimeMs, path: docPath, at: await docMtime(docPath) };
       if (entry.doc.at !== undefined) {
         view.doc = entry.doc.at;
-        view.docName = basename(s.doc.path);
+        view.docName = basename(docPath);
       }
     }
     const dir = harness.artifactDir?.(activeId);
@@ -1419,7 +1437,8 @@ export class World {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
     const s = entry?.tail.state;
-    return s?.doc && (s.doc.shown || s.deskLook) ? readDoc(s.doc.path) : undefined;
+    const docPath = entry && s?.doc && (s.doc.shown || s.deskLook) ? (entry.doc?.path ?? resolveDocPath(entry)) : undefined;
+    return docPath ? readDoc(docPath) : undefined;
   }
 
   /** 마지막 턴의 리뷰 보고. 그 뒤로 새 지시가 갔거나 로그를 놓았으면 undefined. */
