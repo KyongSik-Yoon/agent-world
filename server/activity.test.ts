@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { emptyActivityFilter, matchesActivityFilter, toolCategory } from "../shared/activity.ts";
 import type { Activity } from "../shared/types.ts";
 import { claudeReader } from "./adapters/claude.ts";
-import { activityText, beginRow, emptySummary, pushActivity, readActivitiesBefore, type LogSummary } from "./summary.ts";
+import { activityText, beginRow, emptySummary, findActivityText, oneLine, pushActivity, readActivitiesBefore, type LogSummary } from "./summary.ts";
 import type { LogReader } from "./tail.ts";
 
 interface FakeRow {
@@ -198,6 +198,39 @@ describe("readActivitiesBefore & ref activityText", () => {
       expect(page.items[0]!.kind).toBe("tool");
       expect(page.items[0]!.name).toBe("Bash");
       expect(page.items[0]!.error).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("findActivityText falls back to backward scan when activity is evicted from recent buffer", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-act-find-"));
+    try {
+      const file = join(dir, "log.jsonl");
+      const rows: FakeRow[] = [];
+      // 0..29 중 6번 항목(최근 16개 밖의 text)과 동일 시각·요약이 2건 겹치는 항목을 섞는다.
+      for (let i = 0; i < 30; i += 1) {
+        rows.push({
+          kind: i % 3 === 0 ? "text" : "tool",
+          name: i % 3 === 0 ? "" : "Bash",
+          text: i === 6 ? "사진 3번이 틀렸어요.\n자세한 본문 내용입니다." : `row-${String(i).padStart(2, "0")} ${"y".repeat(180)}`,
+          at: `2026-01-01T00:00:${String(i).padStart(2, "0")}Z`,
+        });
+      }
+      rows.splice(8, 0, { kind: "text", text: "dup-line", at: "2026-01-01T00:00:08Z" });
+      rows.splice(9, 0, { kind: "text", text: "dup-line", at: "2026-01-01T00:00:08Z" });
+      const content = `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`;
+      await writeFile(file, content, "utf8");
+
+      const target = rows[6]!;
+      const found = await findActivityText(file, fakeReader, target.at, oneLine(target.text), 0, { chunkBytes: 4096 });
+      expect(found).toBe(target.text);
+
+      // 동일 (at, text) 중 n=0, n=1 모두 찾고 n=2 는 undefined
+      expect(await findActivityText(file, fakeReader, "2026-01-01T00:00:08Z", "dup-line", 0, { chunkBytes: 4096 })).toBe("dup-line");
+      expect(await findActivityText(file, fakeReader, "2026-01-01T00:00:08Z", "dup-line", 1, { chunkBytes: 4096 })).toBe("dup-line");
+      expect(await findActivityText(file, fakeReader, "2026-01-01T00:00:08Z", "dup-line", 2, { chunkBytes: 4096 })).toBeUndefined();
+      expect(await findActivityText(file, fakeReader, "2026-01-01T00:00:99Z", "missing", 0, { chunkBytes: 4096 })).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

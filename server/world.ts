@@ -27,7 +27,7 @@ import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
-import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, readFullReply, refOf, refPos, type LogSummary } from "./summary.ts";
+import { activityText, currentPending, findActivityText, markCut, oneLine, readActivitiesBefore, readFullReply, refOf, refPos, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
 import { UsageWatch } from "./usage.ts";
 
@@ -1558,8 +1558,8 @@ export class World {
     if (ref) return activityText(entry.path, entry.harness.reader, ref, at, true);
     const activity = entry.tail.state.recent.filter((a) => a.at === at && a.text === text).at(-1 - n);
     const foundRef = activity && refOf(activity);
-    if (!activity || !foundRef) return undefined;
-    return activityText(entry.path, entry.harness.reader, foundRef, at);
+    if (activity && foundRef) return activityText(entry.path, entry.harness.reader, foundRef, at);
+    return findActivityText(entry.path, entry.harness.reader, at, text, n);
   }
 
   /** 과거 활동 로그를 before 바이트 오프셋 앞쪽에서 페이지 단위로 역방향 스캔한다. */

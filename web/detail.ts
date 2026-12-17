@@ -331,7 +331,7 @@ export class DetailPanel {
   private logSearchOpen = false;
   private logSearchTimer: ReturnType<typeof setTimeout> | undefined;
   /** 현재 선택된 에이전트의 실시간 누적 활동(최신순, SSE 16개 창 밖으로 밀려도 유지). */
-  private logLive: Activity[] = [];
+  private logLive: ActivityPageItem[] = [];
   private logLiveRev = 0;
   private logLastRecent: Activity[] | null = null;
   /** `/api/activities` 로 추가로 받아 둔 과거 활동(최신순, 현재 필터 기준). */
@@ -2395,13 +2395,29 @@ export class DetailPanel {
       const page = (await res.json()) as ActivityPage;
       if (epoch !== this.logEpoch || this.selectedId !== agentId) return;
 
-      const existing = new Set<string>();
-      for (const a of this.logLive) existing.add(activitySig(a));
+      const liveBySig = new Map<string, ActivityPageItem[]>();
+      for (const a of this.logLive) {
+        const sig = activitySig(a);
+        const bucket = liveBySig.get(sig);
+        if (bucket) bucket.push(a);
+        else liveBySig.set(sig, [a]);
+      }
+      const existing = new Set<string>(liveBySig.keys());
       for (const a of this.logOlder) existing.add(a.ref ?? activitySig(a));
       let added = 0;
       for (const item of page.items) {
-        const key = item.ref ?? activitySig(item);
-        if (existing.has(key) || existing.has(activitySig(item))) continue;
+        const sig = activitySig(item);
+        const liveBucket = liveBySig.get(sig);
+        if (liveBucket) {
+          // logLive 에 ref 없는 사본이 있으면 받아 온 ref 를 채워 이후 원문 조회가 바로 ref 경로를 타게 한다.
+          if (item.ref) {
+            const target = liveBucket.find((a) => !a.ref);
+            if (target) target.ref = item.ref;
+          }
+          continue;
+        }
+        const key = item.ref ?? sig;
+        if (existing.has(key) || existing.has(sig)) continue;
         existing.add(key);
         this.logOlder.push(item);
         added += 1;

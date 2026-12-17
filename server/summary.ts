@@ -510,6 +510,100 @@ export async function readActivitiesBefore(path: string, reader: LogReader<LogSu
   }
 }
 
+/**
+ * 최근 16개 버퍼(entry.tail.state.recent) 밖으로 밀려났지만 클라이언트의 누적 라이브 목록에는 남아 있어 ref 없이
+ * 요청된 활동을 파일 끝에서 역방향 청크 스캔으로 찾아 원문을 돌려준다.
+ */
+export async function findActivityText(
+  path: string,
+  reader: LogReader<LogSummary>,
+  at: string,
+  text: string,
+  n = 0,
+  opts?: { chunkBytes?: number; maxScanBytes?: number },
+): Promise<string | undefined> {
+  if ((!at && !text) || !Number.isInteger(n) || n < 0) return undefined;
+  const chunkBytes = Math.max(4096, opts?.chunkBytes ?? PAGE_CHUNK_BYTES);
+  const maxScanBytes = Math.max(chunkBytes, opts?.maxScanBytes ?? PAGE_MAX_SCAN_BYTES);
+
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(path, "r");
+  } catch {
+    return undefined;
+  }
+  let foundRef: string | undefined;
+  try {
+    const info = await handle.stat();
+    let cursor = info.size;
+    if (cursor <= 0) return undefined;
+    let scanned = 0;
+    let carry: Buffer = Buffer.alloc(0);
+    let matched = 0;
+
+    while (cursor > 0 && scanned < maxScanBytes && !foundRef) {
+      const start = Math.max(0, cursor - chunkBytes);
+      const chunk = await readRangeFrom(handle, start, cursor);
+      scanned += cursor - start;
+      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+
+      let base: number;
+      let complete: Buffer;
+      if (start === 0) {
+        base = 0;
+        carry = Buffer.alloc(0);
+        complete = buf;
+      } else {
+        const firstNl = buf.indexOf(PAGE_NEWLINE);
+        if (firstNl === -1) {
+          carry = buf.length <= PAGE_MAX_CARRY_BYTES ? Buffer.from(buf) : Buffer.alloc(0);
+          cursor = start;
+          continue;
+        }
+        base = start + firstNl + 1;
+        carry = Buffer.from(buf.subarray(0, firstNl + 1));
+        complete = buf.subarray(firstNl + 1);
+      }
+
+      if (complete.length > 0) {
+        const s = reader.init();
+        s.maxRecent = Number.POSITIVE_INFINITY;
+        let from = 0;
+        while (from < complete.length) {
+          let nl = complete.indexOf(PAGE_NEWLINE, from);
+          if (nl === -1) nl = complete.length;
+          if (nl > from) {
+            const line = complete.toString("utf8", from, nl);
+            if (!reader.want || reader.want(line)) {
+              try {
+                reader.feed(s, JSON.parse(line), base + from);
+              } catch {
+                // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
+              }
+            }
+          }
+          from = nl + 1;
+        }
+
+        for (let i = s.recent.length - 1; i >= 0; i -= 1) {
+          const a = s.recent[i]!;
+          if (a.kind === "thinking") continue;
+          if (a.at !== at || a.text !== text) continue;
+          if (matched === n) {
+            foundRef = refOf(a);
+            break;
+          }
+          matched += 1;
+        }
+      }
+      cursor = start;
+    }
+  } finally {
+    await handle.close();
+  }
+  return foundRef ? activityText(path, reader, foundRef, at) : undefined;
+}
+
 const MAX_PENDING_CHARS = 2000;
 /** 사용자에게 직접 묻는 도구 — 답이 올 때까지 에이전트는 반드시 멈춰 있다. */
 const ASKS_USER = /^(AskUserQuestion|ExitPlanMode|ask_user|ask_question|request_user_input)$/;
