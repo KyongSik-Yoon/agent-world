@@ -146,4 +146,53 @@ describe("listReplyFiles & readReplyFile", () => {
       await rm(otherRepo, { recursive: true, force: true });
     }
   });
+
+  test("상대 경로는 본문에 언급된 워크트리 루트를 우선하고, 없으면 동일 저장소 워크트리로 폴백한다", async () => {
+    const base = await mkdtemp(join(tmpdir(), "aw-wt-rel-"));
+    const mainRepo = join(base, "opensky");
+    const wtDrag = join(base, "opensky-drag");
+    try {
+      await mkdir(join(mainRepo, ".git", "worktrees", "drag"), { recursive: true });
+      await mkdir(join(mainRepo, "design", "screens"), { recursive: true });
+      await mkdir(join(wtDrag, "design", "screens"), { recursive: true });
+      await writeFile(join(mainRepo, ".git", "worktrees", "drag", "gitdir"), `${join(wtDrag, ".git")}\n`);
+      await writeFile(join(mainRepo, ".git", "worktrees", "drag", "commondir"), "../..\n");
+      await writeFile(join(wtDrag, ".git"), `gitdir: ${join(mainRepo, ".git", "worktrees", "drag")}\n`);
+
+      // 본체와 워크트리 양쪽에 같은 상대 경로 파일이 있고 내용이 다름 + 워크트리에만 존재하는 파일 1개
+      await writeFile(join(mainRepo, "design", "screens", "shared.txt"), "OLD_MAIN\n");
+      await writeFile(join(wtDrag, "design", "screens", "shared.txt"), "NEW_DRAG\n");
+      await writeFile(join(wtDrag, "design", "screens", "only-in-drag.txt"), "ONLY_DRAG\n");
+
+      // 1) 본문에 opensky-drag 경로가 명시된 경우: opensky 접두사 오탐 없이 opensky-drag 를 우선 해석
+      const replyWithHint = `폴더 \`${wtDrag}\`, 파일: \`design/screens/shared.txt\`, \`design/screens/only-in-drag.txt\``;
+      const filesWithHint = await listReplyFiles({ cwd: mainRepo, lastReply: replyWithHint });
+      expect(filesWithHint.map((f) => f.name)).toEqual(["shared.txt", "only-in-drag.txt"]);
+
+      const sharedWithHint = await readReplyFile({ cwd: mainRepo, lastReply: replyWithHint }, "design/screens/shared.txt");
+      expect(sharedWithHint?.kind).toBe("json");
+      if (sharedWithHint?.kind === "json") expect(sharedWithHint.body.text).toBe("NEW_DRAG\n");
+
+      const onlyWithHint = await readReplyFile({ cwd: mainRepo, lastReply: replyWithHint }, "design/screens/only-in-drag.txt");
+      expect(onlyWithHint?.kind).toBe("json");
+      if (onlyWithHint?.kind === "json") expect(onlyWithHint.body.text).toBe("ONLY_DRAG\n");
+
+      // 2) 본문에 워크트리 경로 힌트가 없는 경우: cwd 우선, cwd 에 없으면 동일 저장소 워크트리 폴백
+      const replyNoHint = "파일: `design/screens/shared.txt`, `design/screens/only-in-drag.txt`, `design/screens/nowhere.txt`";
+      const filesNoHint = await listReplyFiles({ cwd: mainRepo, lastReply: replyNoHint });
+      expect(filesNoHint.map((f) => f.name)).toEqual(["shared.txt", "only-in-drag.txt"]);
+
+      const sharedNoHint = await readReplyFile({ cwd: mainRepo, lastReply: replyNoHint }, "design/screens/shared.txt");
+      expect(sharedNoHint?.kind).toBe("json");
+      if (sharedNoHint?.kind === "json") expect(sharedNoHint.body.text).toBe("OLD_MAIN\n");
+
+      const onlyNoHint = await readReplyFile({ cwd: mainRepo, lastReply: replyNoHint }, "design/screens/only-in-drag.txt");
+      expect(onlyNoHint?.kind).toBe("json");
+      if (onlyNoHint?.kind === "json") expect(onlyNoHint.body.text).toBe("ONLY_DRAG\n");
+
+      expect(await readReplyFile({ cwd: mainRepo, lastReply: replyNoHint }, "design/screens/nowhere.txt")).toEqual({ kind: "missing" });
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
 });
