@@ -126,8 +126,16 @@ function anchor(target: Node, href: string, label: string): void {
   else inline(a, label);
 }
 
+export type FileLinkFilter = boolean | ReadonlySet<string>;
+
+function allowsFileLink(fileLinks: FileLinkFilter, path: string): boolean {
+  if (fileLinks === true) return true;
+  if (fileLinks === false) return false;
+  return fileLinks.has(path);
+}
+
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
-function inline(target: Node, text: string, fileLinks = false): void {
+function inline(target: Node, text: string, fileLinks: FileLinkFilter = false): void {
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     let token = m[0];
@@ -135,8 +143,8 @@ function inline(target: Node, text: string, fileLinks = false): void {
     last = m.index + token.length;
     if (token.startsWith("`")) {
       const inner = token.slice(1, -1);
-      const ref = fileLinks ? parseFileRef(inner) : null;
-      if (ref) {
+      const ref = fileLinks !== false ? parseFileRef(inner) : null;
+      if (ref && allowsFileLink(fileLinks, ref.path)) {
         target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, inner)));
       } else {
         target.appendChild(h("code", {}, inner));
@@ -146,11 +154,11 @@ function inline(target: Node, text: string, fileLinks = false): void {
     else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), fileLinks);
     else if (token.startsWith("[")) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
-      // 로컬 파일 링크는 fileLinks 가 켜져 있으면 미리보기 단추로, 아니면 이름만 코드로 보여 준다.
+      // 로컬 파일 링크는 fileLinks 가 허용한 경로만 미리보기 단추로, 아니면 이름만 코드로 보여 준다.
       if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!);
       else {
-        const ref = fileLinks ? parseFileRef(link[2]!) : null;
-        if (ref) {
+        const ref = fileLinks !== false ? parseFileRef(link[2]!) : null;
+        if (ref && allowsFileLink(fileLinks, ref.path)) {
           target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, link[1]!)));
         } else {
           target.appendChild(h("code", {}, link[1]!));
@@ -211,8 +219,8 @@ const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄.
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
-export function prose(text: string, base?: number, options?: { fileLinks?: boolean }): DocumentFragment {
-  const fileLinks = options?.fileLinks === true;
+export function prose(text: string, base?: number, options?: { fileLinks?: FileLinkFilter }): DocumentFragment {
+  const fileLinks: FileLinkFilter = options?.fileLinks ?? false;
   const frag = document.createDocumentFragment();
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;

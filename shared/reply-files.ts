@@ -113,10 +113,8 @@ export function parseFileRef(rawInput: string): ReplyFileRef | null {
   }
 
   if (!rest || rest.endsWith("/") || rest.includes(":")) return null;
-
-  const hasSlash = rest.includes("/");
-  // 공백이 있으면 슬래시가 포함된 경로이면서 확장자가 분명할 때만 허용한다(문장 조각 오탐 방지).
-  if (/\s/.test(rest) && !hasSlash) return null;
+  // 공백이 섞인 토큰(`bun test a.ts b.ts`, `sh scripts/bump.sh` 등 셸 명령)은 파일 경로로 보지 않는다.
+  if (/\s/.test(rest)) return null;
 
   const name = rest.slice(rest.lastIndexOf("/") + 1);
   if (!name || name === "." || name === "..") return null;

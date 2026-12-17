@@ -17,10 +17,12 @@
 // 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
 // 진행하라고 함께 싣는다. 보고서·답한 아티팩트·desk-look 문서·마지막 응답은 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
 import type { ActivityPageItem } from "../shared/activity.ts";
+import { extractReplyFiles } from "../shared/reply-files.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
+import { ensureReplyFiles, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
@@ -692,9 +694,24 @@ export class PlanReader {
       body.replaceChildren(h("pre", { class: "plan-raw", "data-l": "1", "data-e": String(count) }, plan.text));
     } else {
       const isReply = this.kind === "reply";
-      if (isReply) body.dataset.fileAgent = this.agentId;
-      else delete body.dataset.fileAgent;
-      body.replaceChildren(prose(plan.text, 0, isReply ? { fileLinks: true } : undefined));
+      if (isReply) {
+        body.dataset.fileAgent = this.agentId;
+        const verified = getCachedReplyFiles(this.agentId, plan.text);
+        if (verified === undefined && extractReplyFiles(plan.text).length > 0) {
+          const agentId = this.agentId;
+          const replyText = plan.text;
+          void ensureReplyFiles(agentId, replyText).then(() => {
+            if (this.dlg && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText) {
+              this.render(true);
+            }
+          });
+        }
+        const allowed = verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
+        body.replaceChildren(prose(plan.text, 0, allowed ? { fileLinks: allowed } : undefined));
+      } else {
+        delete body.dataset.fileAgent;
+        body.replaceChildren(prose(plan.text, 0));
+      }
     }
     this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];
     this.unitRanges = this.unitEls.map(rangeOf);

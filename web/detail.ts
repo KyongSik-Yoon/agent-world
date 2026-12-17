@@ -26,6 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
+import { ensureReplyFiles, getCachedReplyFiles } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -2009,20 +2010,34 @@ export class DetailPanel {
 
   private textSection(title: string, text: string, key: "prompt" | "reply", agent?: AgentView): HTMLElement {
     const long = text.length > 420 || text.split("\n").length > 8;
+    const isReply = key === "reply" && agent !== undefined;
+    let verified = isReply ? getCachedReplyFiles(agent.id, text) : undefined;
+    if (isReply && verified === undefined) {
+      const candidates = extractReplyFiles(text);
+      if (candidates.length === 0) {
+        verified = [];
+      } else if (agent.status !== "working") {
+        const agentId = agent.id;
+        void ensureReplyFiles(agentId, text).then(() => {
+          const latest = this.latestAgent(agent);
+          if (latest.id === agentId && latest.lastReply === text) this.rerender();
+        });
+      }
+    }
+    const verifiedSig = isReply ? (verified === undefined ? "pending" : verified.map((f) => f.path).join("\u0000")) : "";
     // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 섹션을 통째로 다시 쓴다 — setBody 가 그 노드를
     // 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${text}`;
+    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${verifiedSig}\n${text}`;
     const made = this.sectionOf[key];
     if (made?.stamp === stamp) return made.el;
-    const isReply = key === "reply" && agent !== undefined;
-    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text, undefined, isReply ? { fileLinks: true } : undefined));
+    const allowedLinks = isReply && verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
+    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
     if (isReply) box.dataset.fileAgent = agent.id;
     const head = h("h3", {}, title);
     if (isReply) {
-      const replyFiles = extractReplyFiles(text);
-      if (replyFiles.length > 0) {
+      if (verified && verified.length > 0) {
         head.append(
-          this.button(t("파일 {n}", { n: replyFiles.length }), () => this.callbacks.act({ type: "reply-files", agent: this.latestAgent(agent) }), {
+          this.button(t("파일 {n}", { n: verified.length }), () => this.callbacks.act({ type: "reply-files", agent: this.latestAgent(agent) }), {
             cls: "",
             icon: "file",
             title: t("마지막 응답에 언급된 파일 목록을 보고 미리 봅니다"),

@@ -4,9 +4,9 @@
 // 1. 화면이 임의의 경로를 조합해 읽지 못하도록, 해당 에이전트의 마지막 응답(lastReply)에 실제로 언급된 경로만 허용한다.
 // 2. 심볼릭 링크를 realpath() 로 푼 뒤 에이전트의 작업 폴더(cwd) 또는 그 저장소 루트(repoRoot) 아래인지 확인한다.
 // 3. 프로젝트 안이라도 비밀 파일(.env, 개인키, .git 내부 등)은 차단한다.
-import { open, realpath, stat } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   extractReplyFiles,
@@ -75,15 +75,75 @@ function expandHome(p: string): string {
   return p;
 }
 
+/** `.git` 메타데이터만 읽어(git 프로세스 미실행) 동일 Git 저장소의 본체 및 연결된 모든 워크트리 루트를 찾는다. */
+async function findCommonGitDir(startDir: string): Promise<string | null> {
+  for (let d = resolve(startDir); d; d = dirname(d)) {
+    const dotGit = join(d, ".git");
+    try {
+      const info = await stat(dotGit);
+      if (info.isDirectory()) return dotGit;
+      if (info.isFile()) {
+        const raw = await readFile(dotGit, "utf8");
+        const m = /^gitdir:\s*(.+)$/m.exec(raw);
+        if (!m) return null;
+        const gitDir = resolve(d, m[1]!.trim());
+        try {
+          const common = (await readFile(join(gitDir, "commondir"), "utf8")).trim();
+          return common ? resolve(gitDir, common) : gitDir;
+        } catch {
+          return gitDir;
+        }
+      }
+    } catch {
+      // 이 층에는 .git 이 없다 — 상위로 올라간다.
+    }
+    if (dirname(d) === d) break;
+  }
+  return null;
+}
+
+async function repoWorktreeRoots(startDir: string): Promise<string[]> {
+  const commonGitDir = await findCommonGitDir(startDir);
+  if (!commonGitDir) return [];
+  const dirs = [dirname(commonGitDir)];
+  const worktreesDir = join(commonGitDir, "worktrees");
+  try {
+    const names = await readdir(worktreesDir);
+    const linked = await Promise.all(
+      names.map(async (name) => {
+        const metaDir = join(worktreesDir, name);
+        try {
+          const raw = (await readFile(join(metaDir, "gitdir"), "utf8")).trim();
+          return raw ? dirname(resolve(metaDir, raw)) : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const dir of linked) {
+      if (dir) dirs.push(dir);
+    }
+  } catch {
+    // 연결된 워크트리가 없는 저장소다.
+  }
+  return dirs;
+}
+
 async function allowedRoots(ctx: ReplyFileContext): Promise<string[]> {
+  const candidates: string[] = [];
+  if (ctx.cwd) candidates.push(ctx.cwd);
+  if (ctx.repoRoot) candidates.push(ctx.repoRoot);
+  if (ctx.cwd) candidates.push(...(await repoWorktreeRoots(ctx.cwd)));
+  if (ctx.repoRoot && ctx.repoRoot !== ctx.cwd) candidates.push(...(await repoWorktreeRoots(ctx.repoRoot)));
+
   const roots: string[] = [];
-  for (const dir of [ctx.cwd, ctx.repoRoot]) {
+  for (const dir of candidates) {
     if (!dir) continue;
     try {
       const real = await realpath(expandHome(dir));
       if (!roots.includes(real)) roots.push(real);
     } catch {
-      // 존재하지 않는 루트는 건너뛴다.
+      // 존재하지 않는 루트(삭제된 워크트리 등)는 건너뛴다.
     }
   }
   return roots;

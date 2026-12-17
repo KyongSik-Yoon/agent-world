@@ -99,4 +99,51 @@ describe("listReplyFiles & readReplyFile", () => {
     // 허용된 작업 폴더 안의 미존재 파일만 missing 으로 구분한다.
     expect(await readReplyFile(ctx, "web/highlight.ts")).toEqual({ kind: "missing" });
   });
+
+  test("동일 Git 저장소의 연결된 워크트리·형제 워크트리 절대 경로는 허용하고 다른 저장소는 차단한다", async () => {
+    const mainRepo = await mkdtemp(join(tmpdir(), "aw-wt-main-"));
+    const wtA = await mkdtemp(join(tmpdir(), "aw-wt-a-"));
+    const wtB = await mkdtemp(join(tmpdir(), "aw-wt-b-"));
+    const otherRepo = await mkdtemp(join(tmpdir(), "aw-wt-other-"));
+    try {
+      // 본체 .git 및 워크트리 메타데이터 구성 (git worktree add 구조와 동일)
+      await mkdir(join(mainRepo, ".git", "worktrees", "wt-a"), { recursive: true });
+      await mkdir(join(mainRepo, ".git", "worktrees", "wt-b"), { recursive: true });
+      await writeFile(join(mainRepo, ".git", "worktrees", "wt-a", "gitdir"), `${join(wtA, ".git")}\n`);
+      await writeFile(join(mainRepo, ".git", "worktrees", "wt-a", "commondir"), "../..\n");
+      await writeFile(join(mainRepo, ".git", "worktrees", "wt-b", "gitdir"), `${join(wtB, ".git")}\n`);
+      await writeFile(join(mainRepo, ".git", "worktrees", "wt-b", "commondir"), "../..\n");
+      await writeFile(join(wtA, ".git"), `gitdir: ${join(mainRepo, ".git", "worktrees", "wt-a")}\n`);
+      await writeFile(join(wtB, ".git"), `gitdir: ${join(mainRepo, ".git", "worktrees", "wt-b")}\n`);
+
+      const mainFile = join(mainRepo, "README.md");
+      const wtAFile = join(wtA, "feature.ts");
+      const wtBFile = join(wtB, "sibling.ts");
+      const otherFile = join(otherRepo, "other.ts");
+      await writeFile(mainFile, "# Main\n");
+      await writeFile(wtAFile, "export const a = 1;\n");
+      await writeFile(wtBFile, "export const b = 2;\n");
+      await writeFile(otherFile, "export const x = 0;\n");
+
+      const reply = `\`${mainFile}\` \`${wtAFile}\` \`${wtBFile}\` \`${otherFile}\``;
+
+      // 본체 cwd 에서 연결된 워크트리 파일 조회
+      const fromMain = await listReplyFiles({ cwd: mainRepo, lastReply: reply });
+      expect(fromMain.map((f) => f.name)).toEqual(["README.md", "feature.ts", "sibling.ts"]);
+      expect(await readReplyFile({ cwd: mainRepo, lastReply: reply }, wtAFile)).not.toBeNull();
+      expect(await readReplyFile({ cwd: mainRepo, lastReply: reply }, otherFile)).toBeNull();
+
+      // 워크트리 A cwd 에서 본체 및 형제 워크트리 B 파일 조회
+      const fromWtA = await listReplyFiles({ cwd: wtA, lastReply: reply });
+      expect(fromWtA.map((f) => f.name)).toEqual(["README.md", "feature.ts", "sibling.ts"]);
+      const siblingRead = await readReplyFile({ cwd: wtA, lastReply: reply }, wtBFile);
+      expect(siblingRead?.kind).toBe("json");
+      expect(await readReplyFile({ cwd: wtA, lastReply: reply }, otherFile)).toBeNull();
+    } finally {
+      await rm(mainRepo, { recursive: true, force: true });
+      await rm(wtA, { recursive: true, force: true });
+      await rm(wtB, { recursive: true, force: true });
+      await rm(otherRepo, { recursive: true, force: true });
+    }
+  });
 });

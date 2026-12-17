@@ -15,6 +15,53 @@ import { t } from "./i18n.ts";
 const CHUNK_LINES = 300;
 /** 파일 전환 시 로컬 응답이 빠르게 오면 "읽는 중…" 깜빡임을 보이지 않도록 기다리는 시간(ms). */
 const LOADING_DELAY_MS = 120;
+/** 에이전트·응답별 검증 완료 파일 목록 캐시 상한. */
+const REPLY_FILES_CACHE_MAX = 32;
+
+const replyFilesCache = new Map<string, ReplyFileEntry[]>();
+const replyFilesInFlight = new Map<string, Promise<ReplyFileEntry[]>>();
+
+function replyCacheKey(agentId: string, reply: string): string {
+  return `${agentId}\u0000${reply.length}\u0000${reply}`;
+}
+
+function rememberReplyFiles(agentId: string, reply: string, files: ReplyFileEntry[]): void {
+  const key = replyCacheKey(agentId, reply);
+  replyFilesCache.delete(key);
+  replyFilesCache.set(key, files);
+  if (replyFilesCache.size > REPLY_FILES_CACHE_MAX) {
+    const oldest = replyFilesCache.keys().next().value;
+    if (oldest !== undefined) replyFilesCache.delete(oldest);
+  }
+}
+
+/** 이미 서버 검증을 마친 마지막 응답 파일 목록 캐시 조회(없으면 undefined). */
+export function getCachedReplyFiles(agentId: string, reply: string): ReplyFileEntry[] | undefined {
+  if (!agentId || !reply) return undefined;
+  return replyFilesCache.get(replyCacheKey(agentId, reply));
+}
+
+/** 마지막 응답의 실존·허용 파일 목록을 1회만 조회해 캐시한다(동시 요청 중복 제거). */
+export function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFileEntry[]> {
+  if (!agentId || !reply) return Promise.resolve([]);
+  const key = replyCacheKey(agentId, reply);
+  const cached = replyFilesCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = replyFilesInFlight.get(key);
+  if (pending) return pending;
+  const req = get<{ files: ReplyFileEntry[] }>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`)
+    .then((res) => {
+      const files = res.files ?? [];
+      rememberReplyFiles(agentId, reply, files);
+      return files;
+    })
+    .catch(() => [] as ReplyFileEntry[])
+    .finally(() => {
+      replyFilesInFlight.delete(key);
+    });
+  replyFilesInFlight.set(key, req);
+  return req;
+}
 
 interface CodeStream {
   lines: string[];
@@ -61,17 +108,32 @@ export class FilePreviewModal {
     return this.dlg !== undefined;
   }
 
-  /** 헤더의 `파일 N` 단추: 실존 파일 목록을 받아 첫 번째 파일을 연다. */
+  /** 헤더의 `파일 N` 단추: 캐시된 실존 파일 목록이 있으면 즉시 쓰고, 없으면 받아 첫 번째 파일을 연다. */
   openList(agent: AgentView): void {
     this.openShell(agent, "");
-    void this.fetchList(agent.id, true);
+    const cached = agent.lastReply ? getCachedReplyFiles(agent.id, agent.lastReply) : undefined;
+    if (cached !== undefined) {
+      this.files = cached;
+      this.renderStrip();
+      if (cached.length === 0) this.renderMessage(t("미리 볼 수 있는 파일이 없습니다."));
+      else void this.loadFile(agent.id, cached[0]!.path);
+      return;
+    }
+    void this.fetchList(agent.id, true, agent.lastReply);
   }
 
-  /** 본문의 파일 경로 클릭: 해당 파일을 즉시 열고, 병렬로 전체 목록을 받아 이전/다음 탐색을 붙인다. */
+  /** 본문의 파일 경로 클릭: 해당 파일을 즉시 열고, 캐시된 목록이 있으면 바로 탭을 붙인다. */
   openFile(agent: AgentView, rawPath: string): void {
     this.openShell(agent, rawPath);
+    const cached = agent.lastReply ? getCachedReplyFiles(agent.id, agent.lastReply) : undefined;
+    if (cached !== undefined) {
+      this.files = cached;
+      this.renderStrip();
+      void this.loadFile(agent.id, rawPath);
+      return;
+    }
     void this.loadFile(agent.id, rawPath);
-    void this.fetchList(agent.id, false);
+    void this.fetchList(agent.id, false, agent.lastReply);
   }
 
   close(): void {
@@ -177,11 +239,12 @@ export class FilePreviewModal {
     this.objectUrl = undefined;
   }
 
-  private async fetchList(agentId: string, openFirst: boolean): Promise<void> {
+  private async fetchList(agentId: string, openFirst: boolean, reply?: string): Promise<void> {
     try {
       const res = await get<{ files: ReplyFileEntry[] }>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`);
       if (!this.dlg || this.agentId !== agentId) return;
       this.files = res.files ?? [];
+      if (reply) rememberReplyFiles(agentId, reply, this.files);
       this.renderStrip();
       if (openFirst) {
         if (this.files.length === 0) {
