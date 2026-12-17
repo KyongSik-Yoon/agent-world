@@ -1061,23 +1061,50 @@ export function markInput(lines: readonly string[], back = 0, trail = 0): readon
 
 /**
  * 웹 키 입력에 맞춰 입력창 커서의 좌우 오프셋(back)과 화면에 안 보이는 끝 공백(trail)을 추적한다.
- * herdr pane.read 는 줄 끝 공백을 제거해 돌려주므로, 웹에서 친 스페이스는 다음 비공백 글자 에코가 올 때까지
- * 여기서 기억해 커서를 오른쪽으로 옮긴다.
+ * herdr pane.read 는 줄 끝 공백을 제거해 돌려주므로, 웹에서 친 스페이스뿐 아니라 Backspace·Delete·Ctrl+W·Ctrl+K 로
+ * 뒤 글자를 지워 드러난 앞쪽 공백도 함께 계산해 커서를 실제 위치에 맞춘다.
  */
+function countGraphemes(text: string): number {
+  let count = 0;
+  let prevWasZwj = false;
+  for (const ch of text) {
+    if ((ch === VS16 || JOINS.test(ch) || prevWasZwj) && count > 0) {
+      prevWasZwj = ch === "\u200D";
+      continue;
+    }
+    count += 1;
+    prevWasZwj = false;
+  }
+  return count;
+}
+
 export class InputCaret {
   private back = 0;
   private hidden = false;
   private trail = 0;
   /** 아직 화면(sig)에 반영되지 않은 비공백 입력 뒤에 붙은 끝 공백 수. null 이면 보류 없음. */
   private pendingTrail: number | null = null;
+  /** 화면(sig) 끝에서 지우는 중이지만 아직 에코가 오지 않은 삭제(Backspace·Delete·Ctrl+K) 횟수. */
+  private pendingEndDeletes = 0;
+  /** 위 삭제 에코를 기다리는 동안 이어서 친 스페이스 칸 수. */
+  private pendingSpaces = 0;
+  /** 단어 삭제(Ctrl+W) 에코를 기다리는 중인지. */
+  private pendingKillWord = false;
   private state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
   private localEditAt = 0;
+
+  private clearPendingDeletes(): void {
+    this.pendingEndDeletes = 0;
+    this.pendingSpaces = 0;
+    this.pendingKillWord = false;
+  }
 
   reset(): void {
     this.back = 0;
     this.hidden = false;
     this.trail = 0;
     this.pendingTrail = null;
+    this.clearPendingDeletes();
     this.localEditAt = 0;
     this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
   }
@@ -1093,23 +1120,28 @@ export class InputCaret {
     switch (action.kind) {
       case "left":
         if (this.hidden || !hasText) return false;
+        this.clearPendingDeletes();
         this.back = this.state.maxBack > 0 ? Math.min(this.state.maxBack, this.back + 1) : this.back + 1;
         break;
       case "right":
         if (this.hidden) return false;
+        this.clearPendingDeletes();
         this.back = Math.max(0, this.back - 1);
         break;
       case "home":
+        this.clearPendingDeletes();
         this.hidden = false;
         this.back = hasText ? Infinity : 0;
         break;
       case "end":
+        this.clearPendingDeletes();
         this.hidden = false;
         this.back = 0;
         break;
       case "killBefore":
         this.localEditAt = now;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
         this.trail = Math.min(this.trail, this.back);
         this.hidden = false;
         this.back = hasText ? Infinity : 0;
@@ -1117,20 +1149,32 @@ export class InputCaret {
       case "killAfter":
         this.localEditAt = now;
         this.pendingTrail = null;
+        this.pendingKillWord = false;
+        this.pendingSpaces = 0;
+        this.pendingEndDeletes = !this.hidden && this.back > this.trail && this.state.sig.length > 0 ? this.back - this.trail : 0;
         this.trail = Math.max(0, this.trail - this.back);
         this.hidden = false;
         this.back = 0;
         break;
       case "killWord":
+        this.localEditAt = now;
+        this.pendingTrail = null;
+        this.pendingEndDeletes = 0;
+        this.pendingSpaces = 0;
+        if (!this.hidden && this.back <= this.trail && this.state.sig.length > 0) this.pendingKillWord = true;
+        this.trail = Math.min(this.trail, this.back);
+        break;
       case "newline":
         this.localEditAt = now;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
         this.trail = Math.min(this.trail, this.back);
         break;
       case "delete":
         this.localEditAt = now;
         if (!this.hidden && this.back > 0) {
           if (this.back <= this.trail) this.trail -= 1;
+          else if (this.back === this.trail + 1 && this.state.sig.length > 0) this.pendingEndDeletes += 1;
           this.back -= 1;
         }
         break;
@@ -1140,18 +1184,24 @@ export class InputCaret {
         if (this.pendingTrail !== null) {
           if (this.pendingTrail > 0) this.pendingTrail -= 1;
           else this.pendingTrail = null;
+        } else if (this.pendingSpaces > 0) {
+          this.pendingSpaces -= 1;
         } else if (this.back < this.trail) {
           this.trail -= 1;
+        } else if (this.back === this.trail && this.state.sig.length > 0) {
+          this.pendingEndDeletes += 1;
         }
         break;
       case "space":
         this.localEditAt = now;
         if (this.hidden) break;
         if (this.pendingTrail !== null) this.pendingTrail += action.count;
+        else if (this.pendingEndDeletes > 0 || this.pendingKillWord) this.pendingSpaces += action.count;
         else if (this.back <= this.trail) this.trail += action.count;
         break;
       case "edit":
         this.localEditAt = now;
+        this.clearPendingDeletes();
         if (this.hidden) break;
         if (action.newline) {
           this.pendingTrail = action.trail + Math.min(this.trail, this.back);
@@ -1162,6 +1212,7 @@ export class InputCaret {
       case "vertical":
         this.localEditAt = now;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
         this.trail = 0;
         if (this.state.multiLine) this.hidden = true;
         else {
@@ -1172,12 +1223,14 @@ export class InputCaret {
       case "reset":
         this.localEditAt = now;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
         this.trail = 0;
         this.hidden = false;
         this.back = 0;
         break;
       case "hide":
         this.pendingTrail = null;
+        this.clearPendingDeletes();
         this.trail = 0;
         this.hidden = true;
         break;
@@ -1193,6 +1246,7 @@ export class InputCaret {
       this.hidden = false;
       this.trail = 0;
       this.pendingTrail = null;
+      this.clearPendingDeletes();
       this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
       return lines;
     }
@@ -1203,13 +1257,17 @@ export class InputCaret {
       this.hidden = false;
       this.trail = 0;
       this.pendingTrail = null;
+      this.clearPendingDeletes();
       this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
       return lines;
     }
     const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, firstScan.promptCols, false) : firstScan;
     const sig = inputTypedSig(lines, box, firstScan, lastScan);
     const expired = now - this.localEditAt > LOCAL_EDIT_WINDOW_MS;
-    if (expired) this.pendingTrail = null;
+    if (expired) {
+      this.pendingTrail = null;
+      this.clearPendingDeletes();
+    }
     if (this.state.found && sig !== this.state.sig) {
       if (expired) {
         // 웹에서 편집 키를 보내지 않았는데 입력글이 바뀌었다(PC 터미널 편집·상태 전환) — 오프셋·끝 공백을 초기화한다.
@@ -1217,10 +1275,58 @@ export class InputCaret {
         this.hidden = false;
         this.trail = 0;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
       } else if (this.pendingTrail !== null) {
         this.trail = this.pendingTrail;
         this.pendingTrail = null;
+        this.clearPendingDeletes();
+      } else if (
+        (this.pendingEndDeletes > 0 || this.pendingKillWord) &&
+        this.state.sig.length > sig.length &&
+        this.state.sig.startsWith(sig) &&
+        !sig.endsWith("\n")
+      ) {
+        // 뒤 글자를 지운 뒤 herdr pane.read 가 잘라낸 앞쪽 공백을 복원해 커서가 실제 빈 칸 뒤에 서게 한다.
+        const suffix = this.state.sig.slice(sig.length);
+        if (suffix.includes("\n")) {
+          this.clearPendingDeletes();
+          this.trail = Math.min(this.trail, this.back);
+        } else {
+          let leadingSpaces = 0;
+          while (leadingSpaces < suffix.length && isGap(suffix[leadingSpaces]!)) leadingSpaces += 1;
+          const deletedVisible = countGraphemes(suffix.slice(leadingSpaces));
+          const baseTrail = Math.min(this.trail, this.back);
+          if (this.pendingKillWord) {
+            this.pendingKillWord = false;
+            const consumedSpaces = Math.min(leadingSpaces, this.pendingEndDeletes);
+            this.pendingEndDeletes -= consumedSpaces;
+            const exposed = leadingSpaces - consumedSpaces;
+            if (this.pendingEndDeletes === 0) {
+              this.trail = baseTrail + exposed + this.pendingSpaces;
+              this.pendingSpaces = 0;
+            } else {
+              this.trail = baseTrail + exposed;
+            }
+          } else if (this.pendingEndDeletes >= deletedVisible) {
+            let rem = this.pendingEndDeletes - deletedVisible;
+            const consumedSpaces = Math.min(leadingSpaces, rem);
+            rem -= consumedSpaces;
+            const exposed = leadingSpaces - consumedSpaces;
+            this.pendingEndDeletes = rem;
+            if (rem === 0) {
+              this.trail = baseTrail + exposed + this.pendingSpaces;
+              this.pendingSpaces = 0;
+            } else {
+              this.trail = baseTrail + exposed;
+            }
+          } else {
+            this.pendingEndDeletes = 0;
+            this.trail = baseTrail + leadingSpaces + this.pendingSpaces;
+            this.pendingSpaces = 0;
+          }
+        }
       } else {
+        this.clearPendingDeletes();
         this.trail = Math.min(this.trail, this.back);
       }
     }

@@ -403,6 +403,105 @@ describe("InputCaret 끝 공백 추적", () => {
     now += 3000;
     expect(draw("❯ d fx")).toBe("❯ d fx\uFDD0");
   });
+
+  test("Backspace 로 뒤 단어를 지워 앞쪽 공백이 드러나면 herdr 가 공백을 잘라도 커서가 공백 칸 수를 유지한다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+    const send = (input: { text?: string; keys?: string[]; raw?: boolean }) => caret.apply(classifyInput(input)!, now);
+
+    // 1) 한 글자씩 지워 앞쪽 공백 1칸이 드러나는 경우: "1322 foo" → "1322 "
+    expect(draw("❯\u00a01322 foo\x1b[0m")).toBe("❯\u00a01322 foo\x1b[0m\uFDD0");
+    send({ keys: ["backspace"] });
+    now += 25;
+    expect(draw("❯\u00a01322 fo\x1b[0m")).toBe("❯\u00a01322 fo\x1b[0m\uFDD0");
+    send({ keys: ["backspace"] });
+    now += 25;
+    expect(draw("❯\u00a01322 f\x1b[0m")).toBe("❯\u00a01322 f\x1b[0m\uFDD0");
+    send({ keys: ["backspace"] });
+    now += 25;
+    // herdr pane.read 는 줄 끝 공백을 잘라 "1322" 만 주지만, 실제 터미널에는 공백 1칸이 남아 있다.
+    expect(draw("❯\u00a01322\x1b[0m")).toBe("❯\u00a01322\x1b[0m \uFDD0");
+
+    // Backspace 를 1번 더 누르면 남은 공백 1칸이 지워져 커서가 "1322" 바로 뒤에 선다.
+    expect(send({ keys: ["backspace"] })).toBe(true);
+    expect(draw("❯\u00a01322\x1b[0m")).toBe("❯\u00a01322\x1b[0m\uFDD0");
+  });
+
+  test("연속 Backspace·에코 전 Space·다중 공백·Ctrl+W·Delete·Ctrl+K 뒤에도 남은 끝 공백이 정확히 복원된다", () => {
+    const caret = new InputCaret();
+    let now = 1000;
+    const draw = (line: string) => caret.decorate(frame(line), undefined, now)[1]!;
+    const send = (input: { text?: string; keys?: string[]; raw?: boolean }) => caret.apply(classifyInput(input)!, now);
+
+    // 1) "1322   mr" 에서 Backspace 2회(mr 삭제) → 앞쪽 공백 3칸이 그대로 드러난다.
+    expect(draw("❯ 1322   mr")).toBe("❯ 1322   mr\uFDD0");
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322   \uFDD0");
+    // 2회 더 지워 공백 1칸으로 정리.
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    expect(draw("❯ 1322")).toBe("❯ 1322 \uFDD0");
+
+    // 2) "1322 abc" 에서 Backspace 3회 + Space 1회(에코 전) → 중간 에코("1322 ab")를 거쳐 최종 2칸 공백이 된다.
+    now += 3000;
+    expect(draw("❯ 1322 abc")).toBe("❯ 1322 abc\uFDD0");
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    send({ text: " ", raw: true });
+    now += 25;
+    expect(draw("❯ 1322 ab")).toBe("❯ 1322 ab\uFDD0");
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322  \uFDD0");
+
+    // 3) "1322 한글" 에서 Backspace 3회(한글 2그래핌 + 앞 공백 1칸) → 공백 0칸.
+    now += 3000;
+    expect(draw("❯ 1322 한글")).toBe("❯ 1322 한글\uFDD0");
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    send({ keys: ["backspace"] });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322\uFDD0");
+
+    // 4) Ctrl+W 로 단어 삭제 시 앞 공백이 보존된다.
+    now += 3000;
+    expect(draw("❯ 1322 foo")).toBe("❯ 1322 foo\uFDD0");
+    send({ keys: ["ctrl+w"] });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322 \uFDD0");
+
+    // 5) "1322 |f" 에서 Delete 1회 → 앞 공백 1칸이 보존된다.
+    now += 3000;
+    expect(draw("❯ 1322 f")).toBe("❯ 1322 f\uFDD0");
+    send({ keys: ["left"] });
+    expect(draw("❯ 1322 f")).toBe("❯ 1322 \uFDD0f");
+    send({ text: "\x1b[3~", raw: true });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322 \uFDD0");
+
+    // 6) "1322 |foo" 에서 Ctrl+K → "foo" 만 지워져 공백 1칸이 남고, "1322| foo" 에서 Ctrl+K → 공백 0칸.
+    now += 3000;
+    expect(draw("❯ 1322 foo")).toBe("❯ 1322 foo\uFDD0");
+    send({ keys: ["left"] });
+    send({ keys: ["left"] });
+    send({ keys: ["left"] });
+    send({ keys: ["ctrl+k"] });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322 \uFDD0");
+
+    now += 3000;
+    expect(draw("❯ 1322 foo")).toBe("❯ 1322 foo\uFDD0");
+    send({ keys: ["left"] });
+    send({ keys: ["left"] });
+    send({ keys: ["left"] });
+    send({ keys: ["left"] });
+    send({ keys: ["ctrl+k"] });
+    now += 25;
+    expect(draw("❯ 1322")).toBe("❯ 1322\uFDD0");
+  });
 });
 
 describe("flow 클릭 좌표 역매핑", () => {
