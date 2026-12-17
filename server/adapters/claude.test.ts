@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { claudeReader, resolveContextWindow } from "./claude.ts";
+import { claude, claudeReader, resolveContextWindow } from "./claude.ts";
+import { shouldUseTypedCommand } from "../world.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -305,5 +306,67 @@ describe("resolveContextWindow", () => {
   test("statusline 파일이 전혀 없으면 undefined 를 돌려준다", async () => {
     const dir = await makeDir({});
     expect(await resolveContextWindow(s1, "claude-fable-5-2", { dir, prefix })).toBeUndefined();
+  });
+});
+
+describe("claude.typed (history.jsonl)", () => {
+  const origDir = process.env.CLAUDE_CONFIG_DIR;
+  const dirs: string[] = [];
+  afterEach(async () => {
+    if (origDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = origDir;
+    for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+  });
+
+  async function writeHistory(rows: unknown[]): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "aw-claude-hist-"));
+    dirs.push(dir);
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    await writeFile(join(dir, "history.jsonl"), `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+  }
+
+  test("/goal 같이 세션 로그에 남지 않는 슬래시 명령과 붙여넣기·셸 명령을 세션별로 읽는다", async () => {
+    const s1 = "e75aca2c-974c-4822-8095-8092ed763ae2";
+    const s2 = "38f553d5-ef85-4dfc-9e99-0ff0623f533f";
+    await writeHistory([
+      { display: "그냥 일반 지시", timestamp: 1000, project: "/repo", sessionId: s1 },
+      { display: "/goal 짝 20개 채울때까지 진행해.", timestamp: 2000, project: "/repo", sessionId: s1 },
+      { display: "/model", timestamp: 2500, project: "/repo", sessionId: s2 },
+      { display: "! pwd", timestamp: 3000, project: "/repo", sessionId: s2 },
+    ]);
+    expect(await claude.typed!(s1, "/repo", {})).toEqual({
+      command: { text: "/goal 짝 20개 채울때까지 진행해.", at: "2000" },
+    });
+    expect(await claude.typed!(s2, "/repo", {})).toEqual({
+      command: { text: "!pwd", at: "3000" },
+    });
+  });
+
+  test("pastedContents 로 접힌 슬래시 명령의 본문을 펼치고, 세션 ID 가 아직 없을 때는 cwd·paneSince 로 찾는다", async () => {
+    await writeHistory([
+      { display: "/goal 옛 명령", timestamp: 1000, project: "/repo", sessionId: "old-session" },
+      {
+        display: "/goal [Pasted text #1 +2 lines]",
+        pastedContents: { "1": { id: 1, type: "text", content: "첫 줄\n둘째 줄" } },
+        timestamp: 5000,
+        project: "/repo",
+        sessionId: "new-session",
+      },
+    ]);
+    expect(await claude.typed!(undefined, "/repo", {}, 4000)).toEqual({
+      command: { text: "/goal 첫 줄\n둘째 줄", at: "5000" },
+    });
+    expect(await claude.typed!(undefined, "/repo", {}, 6000)).toBeUndefined();
+  });
+});
+
+describe("shouldUseTypedCommand", () => {
+  test("세션 로그의 기존 명령보다 새 입력 기록 명령만 덮어쓰고 같은 실행의 출력은 유지한다", () => {
+    const logAt = new Date(10_000).toISOString();
+    expect(shouldUseTypedCommand(undefined, undefined, { text: "/goal 작업", at: "10000" })).toBe(true);
+    expect(shouldUseTypedCommand("/context", logAt, { text: "/context", at: "9950" })).toBe(false);
+    expect(shouldUseTypedCommand("/context", logAt, { text: "/context", at: "10500" })).toBe(false);
+    expect(shouldUseTypedCommand("/context", logAt, { text: "/goal 끝까지 진행", at: "11000" })).toBe(true);
+    expect(shouldUseTypedCommand("/context", logAt, { text: "/context", at: "16000" })).toBe(true);
   });
 });

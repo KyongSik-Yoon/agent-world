@@ -8,9 +8,10 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { LogReader } from "../tail.ts";
+import { TailedLog, type LogReader } from "../tail.ts";
 import {
   beginRow,
+  clip,
   dropCommandOutput,
   emptySummary,
   isRecord,
@@ -28,7 +29,7 @@ import {
 import { REVIEW_FIX_PROMPT } from "../../shared/types.ts";
 import { announcesDeskLook, docOfCall } from "../doc.ts";
 import { REVIEW_TOOL } from "../review.ts";
-import type { Harness, LogFile } from "./types.ts";
+import type { Harness, LogFile, Typed } from "./types.ts";
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_LIVE_MS = 20_000;
@@ -38,6 +39,10 @@ const PATH_CACHE_MAX = 500;
 const WINDOW_CACHE_MAX = 500;
 const WINDOW_MISS_MS = 5_000;
 const WINDOW_RECHECK_MS = 30_000;
+const TYPED_RECHECK_MS = 400;
+const MAX_TYPED = 200;
+const MAX_TYPED_CHARS = 120;
+const TYPED_CACHE_MAX = 64;
 const DISCOVER_CONCURRENCY = 16;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
@@ -61,8 +66,12 @@ async function mapLimited<T>(items: readonly T[], limit: number, fn: (item: T) =
   await Promise.all(workers);
 }
 
+function configDir(): string {
+  return process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+}
+
 function root(): string {
-  return join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+  return join(configDir(), "projects");
 }
 
 // `{"type":"…"` 로 시작하는 행은 대화가 아니라 부기 행이다. 그중 쓸 것만 파싱한다 —
@@ -663,6 +672,87 @@ async function sessionModel(sessionId: string): Promise<string | undefined> {
   return (await readStatusline(sessionId))?.model;
 }
 
+// Claude Code 입력 기록(`~/.claude/history.jsonl`). `/goal` 처럼 TUI 안에서만 처리돼 세션 로그에 남지 않는
+// 슬래시·셸 명령도 여기에 기록된다. 수신 확인(`lastCommand`)에 쓴다.
+interface TypedRow {
+  text: string;
+  at: number;
+  session?: string;
+  cwd?: string;
+}
+
+function expandPasted(display: string, pasted: unknown): string {
+  if (!isRecord(pasted)) return display;
+  return display.replace(/\[Pasted text #(\d+)[^\]]*\]/g, (full, id: string) => {
+    const entry = pasted[id];
+    return isRecord(entry) && typeof entry.content === "string" ? entry.content : full;
+  });
+}
+
+const typedReader: LogReader<{ rows: TypedRow[] }> = {
+  init: () => ({ rows: [] }),
+  feed(s, row) {
+    if (!isRecord(row)) return;
+    const raw = str(row.display);
+    const at = num(row.timestamp);
+    if (!raw || at === undefined) return;
+    const expanded = expandPasted(raw, row.pastedContents).trimStart();
+    if (!/^[/!]/.test(expanded)) return;
+    const normalized = expanded.replace(/^!\s+/, "!");
+    s.rows.push({
+      text: clip(normalized, MAX_TYPED_CHARS),
+      at,
+      session: str(row.sessionId),
+      cwd: str(row.project),
+    });
+    if (s.rows.length > MAX_TYPED) s.rows.splice(0, s.rows.length - MAX_TYPED);
+  },
+  ready: () => true,
+};
+
+let typedLog: { tail: TailedLog<{ rows: TypedRow[] }>; checkedAt: number } | undefined;
+
+async function typedRows(): Promise<{ rows: TypedRow[]; stamp: string }> {
+  const path = join(configDir(), "history.jsonl");
+  if (typedLog?.tail.path !== path) typedLog = { tail: new TailedLog(path, typedReader), checkedAt: 0 };
+  const now = Date.now();
+  if (now - typedLog.checkedAt >= TYPED_RECHECK_MS) {
+    typedLog.checkedAt = now;
+    await typedLog.tail.refresh().catch(() => false);
+  }
+  const stamp = `${typedLog.tail.path}:${typedLog.tail.mtimeMs}:${typedLog.tail.size}`;
+  return { rows: typedLog.tail.state.rows, stamp };
+}
+
+const typedCache = new Map<string, { stamp: string; result: Typed | undefined }>();
+
+async function typedFor(
+  sessionId: string | undefined,
+  cwd: string,
+  _last: { prompt?: string; at?: string },
+  paneSince = 0,
+): Promise<Typed | undefined> {
+  const { rows, stamp } = await typedRows();
+  const cacheKey = `${sessionId ?? ""}\0${cwd}\0${sessionId ? "" : paneSince}`;
+  const cached = typedCache.get(cacheKey);
+  if (cached && cached.stamp === stamp) return cached.result;
+
+  let command: Typed["command"];
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i]!;
+    if (sessionId) {
+      if (r.session !== sessionId) continue;
+    } else if (r.cwd !== cwd || r.at < paneSince) {
+      continue;
+    }
+    command = { text: r.text, at: String(r.at) };
+    break;
+  }
+  const result = command ? { command } : undefined;
+  setBounded(typedCache, cacheKey, { stamp, result }, TYPED_CACHE_MAX);
+  return result;
+}
+
 export const claude: Harness = {
   vendor: "claude",
   matches: (agent) => agent === "claude" || /^claude[-._]/.test(agent),
@@ -673,6 +763,7 @@ export const claude: Harness = {
   },
   contextWindow,
   sessionModel,
+  typed: typedFor,
   async subagents(path) {
     // `<session>/subagents/agent-<id>.jsonl` — 최근에 움직인 로그를 돌고 있는 서브에이전트로 센다.
     // 디렉터리 mtimeMs 와 파일별 비활성 확정 상태를 캐시해, 과거 파일 재-stat 을 생략하면서도 새 서브에이전트는 즉시 감지한다.

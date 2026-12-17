@@ -66,6 +66,33 @@ const PANE_SINCE_SLACK_MS = 5_000;
  * 모든 코어를 바쁘게 한 시험에서 턴이 시작하기까지 23초 걸렸다.
  */
 const FIRST_PROMPT_HOLD_MS = 45_000;
+const SAME_COMMAND_JITTER_MS = 5_000;
+
+function commandTimeMs(at: string | undefined): number {
+  if (!at) return NaN;
+  const n = Number(at);
+  return Number.isFinite(n) ? n : Date.parse(at);
+}
+
+/**
+ * 입력 기록(`history.jsonl`)의 명령이 세션 로그의 `lastCommand` 보다 새것인지 판별한다.
+ * 같은 실행이 로그에도 결과(`lastCommandOutput`)와 함께 적힌 경우 입력 기록이 결과를 지우지 않게 지킨다.
+ */
+export function shouldUseTypedCommand(
+  logCommand: string | undefined,
+  logCommandAt: string | undefined,
+  typed: { text: string; at: string },
+): boolean {
+  if (!logCommand) return true;
+  const logMs = commandTimeMs(logCommandAt);
+  const typedMs = commandTimeMs(typed.at);
+  if (!Number.isFinite(logMs)) return true;
+  if (!Number.isFinite(typedMs) || typedMs <= logMs) return false;
+  const a = logCommand.replace(/\s+/g, " ").trim();
+  const b = typed.text.replace(/\s+/g, " ").trim();
+  const same = a === b || a.startsWith(b) || b.startsWith(a);
+  return !(same && typedMs - logMs < SAME_COMMAND_JITTER_MS);
+}
 
 /**
  * 모델 응답 턴을 열지 않는 입력(셸 명령 `!…`, 대화 비우기·조회용 내장 명령).
@@ -529,7 +556,7 @@ export class World {
     let paneSince = this.paneSince.get(pane.pane_id);
     if (paneSince === undefined) this.paneSince.set(pane.pane_id, (paneSince = Date.now() - PANE_SINCE_SLACK_MS));
     const typed = await harness?.typed?.(view.sessionId, view.cwd, { prompt: summary?.lastPrompt, at: summary?.lastPromptAt }, paneSince);
-    if (typed?.command) {
+    if (typed?.command && shouldUseTypedCommand(view.lastCommand, view.lastCommandAt, typed.command)) {
       view.lastCommand = typed.command.text;
       view.lastCommandAt = typed.command.at;
       view.lastCommandOutput = undefined;
