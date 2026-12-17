@@ -1774,10 +1774,19 @@ kbd {
   word-break: keep-all;
   overflow-wrap: break-word;
 }
+.prose td { max-width: 36ch; }
+.prose th code,
+.prose td code {
+  /* .prose code 의 anywhere 가 표 안으로 내려오면 좁은 열의 파일명·식별자가 글자 단위로 쪼개진다. */
+  overflow-wrap: break-word;
+}
 .prose th { background: var(--soft-2); font-weight: 700; white-space: nowrap; }
 .prose th + th,
 .prose td + td { border-left: 1px solid var(--line); }
 .prose tbody tr:last-child td { border-bottom: 0; }
+@media (max-width: 760px) {
+  .prose td { max-width: 30ch; }
+}
 
 .prose a {
   color: var(--accent);
@@ -3160,6 +3169,10 @@ dialog.dlg.plan-dlg[open] {
 
 .prose.plan-body table {
   font-size: 0.92em;
+}
+
+.prose.plan-body td {
+  max-width: 48ch;
 }
 
 .prose.plan-body .plan-wait {
