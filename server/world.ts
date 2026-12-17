@@ -23,7 +23,7 @@ import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { findReview, readReview } from "./review.ts";
-import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type ShellAgentMark } from "./seen.ts";
+import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
 import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, refOf, refPos, type LogSummary } from "./summary.ts";
@@ -232,6 +232,33 @@ function cardStamp(entry: Tracked, kind: CardKind): string | undefined {
   return mark ? `${mark.path}@${mark.at}:${mark.asked}` : undefined;
 }
 
+/**
+ * 지금 완료 상태를 가리키는 로그 지문(세션 + 마지막 응답·활동).
+ * PC 재시작·herdr 복원으로 state_change_seq 가 초기화·변경되더라도 같은 세션의 로그에 새 응답·활동이 없으면
+ * 같은 지문이 나오므로, 이미 확인 처리한 완료가 미확인 배지로 다시 뜨지 않게 한다.
+ */
+export function doneStamp(sessionId: string | undefined, recent: readonly Activity[], logUpdatedAt: number | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  // thinking·compact 를 제외한 마지막 의미 있는 활동(보통 text)으로 지문을 만든다.
+  // - 복원 시 부기 행으로 파일 mtimeMs 만 바뀌어도 마지막 활동은 그대로여서 오탐하지 않는다.
+  // - 새 지시(user)나 도구 실행(tool) 뒤 텍스트 없이 끝난 새 완료는 마지막 활동이 바뀌어 정상 감지한다.
+  let last: Activity | undefined;
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const a = recent[i]!;
+    if (a.kind !== "thinking" && a.kind !== "compact") {
+      last = a;
+      break;
+    }
+  }
+  if (last) {
+    const ref = refOf(last);
+    if (last.at || ref) return `${sessionId}:${last.kind}:${last.at}:${ref ?? ""}`;
+    return `${sessionId}:${last.kind}:${last.text}:${logUpdatedAt !== undefined ? Math.floor(logUpdatedAt) : ""}`;
+  }
+  if (logUpdatedAt !== undefined) return `${sessionId}:log:${Math.floor(logUpdatedAt)}`;
+  return undefined;
+}
+
 /** 두 값이 JSON 직렬화 관점에서 같은지 비교한다(참조 동일이면 즉시 통과). */
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -322,9 +349,8 @@ export class World {
   private readonly plans = new Map<string, { card: string; since: number | undefined; path: string | undefined }>();
   /** herdr pane 안에서 돌던 세션을 마지막으로 본 시각. pane 을 닫은 세션이 "herdr 밖 세션"으로 되살아나지 않게 한다. */
   private readonly lastInHerdr = new Map<string, number>();
-  /** 완료 상태인 pane 의 herdr 상태 변경 번호 — 확인 기록을 남길 때 쓴다. */
-  /** 완료 상태인 pane 과 그 상태 번호. 스냅샷을 만드는 도중에 확인 요청이 와도 답할 수 있게, 만들 때마다 비우지 않고 고쳐 쓴다. */
-  private doneSeq = new Map<string, number>();
+  /** 완료 상태인 pane 과 그 상태 번호·응답 지문. 스냅샷을 만드는 도중에 확인 요청이 와도 답할 수 있게, 만들 때마다 비우지 않고 고쳐 쓴다. */
+  private doneSeq = new Map<string, SeenMark>();
   /** 마지막으로 쉬고 있을 때 확인하지 않은 완료가 있었는지(pane → 여부). 일하는 동안에는 그대로 둔다. */
   private unread = new Map<string, boolean>();
   /** pane 이 월드에 처음 보인 시각. 세션을 아직 모르는 pane 의 입력 기록을 폴더로 찾을 때, 그 전에 친 남의 글을 거른다. */
@@ -688,16 +714,18 @@ export class World {
     // 로그의 대기 요청은 확인 필요 카드에 보탤 내용일 뿐, 상태를 바꾸지는 않는다.
     if (status !== "blocked") view.pending = undefined;
     const seq = pane.state_change_seq ?? 0;
+    const stamp = summary ? doneStamp(view.sessionId, view.recent, view.logUpdatedAt) : undefined;
+    const mark: SeenMark = stamp !== undefined ? { seq, stamp } : { seq };
     // 월드에서 멈췄으면 그 뒤의 완료는 새 결과가 아니다 — 주민이 "다 했어요" 하고 뛰어가거나 알림이 가지 않게 확인한 것으로 적는다.
     const stop = this.stopped.get(pane.pane_id);
     if (stop && Date.now() - stop.at > STOP_SEEN_MS) this.stopped.delete(pane.pane_id);
-    else if (stop && status === "done" && seq > stop.seq) this.seen.set(pane.pane_id, seq);
-    let seen = this.seen.check(pane.pane_id, seq);
+    else if (stop && status === "done" && seq > stop.seq) this.seen.set(pane.pane_id, mark);
+    let seen = this.seen.check(pane.pane_id, seq, stamp, status === "done");
     // 컴팩션(대화 요약)도 herdr 에게는 일하다 끝난 것이라 완료로 온다. 로그의 마지막 사건이 컴팩션이면 새 결과가
     // 아니므로 그 전의 모습으로 둔다: 이미 확인했거나 쉬고 있었으면 확인한 것으로, 확인 전의 완료였으면 완료로 두되 알리지 않는다.
     if (status === "done" && !seen && summary?.compacted) {
       if (this.unread.get(pane.pane_id) === false) {
-        this.seen.set(pane.pane_id, seq);
+        this.seen.set(pane.pane_id, mark);
         seen = true;
       } else view.compacted = true;
     }
@@ -705,7 +733,7 @@ export class World {
     else if (status === "idle" || status === "unknown") this.unread.set(pane.pane_id, false);
     if (status !== "done") this.doneSeq.delete(pane.pane_id);
     else {
-      this.doneSeq.set(pane.pane_id, seq);
+      this.doneSeq.set(pane.pane_id, mark);
       if (seen) {
         status = "idle";
         view.seen = true;
@@ -869,13 +897,15 @@ export class World {
         status = "working";
       } else if (summary?.sawAssistant) {
         const seq = Math.floor(view.logUpdatedAt ?? 0);
+        const stamp = summary ? doneStamp(view.sessionId, view.recent, view.logUpdatedAt) : undefined;
+        const mark: SeenMark = stamp !== undefined ? { seq, stamp } : { seq };
         const stop = this.stopped.get(pane.pane_id);
         if (stop && now - stop.at > STOP_SEEN_MS) this.stopped.delete(pane.pane_id);
-        else if (stop && seq > stop.seq) this.seen.set(pane.pane_id, seq);
-        const seen = this.seen.check(pane.pane_id, seq);
+        else if (stop && seq > stop.seq) this.seen.set(pane.pane_id, mark);
+        const seen = this.seen.check(pane.pane_id, seq, stamp, true);
         if (!seen && quiet < EXTERNAL_DONE_MS) {
           status = "done";
-          this.doneSeq.set(pane.pane_id, seq);
+          this.doneSeq.set(pane.pane_id, mark);
         } else {
           status = "idle";
           if (seen) view.seen = true;

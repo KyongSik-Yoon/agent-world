@@ -1,8 +1,9 @@
 // 월드가 pane 마다 적어 두는 기록 세 가지.
 //
 // - 확인 기록(SeenStore): herdr 는 화면을 그 pane 으로 옮겼을 때만 "봤다"고 친다. 월드에서 응답을 다 읽어도 완료로
-//   남으므로, 월드가 따로 적어 둔다: pane 과 그때의 herdr 상태 변경 번호. 에이전트가 다시 일하면 번호가 바뀌어
-//   기록은 저절로 무효가 된다. herdr 의 초점은 건드리지 않는다.
+//   남으므로, 월드가 따로 적어 둔다: pane 과 그때의 herdr 상태 변경 번호, 그리고 로그 응답 지문(stamp).
+//   에이전트가 다시 일해 새 응답·활동이 생기면 기록이 무효가 되며, PC 재시작·세션 복원으로 번호만 바뀌어도
+//   같은 응답이면 확인 상태를 유지한다. herdr 의 초점은 건드리지 않는다.
 // - 이름 기록(NameStore): 월드에서 지어 준 pane 이름. herdr 의 pane label 은 이름을 짓지 않아도 다른 플러그인
 //   (auto-title 등)이 터미널 제목이나 폴더 이름으로 채우므로, label 만 보고는 사람이 지은 이름인지 알 수 없다.
 //   월드에서 지은 것은 월드가 알므로 적어 두고, label 이 그 이름 그대로인 동안만 주민의 제목으로 쓴다.
@@ -118,19 +119,85 @@ abstract class PaneStore<T> {
   }
 }
 
-export class SeenStore extends PaneStore<number> {
+export interface SeenMark {
+  seq: number;
+  /** 확인 시점의 세션·마지막 활동 지문. 재시작·복원으로 seq 만 바뀌어도 같은 응답이면 확인 상태를 유지한다. */
+  stamp?: string;
+}
+
+export type SeenEntry = number | SeenMark;
+
+const isSeenEntry = (v: unknown): v is SeenEntry => {
+  if (typeof v === "number") return Number.isFinite(v);
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as Record<string, unknown>;
+  return typeof m.seq === "number" && Number.isFinite(m.seq) && (m.stamp === undefined || (typeof m.stamp === "string" && m.stamp !== ""));
+};
+
+function toSeenMark(v: SeenEntry): SeenMark {
+  if (typeof v === "number") return { seq: v };
+  return v.stamp ? { seq: v.seq, stamp: v.stamp } : { seq: v.seq };
+}
+
+function toSeenEntry(mark: SeenMark): SeenEntry {
+  return mark.stamp ? { seq: mark.seq, stamp: mark.stamp } : mark.seq;
+}
+
+export class SeenStore extends PaneStore<SeenEntry> {
   constructor() {
-    super("seen", (v): v is number => typeof v === "number", L("확인 기록 저장 실패:", "Could not save the seen marks:"));
+    super("seen", isSeenEntry, L("확인 기록 저장 실패:", "Could not save the seen marks:"));
+  }
+
+  override set(paneId: string, value: SeenEntry | null): void {
+    if (value === null) {
+      super.set(paneId, null);
+      return;
+    }
+    const next = toSeenMark(value);
+    const cur = this.marks.get(paneId);
+    if (cur !== undefined) {
+      const prev = toSeenMark(cur);
+      if (prev.seq === next.seq && prev.stamp === next.stamp) return;
+    }
+    this.marks.set(paneId, toSeenEntry(next));
+    this.save();
   }
 
   /**
-   * 그 pane 의 지금 상태 번호가 확인해 둔 것과 같은지. 번호가 달라졌으면(다시 일했다) 기록을 그 자리에서
-   * 지운다 — 나중에 같은 번호가 다시 나와도 새 완료를 가리지 않게.
+   * 그 pane 의 지금 상태가 확인해 둔 것과 같은지 판별한다.
+   * - 상태 번호(seq)가 같으면 확인된 것으로 본다(단, 양쪽 모두 지문이 있고 서로 다르면 새 응답이므로 무효화).
+   * - 상태 번호가 달라졌더라도 같은 세션의 같은 응답 지문(stamp)이면 PC 재시작·herdr 복원 등에 의한 번호 변경으로
+   *   보고 확인 상태를 유지한다(syncSeq 가 참이면 새 번호로 동기화 저장).
+   * - 지문이 달라졌거나 지문 없이 번호가 달라졌으면(새 작업) 기록을 그 자리에서 지워 다음 완료를 가리지 않게 한다.
    */
-  check(paneId: string, seq: number): boolean {
-    const mark = this.marks.get(paneId);
-    if (mark === undefined) return false;
-    if (mark === seq) return true;
+  check(paneId: string, seq: number, stamp?: string, syncSeq = true): boolean {
+    const raw = this.marks.get(paneId);
+    if (raw === undefined) return false;
+    const mark = toSeenMark(raw);
+    if (mark.seq === seq) {
+      if (mark.stamp && stamp && mark.stamp !== stamp) {
+        this.marks.delete(paneId);
+        this.save();
+        return false;
+      }
+      // 구버전 숫자 기록에 지문이 생기면 자동으로 보강해 다음 재시작에도 보호한다.
+      if (!mark.stamp && stamp) {
+        this.marks.set(paneId, { seq, stamp });
+        this.save();
+      }
+      return true;
+    }
+    if (mark.stamp) {
+      if (stamp === mark.stamp) {
+        if (syncSeq) {
+          this.marks.set(paneId, { seq, stamp });
+          this.save();
+        }
+        return true;
+      }
+      // 복원 직후 아직 세션·로그가 붙지 않아 지문이 비어 있는 동안에는 기록을 성급히 지우지 않는다.
+      if (!stamp) return false;
+    }
     this.marks.delete(paneId);
     this.save();
     return false;
