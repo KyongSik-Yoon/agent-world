@@ -17,26 +17,51 @@ const CHUNK_LINES = 300;
 const LOADING_DELAY_MS = 120;
 /** 에이전트·응답별 검증 완료 파일 목록 캐시 상한. */
 const REPLY_FILES_CACHE_MAX = 32;
-/** 에이전트·잘린 응답별 전문 캐시 상한. */
-const FULL_REPLY_CACHE_MAX = 32;
+/** 에이전트·잘린 응답별 전문 캐시 항목 수 상한. */
+const FULL_REPLY_CACHE_MAX = 16;
+/** 에이전트·잘린 응답별 전문 캐시 총 문자 수 상한(2M자 ≈ 4MB UTF-16). */
+const FULL_REPLY_CACHE_CHARS = 2 * 1024 * 1024;
 
 const replyFilesCache = new Map<string, ReplyFileEntry[]>();
 const replyFilesInFlight = new Map<string, Promise<ReplyFileEntry[]>>();
 const fullReplyCache = new Map<string, string>();
+let fullReplyCacheChars = 0;
 const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
 
-function replyCacheKey(agentId: string, reply: string): string {
-  return `${agentId}\u0000${reply.length}\u0000${reply}`;
+/** 긴 응답 전체를 Map 키로 복사하지 않도록 고정 길이 지문 키를 만든다(O(1)). */
+export function replyCacheKey(agentId: string, reply: string): string {
+  const len = reply.length;
+  if (len <= 256) return `${agentId}\u0000${len}\u0000${reply}`;
+  const q1 = len >> 2;
+  const mid = len >> 1;
+  const q3 = (len * 3) >> 2;
+  return `${agentId}\u0000${len}\u0000${reply.slice(0, 64)}\u0000${reply.slice(q1, q1 + 32)}\u0000${reply.slice(mid, mid + 32)}\u0000${reply.slice(q3, q3 + 32)}\u0000${reply.slice(-64)}`;
 }
 
-function rememberFullReply(agentId: string, clippedReply: string, fullText: string): void {
+export function rememberFullReply(agentId: string, clippedReply: string, fullText: string): void {
   const key = replyCacheKey(agentId, clippedReply);
-  fullReplyCache.delete(key);
-  fullReplyCache.set(key, fullText);
-  if (fullReplyCache.size > FULL_REPLY_CACHE_MAX) {
-    const oldest = fullReplyCache.keys().next().value;
-    if (oldest !== undefined) fullReplyCache.delete(oldest);
+  const prev = fullReplyCache.get(key);
+  if (prev !== undefined) {
+    fullReplyCacheChars -= prev.length;
+    fullReplyCache.delete(key);
   }
+  fullReplyCache.set(key, fullText);
+  fullReplyCacheChars += fullText.length;
+  while (fullReplyCache.size > FULL_REPLY_CACHE_MAX || (fullReplyCache.size > 1 && fullReplyCacheChars > FULL_REPLY_CACHE_CHARS)) {
+    const oldest = fullReplyCache.entries().next().value;
+    if (!oldest) break;
+    fullReplyCache.delete(oldest[0]);
+    fullReplyCacheChars -= oldest[1].length;
+  }
+}
+
+/** 테스트용 캐시 초기화. */
+export function clearReplyCachesForTest(): void {
+  replyFilesCache.clear();
+  replyFilesInFlight.clear();
+  fullReplyCache.clear();
+  fullReplyCacheChars = 0;
+  fullReplyInFlight.clear();
 }
 
 /** 이미 서버에서 받아 온 마지막 응답 전문 캐시 조회(없으면 undefined). */
@@ -144,6 +169,7 @@ export class FilePreviewModal {
   private codeStream: CodeStream | undefined;
   private objectUrl: string | undefined;
   private loadSeq = 0;
+  private loadAbort: AbortController | undefined;
   private waitTimer: ReturnType<typeof setTimeout> | undefined;
   private copyTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -187,6 +213,7 @@ export class FilePreviewModal {
 
   private openShell(agent: AgentView, initialPath: string): void {
     this.dlg?.close();
+    this.abortLoad();
     this.agentId = agent.id;
     this.agentTitle = agent.title;
     this.files = [];
@@ -250,6 +277,7 @@ export class FilePreviewModal {
       }
     });
     dlg.addEventListener("close", () => {
+      this.abortLoad();
       this.revokeObjectUrl();
       clearTimeout(this.waitTimer);
       clearTimeout(this.copyTimer);
@@ -276,6 +304,12 @@ export class FilePreviewModal {
     document.body.append(dlg);
     dlg.showModal();
     closeBtn.focus();
+  }
+
+  private abortLoad(): void {
+    if (!this.loadAbort) return;
+    this.loadAbort.abort();
+    this.loadAbort = undefined;
   }
 
   private revokeObjectUrl(): void {
@@ -369,7 +403,10 @@ export class FilePreviewModal {
   }
 
   private async loadFile(agentId: string, rawPath: string): Promise<void> {
+    this.abortLoad();
     const seq = ++this.loadSeq;
+    const controller = new AbortController();
+    this.loadAbort = controller;
     const cleanPath = rawPath.split("#")[0]!.replace(/:\d+(?::\d+)?$/, "");
     const known = this.files.find((f) => f.path === cleanPath);
     const guessedKind = known?.kind ?? parseFileRef(rawPath)?.kind;
@@ -406,20 +443,23 @@ export class FilePreviewModal {
     try {
       res = await fetch(`/api/reply-file?agent=${encodeURIComponent(agentId)}&path=${encodeURIComponent(rawPath)}`, {
         headers: headers(),
+        signal: controller.signal,
       });
     } catch {
       clearTimeout(this.waitTimer);
-      if (seq === this.loadSeq) {
-        this.syncActionButtons(false, false);
-        this.renderMessage(t("서버에 닿지 못했습니다."));
-      }
+      if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
+      if (this.loadAbort === controller) this.loadAbort = undefined;
+      this.syncActionButtons(false, false);
+      this.renderMessage(t("서버에 닿지 못했습니다."));
       return;
     }
     clearTimeout(this.waitTimer);
-    if (seq !== this.loadSeq || !this.dlg) return;
+    if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
 
     if (!res.ok) {
+      if (this.loadAbort === controller) this.loadAbort = undefined;
       const err = await parseErrorBody(res);
+      if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
       this.syncActionButtons(false, false);
       this.renderMessage(err.message);
       return;
@@ -427,8 +467,18 @@ export class FilePreviewModal {
 
     const ct = res.headers.get("content-type") ?? "";
     if (ct.startsWith("image/")) {
-      const blob = await res.blob();
-      if (seq !== this.loadSeq || !this.dlg) return;
+      let blob: Blob;
+      try {
+        blob = await res.blob();
+      } catch {
+        if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
+        if (this.loadAbort === controller) this.loadAbort = undefined;
+        this.syncActionButtons(false, false);
+        this.renderMessage(t("서버에 닿지 못했습니다."));
+        return;
+      }
+      if (this.loadAbort === controller) this.loadAbort = undefined;
+      if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
       this.revokeObjectUrl();
       const url = URL.createObjectURL(blob);
       this.objectUrl = url;
@@ -442,8 +492,18 @@ export class FilePreviewModal {
       return;
     }
 
-    const data = (await res.json()) as ReplyFileTextResponse;
-    if (seq !== this.loadSeq || !this.dlg) return;
+    let data: ReplyFileTextResponse;
+    try {
+      data = (await res.json()) as ReplyFileTextResponse;
+    } catch {
+      if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
+      if (this.loadAbort === controller) this.loadAbort = undefined;
+      this.syncActionButtons(false, false);
+      this.renderMessage(t("서버에 닿지 못했습니다."));
+      return;
+    }
+    if (this.loadAbort === controller) this.loadAbort = undefined;
+    if (controller.signal.aborted || seq !== this.loadSeq || !this.dlg) return;
     this.revokeObjectUrl();
     this.activePath = data.path;
     this.activeKind = data.kind;

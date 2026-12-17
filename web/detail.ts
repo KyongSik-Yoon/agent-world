@@ -15,7 +15,7 @@ import {
   type ToolCategory,
 } from "../shared/activity.ts";
 import { isLargeText } from "../shared/paste.ts";
-import { extractReplyFiles } from "../shared/reply-files.ts";
+import { extractReplyFiles, type ReplyFileEntry } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
@@ -200,6 +200,19 @@ interface LogCache {
   listTop: number;
   clientH: number;
 }
+/** 응답 파일이 없는 경우 매 틱 새 배열을 만들지 않도록 공유하는 빈 목록. */
+const EMPTY_REPLY_FILES: readonly ReplyFileEntry[] = [];
+
+interface TextSectionCache {
+  agentId: string;
+  title: string;
+  open: boolean;
+  displayText: string;
+  verified: readonly ReplyFileEntry[] | undefined;
+  verifiedSig: string;
+  noFiles: boolean;
+  el: HTMLElement;
+}
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
 const MAX_INPUT_PX = 220;
 /** 창이 아주 낮아도 글 칸은 두 줄쯤은 남긴다. */
@@ -282,7 +295,7 @@ export class DetailPanel {
   private sent: { paneId: string; text: string; at: number; confirmed: boolean; before?: string; beforeCommand?: string; beforeStatus?: string } | null = null;
   /** 마지막 응답은 읽으려고 여는 것이라 펼쳐 두고, 필요할 때 접는다. 지시와 터미널 미리보기는 접어 둔다. */
   private readonly open = { prompt: false, reply: true, screen: false };
-  private readonly sectionOf: { prompt?: { stamp: string; el: HTMLElement }; reply?: { stamp: string; el: HTMLElement } } = {};
+  private readonly sectionOf: { prompt?: TextSectionCache; reply?: TextSectionCache } = {};
   /** 바뀌지 않은 에이전트 구획을 스냅샷마다 새로 짓지 않기 위한 캐시. */
   private statusCache: { sig: string; el: HTMLElement; age: HTMLElement } | undefined;
   private nowCache: { sig: string; el: HTMLElement } | undefined;
@@ -2010,40 +2023,52 @@ export class DetailPanel {
 
   private textSection(title: string, text: string, key: "prompt" | "reply", agent?: AgentView): HTMLElement {
     const isReply = key === "reply" && agent !== undefined;
+    const agentId = agent?.id ?? "";
+    const isOpen = this.open[key];
+    const made = this.sectionOf[key];
     const truncated = isReply && agent.lastReplyTruncated === true;
-    const fullReply = truncated ? getCachedFullReply(agent.id, text) : undefined;
-    if (truncated && fullReply === undefined && (this.open[key] || agent.status !== "working")) {
-      const agentId = agent.id;
+    const fullReply = truncated ? getCachedFullReply(agentId, text) : undefined;
+    if (truncated && fullReply === undefined && (isOpen || agent.status !== "working")) {
       void ensureFullReply(agentId, text).then(() => {
         const latest = this.latestAgent(agent);
         if (latest.id === agentId && latest.lastReply === text) this.rerender();
       });
     }
     const displayText = fullReply ?? text;
-    const long = displayText.length > 420 || displayText.split("\n").length > 8;
     const replyReady = !truncated || fullReply !== undefined;
-    let verified = isReply ? getCachedReplyFiles(agent.id, displayText) : undefined;
+    let verified: readonly ReplyFileEntry[] | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
+    let noFiles = false;
     if (isReply && verified === undefined && replyReady) {
-      const candidates = extractReplyFiles(displayText);
-      if (candidates.length === 0) {
-        verified = [];
-      } else if (agent.status !== "working") {
-        const agentId = agent.id;
-        void ensureReplyFiles(agentId, displayText).then(() => {
-          const latest = this.latestAgent(agent);
-          if (latest.id === agentId && latest.lastReply === text) this.rerender();
-        });
+      if (made && made.agentId === agentId && made.displayText === displayText && made.noFiles) {
+        verified = EMPTY_REPLY_FILES;
+        noFiles = true;
+      } else {
+        const candidates = extractReplyFiles(displayText);
+        if (candidates.length === 0) {
+          verified = EMPTY_REPLY_FILES;
+          noFiles = true;
+        } else if (agent.status !== "working") {
+          void ensureReplyFiles(agentId, displayText).then(() => {
+            const latest = this.latestAgent(agent);
+            if (latest.id === agentId && latest.lastReply === text) this.rerender();
+          });
+        }
       }
     }
+    // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 큰 문자열 결합·분할 없이 섹션을 그대로
+    // 재사용한다 — setBody 가 그 노드를 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
+    const sameBase = made !== undefined && made.agentId === agentId && made.title === title && made.open === isOpen && made.displayText === displayText;
+    if (sameBase && made.verified === verified) return made.el;
     const verifiedSig = isReply ? (verified === undefined ? "pending" : verified.map((f) => f.path).join("\u0000")) : "";
-    // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 섹션을 통째로 다시 쓴다 — setBody 가 그 노드를
-    // 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${verifiedSig}\n${displayText}`;
-    const made = this.sectionOf[key];
-    if (made?.stamp === stamp) return made.el;
+    if (sameBase && made.verifiedSig === verifiedSig) {
+      made.verified = verified;
+      made.noFiles = noFiles;
+      return made.el;
+    }
+    const long = displayText.length > 420 || displayText.split("\n").length > 8;
     const allowedLinks = isReply && verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
-    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(displayText, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
-    if (isReply) box.dataset.fileAgent = agent.id;
+    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
+    if (isReply) box.dataset.fileAgent = agentId;
     const head = h("h3", {}, title);
     if (isReply) {
       if (verified && verified.length > 0) {
@@ -2068,7 +2093,7 @@ export class DetailPanel {
         t("복사"),
         () => {
           if (truncated && fullReply === undefined) {
-            void ensureFullReply(agent.id, text).then((loaded) => this.copy(loaded ?? text, title));
+            void ensureFullReply(agentId, text).then((loaded) => this.copy(loaded ?? text, title));
             return;
           }
           this.copy(displayText, title);
@@ -2078,14 +2103,14 @@ export class DetailPanel {
     );
     if (long) {
       head.append(
-        this.button(this.open[key] ? t("접기") : t("펼치기"), () => {
+        this.button(isOpen ? t("접기") : t("펼치기"), () => {
           this.open[key] = !this.open[key];
           this.rerender();
         }, { cls: "" }),
       );
     }
     const el = h("section", {}, head, box);
-    this.sectionOf[key] = { stamp, el };
+    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, noFiles, el };
     return el;
   }
 

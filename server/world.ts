@@ -1198,14 +1198,13 @@ export class World {
     }
     for (const a of agents) if (a.name) reserved.add(a.name);
 
-    this.replyFileContexts.clear();
+    for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
     for (const a of agents) {
       const ws = workspaces.get(a.workspaceId);
-      this.replyFileContexts.set(a.id, {
-        cwd: a.cwd,
-        repoRoot: ws?.worktree?.repoRoot ?? ws?.worktree?.path,
-        lastReply: a.lastReply,
-      });
+      const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
+      const prev = this.replyFileContexts.get(a.id);
+      if (prev && prev.cwd === a.cwd && prev.repoRoot === repoRoot && prev.lastReply === a.lastReply) continue;
+      this.replyFileContexts.set(a.id, { cwd: a.cwd, repoRoot, lastReply: a.lastReply });
     }
 
     this.builtAt = Date.now();
