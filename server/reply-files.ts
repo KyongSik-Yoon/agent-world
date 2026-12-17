@@ -30,7 +30,8 @@ export interface ReplyFileContext {
 
 export type ReadReplyFileResult =
   | { kind: "image"; contentType: string; bytes: Uint8Array; name: string; size: number; mtime: number }
-  | { kind: "json"; body: ReplyFileTextResponse };
+  | { kind: "json"; body: ReplyFileTextResponse }
+  | { kind: "missing" };
 
 function sniffImageMime(b: Uint8Array, ext: string): string | null {
   const at = (offset: number, ...bytes: number[]) => b.length >= offset + bytes.length && bytes.every((v, i) => b[offset + i] === v);
@@ -100,31 +101,43 @@ interface ResolvedFile {
   mtime: number;
 }
 
-async function resolveAllowed(ref: ReplyFileRef, ctx: ReplyFileContext, roots: string[]): Promise<ResolvedFile | null> {
-  if (roots.length === 0) return null;
+type ResolveOutcome =
+  | { status: "ok"; file: ResolvedFile }
+  | { status: "missing" }
+  | { status: "denied" };
+
+async function resolveAllowed(ref: ReplyFileRef, ctx: ReplyFileContext, roots: string[]): Promise<ResolveOutcome> {
+  if (roots.length === 0) return { status: "denied" };
   const expanded = expandHome(ref.path);
   const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(roots[0]!, expanded);
+  // 허가된 루트 밖이거나 민감 파일인 경로는 존재 여부조차 드러내지 않고 즉시 거절한다.
+  const lexicallyAllowed = roots.some((r) => isWithin(candidate, r)) && !isSensitive(candidate);
   let realPath: string;
   try {
     realPath = await realpath(candidate);
-  } catch {
-    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (lexicallyAllowed && (code === "ENOENT" || code === "ENOTDIR")) return { status: "missing" };
+    return { status: "denied" };
   }
-  if (!roots.some((r) => isWithin(realPath, r))) return null;
-  if (isSensitive(realPath)) return null;
+  if (!roots.some((r) => isWithin(realPath, r))) return { status: "denied" };
+  if (isSensitive(realPath)) return { status: "denied" };
   try {
     const info = await stat(realPath);
-    if (!info.isFile()) return null;
+    if (!info.isFile()) return { status: "denied" };
     const rel = relative(roots[0]!, realPath);
     return {
-      ref,
-      realPath,
-      rel: rel && !rel.startsWith("..") ? rel : ref.path,
-      size: info.size,
-      mtime: Math.round(info.mtimeMs),
+      status: "ok",
+      file: {
+        ref,
+        realPath,
+        rel: rel && !rel.startsWith("..") ? rel : ref.path,
+        size: info.size,
+        mtime: Math.round(info.mtimeMs),
+      },
     };
   } catch {
-    return null;
+    return { status: "denied" };
   }
 }
 
@@ -149,8 +162,9 @@ export async function listReplyFiles(ctx: ReplyFileContext): Promise<ReplyFileEn
 
   const resolved = await Promise.all(refs.map((ref) => resolveAllowed(ref, ctx, roots)));
   const out: ReplyFileEntry[] = [];
-  for (const item of resolved) {
-    if (!item) continue;
+  for (const outcome of resolved) {
+    if (outcome.status !== "ok") continue;
+    const item = outcome.file;
     let kind: ReplyFileKind = item.ref.kind;
     if (kind === "image") {
       if (item.size === 0 || item.size > MAX_PREVIEW_IMAGE_BYTES) kind = "binary";
@@ -189,8 +203,10 @@ export async function readReplyFile(ctx: ReplyFileContext, requestedPath: string
   if (!mentioned) return null;
 
   const roots = await allowedRoots(ctx);
-  const item = await resolveAllowed(mentioned, ctx, roots);
-  if (!item) return null;
+  const outcome = await resolveAllowed(mentioned, ctx, roots);
+  if (outcome.status === "missing") return { kind: "missing" };
+  if (outcome.status !== "ok") return null;
+  const item = outcome.file;
 
   const baseMeta = {
     path: item.ref.path,

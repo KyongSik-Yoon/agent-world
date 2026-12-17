@@ -752,6 +752,21 @@ const listen = (at: number) =>
         try {
           const result = await world.replyFile(params.get("agent") ?? "", params.get("path") ?? "");
           if (!result) return json({ error: say(L("미리 볼 수 있는 파일이 아니거나 찾을 수 없습니다.", "That file cannot be previewed or was not found."), langOf(req)) }, 404);
+          if (result.kind === "missing") {
+            return json(
+              {
+                error: say(
+                  L(
+                    "현재 작업 폴더에 이 파일이 없습니다 (다른 브랜치·워크트리 또는 삭제됨).",
+                    "This file is not in the current working directory (it may be on another branch/worktree or deleted).",
+                  ),
+                  langOf(req),
+                ),
+                code: "missing",
+              },
+              404,
+            );
+          }
           if (result.kind === "image") {
             return new Response(new Uint8Array(result.bytes), {
               headers: {

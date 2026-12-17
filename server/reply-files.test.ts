@@ -83,10 +83,10 @@ describe("listReplyFiles & readReplyFile", () => {
     }
   });
 
-  test("미언급 파일·심볼릭 링크 탈출·민감 파일은 모두 거절한다", async () => {
+  test("미언급 파일·심볼릭 링크 탈출·민감 파일은 모두 거절하고 작업 폴더 내 미존재 파일은 missing 으로 구분한다", async () => {
     const ctx = {
       cwd: root,
-      lastReply: "`.env` `.git/config` `escape.txt` `../outside/secret.txt` `SECURITY.md`",
+      lastReply: "`.env` `.git/config` `escape.txt` `../outside/secret.txt` `SECURITY.md` `web/highlight.ts` `../outside/missing.ts`",
     };
 
     expect(await readReplyFile(ctx, "unmentioned.txt")).toBeNull();
@@ -94,5 +94,9 @@ describe("listReplyFiles & readReplyFile", () => {
     expect(await readReplyFile(ctx, ".git/config")).toBeNull();
     expect(await readReplyFile(ctx, "escape.txt")).toBeNull();
     expect(await readReplyFile(ctx, "../outside/secret.txt")).toBeNull();
+    // 루트 밖의 미존재 파일도 존재 여부를 드러내지 않고 null 로 거절한다.
+    expect(await readReplyFile(ctx, "../outside/missing.ts")).toBeNull();
+    // 허용된 작업 폴더 안의 미존재 파일만 missing 으로 구분한다.
+    expect(await readReplyFile(ctx, "web/highlight.ts")).toEqual({ kind: "missing" });
   });
 });
