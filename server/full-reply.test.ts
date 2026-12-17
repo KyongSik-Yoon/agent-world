@@ -152,4 +152,12 @@ describe("lastReply truncation and readFullReply", () => {
     expect(restored?.text.length).toBe(MAX_FULL_REPLY_CHARS);
     expect(restored?.text.endsWith("…")).toBe(true);
   });
+
+  test("GET /api/reply-text does not collide with controlRoutes POST /api/reply", async () => {
+    const indexSrc = await Bun.file(join(import.meta.dir, "index.ts")).text();
+    const controlSrc = await Bun.file(join(import.meta.dir, "control.ts")).text();
+    expect(indexSrc).toContain('"/api/reply-text":');
+    expect(indexSrc).not.toContain('"/api/reply":');
+    expect(controlSrc).toContain('"/api/reply":');
+  });
 });

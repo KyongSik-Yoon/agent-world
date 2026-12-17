@@ -147,7 +147,7 @@ export interface AgentView {
   /** 일하는 중에 보내 줄에 선 것들(Claude Code). 아직 들어가지 않아 마지막 지시가 아니지만, 보낸 지시가 닿았다는 표시다. */
   queued?: string[];
   lastReply?: string;
-  /** 마지막 응답이 스냅샷 상한(8,000자)에서 잘렸는지. true 면 `/api/reply` 로 전문을 받아 온다. */
+  /** 마지막 응답이 스냅샷 상한(8,000자)에서 잘렸는지. true 면 `/api/reply-text` 로 전문을 받아 온다. */
   lastReplyTruncated?: boolean;
   /** 로그 파일이 마지막으로 바뀐 시각(ms). */
   logUpdatedAt?: number;

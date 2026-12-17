@@ -45,7 +45,7 @@ export function getCachedFullReply(agentId: string, clippedReply: string): strin
   return fullReplyCache.get(replyCacheKey(agentId, clippedReply));
 }
 
-/** 잘린 마지막 응답의 전문을 `/api/reply`에서 1회만 조회해 캐시한다(동시 요청 중복 제거). */
+/** 잘린 마지막 응답의 전문을 `/api/reply-text`에서 1회만 조회해 캐시한다(동시 요청 중복 제거). */
 export function ensureFullReply(agentId: string, clippedReply: string): Promise<string | undefined> {
   if (!agentId || !clippedReply) return Promise.resolve(undefined);
   const key = replyCacheKey(agentId, clippedReply);
@@ -53,7 +53,7 @@ export function ensureFullReply(agentId: string, clippedReply: string): Promise<
   if (cached !== undefined) return Promise.resolve(cached);
   const pending = fullReplyInFlight.get(key);
   if (pending) return pending;
-  const req = get<{ text?: string; truncated?: boolean }>(`/api/reply?agent=${encodeURIComponent(agentId)}`)
+  const req = get<{ text?: string; truncated?: boolean }>(`/api/reply-text?agent=${encodeURIComponent(agentId)}`)
     .then((res) => {
       const text = typeof res.text === "string" && res.text.length > 0 ? res.text : clippedReply;
       rememberFullReply(agentId, clippedReply, text);

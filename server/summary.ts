@@ -12,7 +12,7 @@ export const MAX_RECENT = 16;
 const MAX_ACTIVITY_CHARS = 220;
 const MAX_PROMPT_CHARS = 4000;
 export const MAX_REPLY_CHARS = 8000;
-/** 마지막 응답 전문(`/api/reply`)을 보여 줄 때의 상한. */
+/** 마지막 응답 전문(`/api/reply-text`)을 보여 줄 때의 상한. */
 export const MAX_FULL_REPLY_CHARS = 128 * 1024;
 const MAX_COMMAND_OUTPUT_CHARS = 4000;
 /** 활동 하나의 원문을 보여 줄 때의 상한. */

@@ -736,7 +736,8 @@ const listen = (at: number) =>
       }),
     },
     // 마지막 응답 전문 — 스냅샷에는 8,000자까지만 싣고, 잘렸을 때만 로그에서 원문을 다시 읽는다.
-    "/api/reply": {
+    // (POST /api/reply 는 controlRoutes 의 알림 답장 엔드포인트라 경로를 분리한다.)
+    "/api/reply-text": {
       GET: guarded(async (req) => {
         try {
           const reply = await world.replyText(new URL(req.url).searchParams.get("agent") ?? "");
