@@ -1,4 +1,5 @@
 // 화면 조각들이 함께 쓰는 작은 DOM 도구.
+import { parseFileRef } from "../shared/reply-files.ts";
 import type { AgentStatus } from "../shared/types.ts";
 import { t } from "./i18n.ts";
 
@@ -126,21 +127,35 @@ function anchor(target: Node, href: string, label: string): void {
 }
 
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
-function inline(target: Node, text: string): void {
+function inline(target: Node, text: string, fileLinks = false): void {
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     let token = m[0];
     target.appendChild(document.createTextNode(text.slice(last, m.index)));
     last = m.index + token.length;
-    if (token.startsWith("`")) target.appendChild(h("code", {}, token.slice(1, -1)));
-    else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2));
-    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2));
-    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1));
+    if (token.startsWith("`")) {
+      const inner = token.slice(1, -1);
+      const ref = fileLinks ? parseFileRef(inner) : null;
+      if (ref) {
+        target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, inner)));
+      } else {
+        target.appendChild(h("code", {}, inner));
+      }
+    } else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2), fileLinks);
+    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2), fileLinks);
+    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), fileLinks);
     else if (token.startsWith("[")) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
-      // 로컬 파일 링크는 브라우저가 열 수 없으니 이름만 코드로 보여 준다.
+      // 로컬 파일 링크는 fileLinks 가 켜져 있으면 미리보기 단추로, 아니면 이름만 코드로 보여 준다.
       if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!);
-      else target.appendChild(h("code", {}, link[1]!));
+      else {
+        const ref = fileLinks ? parseFileRef(link[2]!) : null;
+        if (ref) {
+          target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, link[1]!)));
+        } else {
+          target.appendChild(h("code", {}, link[1]!));
+        }
+      }
     } else if (token.startsWith("<")) {
       const tag = /^<([a-z]+)/.exec(token)![1]!;
       const open = token.indexOf(">");
@@ -152,8 +167,8 @@ function inline(target: Node, text: string): void {
         const href = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(token.slice(0, open));
         const url = (href?.[1] ?? href?.[2] ?? "").trim();
         if (/^https?:\/\//.test(url)) anchor(target, url, body);
-        else inline(target, body);
-      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body);
+        else inline(target, body, fileLinks);
+      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body, fileLinks);
     } else {
       // 맨 주소. 문장 끝의 구두점은 주소에 넣지 않는다.
       const tail = /[.,;:!?]+$/.exec(token)?.[0] ?? "";
@@ -196,7 +211,8 @@ const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄.
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
-export function prose(text: string, base?: number): DocumentFragment {
+export function prose(text: string, base?: number, options?: { fileLinks?: boolean }): DocumentFragment {
+  const fileLinks = options?.fileLinks === true;
   const frag = document.createDocumentFragment();
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
@@ -241,7 +257,7 @@ export function prose(text: string, base?: number): DocumentFragment {
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
     if (heading) {
       const el = h("div", { class: `h h${Math.min(heading[1]!.length, 3)}` });
-      inline(el, heading[2]!);
+      inline(el, heading[2]!, fileLinks);
       frag.append(tag(el, i, i));
       i += 1;
       continue;
@@ -260,7 +276,7 @@ export function prose(text: string, base?: number): DocumentFragment {
         const tr = h("tr");
         texts.forEach((t, col) => {
           const cell = h(tag, aligns[col] ? { style: `text-align:${aligns[col]}` } : {});
-          inline(cell, t);
+          inline(cell, t, fileLinks);
           tr.append(cell);
         });
         return tr;
@@ -286,7 +302,7 @@ export function prose(text: string, base?: number): DocumentFragment {
           const top = stack[stack.length - 1];
           if (!cur.trim() || !top?.item || !/^\s/.test(cur) || startsBlock(cur, lines[i + 1])) break;
           top.item.append("\n");
-          inline(top.item, cur.trim());
+          inline(top.item, cur.trim(), fileLinks);
           tag(top.item, Number(top.item.dataset.l) - (base ?? 0) - 1, i);
           i += 1;
           continue;
@@ -304,7 +320,7 @@ export function prose(text: string, base?: number): DocumentFragment {
         const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]!);
         top.item = tag(h("li", task ? { class: "task" } : {}), i, i);
         if (task) top.item.append(h("input", { type: "checkbox", tabindex: "-1", "aria-readonly": "true", ...(task[1] === " " ? {} : { checked: "" }) }));
-        inline(top.item, task ? task[2]! : m[3]!);
+        inline(top.item, task ? task[2]! : m[3]!, fileLinks);
         top.list.append(top.item);
         i += 1;
       }
@@ -315,7 +331,7 @@ export function prose(text: string, base?: number): DocumentFragment {
       const body: string[] = [];
       const start = i;
       while (i < lines.length && /^\s*>/.test(lines[i]!)) body.push(lines[i++]!.replace(/^\s*>\s?/, ""));
-      frag.append(h("blockquote", {}, prose(body.join("\n"), base === undefined ? undefined : base + start)));
+      frag.append(h("blockquote", {}, prose(body.join("\n"), base === undefined ? undefined : base + start, options)));
       continue;
     }
 
@@ -324,7 +340,7 @@ export function prose(text: string, base?: number): DocumentFragment {
     i += 1;
     while (i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!, lines[i + 1])) para.push(lines[i++]!);
     const p = h("p");
-    inline(p, para.join("\n"));
+    inline(p, para.join("\n"), fileLinks);
     frag.append(tag(p, start, i - 1));
   }
   return frag;

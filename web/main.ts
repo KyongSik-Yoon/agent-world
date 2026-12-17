@@ -15,6 +15,7 @@ import { setSolo } from "./beat.ts";
 import { setRosterVisible } from "./logos.ts";
 import { swipeToClose } from "./sheet.ts";
 import { PlanReader } from "./plan.ts";
+import { FilePreviewModal } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
 import { ReviewReader } from "./review.ts";
 import { resolveGlobalShortcut } from "./shortcuts.ts";
@@ -136,9 +137,24 @@ window.addEventListener("click", (e) => {
   if (btn && btn === document.activeElement && btn.closest("dialog") === null && !btn.hasAttribute("data-keep-focus")) btn.blur();
 });
 
+const filePreview = new FilePreviewModal();
+filePreview.onClose = () => terminal.focus();
+
 // 응답 글 안 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
 const codeCopyTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 document.addEventListener("click", (e) => {
+  const fileBtn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".file-ref") : null;
+  if (fileBtn) {
+    const rawPath = fileBtn.dataset.filePath;
+    const agentId = fileBtn.closest<HTMLElement>("[data-file-agent]")?.dataset.fileAgent;
+    const agent = agentId ? hud.latest?.agents.find((a) => a.id === agentId) : undefined;
+    if (agent && rawPath) {
+      e.preventDefault();
+      e.stopPropagation();
+      filePreview.openFile(agent, rawPath);
+    }
+    return;
+  }
   const btn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".code-copy") : null;
   const code = btn?.closest(".code")?.querySelector("pre > code")?.textContent;
   if (!btn || code == null) return;
@@ -327,6 +343,9 @@ function act(action: Action): void {
       break;
     case "reply":
       planReader.open(action.agent, "reply");
+      break;
+    case "reply-files":
+      filePreview.openList(action.agent);
       break;
     case "activity-view":
       planReader.openActivity(action.agent, action.target);

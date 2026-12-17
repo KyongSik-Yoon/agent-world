@@ -691,7 +691,10 @@ export class PlanReader {
       const count = Math.max(1, src.length);
       body.replaceChildren(h("pre", { class: "plan-raw", "data-l": "1", "data-e": String(count) }, plan.text));
     } else {
-      body.replaceChildren(prose(plan.text, 0));
+      const isReply = this.kind === "reply";
+      if (isReply) body.dataset.fileAgent = this.agentId;
+      else delete body.dataset.fileAgent;
+      body.replaceChildren(prose(plan.text, 0, isReply ? { fileLinks: true } : undefined));
     }
     this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];
     this.unitRanges = this.unitEls.map(rangeOf);

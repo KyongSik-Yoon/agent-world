@@ -561,4 +561,23 @@ export const en: Record<string, string> = {
   // ── Sakana Code 옵션 ──
   "전체 권한 (--yolo)": "Full access (--yolo)",
   "이 세션에 --yolo 를 넘겨 확인 없이 모든 도구와 명령을 바로 실행합니다.": "Passes --yolo to this session to run all tools and commands without confirmation.",
+
+  // ── 마지막 응답 파일 미리보기 ──
+  "파일 {n}": "Files ({n})",
+  "마지막 응답에 언급된 파일 목록을 보고 미리 봅니다": "Browse and preview files mentioned in the last reply",
+  "눌러서 파일 미리보기": "Click to preview file",
+  "응답 파일": "Reply files",
+  "응답 파일 미리보기": "Preview reply files",
+  "파일을 읽는 중…": "Loading file…",
+  "이전 파일 (←)": "Previous file (←)",
+  "이전 파일": "Previous file",
+  "다음 파일 (→)": "Next file (→)",
+  "다음 파일": "Next file",
+  "원문": "Source",
+  "이 파일 내용을 클립보드에 복사합니다": "Copy this file's contents to clipboard",
+  "미리 볼 수 있는 파일이 없습니다.": "No previewable files found.",
+  "파일 목록을 읽지 못했습니다.": "Could not load the file list.",
+  "바이너리 파일은 미리 볼 수 없습니다({size}).": "Binary files cannot be previewed ({size}).",
+  "보안을 위해 HTML 파일은 소스 코드로 표시합니다.": "HTML files are shown as source code for security.",
+  "파일이 커서 앞부분(512KB)만 표시합니다.": "Showing the first 512KB of this large file.",
 };

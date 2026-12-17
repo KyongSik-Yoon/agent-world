@@ -15,6 +15,7 @@ import {
   type ToolCategory,
 } from "../shared/activity.ts";
 import { isLargeText } from "../shared/paste.ts";
+import { extractReplyFiles } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, tileLook } from "./brands.ts";
@@ -41,6 +42,7 @@ export type Action =
   | { type: "review"; agent: AgentView }
   | { type: "doc"; agent: AgentView }
   | { type: "reply"; agent: AgentView }
+  | { type: "reply-files"; agent: AgentView }
   | { type: "activity-view"; agent: AgentView; target: ActivityOpen }
   | { type: "approve-plan"; agent: AgentView }
   | { type: "new-agent"; workspaceId: string; paneId?: string }
@@ -2012,9 +2014,21 @@ export class DetailPanel {
     const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${text}`;
     const made = this.sectionOf[key];
     if (made?.stamp === stamp) return made.el;
-    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text));
+    const isReply = key === "reply" && agent !== undefined;
+    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text, undefined, isReply ? { fileLinks: true } : undefined));
+    if (isReply) box.dataset.fileAgent = agent.id;
     const head = h("h3", {}, title);
-    if (key === "reply" && agent) {
+    if (isReply) {
+      const replyFiles = extractReplyFiles(text);
+      if (replyFiles.length > 0) {
+        head.append(
+          this.button(t("파일 {n}", { n: replyFiles.length }), () => this.callbacks.act({ type: "reply-files", agent: this.latestAgent(agent) }), {
+            cls: "",
+            icon: "file",
+            title: t("마지막 응답에 언급된 파일 목록을 보고 미리 봅니다"),
+          }),
+        );
+      }
       head.append(
         this.button(t("크게 보기"), () => this.callbacks.act({ type: "reply", agent: this.latestAgent(agent) }), {
           cls: "",

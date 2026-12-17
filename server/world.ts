@@ -22,6 +22,7 @@ import { asText, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
+import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyFileContext } from "./reply-files.ts";
 import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
@@ -315,6 +316,8 @@ export class World {
   private readonly tracked = new Map<string, Tracked>();
   /** 에이전트 id → 그 에이전트의 로그(tracked 의 키). 활동의 원문을 찾을 때 쓴다. */
   private readonly logOf = new Map<string, string>();
+  /** 에이전트 id → 마지막 응답 파일 미리보기용 작업 폴더·저장소 루트·마지막 응답 캐시. */
+  private readonly replyFileContexts = new Map<string, ReplyFileContext>();
   private readonly unresolved = new Map<string, number>();
   private readonly since = new Map<string, { status: AgentStatus; at: number }>();
   private external: Array<LogFile & { harness: Harness }> = [];
@@ -1194,6 +1197,16 @@ export class World {
     }
     for (const a of agents) if (a.name) reserved.add(a.name);
 
+    this.replyFileContexts.clear();
+    for (const a of agents) {
+      const ws = workspaces.get(a.workspaceId);
+      this.replyFileContexts.set(a.id, {
+        cwd: a.cwd,
+        repoRoot: ws?.worktree?.repoRoot ?? ws?.worktree?.path,
+        lastReply: a.lastReply,
+      });
+    }
+
     this.builtAt = Date.now();
     return {
       at: this.builtAt,
@@ -1477,6 +1490,28 @@ export class World {
     const entry = key ? this.tracked.get(key) : undefined;
     const mark = entry?.tail.state.review;
     return entry && mark ? readReview(entry.path, mark) : undefined;
+  }
+
+  private replyFileContext(agentId: string): ReplyFileContext | undefined {
+    const cached = this.replyFileContexts.get(agentId);
+    const key = this.logOf.get(agentId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    const lastReply = entry?.tail.state.lastReply ?? cached?.lastReply;
+    const cwd = cached?.cwd ?? entry?.tail.state.cwd;
+    if (!cwd || !lastReply) return undefined;
+    return { cwd, repoRoot: cached?.repoRoot, lastReply };
+  }
+
+  /** 마지막 응답에 언급된 파일 중 실존·허용된 파일 목록. */
+  async replyFiles(agentId: string) {
+    const ctx = this.replyFileContext(agentId);
+    return ctx ? listReplyFiles(ctx) : [];
+  }
+
+  /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. */
+  async replyFile(agentId: string, path: string): Promise<ReadReplyFileResult | null> {
+    const ctx = this.replyFileContext(agentId);
+    return ctx ? readReplyFile(ctx, path) : null;
   }
 
   /**

@@ -28,6 +28,7 @@ class FakeEl {
 function installFakeDom(): () => void {
   const prevDoc = (globalThis as Record<string, unknown>).document;
   (globalThis as Record<string, unknown>).document = {
+    documentElement: { lang: "ko" },
     createElement: (tag: string) => new FakeEl(tag),
     createElementNS: (_ns: string, tag: string) => new FakeEl(tag),
     createDocumentFragment: () => new FakeEl("#fragment"),

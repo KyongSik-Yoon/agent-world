@@ -735,6 +735,39 @@ const listen = (at: number) =>
         }
       }),
     },
+    // 마지막 응답에 언급된 로컬 파일 목록과 미리보기 — 스냅샷에 싣지 않고 클릭할 때만 검증해 읽는다.
+    "/api/reply-files": {
+      GET: guarded(async (req) => {
+        try {
+          const files = await world.replyFiles(new URL(req.url).searchParams.get("agent") ?? "");
+          return json({ files });
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
+    "/api/reply-file": {
+      GET: guarded(async (req) => {
+        const params = new URL(req.url).searchParams;
+        try {
+          const result = await world.replyFile(params.get("agent") ?? "", params.get("path") ?? "");
+          if (!result) return json({ error: say(L("미리 볼 수 있는 파일이 아니거나 찾을 수 없습니다.", "That file cannot be previewed or was not found."), langOf(req)) }, 404);
+          if (result.kind === "image") {
+            return new Response(new Uint8Array(result.bytes), {
+              headers: {
+                "content-type": result.contentType,
+                "x-content-type-options": "nosniff",
+                "content-security-policy": "default-src 'none'; sandbox",
+                "cache-control": "no-store",
+              },
+            });
+          }
+          return json(result.body);
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
     "/api/review": {
       GET: guarded(async (req) => {
         try {
