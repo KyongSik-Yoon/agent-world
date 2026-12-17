@@ -580,4 +580,7 @@ export const en: Record<string, string> = {
   "바이너리 파일은 미리 볼 수 없습니다({size}).": "Binary files cannot be previewed ({size}).",
   "보안을 위해 HTML 파일은 소스 코드로 표시합니다.": "HTML files are shown as source code for security.",
   "파일이 커서 앞부분(512KB)만 표시합니다.": "Showing the first 512KB of this large file.",
+  "행이 많아 앞 300행만 표로 표시합니다. 원문 보기에서 전체를 확인할 수 있습니다.": "Showing the first 300 rows as a table. Switch to Source to view all rows.",
+  "모두 보기": "Show all",
+  "{shown} / {total}줄 표시 중": "Showing {shown} / {total} lines",
 };

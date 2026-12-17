@@ -32,6 +32,17 @@ body[data-theme="day"] {
   --code-head: #eaeef6;
   --code-border: rgba(30, 40, 70, 0.11);
   --code-scroll: rgba(30, 40, 70, 0.24);
+  --hl-kw: #7c3aed;
+  --hl-str: #0f766e;
+  --hl-num: #c2410c;
+  --hl-com: #7b849c;
+  --hl-tag: #2563eb;
+  --hl-attr: #0369a1;
+  --hl-type: #b45309;
+  --hl-fn: #1d4ed8;
+  --hl-add: #15803d;
+  --hl-del: #be123c;
+  --hl-hunk: #6d28d9;
 }
 
 body[data-theme="night"] {
@@ -54,6 +65,17 @@ body[data-theme="night"] {
   --code-head: rgba(190, 205, 255, 0.08);
   --code-border: rgba(190, 205, 255, 0.14);
   --code-scroll: rgba(190, 205, 255, 0.28);
+  --hl-kw: #c4b5fd;
+  --hl-str: #5eead4;
+  --hl-num: #fdba74;
+  --hl-com: #7480a0;
+  --hl-tag: #93c5fd;
+  --hl-attr: #7dd3fc;
+  --hl-type: #fcd34d;
+  --hl-fn: #a5b4fc;
+  --hl-add: #86efac;
+  --hl-del: #fda4af;
+  --hl-hunk: #d8b4fe;
 }
 
 * {
@@ -5942,9 +5964,9 @@ dialog.dlg .warn {
 .file-dlg .fp-code {
   margin: 0;
   padding: 8px 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--code-border);
   border-radius: 8px;
-  background: var(--soft);
+  background: var(--code-bg);
   font-family: var(--mono);
   font-size: 12.5px;
   line-height: 1.55;
@@ -5953,7 +5975,7 @@ dialog.dlg .warn {
 
 .file-dlg .fp-line {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 48px minmax(0, 1fr);
   padding: 0 12px 0 0;
 }
 
@@ -5972,4 +5994,67 @@ dialog.dlg .warn {
 .file-dlg .fp-line code {
   white-space: pre;
 }
+
+/* 경량 신택스 하이라이팅 토큰 */
+.fp-code .hl-kw { color: var(--hl-kw); font-weight: 500; }
+.fp-code .hl-str { color: var(--hl-str); }
+.fp-code .hl-num { color: var(--hl-num); }
+.fp-code .hl-com { color: var(--hl-com); font-style: italic; }
+.fp-code .hl-tag { color: var(--hl-tag); font-weight: 500; }
+.fp-code .hl-attr { color: var(--hl-attr); }
+.fp-code .hl-type { color: var(--hl-type); }
+.fp-code .hl-fn { color: var(--hl-fn); }
+.fp-code .hl-add { color: var(--hl-add); background: color-mix(in srgb, var(--hl-add) 12%, transparent); }
+.fp-code .hl-del { color: var(--hl-del); background: color-mix(in srgb, var(--hl-del) 12%, transparent); }
+.fp-code .hl-hunk { color: var(--hl-hunk); font-weight: 600; }
+
+/* 큰 파일 점진 렌더링 하단 바 */
+.file-dlg .fp-more {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.file-dlg .fp-more-info {
+  margin-right: auto;
+}
+
+/* CSV/TSV 표 미리보기 */
+.file-dlg .fp-table {
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.file-dlg .fp-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.file-dlg .fp-table th,
+.file-dlg .fp-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.file-dlg .fp-table th:last-child,
+.file-dlg .fp-table td:last-child {
+  border-right: 0;
+}
+
+.file-dlg .fp-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--code-head);
+  font-weight: 600;
+}
+
 

@@ -1,13 +1,29 @@
 // 마지막 응답에 언급된 파일들을 목록으로 넘겨 보거나 본문 링크 클릭으로 바로 미리 보는 창.
 //
 // 이미지(png·jpg·gif·webp·svg)는 인증 헤더를 실은 fetch → blob URL 로 그려 키가 주소에 남지 않게 하고,
-// 마크다운은 그린 보기와 원문 보기를 오갈 수 있게 하며, HTML 은 XSS 를 막기 위해 소스 코드로만 보여 준다.
-import type { ReplyFileEntry, ReplyFileTextResponse } from "../shared/reply-files.ts";
+// 마크다운·CSV/TSV·JSON 은 읽기 좋은 보기와 원문 보기를 오갈 수 있게 하며, 코드 파일은 확장자에 맞춘
+// 경량 신택스 하이라이팅과 스크롤 기반 점진 렌더링으로 큰 파일에서도 부하를 줄인다.
+import { parseFileRef, type ReplyFileEntry, type ReplyFileTextResponse } from "../shared/reply-files.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get, headers, parseErrorBody } from "./api.ts";
 import { h, icon, prose } from "./dom.ts";
 import { fileSize } from "./format.ts";
+import { createHighlightState, fillHighlightedLine, formatJson, langOfExt, parseDelimited, type HighlightLang, type HighlightState } from "./highlight.ts";
 import { t } from "./i18n.ts";
+
+/** 큰 텍스트·코드 파일을 한 번에 DOM 으로 다 그리지 않고 스크롤에 맞춰 이어 붙이는 단위. */
+const CHUNK_LINES = 300;
+/** 파일 전환 시 로컬 응답이 빠르게 오면 "읽는 중…" 깜빡임을 보이지 않도록 기다리는 시간(ms). */
+const LOADING_DELAY_MS = 120;
+
+interface CodeStream {
+  lines: string[];
+  lang: HighlightLang;
+  state: HighlightState;
+  rendered: number;
+  pre: HTMLPreElement;
+  moreEl?: HTMLElement;
+}
 
 export class FilePreviewModal {
   private dlg: HTMLDialogElement | undefined;
@@ -26,12 +42,17 @@ export class FilePreviewModal {
   private files: ReplyFileEntry[] = [];
   private activePath = "";
   private activeText: string | undefined;
+  private activeFormatted: string | undefined;
   private activeKind: "image" | "markdown" | "text" | "binary" | undefined;
   private activeLine: number | undefined;
   private activeExt = "";
+  private activeTruncated = false;
   private showRaw = false;
+  private canToggleRaw = false;
+  private codeStream: CodeStream | undefined;
   private objectUrl: string | undefined;
   private loadSeq = 0;
+  private waitTimer: ReturnType<typeof setTimeout> | undefined;
   private copyTimer: ReturnType<typeof setTimeout> | undefined;
 
   onClose: (() => void) | undefined;
@@ -64,10 +85,14 @@ export class FilePreviewModal {
     this.files = [];
     this.activePath = initialPath;
     this.activeText = undefined;
+    this.activeFormatted = undefined;
     this.activeKind = undefined;
     this.activeLine = undefined;
     this.activeExt = "";
+    this.activeTruncated = false;
     this.showRaw = false;
+    this.canToggleRaw = false;
+    this.codeStream = undefined;
     this.loadSeq += 1;
 
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -94,12 +119,13 @@ export class FilePreviewModal {
     prevBtn.addEventListener("click", () => this.step(-1));
     nextBtn.addEventListener("click", () => this.step(1));
     rawBtn.addEventListener("click", () => {
-      if (this.activeKind !== "markdown" || this.activeText === undefined) return;
+      if (!this.canToggleRaw || this.activeText === undefined || (this.activeKind !== "markdown" && this.activeKind !== "text")) return;
       this.showRaw = !this.showRaw;
       rawBtn.setAttribute("aria-pressed", String(this.showRaw));
-      this.renderTextBody(this.activeText, "markdown", false);
+      this.renderTextBody(this.activeText, this.activeKind, this.activeTruncated);
     });
     copyBtn.addEventListener("click", () => this.copyActive());
+    stage.addEventListener("scroll", () => this.maybeAppendChunk(), { passive: true });
 
     dlg.addEventListener("click", (e) => {
       if (e.target !== dlg) return;
@@ -118,7 +144,9 @@ export class FilePreviewModal {
     });
     dlg.addEventListener("close", () => {
       this.revokeObjectUrl();
+      clearTimeout(this.waitTimer);
       clearTimeout(this.copyTimer);
+      this.codeStream = undefined;
       if (this.dlg === dlg) {
         this.dlg = this.strip = this.stage = this.titleEl = this.subEl = this.navEl = this.prevBtn = this.nextBtn = this.rawBtn = this.copyBtn = undefined;
       }
@@ -220,25 +248,51 @@ export class FilePreviewModal {
     if (next) void this.loadFile(this.agentId, next.path);
   }
 
+  private syncActionButtons(showCopy: boolean, showRawToggle: boolean, loading = false): void {
+    if (this.copyBtn) {
+      this.copyBtn.hidden = !showCopy;
+      this.copyBtn.disabled = loading || !showCopy;
+    }
+    if (this.rawBtn) {
+      this.rawBtn.hidden = !showRawToggle;
+      this.rawBtn.disabled = loading || !showRawToggle;
+      this.rawBtn.setAttribute("aria-pressed", String(this.showRaw));
+    }
+  }
+
   private async loadFile(agentId: string, rawPath: string): Promise<void> {
     const seq = ++this.loadSeq;
     const cleanPath = rawPath.split("#")[0]!.replace(/:\d+(?::\d+)?$/, "");
+    const known = this.files.find((f) => f.path === cleanPath);
+    const guessedKind = known?.kind ?? parseFileRef(rawPath)?.kind;
+    const guessedExt = (known?.ext ?? parseFileRef(rawPath)?.ext ?? "").toLowerCase();
+
     this.activePath = cleanPath;
     this.activeText = undefined;
-    this.activeKind = undefined;
+    this.activeFormatted = undefined;
     this.activeLine = undefined;
-    this.activeExt = "";
+    this.activeExt = guessedExt;
+    this.activeTruncated = false;
     this.showRaw = false;
-    if (this.rawBtn) {
-      this.rawBtn.hidden = true;
-      this.rawBtn.setAttribute("aria-pressed", "false");
-    }
-    if (this.copyBtn) this.copyBtn.hidden = true;
+    this.codeStream = undefined;
+
+    // 전환 중 헤더 버튼이 사라졌다 다시 나타나며 좌우로 흔들리지 않게, 다음 파일의 예상 종류에 맞춰
+    // 표시 상태를 유지한 채 disabled 만 걸어 둔다.
+    const expectsCopy = guessedKind === "text" || guessedKind === "markdown";
+    const expectsRaw = guessedKind === "markdown" || guessedExt === "csv" || guessedExt === "tsv" || (guessedExt === "json" && this.canToggleRaw);
+    this.syncActionButtons(expectsCopy, expectsRaw, true);
+
     if (this.titleEl) this.titleEl.textContent = cleanPath.slice(cleanPath.lastIndexOf("/") + 1) || cleanPath;
-    if (this.subEl) this.subEl.textContent = this.agentTitle;
+    if (this.subEl) this.subEl.textContent = known ? `${known.rel} · ${fileSize(known.size)}` : this.agentTitle;
     this.syncNavState();
-    this.revokeObjectUrl();
-    if (this.stage) this.stage.replaceChildren(h("p", { class: "plan-wait" }, t("파일을 읽는 중…")));
+
+    // 로컬 파일은 수 ms 안에 오므로 로딩 문구를 즉시 덮어쓰지 않고 지연 표시해 깜빡임을 막는다.
+    clearTimeout(this.waitTimer);
+    this.waitTimer = setTimeout(() => {
+      if (seq === this.loadSeq && this.dlg) {
+        this.stage?.replaceChildren(h("p", { class: "plan-wait" }, t("파일을 읽는 중…")));
+      }
+    }, LOADING_DELAY_MS);
 
     let res: Response;
     try {
@@ -246,13 +300,19 @@ export class FilePreviewModal {
         headers: headers(),
       });
     } catch {
-      if (seq === this.loadSeq) this.renderMessage(t("서버에 닿지 못했습니다."));
+      clearTimeout(this.waitTimer);
+      if (seq === this.loadSeq) {
+        this.syncActionButtons(false, false);
+        this.renderMessage(t("서버에 닿지 못했습니다."));
+      }
       return;
     }
+    clearTimeout(this.waitTimer);
     if (seq !== this.loadSeq || !this.dlg) return;
 
     if (!res.ok) {
       const err = await parseErrorBody(res);
+      this.syncActionButtons(false, false);
       this.renderMessage(err.message);
       return;
     }
@@ -261,21 +321,27 @@ export class FilePreviewModal {
     if (ct.startsWith("image/")) {
       const blob = await res.blob();
       if (seq !== this.loadSeq || !this.dlg) return;
+      this.revokeObjectUrl();
       const url = URL.createObjectURL(blob);
       this.objectUrl = url;
       this.activeKind = "image";
+      this.canToggleRaw = false;
+      this.syncActionButtons(false, false);
       const entry = this.files.find((f) => f.path === cleanPath);
       if (this.subEl) this.subEl.textContent = `${entry?.rel ?? cleanPath} · ${fileSize(blob.size)}`;
       this.stage?.replaceChildren(h("div", { class: "fp-img-wrap" }, h("img", { class: "fp-img", src: url, alt: this.titleEl?.textContent ?? "" })));
+      if (this.stage) this.stage.scrollTop = 0;
       return;
     }
 
     const data = (await res.json()) as ReplyFileTextResponse;
     if (seq !== this.loadSeq || !this.dlg) return;
+    this.revokeObjectUrl();
     this.activePath = data.path;
     this.activeKind = data.kind;
     this.activeLine = data.line;
-    this.activeExt = data.ext;
+    this.activeExt = data.ext.toLowerCase();
+    this.activeTruncated = Boolean(data.truncated);
     if (this.titleEl) this.titleEl.textContent = data.name;
     if (this.subEl) {
       const loc = data.line ? `${data.rel}:${data.line}` : data.anchor ? `${data.rel}${data.anchor}` : data.rel;
@@ -284,18 +350,36 @@ export class FilePreviewModal {
     this.syncNavState();
 
     if (data.kind === "binary") {
+      this.canToggleRaw = false;
+      this.syncActionButtons(false, false);
       this.renderMessage(t("바이너리 파일은 미리 볼 수 없습니다({size}).", { size: fileSize(data.size) }));
       return;
     }
 
-    this.activeText = data.text ?? "";
-    if (this.copyBtn) this.copyBtn.hidden = false;
-    if (this.rawBtn) this.rawBtn.hidden = data.kind !== "markdown";
-    this.renderTextBody(this.activeText, data.kind, Boolean(data.truncated));
+    const rawText = data.text ?? "";
+    this.activeText = rawText;
+
+    // JSON 은 압축/비정렬 상태이면 예쁘게 정렬해 보여 주고, 원문 토글로 원본도 볼 수 있게 한다.
+    let canToggle = data.kind === "markdown";
+    if (this.activeExt === "json") {
+      const { formatted, changed } = formatJson(rawText);
+      if (changed) {
+        this.activeFormatted = formatted;
+        canToggle = true;
+      }
+    } else if (this.activeExt === "csv" || this.activeExt === "tsv") {
+      const table = parseDelimited(rawText, this.activeExt === "tsv" ? "\t" : ",");
+      if (table) canToggle = true;
+    }
+
+    this.canToggleRaw = canToggle;
+    this.syncActionButtons(true, canToggle, false);
+    this.renderTextBody(rawText, data.kind, this.activeTruncated);
   }
 
   private renderTextBody(text: string, kind: "markdown" | "text", truncated: boolean): void {
     if (!this.stage) return;
+    this.codeStream = undefined;
     const notes: HTMLElement[] = [];
     if (this.activeExt === "html" || this.activeExt === "htm") {
       notes.push(h("p", { class: "fp-note" }, t("보안을 위해 HTML 파일은 소스 코드로 표시합니다.")));
@@ -306,31 +390,114 @@ export class FilePreviewModal {
 
     if (kind === "markdown" && !this.showRaw) {
       this.stage.replaceChildren(...notes, h("div", { class: "prose fp-md" }, prose(text)));
+      this.stage.scrollTop = 0;
       return;
     }
 
-    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    if ((this.activeExt === "csv" || this.activeExt === "tsv") && !this.showRaw) {
+      const parsed = parseDelimited(text, this.activeExt === "tsv" ? "\t" : ",");
+      if (parsed) {
+        const [headRow, ...bodyRows] = parsed.rows;
+        const thead = h("thead", {}, h("tr", {}, ...(headRow ?? []).map((c) => h("th", {}, c))));
+        const tbody = h("tbody", {}, ...bodyRows.map((r) => h("tr", {}, ...r.map((c) => h("td", {}, c)))));
+        if (parsed.truncated) notes.push(h("p", { class: "fp-note" }, t("행이 많아 앞 300행만 표로 표시합니다. 원문 보기에서 전체를 확인할 수 있습니다.")));
+        this.stage.replaceChildren(...notes, h("div", { class: "table fp-table" }, h("table", {}, thead, tbody)));
+        this.stage.scrollTop = 0;
+        return;
+      }
+    }
+
+    const display = this.activeExt === "json" && this.activeFormatted && !this.showRaw ? this.activeFormatted : text;
+    const lines = display.replace(/\r\n?/g, "\n").split("\n");
+    const lang = langOfExt(this.activeExt);
     const pre = h("pre", { class: "fp-code" });
+    const stream: CodeStream = {
+      lines,
+      lang,
+      state: createHighlightState(),
+      rendered: 0,
+      pre,
+    };
+    this.codeStream = stream;
+
+    const initialTarget = this.activeLine ? Math.min(lines.length, Math.max(CHUNK_LINES, this.activeLine + 150)) : Math.min(lines.length, CHUNK_LINES);
+    const targetRow = this.appendCodeLines(stream, initialTarget);
+    const children: HTMLElement[] = [...notes, pre];
+    if (stream.rendered < lines.length) {
+      const more = this.buildMoreBar(stream);
+      stream.moreEl = more;
+      children.push(more);
+    }
+    this.stage.replaceChildren(...children);
+    if (targetRow) targetRow.scrollIntoView({ block: "center" });
+    else this.stage.scrollTop = 0;
+  }
+
+  private appendCodeLines(stream: CodeStream, until: number): HTMLElement | undefined {
+    const end = Math.min(stream.lines.length, until);
+    if (end <= stream.rendered) return undefined;
+    const frag = document.createDocumentFragment();
     let targetRow: HTMLElement | undefined;
-    for (let i = 0; i < lines.length; i += 1) {
+    for (let i = stream.rendered; i < end; i += 1) {
       const n = i + 1;
       const hi = this.activeLine === n;
-      const row = h("div", { class: hi ? "fp-line hi" : "fp-line" }, h("span", { class: "fp-ln" }, String(n)), h("code", {}, lines[i]! || " "));
+      const codeEl = h("code");
+      fillHighlightedLine(codeEl, stream.lines[i]!, stream.lang, stream.state);
+      const row = h("div", { class: hi ? "fp-line hi" : "fp-line" }, h("span", { class: "fp-ln" }, String(n)), codeEl);
       if (hi) targetRow = row;
-      pre.append(row);
+      frag.append(row);
     }
-    this.stage.replaceChildren(...notes, pre);
-    if (targetRow) targetRow.scrollIntoView({ block: "center" });
+    stream.pre.append(frag);
+    stream.rendered = end;
+    if (stream.moreEl) {
+      if (stream.rendered >= stream.lines.length) {
+        stream.moreEl.remove();
+        stream.moreEl = undefined;
+      } else {
+        this.updateMoreBar(stream);
+      }
+    }
+    return targetRow;
+  }
+
+  private buildMoreBar(stream: CodeStream): HTMLElement {
+    const info = h("span", { class: "fp-more-info" });
+    const nextBtn = h("button", { class: "btn", type: "button" }, t("더 보기"));
+    const allBtn = h("button", { class: "btn", type: "button" }, t("모두 보기"));
+    nextBtn.addEventListener("click", () => this.appendCodeLines(stream, stream.rendered + CHUNK_LINES));
+    allBtn.addEventListener("click", () => this.appendCodeLines(stream, stream.lines.length));
+    const bar = h("div", { class: "fp-more" }, info, nextBtn, allBtn);
+    stream.moreEl = bar;
+    this.updateMoreBar(stream);
+    return bar;
+  }
+
+  private updateMoreBar(stream: CodeStream): void {
+    const info = stream.moreEl?.querySelector(".fp-more-info");
+    if (info) {
+      info.textContent = t("{shown} / {total}줄 표시 중", { shown: stream.rendered, total: stream.lines.length });
+    }
+  }
+
+  private maybeAppendChunk(): void {
+    const stream = this.codeStream;
+    const stage = this.stage;
+    if (!stream || !stage || stream.rendered >= stream.lines.length) return;
+    if (stage.scrollHeight - stage.scrollTop - stage.clientHeight < 600) {
+      this.appendCodeLines(stream, stream.rendered + CHUNK_LINES);
+    }
   }
 
   private renderMessage(msg: string): void {
+    this.codeStream = undefined;
     this.stage?.replaceChildren(h("p", { class: "plan-wait" }, msg));
   }
 
   private copyActive(): void {
-    if (this.activeText === undefined || !this.copyBtn) return;
+    const text = this.activeExt === "json" && this.activeFormatted && !this.showRaw ? this.activeFormatted : this.activeText;
+    if (text === undefined || !this.copyBtn) return;
     const btn = this.copyBtn;
-    navigator.clipboard.writeText(this.activeText).then(
+    navigator.clipboard.writeText(text).then(
       () => {
         btn.replaceChildren(icon("check"));
         btn.setAttribute("aria-pressed", "true");
