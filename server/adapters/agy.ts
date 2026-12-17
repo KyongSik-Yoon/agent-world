@@ -207,6 +207,7 @@ export const agyReader: LogReader<LogSummary> = {
         s.open.clear();
         s.agyAsk = undefined;
         s.replyHead = undefined;
+        s.replyHeadPositions = undefined;
         break;
       }
       case "CHECKPOINT": {
@@ -214,6 +215,7 @@ export const agyReader: LogReader<LogSummary> = {
         // 사람이 친 `/compact` 의 끝이면 그 턴도 끝났다 — 그 자리를 남겨 화면이 알리게 한다.
         s.compacted = true;
         s.replyHead = undefined;
+        s.replyHeadPositions = undefined;
         // 요약은 응답이 아니다 — 마지막 응답은 요약 전의 것으로 두고 활동 줄에만 원문을 단다.
         const summary = checkpointSummary(content);
         pushActivity(s, "compact", "", summary, at);
@@ -233,16 +235,20 @@ export const agyReader: LogReader<LogSummary> = {
         const total = (num(row.input_tokens) ?? 0) + (num(row.cache_read_tokens) ?? 0);
         if (total > 0) s.contextTokens = total;
         if (str(row.thinking)) pushActivity(s, "thinking", "", "", at);
-        const reply = content.trim() ? (s.replyHead ? `${s.replyHead}\n\n${content.trim()}` : content) : s.replyHead;
-        if (content.trim()) {
-          setReply(s, reply!);
+        const trimmed = content.trim();
+        const reply = trimmed ? (s.replyHead ? `${s.replyHead}\n\n${trimmed}` : content) : s.replyHead;
+        const positions = trimmed ? [...(s.replyHeadPositions ?? []), pos] : s.replyHeadPositions;
+        if (trimmed) {
+          setReply(s, reply!, positions);
           // 활동에는 이 행의 글만 적는다 — 원문은 행의 자리로 다시 읽는다.
           pushActivity(s, "text", "", content, at);
         }
         const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
         // 답을 쓰면서 체크리스트만 고친 응답은 일을 한 것이 아니라, 답이 거기서 끝나지 않는다. AGY 는 흔히 본문을 그 호출과 함께
         // 쓰고 맺는 한 줄을 다음 응답으로 따로 적는다 — 화면에는 한 답으로 이어져 보이므로 마지막 응답도 이어 붙인다.
-        s.replyHead = calls.length > 0 && calls.every((call) => isRecord(call) && call.name === BOOKKEEPING) ? reply : undefined;
+        const keepHead = calls.length > 0 && calls.every((call) => isRecord(call) && call.name === BOOKKEEPING);
+        s.replyHead = keepHead ? reply : undefined;
+        s.replyHeadPositions = keepHead ? positions : undefined;
         // 결과 행을 호출과 짝지을 id 가 없어서, 가장 최근 응답이 부른 도구들을 "지금 기다리는 것"으로 둔다.
         s.open.clear();
         s.agyAsk = undefined;

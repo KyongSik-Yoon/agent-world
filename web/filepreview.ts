@@ -17,12 +17,57 @@ const CHUNK_LINES = 300;
 const LOADING_DELAY_MS = 120;
 /** 에이전트·응답별 검증 완료 파일 목록 캐시 상한. */
 const REPLY_FILES_CACHE_MAX = 32;
+/** 에이전트·잘린 응답별 전문 캐시 상한. */
+const FULL_REPLY_CACHE_MAX = 32;
 
 const replyFilesCache = new Map<string, ReplyFileEntry[]>();
 const replyFilesInFlight = new Map<string, Promise<ReplyFileEntry[]>>();
+const fullReplyCache = new Map<string, string>();
+const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
 
 function replyCacheKey(agentId: string, reply: string): string {
   return `${agentId}\u0000${reply.length}\u0000${reply}`;
+}
+
+function rememberFullReply(agentId: string, clippedReply: string, fullText: string): void {
+  const key = replyCacheKey(agentId, clippedReply);
+  fullReplyCache.delete(key);
+  fullReplyCache.set(key, fullText);
+  if (fullReplyCache.size > FULL_REPLY_CACHE_MAX) {
+    const oldest = fullReplyCache.keys().next().value;
+    if (oldest !== undefined) fullReplyCache.delete(oldest);
+  }
+}
+
+/** 이미 서버에서 받아 온 마지막 응답 전문 캐시 조회(없으면 undefined). */
+export function getCachedFullReply(agentId: string, clippedReply: string): string | undefined {
+  if (!agentId || !clippedReply) return undefined;
+  return fullReplyCache.get(replyCacheKey(agentId, clippedReply));
+}
+
+/** 잘린 마지막 응답의 전문을 `/api/reply`에서 1회만 조회해 캐시한다(동시 요청 중복 제거). */
+export function ensureFullReply(agentId: string, clippedReply: string): Promise<string | undefined> {
+  if (!agentId || !clippedReply) return Promise.resolve(undefined);
+  const key = replyCacheKey(agentId, clippedReply);
+  const cached = fullReplyCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = fullReplyInFlight.get(key);
+  if (pending) return pending;
+  const req = get<{ text?: string; truncated?: boolean }>(`/api/reply?agent=${encodeURIComponent(agentId)}`)
+    .then((res) => {
+      const text = typeof res.text === "string" && res.text.length > 0 ? res.text : clippedReply;
+      rememberFullReply(agentId, clippedReply, text);
+      return text;
+    })
+    .catch(() => {
+      rememberFullReply(agentId, clippedReply, clippedReply);
+      return clippedReply;
+    })
+    .finally(() => {
+      fullReplyInFlight.delete(key);
+    });
+  fullReplyInFlight.set(key, req);
+  return req;
 }
 
 function rememberReplyFiles(agentId: string, reply: string, files: ReplyFileEntry[]): void {

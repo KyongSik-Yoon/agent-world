@@ -735,6 +735,17 @@ const listen = (at: number) =>
         }
       }),
     },
+    // 마지막 응답 전문 — 스냅샷에는 8,000자까지만 싣고, 잘렸을 때만 로그에서 원문을 다시 읽는다.
+    "/api/reply": {
+      GET: guarded(async (req) => {
+        try {
+          const reply = await world.replyText(new URL(req.url).searchParams.get("agent") ?? "");
+          return reply ? json(reply) : json({ error: say(L("마지막 응답이 없습니다.", "No last reply found."), langOf(req)) }, 404);
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
     // 마지막 응답에 언급된 로컬 파일 목록과 미리보기 — 스냅샷에 싣지 않고 클릭할 때만 검증해 읽는다.
     "/api/reply-files": {
       GET: guarded(async (req) => {

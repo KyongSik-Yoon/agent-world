@@ -11,7 +11,9 @@ import { isLineStart, type LogReader, readLineAt, readRangeFrom } from "./tail.t
 export const MAX_RECENT = 16;
 const MAX_ACTIVITY_CHARS = 220;
 const MAX_PROMPT_CHARS = 4000;
-const MAX_REPLY_CHARS = 8000;
+export const MAX_REPLY_CHARS = 8000;
+/** 마지막 응답 전문(`/api/reply`)을 보여 줄 때의 상한. */
+export const MAX_FULL_REPLY_CHARS = 128 * 1024;
 const MAX_COMMAND_OUTPUT_CHARS = 4000;
 /** 활동 하나의 원문을 보여 줄 때의 상한. */
 const MAX_DETAIL_CHARS = 64 * 1024;
@@ -40,8 +42,14 @@ export interface LogSummary {
    */
   lastCommand?: { text: string; at: string; output?: string };
   lastReply?: string;
+  /** 마지막 응답이 MAX_REPLY_CHARS 에서 잘렸는지. */
+  lastReplyTruncated?: boolean;
+  /** 마지막 응답을 이루는 로그 행의 바이트 위치들(보통 1개, AGY bookkeeping 이어붙이기는 여러 개). */
+  lastReplyPositions?: number[];
   /** 아직 끝나지 않은 응답의 앞부분(AGY). 다음 응답 글이 여기에 이어 붙는다. */
   replyHead?: string;
+  /** replyHead 를 이루는 로그 행의 바이트 위치들(AGY). */
+  replyHeadPositions?: number[];
   /** 모델이 아직 일하는 중으로 보이는지(사용자 입력 직후이거나 도구 호출이 열려 있음). */
   turnOpen: boolean;
   /** 모델 응답 행을 하나라도 봤는지 — 꼬리 창을 더 키울지 판단한다. */
@@ -86,6 +94,8 @@ export interface LogSummary {
   row?: { pos: number; nth: number };
   /** 원문을 다시 읽을 때만: 이 행의 nth 번째 활동의 원문을 여기에 받는다. */
   capture?: { nth: number; text?: string; at?: string };
+  /** 마지막 응답 전문을 다시 읽을 때만 true — setReply 가 MAX_FULL_REPLY_CHARS 상한을 쓴다. */
+  captureReply?: boolean;
   /** recent 보관 상한 재정의(과거 청크 페이지네이션 시 제한을 풀기 위해 사용). */
   maxRecent?: number;
   /** 현재 청크 앞머리에서 아직 도구 행을 만나지 못한 채 도구 실패 결과만 나온 경우(역방향 청크 경계 전파용). */
@@ -244,8 +254,15 @@ export function setPrompt(s: LogSummary, text: string): void {
   s.lastPrompt = clip(text.trim(), MAX_PROMPT_CHARS);
 }
 
-export function setReply(s: LogSummary, text: string): void {
-  s.lastReply = clip(text.trim(), MAX_REPLY_CHARS);
+export function setReply(s: LogSummary, text: string, positions?: number[]): void {
+  const trimmed = text.trim();
+  const limit = s.captureReply ? MAX_FULL_REPLY_CHARS : MAX_REPLY_CHARS;
+  const clipped = clip(trimmed, limit);
+  s.lastReply = clipped;
+  s.lastReplyTruncated = clipped !== trimmed || undefined;
+  if (positions && positions.length > 0) s.lastReplyPositions = positions;
+  else if (s.row) s.lastReplyPositions = [s.row.pos];
+  else s.lastReplyPositions = undefined;
 }
 
 // 터미널의 색·굵기 표시(`/context` 의 결과에 섞여 온다).
@@ -326,6 +343,33 @@ export async function activityText(path: string, reader: LogReader<LogSummary>, 
   s.capture = { nth: Number(m[2]) };
   reader.feed(s, row, pos);
   return s.capture.text !== undefined && s.capture.at === at ? s.capture.text : undefined;
+}
+
+/**
+ * 마지막 응답을 이루는 로그 행(들)을 다시 읽어 MAX_FULL_REPLY_CHARS 상한으로 전문을 복원한다.
+ * 서버 메모리에 긴 응답 전문을 상주시키지 않고 요청 시에만 읽는다.
+ */
+export async function readFullReply(
+  path: string,
+  reader: LogReader<LogSummary>,
+  positions: readonly number[],
+): Promise<{ text: string; truncated: boolean } | undefined> {
+  if (positions.length === 0) return undefined;
+  const s = reader.init();
+  s.captureReply = true;
+  for (const pos of positions) {
+    const line = await readLineAt(path, pos);
+    if (line === undefined) return undefined;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    reader.feed(s, row, pos);
+  }
+  if (s.lastReply === undefined) return undefined;
+  return { text: s.lastReply, truncated: s.lastReplyTruncated === true };
 }
 
 const PAGE_CHUNK_BYTES = 128 * 1024;

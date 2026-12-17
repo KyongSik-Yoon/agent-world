@@ -22,7 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
-import { ensureReplyFiles, getCachedReplyFiles } from "./filepreview.ts";
+import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
@@ -389,8 +389,11 @@ export class PlanReader {
     dlg.showModal();
     // 글에 초점을 둔다 — 화살표·PageDown·Space 로 바로 굴릴 수 있다.
     body.focus();
-    if (kind === "reply" && typeof stamp === "string") this.applyReply(stamp);
-    else if (kind === "activity" && activity) {
+    if (kind === "reply" && typeof stamp === "string") {
+      const full = a.lastReplyTruncated ? getCachedFullReply(a.id, stamp) : undefined;
+      this.applyReply(full ?? stamp, stamp);
+      if (a.lastReplyTruncated && full === undefined) this.loadFullReply(a.id, stamp);
+    } else if (kind === "activity" && activity) {
       if (activity.initialText !== undefined) this.applyActivity(activity.initialText);
       else this.loadActivity(a.id, activity);
     } else if (typeof stamp === "number") this.load(stamp);
@@ -538,8 +541,9 @@ export class PlanReader {
     const dy = at && body ? at.getBoundingClientRect().top - body.getBoundingClientRect().top : 0;
     if (this.pendingReply !== undefined) {
       const pending = this.pendingReply;
+      const stamp = typeof this.at === "string" ? this.at : pending;
       this.clearReplyTimer();
-      this.stageReply(pending);
+      this.stageReply(pending, stamp);
       this.replyRenderedAt = performance.now();
     } else {
       this.clearReplyTimer();
@@ -990,8 +994,11 @@ export class PlanReader {
       if (this.locked) return;
     }
     if (stamp !== this.at) {
-      if (this.kind === "reply" && typeof stamp === "string") this.applyReply(stamp);
-      else if (typeof stamp === "number") this.load(stamp);
+      if (this.kind === "reply" && typeof stamp === "string") {
+        const full = agent.lastReplyTruncated ? getCachedFullReply(agent.id, stamp) : undefined;
+        this.applyReply(full ?? stamp, stamp);
+        if (agent.lastReplyTruncated && full === undefined) this.loadFullReply(agent.id, stamp);
+      } else if (typeof stamp === "number") this.load(stamp);
     }
   }
 
@@ -1002,17 +1009,18 @@ export class PlanReader {
   }
 
   /** 마지막 응답 원문과 초안 판 지문·줄 수 표시를 최신 텍스트로 맞춘다. */
-  private stageReply(text: string): boolean {
+  private stageReply(text: string, stamp: string = text): boolean {
     const prev = this.plan?.text;
     const again = prev !== undefined;
-    const grew = prev !== undefined && text.startsWith(prev);
+    const prevPrefix = prev?.endsWith("…") ? prev.slice(0, -1) : prev;
+    const grew = prev !== undefined && (text.startsWith(prev) || (prevPrefix !== undefined && prevPrefix.length > 0 && text.startsWith(prevPrefix)));
     if (grew) {
       const existing = this.drafts.get(this.draftKey());
       if (existing && existing.rev === replyFingerprint(prev)) existing.rev = replyFingerprint(text);
     } else if (again) {
       this.pick = undefined;
     }
-    this.at = text;
+    this.at = stamp;
     this.plan = { name: "", text, at: Date.now() };
     if (this.file) {
       const src = lines(text);
@@ -1025,7 +1033,7 @@ export class PlanReader {
   }
 
   /** 스냅샷에 실린 마지막 응답을 창에 반영한다. 스트리밍으로 뒤에 이어 붙는 중이면 앞줄에 단 댓글과 선택을 그대로 두고, 350ms 이내 갱신은 한 번으로 병합한다. */
-  private applyReply(text: string): void {
+  private applyReply(text: string, stamp: string = text): void {
     const { dlg, body, file } = this;
     if (!dlg || !body || !file) return;
     const base = this.pendingReply ?? this.plan?.text;
@@ -1034,27 +1042,40 @@ export class PlanReader {
     if (again && grew) {
       const wait = REPLY_THROTTLE_MS - (performance.now() - this.replyRenderedAt);
       if (wait > 0) {
-        this.at = text;
+        this.at = stamp;
         this.pendingReply = text;
         if (this.replyTimer === undefined) {
           this.replyTimer = setTimeout(() => {
             const next = this.pendingReply;
+            const nextStamp = typeof this.at === "string" ? this.at : next;
             this.clearReplyTimer();
-            if (next !== undefined && this.dlg === dlg) this.commitReply(next);
+            if (next !== undefined && nextStamp !== undefined && this.dlg === dlg) this.commitReply(next, nextStamp);
           }, wait);
         }
         return;
       }
     }
     this.clearReplyTimer();
-    this.commitReply(text);
+    this.commitReply(text, stamp);
   }
 
-  private commitReply(text: string): void {
-    const again = this.stageReply(text);
+  private commitReply(text: string, stamp: string = text): void {
+    const again = this.stageReply(text, stamp);
     this.render(again);
     this.updateFoot();
     this.replyRenderedAt = performance.now();
+  }
+
+  private loadFullReply(agentId: string, stamp: string): void {
+    const { dlg } = this;
+    if (!dlg) return;
+    void ensureFullReply(agentId, stamp).then((full) => {
+      if (this.dlg !== dlg || this.kind !== "reply" || this.agentId !== agentId || this.at !== stamp) return;
+      if (full && full !== this.plan?.text) {
+        this.clearReplyTimer();
+        this.commitReply(full, stamp);
+      }
+    });
   }
 
   /** 답을 적던 글이 다른 곳에서 답해졌다: 단추와 글 칸을 잠그고 그렇다고 적는다. 읽던 글과 적던 것은 남긴다. */

@@ -26,7 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { ensureReplyFiles, getCachedReplyFiles } from "./filepreview.ts";
+import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -2009,16 +2009,27 @@ export class DetailPanel {
   }
 
   private textSection(title: string, text: string, key: "prompt" | "reply", agent?: AgentView): HTMLElement {
-    const long = text.length > 420 || text.split("\n").length > 8;
     const isReply = key === "reply" && agent !== undefined;
-    let verified = isReply ? getCachedReplyFiles(agent.id, text) : undefined;
-    if (isReply && verified === undefined) {
-      const candidates = extractReplyFiles(text);
+    const truncated = isReply && agent.lastReplyTruncated === true;
+    const fullReply = truncated ? getCachedFullReply(agent.id, text) : undefined;
+    if (truncated && fullReply === undefined && (this.open[key] || agent.status !== "working")) {
+      const agentId = agent.id;
+      void ensureFullReply(agentId, text).then(() => {
+        const latest = this.latestAgent(agent);
+        if (latest.id === agentId && latest.lastReply === text) this.rerender();
+      });
+    }
+    const displayText = fullReply ?? text;
+    const long = displayText.length > 420 || displayText.split("\n").length > 8;
+    const replyReady = !truncated || fullReply !== undefined;
+    let verified = isReply ? getCachedReplyFiles(agent.id, displayText) : undefined;
+    if (isReply && verified === undefined && replyReady) {
+      const candidates = extractReplyFiles(displayText);
       if (candidates.length === 0) {
         verified = [];
       } else if (agent.status !== "working") {
         const agentId = agent.id;
-        void ensureReplyFiles(agentId, text).then(() => {
+        void ensureReplyFiles(agentId, displayText).then(() => {
           const latest = this.latestAgent(agent);
           if (latest.id === agentId && latest.lastReply === text) this.rerender();
         });
@@ -2027,11 +2038,11 @@ export class DetailPanel {
     const verifiedSig = isReply ? (verified === undefined ? "pending" : verified.map((f) => f.path).join("\u0000")) : "";
     // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 섹션을 통째로 다시 쓴다 — setBody 가 그 노드를
     // 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${verifiedSig}\n${text}`;
+    const stamp = `${agent?.id ?? ""}\n${title}\n${this.open[key]}\n${verifiedSig}\n${displayText}`;
     const made = this.sectionOf[key];
     if (made?.stamp === stamp) return made.el;
     const allowedLinks = isReply && verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
-    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(text, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
+    const box = h("div", { class: long && !this.open[key] ? "prose clamp" : "prose" }, prose(displayText, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
     if (isReply) box.dataset.fileAgent = agent.id;
     const head = h("h3", {}, title);
     if (isReply) {
@@ -2052,7 +2063,19 @@ export class DetailPanel {
         }),
       );
     }
-    head.append(this.button(t("복사"), () => this.copy(text, title), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }));
+    head.append(
+      this.button(
+        t("복사"),
+        () => {
+          if (truncated && fullReply === undefined) {
+            void ensureFullReply(agent.id, text).then((loaded) => this.copy(loaded ?? text, title));
+            return;
+          }
+          this.copy(displayText, title);
+        },
+        { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") },
+      ),
+    );
     if (long) {
       head.append(
         this.button(this.open[key] ? t("접기") : t("펼치기"), () => {

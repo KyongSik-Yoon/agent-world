@@ -214,6 +214,7 @@ function fullAgentView(): Required<AgentView> {
     lastCommandOutput: "ok",
     queued: ["다음 지시"],
     lastReply: "완료했습니다.",
+    lastReplyTruncated: false,
     logUpdatedAt: 9999,
     statusSince: 8888,
     subagents: 2,
@@ -286,6 +287,7 @@ describe("sameAgentView", () => {
       ["lastCommandOutput", (v) => (v.lastCommandOutput = "err")],
       ["queued", (v) => (v.queued = ["다른 지시"])],
       ["lastReply", (v) => (v.lastReply = "다른 응답")],
+      ["lastReplyTruncated", (v) => (v.lastReplyTruncated = true)],
       ["statusSince", (v) => (v.statusSince = 8889)],
       ["subagents", (v) => (v.subagents = 3)],
     ];

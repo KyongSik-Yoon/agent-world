@@ -27,7 +27,7 @@ import { findReview, readReview } from "./review.ts";
 import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
-import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, refOf, refPos, type LogSummary } from "./summary.ts";
+import { activityText, currentPending, markCut, oneLine, readActivitiesBefore, readFullReply, refOf, refPos, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
 import { UsageWatch } from "./usage.ts";
 
@@ -522,6 +522,7 @@ export class World {
     const queued = s.queued?.filter((q) => q.trim() && !q.trimStart().startsWith("<"));
     view.queued = queued?.length ? queued : undefined;
     view.lastReply = s.lastReply;
+    view.lastReplyTruncated = s.lastReplyTruncated;
     view.compaction = s.compaction;
     view.summarized = s.compacted || undefined;
     const reviewAt = s.review ? Date.parse(s.review.at) : NaN;
@@ -614,7 +615,7 @@ export class World {
       summary = undefined;
       harnessTitle = undefined;
       view.recent = [];
-      view.activity = view.lastPrompt = view.lastReply = view.lastCommandOutput = view.pending = view.queued = undefined;
+      view.activity = view.lastPrompt = view.lastReply = view.lastReplyTruncated = view.lastCommandOutput = view.pending = view.queued = undefined;
       view.contextTokens = view.review = view.reviewSent = view.doc = view.artifact = view.artifactReport = view.artifactAnswered = undefined;
       view.docName = view.summarized = undefined;
     }
@@ -1492,25 +1493,44 @@ export class World {
     return entry && mark ? readReview(entry.path, mark) : undefined;
   }
 
-  private replyFileContext(agentId: string): ReplyFileContext | undefined {
+  /** 마지막 응답 전문. 스냅샷 상한(8,000자)에서 잘렸을 때만 로그 행을 다시 읽어 복원한다. */
+  async replyText(agentId: string): Promise<{ text: string; truncated: boolean } | undefined> {
+    const key = this.logOf.get(agentId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    const s = entry?.tail.state;
+    if (!entry || !s?.lastReply) {
+      const fallback = this.replyFileContexts.get(agentId)?.lastReply;
+      return fallback ? { text: fallback, truncated: false } : undefined;
+    }
+    if (!s.lastReplyTruncated || !s.lastReplyPositions?.length) {
+      return { text: s.lastReply, truncated: false };
+    }
+    const full = await readFullReply(entry.path, entry.harness.reader, s.lastReplyPositions);
+    const prefix = s.lastReply.endsWith("…") ? s.lastReply.slice(0, -1) : s.lastReply;
+    if (full && full.text.startsWith(prefix)) return full;
+    return { text: s.lastReply, truncated: true };
+  }
+
+  private async replyFileContext(agentId: string): Promise<ReplyFileContext | undefined> {
     const cached = this.replyFileContexts.get(agentId);
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
-    const lastReply = entry?.tail.state.lastReply ?? cached?.lastReply;
-    const cwd = cached?.cwd ?? entry?.tail.state.cwd;
+    const s = entry?.tail.state;
+    const lastReply = s?.lastReplyTruncated ? (await this.replyText(agentId))?.text : (s?.lastReply ?? cached?.lastReply);
+    const cwd = cached?.cwd ?? s?.cwd;
     if (!cwd || !lastReply) return undefined;
     return { cwd, repoRoot: cached?.repoRoot, lastReply };
   }
 
   /** 마지막 응답에 언급된 파일 중 실존·허용된 파일 목록. */
   async replyFiles(agentId: string) {
-    const ctx = this.replyFileContext(agentId);
+    const ctx = await this.replyFileContext(agentId);
     return ctx ? listReplyFiles(ctx) : [];
   }
 
   /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. */
   async replyFile(agentId: string, path: string): Promise<ReadReplyFileResult | null> {
-    const ctx = this.replyFileContext(agentId);
+    const ctx = await this.replyFileContext(agentId);
     return ctx ? readReplyFile(ctx, path) : null;
   }
 
