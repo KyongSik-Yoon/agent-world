@@ -55,4 +55,43 @@ describe("termimages", () => {
     expect(ids.size).toBe(0);
     expect(totals.get("wFB:p1\0rgb(21,254,180)")).toBe(2);
   });
+
+  test("사용자 프롬프트 바로 위에 출력된 테두리 없는 Kitty 이미지와 아래 ⎿ [Image #15] 상자 이미지 모두 같은 번호에 묶인다", () => {
+    const ids = new Map<string, number>();
+    const totals = new Map<string, number>();
+    const lines = [
+      "✻ Churned for 4m 27s · done 3:35 PM",
+      "  8 commands",
+      "",
+      `\x1b[0m\x1b[38;2;21;254;184m${IMAGE_CELL}\u0305\u0305${IMAGE_CELL}\u0305\u030D`,
+      `\x1b[0m\x1b[38;2;21;254;184m${IMAGE_CELL}\u034B\u0305${IMAGE_CELL}\u034B\u030D`,
+      "",
+      "\x1b[0m\x1b[38;2;50;100;235m▌\x1b[0m 이번엔 되더라 근데 터미널의 응답을 오면 알려준다더니",
+      "\x1b[0m\x1b[38;2;120;120;120m  ⎿ \xa0\x1b[0m[Image #15]",
+      "  \x1b[0m\x1b[38;2;120;120;120m╭───────────────────────────╮\x1b[0m",
+      `  │\x1b[38;2;21;254;183m${IMAGE_CELL}\u0305\u0305${IMAGE_CELL}\u0305\u030D\x1b[0m│`,
+      `  │\x1b[38;2;21;254;183m${IMAGE_CELL}\u033F\u0305${IMAGE_CELL}\u033F\u030D\x1b[0m│`,
+      "  \x1b[0m\x1b[38;2;120;120;120m╰───────────────────────────╯\x1b[0m",
+    ];
+    bindKittyImageLabels("wFB:p1", lines, ids, totals);
+    expect(ids.get("wFB:p1\0rgb(21,254,184)")).toBe(15);
+    expect(totals.get("wFB:p1\0rgb(21,254,184)")).toBe(11);
+    expect(ids.get("wFB:p1\0rgb(21,254,183)")).toBe(15);
+    expect(totals.get("wFB:p1\0rgb(21,254,183)")).toBe(8);
+  });
+
+  test("턴 경계(✻ ...) 너머의 이전 미매칭 Kitty 이미지는 다음 턴의 [Image #15] 에 잘못 묶이지 않는다", () => {
+    const ids = new Map<string, number>();
+    const totals = new Map<string, number>();
+    const lines = [
+      `\x1b[0m\x1b[38;2;21;254;180m${IMAGE_CELL}\u0305\u0305`,
+      "✻ Churned for 1m · done 3:35 PM",
+      "▌ 다음 질문",
+      "  ⎿ [Image #15]",
+      `  │\x1b[38;2;21;254;183m${IMAGE_CELL}\u0305\u0305\x1b[0m│`,
+    ];
+    bindKittyImageLabels("wFB:p1", lines, ids, totals);
+    expect(ids.has("wFB:p1\0rgb(21,254,180)")).toBe(false);
+    expect(ids.get("wFB:p1\0rgb(21,254,183)")).toBe(15);
+  });
 });

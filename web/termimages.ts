@@ -65,9 +65,12 @@ export function parseKittyLine(raw: string): { id: string; row: number } | null 
   return { id, row };
 }
 
+const TURN_BOUNDARY_RE = /^\s*(?:✻|⏺|[*•] (?:Churned|Sautéed|Brewed|Cooked|Baked|Worked|Thought))/;
+const MAX_PRE_PROMPT_GAP = 8;
+
 /**
- * 화면 줄들에서 `[Image #N]` 라벨과 바로 아래 Kitty 자리표시자 블록을 짝지어 `id → N` 및 `id → 총 줄 수` 맵을 갱신한다.
- * 라벨이 화면 위로 스크롤되어 사라져도 앞서 기억한 매핑을 유지한다.
+ * 화면 줄들에서 `[Image #N]` 라벨과 바로 아래(또는 사용자 프롬프트 직전) Kitty 자리표시자 블록을 짝지어
+ * `id → N` 및 `id → 총 줄 수` 맵을 갱신한다. 라벨이 화면 위로 스크롤되어 사라져도 앞서 기억한 매핑을 유지한다.
  */
 export function bindKittyImageLabels(
   paneId: string,
@@ -81,6 +84,7 @@ export function bindKittyImageLabels(
   let fallbackGap = 99;
   let activeId = "";
   const seenInScan = new Set<string>();
+  const unboundAbove: { key: string; endLine: number }[] = [];
 
   for (let i = 0; i < scanLines.length; i += 1) {
     const raw = scanLines[i]!;
@@ -100,8 +104,12 @@ export function bindKittyImageLabels(
             imageIds.set(key, pendingNums.shift()!);
           } else if (fallbackNums.length > 0 && fallbackGap <= 4 && !imageIds.has(key)) {
             imageIds.set(key, fallbackNums.shift()!);
+          } else if (!imageIds.has(key)) {
+            unboundAbove.push({ key, endLine: i });
           }
         }
+      } else if (unboundAbove.length > 0 && unboundAbove[unboundAbove.length - 1]!.key === key) {
+        unboundAbove[unboundAbove.length - 1]!.endLine = i;
       }
       pendingGap = 0;
       fallbackGap = 0;
@@ -109,8 +117,17 @@ export function bindKittyImageLabels(
     }
 
     activeId = "";
+    const plain = raw.includes("\x1b") ? raw.replace(STRIP_ANSI, "") : raw;
+    if (unboundAbove.length > 0) {
+      if (TURN_BOUNDARY_RE.test(plain)) {
+        unboundAbove.length = 0;
+      } else {
+        while (unboundAbove.length > 0 && i - unboundAbove[0]!.endLine > MAX_PRE_PROMPT_GAP) {
+          unboundAbove.shift();
+        }
+      }
+    }
     if (raw.includes("[Image #")) {
-      const plain = raw.includes("\x1b") ? raw.replace(STRIP_ANSI, "") : raw;
       const nums: number[] = [];
       IMAGE_LABEL_RE.lastIndex = 0;
       for (const m of plain.matchAll(IMAGE_LABEL_RE)) {
@@ -119,6 +136,12 @@ export function bindKittyImageLabels(
       }
       if (nums.length > 0) {
         if (ATTACH_LINE_RE.test(plain)) {
+          // Claude Code 가 사용자 프롬프트(`▌ ...`) 바로 위에 테두리 없는 Kitty 미리보기(다른 ID)를
+          // 먼저 출력하고 아래에 `⎿ [Image #N]` + 상자 썸네일을 출력하는 경우, 앞선 미매칭 블록도 같은 번호에 묶는다.
+          for (let k = 0; k < nums.length && unboundAbove.length > 0; k += 1) {
+            const prev = unboundAbove.shift()!;
+            if (!imageIds.has(prev.key)) imageIds.set(prev.key, nums[k]!);
+          }
           pendingNums = nums;
           pendingGap = 0;
         } else {
