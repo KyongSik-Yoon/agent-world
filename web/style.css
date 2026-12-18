@@ -3828,6 +3828,11 @@ button.aq-opt:focus-visible {
   cursor: pointer;
 }
 
+/* 손가락 화면에만 내놓는 키(Y). */
+.quick button.touch {
+  display: none;
+}
+
 .quick button:hover {
   background: var(--soft-2);
   color: var(--ink);
@@ -4997,10 +5002,18 @@ dialog.dlg .warn {
     opacity: 1;
   }
 
-  /* 손가락으로 누를 크기를 지키려고 키를 다섯 개씩 두 줄로 세운다. */
-  .quick .keys {
+  /* 손가락으로 누를 크기를 지키려고 여섯 칸씩 두 줄로 세운다. 마지막 칸(Y 아래)은 터미널 단추다. */
+  .quick {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
+  }
+
+  .quick .keys {
+    display: contents;
+  }
+
+  .quick button.touch {
+    display: block;
   }
 
   .quick button,
@@ -5010,12 +5023,9 @@ dialog.dlg .warn {
     font-size: 13px;
   }
 
-  /* 터미널 단추는 키 두 줄의 높이를 다 쓴다 — 둘째 줄 끝에 빈자리가 남지 않게. */
-  .quick button.wide {
-    height: auto;
-    flex-direction: column;
-    gap: 3px;
-    padding: 0 12px;
+  /* 터미널 단추도 키 한 칸이라 글자 없이 아이콘만 둔다. */
+  .quick button.wide span {
+    display: none;
   }
 
   .quick button.wide .ico {
