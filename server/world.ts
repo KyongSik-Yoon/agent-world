@@ -1600,6 +1600,17 @@ export class World {
     return undefined;
   }
 
+  /** Claude Code pane 의 현재 세션 로그 경로. 추적 중이 아니면 herdr 스냅샷에서 sessionId 를 해석한다. */
+  async claudeLogPath(paneId: string): Promise<string | undefined> {
+    const key = this.logOf.get(paneId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    if (entry?.harness.vendor === "claude") return entry.path;
+    const snap = await herdrSnapshot().catch(() => undefined);
+    const pane = snap?.agents.find((p) => p.pane_id === paneId);
+    const sessionId = pane?.agent_session?.agent === "claude" ? pane.agent_session.value : undefined;
+    return sessionId ? ((await claude.resolve(sessionId)) ?? undefined) : undefined;
+  }
+
   hasPane(paneId: string): Promise<boolean> {
     return this.has("pane", paneId);
   }

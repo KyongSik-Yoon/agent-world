@@ -1,0 +1,92 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { clearTermImageCache, readTermImage } from "./termimage.ts";
+
+const PNG_1X1 = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+]);
+const JPG_STUB = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+let dir = "";
+
+afterEach(async () => {
+  clearTermImageCache();
+  if (dir) {
+    await rm(dir, { recursive: true, force: true });
+    dir = "";
+  }
+});
+
+describe("readTermImage", () => {
+  test("사용자 턴의 단일·복수 [Image #N] 이미지를 순서대로 추출한다", async () => {
+    dir = await mkdtemp(join(tmpdir(), "aw-termimage-"));
+    const log = join(dir, "session.jsonl");
+    const rows = [
+      JSON.stringify({ type: "user", message: { role: "user", content: "이미지 없는 일반 질문" } }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "[Image #2] [Image #3] 두 장 확인해 줘" },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1.toString("base64") } },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPG_STUB.toString("base64") } },
+          ],
+        },
+      }),
+      // api-request-blob 은 무시한다
+      JSON.stringify({
+        type: "api-request-blob",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "[Image #9]" },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1.toString("base64") } },
+          ],
+        },
+      }),
+    ];
+    await writeFile(log, `${rows.join("\n")}\n`);
+
+    const img2 = await readTermImage(log, 2);
+    expect(img2?.mediaType).toBe("image/png");
+    expect(Buffer.from(img2!.bytes)).toEqual(PNG_1X1);
+
+    const img3 = await readTermImage(log, 3);
+    expect(img3?.mediaType).toBe("image/jpeg");
+    expect(Buffer.from(img3!.bytes)).toEqual(JPG_STUB);
+
+    expect(await readTermImage(log, 9)).toBeNull();
+    expect(await readTermImage(log, 99)).toBeNull();
+  });
+
+  test("세션 로그에 새 이미지가 덧붙으면 증분 스캔으로 찾아낸다(queued_command 포함)", async () => {
+    dir = await mkdtemp(join(tmpdir(), "aw-termimage-"));
+    const log = join(dir, "session.jsonl");
+    await writeFile(log, `${JSON.stringify({ type: "user", message: { role: "user", content: "안녕" } })}\n`);
+
+    expect(await readTermImage(log, 14)).toBeNull();
+
+    await appendFile(
+      log,
+      `${JSON.stringify({
+        type: "attachment",
+        attachment: {
+          type: "queued_command",
+          prompt: [
+            { type: "text", text: "[Image #14] 대기열 첨부" },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPG_STUB.toString("base64") } },
+          ],
+        },
+      })}\n`,
+    );
+
+    const img14 = await readTermImage(log, 14);
+    expect(img14?.mediaType).toBe("image/jpeg");
+    expect(Buffer.from(img14!.bytes)).toEqual(JPG_STUB);
+  });
+});

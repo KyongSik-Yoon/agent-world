@@ -40,6 +40,7 @@ import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
 import { ModelError, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
+import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
@@ -866,6 +867,25 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }),
     },
     "/api/term/theme": { GET: guarded(async (req) => json(await termTheme(new URL(req.url).searchParams.get("scheme") === "light" ? "light" : "dark"))) },
+    "/api/term/image": {
+      GET: guarded(async (req) => {
+        const url = new URL(req.url);
+        const paneId = url.searchParams.get("pane") ?? "";
+        const n = Number(url.searchParams.get("n"));
+        if (!paneId || !Number.isInteger(n) || n < 1 || n > 10_000) return json({ error: say(NO_PANE, langOf(req)) }, 400);
+        const logPath = await world.claudeLogPath(paneId);
+        if (!logPath) return new Response(null, { status: 404 });
+        const img = await readTermImage(logPath, n);
+        if (!img) return new Response(null, { status: 404 });
+        return new Response(img.bytes, {
+          headers: {
+            "content-type": img.mediaType,
+            "cache-control": "private, max-age=3600",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }),
+    },
 
     // ── 말 걸기와 키 입력 ────────────────────────────────────────────────────────────────────────
     "/api/file": {

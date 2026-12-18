@@ -11,6 +11,7 @@ import { tapOnPress } from "./haptic.ts";
 import { drawnClass } from "./cells.ts";
 import { type IconName, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
+import { IMAGE_CELL, IMAGE_ORIGIN, TermInlineImages, kittyColorFromRule, kittyRowIndex, openTermShotModal } from "./termimages.ts";
 
 interface TermTheme {
   background: string;
@@ -281,14 +282,6 @@ function charCols(ch: string, prev: number): number {
 function tokenCols(t: string): number {
   return t.length > 1 && t.endsWith(VS16) ? 2 : JOINS.test(t) ? 0 : WIDE.test(t) ? 2 : 1;
 }
-/**
- * 터미널이 그림을 그릴 자리에 채워 두는 글자(kitty 그래픽 프로토콜). 뒤따르는 결합 문자 둘이 그림의 몇째 줄·칸인지를
- * 적는다. 그림 자체는 herdr 가 읽어 주는 화면에 없으므로, 그 자리를 빈칸으로 두고 옅게 칠해 그림이 있음을 알린다.
- */
-const IMAGE_CELL = "\u{10EEEE}";
-/** 그림의 맨 윗줄 첫 칸 — 여기에 "이미지" 라고 적는다. */
-const IMAGE_ORIGIN = "\u0305\u0305";
-
 /** 터미널 입력창의 커서 자리 표식(유니코드 비문자). cells() 가 폭 0 의 막대 요소(.caret)로 바꾼다. */
 const CARET_MARK = "\uFDD0";
 /** kitty 이미지 자리표시 1칸(자리표시 + 뒤따르는 결합 문자들). plainText 가 renderLine 과 같은 공백 1칸으로 바꾼다. */
@@ -303,7 +296,7 @@ export function plainText(raw: string): string {
 }
 
 /** 한 줄 안의 글을 칸에 맞춰 노드로 만든다. */
-function cells(text: string, into: HTMLElement | DocumentFragment): void {
+function cells(text: string, into: HTMLElement | DocumentFragment, rule = ""): void {
   let plain = "";
   const flush = () => {
     if (plain) into.append(plain);
@@ -326,6 +319,7 @@ function cells(text: string, into: HTMLElement | DocumentFragment): void {
     if (cell === IMAGE_CELL) {
       flush();
       const origin = joined === IMAGE_ORIGIN;
+      const rowIdx = kittyRowIndex(joined);
       let width = 1;
       // 같은 줄에 이어지는 자리표시는 한 덩어리로 묶는다.
       while (chars[i] === IMAGE_CELL) {
@@ -334,6 +328,10 @@ function cells(text: string, into: HTMLElement | DocumentFragment): void {
       }
       const image = document.createElement("span");
       image.className = origin ? "img first" : "img";
+      const imgId = kittyColorFromRule(rule);
+      if (imgId) image.setAttribute("data-img-id", imgId);
+      if (rowIdx >= 0) image.setAttribute("data-img-row", String(rowIdx));
+      image.setAttribute("data-img-cols", String(width));
       image.textContent = " ".repeat(width);
       into.append(image);
       continue;
@@ -494,7 +492,9 @@ interface BoxForm {
 
 export function boxForm(group: ReadonlyArray<{ text: string; line: string }>): BoxForm {
   const texts = group.map((r) => r.text);
-  const drop = blankColumns(texts);
+  // Kitty 이미지 자리표시자는 plainText 에서 공백으로 치환되므로, 이미지 상자에서 빈 칸 구간을 떼어 내지 않는다.
+  const hasImage = group.some((r) => r.line.includes(IMAGE_CELL));
+  const drop = hasImage ? null : blankColumns(texts);
   const shown = drop ? texts.map((t) => dropColumns(t, drop)) : texts;
   return {
     lines: drop ? group.map((r) => dropColumns(r.line, drop)) : null,
@@ -557,7 +557,7 @@ function buildRunNodes(spec: RunSpec): ChildNode[] {
     const span = document.createElement("span");
     span.style.cssText = spec.rule;
     if (spec.ownBg) span.style.background = "none";
-    cells(spec.chunk, span);
+    cells(spec.chunk, span, spec.rule);
     return [span];
   }
   if (PLAIN_SAFE.test(spec.chunk)) return [document.createTextNode(spec.chunk)];
@@ -643,7 +643,7 @@ export function patchLine(row: Row, raw: string, start: Style, reflow: boolean):
             (span.firstChild as Text).data = s.chunk;
           } else {
             span.replaceChildren();
-            cells(s.chunk, span);
+            cells(s.chunk, span, s.rule);
           }
         }
         nextRuns[head + k] = { ...s, nodes: p.nodes };
@@ -3206,9 +3206,20 @@ export class TermScreen {
   private untuned = true;
   /** 입력창 커서 위치(좌우 오프셋·화면에 안 보이는 끝 공백) 추적기. */
   private readonly caret = new InputCaret();
+  /** 터미널 인라인 이미지(Kitty 자리표시자 → 세션 로그 원본 이미지 오버레이) 관리자. */
+  private readonly images = new TermInlineImages();
 
   constructor(private readonly options: ScreenOptions = {}) {
     this.el.className = "term";
+    this.el.addEventListener("click", (e) => {
+      const clip = (e.target as Element | null)?.closest?.(".term-shot-clip") as HTMLElement | null;
+      if (!clip) return;
+      if (window.getSelection()?.toString()) return;
+      e.stopPropagation();
+      const url = clip.dataset.shotUrl;
+      const num = Number(clip.dataset.shotNum);
+      if (url) openTermShotModal(url, Number.isFinite(num) && num > 0 ? num : undefined);
+    });
     this.lastTail = options.tail;
     this.flow = options.tail !== undefined;
     // 폭이 바뀌면 상태줄을 줄여 넣을지 펴서 접을지 다시 정한다(상세창 폭을 끌어 바꿀 때).
@@ -3599,10 +3610,12 @@ export class TermScreen {
     this.gridded = false;
     this.footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
     this.savedTop = 0;
+    this.images.clearOverlays();
     this.el.replaceChildren();
   }
 
   private resetMessage(message: string): void {
+    this.images.clearOverlays();
     this.rows = [];
     this.rowCache.clear();
     this.rawRows = 0;
@@ -3914,6 +3927,7 @@ export class TermScreen {
       for (const r of bottomRows) nodes.push(r.node);
       const changed = syncChildren(this.el, nodes);
       const dirty = changed || leftChanged || rightChanged;
+      this.images.sync(this.paneId, raw, [...topRows, ...view.leftRows, ...view.rightRows, ...bottomRows], () => this.redraw());
       if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
       if (this.pinned && dirty && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return dirty;
@@ -3928,6 +3942,7 @@ export class TermScreen {
       const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
+      this.images.sync(this.paneId, raw, m.rows, () => this.redraw());
       if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
       if (this.pinned && changed && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return changed || m.patched;
@@ -4222,6 +4237,7 @@ export class TermScreen {
     const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
     const changed = syncChildren(this.el, rows.map((r) => r.node));
+    this.images.sync(this.paneId, whole.map((w) => w.line), rows, () => this.redraw());
     // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없거나 이미 맨 아래면 scrollTop 쓰기를 생략한다.
     if ((changed || patched) && (tail || this.back === 0 ? this.pinned : stick)) {
       if (this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop > 1) this.el.scrollTop = this.el.scrollHeight;
@@ -5044,6 +5060,7 @@ export class TermMouse {
       selected: selected(),
     });
     el.addEventListener("pointerdown", (e) => {
+      if ((e.target as Element | null)?.closest?.(".term-shot-clip")) return;
       this.touchClick = false;
       if (clicks.press(press(e))) window.getSelection()?.removeAllRanges();
     });
@@ -5052,6 +5069,7 @@ export class TermMouse {
     });
     el.addEventListener("pointercancel", () => clicks.cancel());
     el.addEventListener("pointerup", (e) => {
+      if ((e.target as Element | null)?.closest?.(".term-shot-clip")) return;
       if (!clicks.release(press(e), performance.now())) return;
       if (!this.wheels || this.screen.scrollback > 0 || !this.armed) return;
       const pos = this.screen.hitCell(e.clientX, e.clientY, this.host.size().cols, this.host.size().rows, e.target);

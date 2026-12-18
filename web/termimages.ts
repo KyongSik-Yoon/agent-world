@@ -1,0 +1,392 @@
+// 터미널 인라인 이미지(Kitty 유니코드 자리표시자) 매칭·캐시·오버레이·확대 모달.
+//
+// herdr pane.read 는 Kitty 그래픽 비트맵을 주지 않고 자리표시자(\u{10EEEE} + 행/열 결합 문자, 전경 RGB = 이미지 ID)만
+// 내려준다. Claude Code 는 직전 줄에 `⎿ [Image #N]` 을 찍고 세션 JSONL 에 같은 순서로 원본 이미지를 저장하므로,
+// 화면의 `[Image #N]` 과 Kitty 이미지 ID 를 짝지어 `/api/term/image` 로 받아와 자리표시자 영역 위에 얹는다.
+import { headers } from "./api.ts";
+import { h, icon } from "./dom.ts";
+import { t } from "./i18n.ts";
+
+/** Kitty 그래픽 프로토콜 유니코드 자리표시자. */
+export const IMAGE_CELL = "\u{10EEEE}";
+/** 그림의 맨 윗줄 첫 칸 결합 문자(행 0 · 열 0). */
+export const IMAGE_ORIGIN = "\u0305\u0305";
+
+/**
+ * Kitty 유니코드 자리표시자 행·열 번호 결합 문자표(앞 64개 — 64줄 높이까지).
+ * 첫째 결합 문자가 0-based 행 번호, 둘째가 열 번호다.
+ */
+const KITTY_DIACRITICS = [
+  "\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F",
+  "\u0346", "\u034A", "\u034B", "\u034C", "\u0350", "\u0351", "\u0352", "\u0357",
+  "\u035B", "\u0363", "\u0364", "\u0365", "\u0366", "\u0367", "\u0368", "\u0369",
+  "\u036A", "\u036B", "\u036C", "\u036D", "\u036E", "\u036F", "\u0483", "\u0484",
+  "\u0485", "\u0486", "\u0487", "\u0592", "\u0593", "\u0594", "\u0595", "\u0597",
+  "\u0598", "\u0599", "\u059C", "\u059D", "\u059E", "\u059F", "\u05A0", "\u05A1",
+  "\u05A8", "\u05A9", "\u05AB", "\u05AC", "\u05AF", "\u05C4", "\u0610", "\u0611",
+  "\u0612", "\u0613", "\u0614", "\u0615", "\u0616", "\u0617", "\u0657", "\u0658",
+];
+
+const KITTY_ROW_MAP = new Map<string, number>(KITTY_DIACRITICS.map((ch, i) => [ch, i]));
+
+/** 결합 문자 문자열에서 Kitty 0-based 행 번호를 꺼낸다. 알 수 없으면 -1. */
+export function kittyRowIndex(joined: string): number {
+  if (!joined) return -1;
+  return KITTY_ROW_MAP.get(joined[0]!) ?? -1;
+}
+
+/** CSS rule 문자열(`color:rgb(...);...`)에서 Kitty 이미지 ID 로 쓰이는 전경색을 꺼낸다. */
+export function kittyColorFromRule(rule: string): string {
+  if (!rule) return "";
+  const m = /(?:^|;)color:([^;]+)/.exec(rule);
+  return m ? m[1]!.trim() : "";
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI_COLOR_BEFORE_IMG = /\x1b\[38;(?:2;(\d+);(\d+);(\d+)|5;(\d+))m/g;
+// eslint-disable-next-line no-control-regex
+const STRIP_ANSI = /\x1b\[[0-9;:]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+const IMAGE_LABEL_RE = /\[Image #(\d+)\]/g;
+const ATTACH_LINE_RE = /^\s*(?:⎿|└|\[Image #\d+\])/;
+
+/** ANSI 줄에서 첫 번째 `\u{10EEEE}` 의 Kitty 이미지 ID(전경색 문자열)와 0-based 행 번호를 읽는다. */
+export function parseKittyLine(raw: string): { id: string; row: number } | null {
+  const at = raw.indexOf(IMAGE_CELL);
+  if (at < 0) return null;
+  let id = "";
+  ANSI_COLOR_BEFORE_IMG.lastIndex = 0;
+  for (const m of raw.matchAll(ANSI_COLOR_BEFORE_IMG)) {
+    if (m.index > at) break;
+    if (m[1] !== undefined) id = `rgb(${m[1]},${m[2]},${m[3]})`;
+    else if (m[4] !== undefined) id = `idx:${m[4]}`;
+  }
+  const after = raw.slice(at + IMAGE_CELL.length, at + IMAGE_CELL.length + 4);
+  const row = kittyRowIndex(after);
+  return { id, row };
+}
+
+/**
+ * 화면 줄들에서 `[Image #N]` 라벨과 바로 아래 Kitty 자리표시자 블록을 짝지어 `id → N` 및 `id → 총 줄 수` 맵을 갱신한다.
+ * 라벨이 화면 위로 스크롤되어 사라져도 앞서 기억한 매핑을 유지한다.
+ */
+export function bindKittyImageLabels(
+  paneId: string,
+  scanLines: readonly string[],
+  imageIds: Map<string, number>,
+  imageTotalRows: Map<string, number>,
+): void {
+  let pendingNums: number[] = [];
+  let pendingGap = 99;
+  let fallbackNums: number[] = [];
+  let fallbackGap = 99;
+  let activeId = "";
+  const seenInScan = new Set<string>();
+
+  for (let i = 0; i < scanLines.length; i += 1) {
+    const raw = scanLines[i]!;
+    if (raw.includes(IMAGE_CELL)) {
+      const parsed = parseKittyLine(raw);
+      if (!parsed || !parsed.id) continue;
+      const key = `${paneId}\0${parsed.id}`;
+      if (parsed.row >= 0) {
+        const prev = imageTotalRows.get(key) ?? 0;
+        if (parsed.row + 1 > prev) imageTotalRows.set(key, parsed.row + 1);
+      }
+      if (parsed.id !== activeId) {
+        activeId = parsed.id;
+        if (!seenInScan.has(key)) {
+          seenInScan.add(key);
+          if (pendingNums.length > 0 && pendingGap <= 3) {
+            imageIds.set(key, pendingNums.shift()!);
+          } else if (fallbackNums.length > 0 && fallbackGap <= 4 && !imageIds.has(key)) {
+            imageIds.set(key, fallbackNums.shift()!);
+          }
+        }
+      }
+      pendingGap = 0;
+      fallbackGap = 0;
+      continue;
+    }
+
+    activeId = "";
+    if (raw.includes("[Image #")) {
+      const plain = raw.includes("\x1b") ? raw.replace(STRIP_ANSI, "") : raw;
+      const nums: number[] = [];
+      IMAGE_LABEL_RE.lastIndex = 0;
+      for (const m of plain.matchAll(IMAGE_LABEL_RE)) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n > 0) nums.push(n);
+      }
+      if (nums.length > 0) {
+        if (ATTACH_LINE_RE.test(plain)) {
+          pendingNums = nums;
+          pendingGap = 0;
+        } else {
+          fallbackNums = nums;
+          fallbackGap = 0;
+        }
+        continue;
+      }
+    }
+    pendingGap += 1;
+    fallbackGap += 1;
+  }
+}
+
+// ── Blob URL LRU 캐시 (전체 페이지 공유 — 미리보기·무대·전체 화면이 중복 요청하지 않는다) ────────
+
+interface CacheEntry {
+  url?: string;
+  missingUntil?: number;
+  inflight?: Promise<void>;
+  listeners?: Set<() => void>;
+}
+
+const MAX_BLOB_CACHE = 32;
+const MISS_RETRY_MS = 10_000;
+
+class TermImageCache {
+  private readonly map = new Map<string, CacheEntry>();
+
+  get(paneId: string, num: number, onReady: () => void): string | undefined {
+    const key = `${paneId}\0${num}`;
+    let entry = this.map.get(key);
+    if (entry) {
+      // LRU 갱신
+      this.map.delete(key);
+      this.map.set(key, entry);
+      if (entry.url) return entry.url;
+      if (entry.inflight) {
+        entry.listeners?.add(onReady);
+        return undefined;
+      }
+      if (entry.missingUntil !== undefined && Date.now() < entry.missingUntil) return undefined;
+    }
+    entry = { listeners: new Set([onReady]) };
+    this.map.set(key, entry);
+    this.evict();
+
+    const url = `/api/term/image?pane=${encodeURIComponent(paneId)}&n=${num}`;
+    entry.inflight = fetch(url, { headers: headers() })
+      .then(async (res) => {
+        if (!res.ok) {
+          entry!.missingUntil = Date.now() + MISS_RETRY_MS;
+          return;
+        }
+        const blob = await res.blob();
+        if (this.map.get(key) !== entry) return;
+        entry!.url = URL.createObjectURL(blob);
+      })
+      .catch(() => {
+        if (this.map.get(key) === entry) entry!.missingUntil = Date.now() + MISS_RETRY_MS;
+      })
+      .finally(() => {
+        const listeners = entry!.listeners;
+        entry!.inflight = undefined;
+        entry!.listeners = undefined;
+        if (entry!.url && listeners) {
+          for (const fn of listeners) fn();
+        }
+      });
+    return undefined;
+  }
+
+  private evict(): void {
+    while (this.map.size > MAX_BLOB_CACHE) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      this.map.delete(oldestKey);
+      if (oldest?.url) URL.revokeObjectURL(oldest.url);
+    }
+  }
+}
+
+const termImageCache = new TermImageCache();
+
+// ── 확대 모달 (detail.ts 의 .dlg.shot-dlg 스타일을 그대로 재사용) ─────────────────────────────────
+
+let openModal: HTMLDialogElement | undefined;
+
+export function openTermShotModal(url: string, num?: number): void {
+  openModal?.close();
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const title = num ? `${t("붙인 이미지")} #${num}` : t("붙인 이미지");
+  const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
+  const dlg = h(
+    "dialog",
+    { class: "dlg shot-dlg", "aria-label": t("붙인 이미지 크게 보기") },
+    h("header", {}, h("b", {}, title), close),
+    h("div", { class: "shot-stage" }, h("img", { src: url, alt: title })),
+  );
+  close.addEventListener("click", () => dlg.close());
+  dlg.addEventListener("click", (e) => {
+    if (e.target !== dlg) return;
+    const box = dlg.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
+  });
+  dlg.addEventListener("keydown", (e) => e.stopPropagation());
+  dlg.addEventListener("close", () => {
+    if (openModal === dlg) openModal = undefined;
+    dlg.remove();
+    if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
+  });
+  document.body.append(dlg);
+  openModal = dlg;
+  dlg.showModal();
+}
+
+// ── TermScreen 별 인라인 이미지 오버레이 관리자 ──────────────────────────────────────────────────
+
+interface RenderRowLike {
+  readonly line: string;
+  readonly node: HTMLElement;
+}
+
+const MAX_ID_MAP = 128;
+
+export class TermInlineImages {
+  private readonly imageIds = new Map<string, number>();
+  private readonly imageTotalRows = new Map<string, number>();
+  private activeEls = new Set<HTMLElement>();
+
+  /** 화면 갱신 뒤 Kitty 자리표시자 블록에 실제 이미지를 합성한다. 이미지가 없으면 즉시 반환한다. */
+  sync(paneId: string, scanLines: readonly string[], renderedRows: readonly RenderRowLike[], onReady: () => void): void {
+    if (!paneId) {
+      if (this.activeEls.size > 0) this.clearOverlays();
+      return;
+    }
+    let hasImage = false;
+    for (let i = 0; i < scanLines.length; i += 1) {
+      if (scanLines[i]!.includes(IMAGE_CELL)) {
+        hasImage = true;
+        break;
+      }
+    }
+    if (!hasImage) {
+      if (this.activeEls.size > 0) this.clearOverlays();
+      return;
+    }
+
+    bindKittyImageLabels(paneId, scanLines, this.imageIds, this.imageTotalRows);
+    this.pruneMaps();
+
+    // 연속된 같은 Kitty 이미지 ID 의 .img 스팬들을 블록으로 묶는다.
+    interface Block {
+      imgId: string;
+      els: HTMLElement[];
+      firstRow: number;
+      lastRow: number;
+    }
+    const blocks: Block[] = [];
+    let current: Block | null = null;
+
+    for (let i = 0; i < renderedRows.length; i += 1) {
+      const row = renderedRows[i]!;
+      if (!row.line.includes(IMAGE_CELL)) {
+        current = null;
+        continue;
+      }
+      const span = row.node.querySelector<HTMLElement>(".img");
+      const imgId = span?.dataset.imgId ?? "";
+      if (!span || !imgId) {
+        current = null;
+        continue;
+      }
+      const parsedRow = span.dataset.imgRow !== undefined ? Number(span.dataset.imgRow) : -1;
+      const rowIdx = Number.isInteger(parsedRow) && parsedRow >= 0 ? parsedRow : -1;
+      if (
+        current &&
+        current.imgId === imgId &&
+        (rowIdx < 0 || current.lastRow < 0 || rowIdx === current.lastRow + 1)
+      ) {
+        current.els.push(span);
+        current.lastRow = rowIdx >= 0 ? rowIdx : current.lastRow + 1;
+      } else {
+        current = { imgId, els: [span], firstRow: rowIdx >= 0 ? rowIdx : 0, lastRow: rowIdx >= 0 ? rowIdx : 0 };
+        blocks.push(current);
+      }
+    }
+
+    const nextEls = new Set<HTMLElement>();
+    for (const block of blocks) {
+      const key = `${paneId}\0${block.imgId}`;
+      const num = this.imageIds.get(key);
+      if (num === undefined) continue;
+      const url = termImageCache.get(paneId, num, onReady);
+      if (!url) continue;
+
+      const visRows = block.els.length;
+      const totalRows = Math.max(this.imageTotalRows.get(key) ?? 0, block.firstRow + visRows);
+      const anchor = block.els[0]!;
+      const shotKey = `${url}|${block.firstRow}|${visRows}|${totalRows}|${num}`;
+
+      for (let k = 0; k < block.els.length; k += 1) {
+        const el = block.els[k]!;
+        nextEls.add(el);
+        if (!el.classList.contains("shot-covered")) el.classList.add("shot-covered");
+        if (k > 0 && el.classList.contains("has-shot")) {
+          el.classList.remove("has-shot");
+          el.querySelector(".term-shot-clip")?.remove();
+          delete el.dataset.shotKey;
+        }
+      }
+
+      if (!anchor.classList.contains("has-shot")) anchor.classList.add("has-shot");
+      if (anchor.dataset.shotKey === shotKey) continue;
+
+      anchor.dataset.shotKey = shotKey;
+      let clip = anchor.querySelector<HTMLElement>(".term-shot-clip");
+      let img = clip?.querySelector<HTMLImageElement>("img.term-shot");
+      if (!clip || !img) {
+        clip?.remove();
+        clip = document.createElement("span");
+        clip.className = "term-shot-clip";
+        clip.setAttribute("role", "button");
+        clip.setAttribute("aria-label", t("붙인 이미지 크게 보기"));
+        clip.title = t("눌러서 크게 보기");
+        img = document.createElement("img");
+        img.className = "term-shot";
+        img.draggable = false;
+        img.alt = "";
+        clip.append(img);
+        anchor.append(clip);
+      }
+      clip.dataset.shotUrl = url;
+      clip.dataset.shotNum = String(num);
+      clip.style.setProperty("--shot-vis-rows", String(visRows));
+      img.style.setProperty("--shot-total-rows", String(totalRows));
+      img.style.setProperty("--shot-row-offset", String(block.firstRow));
+      if (img.src !== url) img.src = url;
+    }
+
+    for (const prev of this.activeEls) {
+      if (nextEls.has(prev)) continue;
+      this.stripOverlay(prev);
+    }
+    this.activeEls = nextEls;
+  }
+
+  /** 활성 오버레이 DOM 만 걷어 낸다(pane 전환·초기화 시). */
+  clearOverlays(): void {
+    for (const el of this.activeEls) this.stripOverlay(el);
+    this.activeEls.clear();
+  }
+
+  private stripOverlay(el: HTMLElement): void {
+    el.classList.remove("has-shot", "shot-covered");
+    delete el.dataset.shotKey;
+    el.querySelector(".term-shot-clip")?.remove();
+  }
+
+  private pruneMaps(): void {
+    if (this.imageIds.size > MAX_ID_MAP) {
+      const oldest = this.imageIds.keys().next().value;
+      if (oldest !== undefined) this.imageIds.delete(oldest);
+    }
+    if (this.imageTotalRows.size > MAX_ID_MAP) {
+      const oldest = this.imageTotalRows.keys().next().value;
+      if (oldest !== undefined) this.imageTotalRows.delete(oldest);
+    }
+  }
+}
