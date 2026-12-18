@@ -1,0 +1,206 @@
+import type { Activity, AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
+
+export type StreamMode = "full" | "watch";
+
+/**
+ * 자비스 보고 모드(`mode=watch`) 클라이언트에 내려보내는 경량 에이전트 뷰.
+ * 알림 판정(`Announcer`)과 HUD 세션 목록(`HudSessionStore`)이 실제로 사용하는 최소 필드만 유지해
+ * `working` 중 도구 호출·토큰·활동(`recent`)·웹 UI 메타 변경으로 발생하는 불필요한 SSE 패치를 차단한다.
+ */
+export interface WatchAgentView {
+  id: string;
+  name?: string;
+  workspaceLabel: string;
+  title: string;
+  status: AgentStatus;
+  compacted?: boolean;
+  summarized?: boolean;
+  lastReply?: string;
+  /** `recent` 배열 전체 대신 마지막 `text` 활동의 시각만 전달해 묵은 응답 재낭독 판정에 쓴다. */
+  lastTextAt?: string;
+  /** `recent` 마지막 항목이 `compact` 인지 여부(컴팩션 직후 재낭독 방지). */
+  lastCompact?: boolean;
+  pending?: AgentView["pending"];
+  ask?: AgentView["ask"];
+  logUpdatedAt?: number;
+}
+
+export interface WatchSnapshotPayload {
+  at: number;
+  order: string[];
+  agents: WatchAgentView[];
+}
+
+export interface WatchPatchPayload {
+  at: number;
+  order: string[];
+  agents: WatchAgentView[];
+}
+
+/** `/api/events?mode=watch` 쿼리를 해석한다. 알 수 없거나 비어 있으면 기본 `"full"` 로 하위 호환한다. */
+export function parseStreamMode(raw: string | null | undefined): StreamMode {
+  return raw?.trim().toLowerCase() === "watch" ? "watch" : "full";
+}
+
+function lastTextActivityAt(recent: readonly Activity[]): string | undefined {
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const item = recent[i];
+    if (item?.kind === "text" && item.at) return item.at;
+  }
+  return undefined;
+}
+
+function isLastActivityCompact(recent: readonly Activity[]): boolean {
+  return recent.length > 0 && recent[recent.length - 1]?.kind === "compact";
+}
+
+function clonePending(pending: AgentView["pending"]): AgentView["pending"] {
+  if (!pending) return undefined;
+  return {
+    ...pending,
+    questions: pending.questions?.map((q) => ({
+      ...q,
+      options: q.options?.map((o) => ({ ...o })),
+    })),
+  };
+}
+
+function cloneAsk(ask: AgentView["ask"]): AgentView["ask"] {
+  if (!ask) return undefined;
+  return {
+    ...ask,
+    questions: ask.questions.map((q) => ({
+      ...q,
+      options: q.options?.map((o) => ({ ...o })),
+    })),
+  };
+}
+
+/**
+ * 전체 `AgentView` 를 보고 모드 전용 경량 뷰로 투영한다.
+ * - `working`·`blocked` 상태에서는 직전 확정 응답(`prev`)을 유지해 중간 텍스트나 로그 mtime 갱신으로 패치가 쏟아지지 않게 한다.
+ * - `done`·`idle`·`unknown` 상태에서는 최신 확정 응답(`lastReply`, `lastTextAt`, `lastCompact`, `compacted`, `summarized`)을 반영한다.
+ */
+export function projectWatchAgent(agent: AgentView, prev?: WatchAgentView): WatchAgentView {
+  const out: WatchAgentView = {
+    id: agent.id,
+    workspaceLabel: agent.workspaceLabel,
+    title: agent.title,
+    status: agent.status,
+  };
+  if (agent.name) out.name = agent.name;
+
+  if (agent.status === "working") {
+    const reply = prev !== undefined ? prev.lastReply : agent.lastReply;
+    const textAt = prev !== undefined ? prev.lastTextAt : lastTextActivityAt(agent.recent);
+    const updatedAt = prev !== undefined ? prev.logUpdatedAt : agent.logUpdatedAt;
+    if (reply) out.lastReply = reply;
+    if (textAt) out.lastTextAt = textAt;
+    if (updatedAt !== undefined) out.logUpdatedAt = updatedAt;
+    return out;
+  }
+
+  if (agent.status === "blocked") {
+    const reply = prev !== undefined ? prev.lastReply : agent.lastReply;
+    const textAt = prev !== undefined ? prev.lastTextAt : lastTextActivityAt(agent.recent);
+    if (reply) out.lastReply = reply;
+    if (textAt) out.lastTextAt = textAt;
+    if (agent.pending) out.pending = clonePending(agent.pending);
+    if (agent.ask) out.ask = cloneAsk(agent.ask);
+    if (agent.logUpdatedAt !== undefined) out.logUpdatedAt = agent.logUpdatedAt;
+    return out;
+  }
+
+  if (agent.compacted) out.compacted = true;
+  if (agent.summarized) out.summarized = true;
+  if (agent.lastReply) out.lastReply = agent.lastReply;
+  const textAt = lastTextActivityAt(agent.recent);
+  if (textAt) out.lastTextAt = textAt;
+  if (isLastActivityCompact(agent.recent)) out.lastCompact = true;
+  if (agent.logUpdatedAt !== undefined) out.logUpdatedAt = agent.logUpdatedAt;
+  return out;
+}
+
+function compareBody(view: WatchAgentView): string {
+  // logUpdatedAt 단독 변경은 알림·목록 의미 변화가 없으므로 diff 기준에서 제외한다.
+  return JSON.stringify({ ...view, logUpdatedAt: undefined });
+}
+
+/**
+ * `mode=watch` SSE 구독자 전체가 공유하는 증분 상태 추적기.
+ * 직전 투영 결과와 비교해 실제 보고·HUD 의미 변화가 생긴 에이전트만 패치로 반환한다.
+ */
+export class WatchStreamTracker {
+  private sent = new Map<string, { view: WatchAgentView; body: string }>();
+  private sentOrder = "";
+
+  get hasBaseline(): boolean {
+    return this.sentOrder !== "" || this.sent.size > 0;
+  }
+
+  clear(): void {
+    this.sent.clear();
+    this.sentOrder = "";
+  }
+
+  /** 신규 `mode=watch` 클라이언트에 즉시 내려줄 경량 전체 스냅샷을 만들고 기준 캐시가 비어 있으면 초기화한다. */
+  snapshot(full: WorldSnapshot): WatchSnapshotPayload {
+    const order: string[] = [];
+    const agents: WatchAgentView[] = [];
+    const next = new Map<string, { view: WatchAgentView; body: string }>();
+    for (const agent of full.agents) {
+      const prev = this.sent.get(agent.id)?.view;
+      const projected = projectWatchAgent(agent, prev);
+      order.push(agent.id);
+      agents.push(projected);
+      next.set(agent.id, { view: projected, body: compareBody(projected) });
+    }
+    if (!this.hasBaseline) {
+      this.sent = next;
+      this.sentOrder = order.join("\n");
+    }
+    return { at: full.at, order, agents };
+  }
+
+  /**
+   * 새 전체 스냅샷과 직전 경량 기준을 비교한다.
+   * `hasPrimed` 가 참일 때만 `patch` 변경 목록을 계산하며, 의미 있는 변화가 없으면 `dirty=false` 를 돌려준다.
+   */
+  diff(
+    full: WorldSnapshot,
+    hasPrimed: boolean,
+  ): {
+    dirty: boolean;
+    snapshot: WatchSnapshotPayload;
+    patch: WatchPatchPayload;
+  } {
+    const order: string[] = [];
+    const projectedAll: WatchAgentView[] = [];
+    const changed: WatchAgentView[] = [];
+    const next = new Map<string, { view: WatchAgentView; body: string }>();
+
+    for (const agent of full.agents) {
+      const prev = this.sent.get(agent.id);
+      const projected = projectWatchAgent(agent, prev?.view);
+      const body = compareBody(projected);
+      order.push(agent.id);
+      projectedAll.push(projected);
+      next.set(agent.id, { view: projected, body });
+      if (hasPrimed && prev?.body !== body) {
+        changed.push(projected);
+      }
+    }
+
+    const orderKey = order.join("\n");
+    const orderChanged = orderKey !== this.sentOrder;
+    const dirty = !hasPrimed || changed.length > 0 || orderChanged;
+    this.sent = next;
+    this.sentOrder = orderKey;
+
+    return {
+      dirty,
+      snapshot: { at: full.at, order, agents: projectedAll },
+      patch: { at: full.at, order, agents: changed },
+    };
+  }
+}

@@ -25,6 +25,7 @@ import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
 import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
+import { parseStreamMode, type StreamMode, WatchStreamTracker } from "./watch-stream.ts";
 import { World, sameAgentView } from "./world.ts";
 
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
@@ -87,7 +88,9 @@ type Client = ReadableStreamDefaultController<Uint8Array>;
 interface ClientState {
   /** 전체 스냅샷을 한 번 받았는지 — 받은 화면에는 바뀐 것만 보낸다. */
   primed: boolean;
-  /** 클라이언트가 요청한 keepalive 간격(ms). 기본 15초, 모바일 절전 클라이언트는 45~60초 등. */
+  /** 클라이언트가 요청한 스트림 모드(`full`: 웹 UI·상세, `watch`: 자비스 보고 모드 경량 스트림). */
+  mode: StreamMode;
+  /** 클라이언트가 요청한 keepalive 간격(ms). 기본 15초, 모바일 절전 클라이언트는 45~90초 등. */
   keepaliveMs: number;
   /** 마지막으로 프레임 또는 keepalive 를 보낸 시각(ms). */
   lastSentAt: number;
@@ -100,6 +103,8 @@ let ticking = false;
 let sentAgents = new Map<string, { view: AgentView; body: string }>();
 let sentOrder = "";
 let sentRest = "";
+/** `mode=watch` 경량 스트림 구독자용 증분 상태 추적기. */
+const watchTracker = new WatchStreamTracker();
 /** 중계(전체 보기)에 최소 한 번 스냅샷을 넘겼는지. */
 let relayPrimed = false;
 
@@ -120,10 +125,18 @@ function clearSent(): void {
 }
 
 function removeClient(client: Client): void {
-  if (clients.delete(client) && clients.size === 0) clearSent();
+  if (!clients.delete(client)) return;
+  let hasFull = false;
+  let hasWatch = false;
+  for (const state of clients.values()) {
+    if (state.mode === "watch") hasWatch = true;
+    else hasFull = true;
+  }
+  if (!hasFull) clearSent();
+  if (!hasWatch) watchTracker.clear();
 }
 
-function frame(snapshot: WorldSnapshot): Uint8Array {
+function frame(snapshot: unknown): Uint8Array {
   return encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`);
 }
 
@@ -150,54 +163,84 @@ function sendKeepalives(): void {
 /**
  * 새 스냅샷을 내보낸다. 처음 붙은 화면에는 전체를, 이미 전체를 받은 화면에는 달라진 에이전트만 보낸다 —
  * 에이전트 하나가 일하는 동안 매초 스냅샷 전체(수십 KB)를 다시 보내지 않게.
+ * `mode=watch` 클라이언트는 별도 경량 투영(`watchTracker`)으로 diff 해 작업 중 불필요한 패치를 보내지 않는다.
  */
 function publish(snapshot: WorldSnapshot): boolean {
   if (clients.size === 0) return false;
-  let hasPrimed = false;
+  let hasFull = false;
+  let hasPrimedFull = false;
+  let hasWatch = false;
+  let hasPrimedWatch = false;
   for (const state of clients.values()) {
-    if (state.primed) {
-      hasPrimed = true;
-      break;
+    if (state.mode === "watch") {
+      hasWatch = true;
+      if (state.primed) hasPrimedWatch = true;
+    } else {
+      hasFull = true;
+      if (state.primed) hasPrimedFull = true;
     }
   }
 
-  const { agents, at, ...rest } = snapshot;
-  const now = new Map<string, { view: AgentView; body: string }>();
-  const changed: WorldSnapshot["agents"] = [];
-  for (const agent of agents) {
-    const prev = sentAgents.get(agent.id);
-    if (prev && sameAgentView(prev.view, agent)) {
-      now.set(agent.id, prev);
-      continue;
-    }
-    // 로그 파일의 수정 시각은 화면이 쓰지 않는다. 그것만 바뀐 것은 변화로 치지 않는다.
-    const body = JSON.stringify({ ...agent, logUpdatedAt: undefined });
-    now.set(agent.id, { view: cloneAgentForCache(agent), body });
-    if (hasPrimed && prev?.body !== body) changed.push(agent);
-  }
-  const order = agents.map((a) => a.id).join("\n");
-  const restBody = JSON.stringify(rest);
-  const restChanged = hasPrimed ? restBody !== sentRest : true;
-  const dirty = !hasPrimed || changed.length > 0 || order !== sentOrder || restChanged;
-  sentAgents = now;
-  sentOrder = order;
-  sentRest = restBody;
-
-  let full: Uint8Array | undefined;
-  let patch: Uint8Array | undefined;
-  for (const [client, state] of clients) {
-    if (!state.primed) {
-      send(client, (full ??= frame(snapshot)));
-      if (clients.has(client)) state.primed = true;
-    } else if (dirty) {
-      if (!patch) {
-        const body: SnapshotPatch = { at, order: agents.map((a) => a.id), agents: changed, ...(restChanged ? rest : {}) };
-        patch = encoder.encode(`event: patch\ndata: ${JSON.stringify(body)}\n\n`);
+  let fullDirty = false;
+  let fullBytes: Uint8Array | undefined;
+  let fullPatchBytes: Uint8Array | undefined;
+  if (hasFull) {
+    const { agents, at, ...rest } = snapshot;
+    const now = new Map<string, { view: AgentView; body: string }>();
+    const changed: WorldSnapshot["agents"] = [];
+    for (const agent of agents) {
+      const prev = sentAgents.get(agent.id);
+      if (prev && sameAgentView(prev.view, agent)) {
+        now.set(agent.id, prev);
+        continue;
       }
-      send(client, patch);
+      // 로그 파일의 수정 시각은 화면이 쓰지 않는다. 그것만 바뀐 것은 변화로 치지 않는다.
+      const body = JSON.stringify({ ...agent, logUpdatedAt: undefined });
+      now.set(agent.id, { view: cloneAgentForCache(agent), body });
+      if (hasPrimedFull && prev?.body !== body) changed.push(agent);
+    }
+    const order = agents.map((a) => a.id).join("\n");
+    const restBody = JSON.stringify(rest);
+    const restChanged = hasPrimedFull ? restBody !== sentRest : true;
+    fullDirty = !hasPrimedFull || changed.length > 0 || order !== sentOrder || restChanged;
+    sentAgents = now;
+    sentOrder = order;
+    sentRest = restBody;
+
+    for (const [client, state] of clients) {
+      if (state.mode !== "full") continue;
+      if (!state.primed) {
+        send(client, (fullBytes ??= frame(snapshot)));
+        if (clients.has(client)) state.primed = true;
+      } else if (fullDirty) {
+        if (!fullPatchBytes) {
+          const body: SnapshotPatch = { at, order: agents.map((a) => a.id), agents: changed, ...(restChanged ? rest : {}) };
+          fullPatchBytes = encoder.encode(`event: patch\ndata: ${JSON.stringify(body)}\n\n`);
+        }
+        send(client, fullPatchBytes);
+      }
     }
   }
-  return dirty;
+
+  let watchDirty = false;
+  if (hasWatch) {
+    const diff = watchTracker.diff(snapshot, hasPrimedWatch);
+    watchDirty = diff.dirty;
+    let watchSnapshotBytes: Uint8Array | undefined;
+    let watchPatchBytes: Uint8Array | undefined;
+    for (const [client, state] of clients) {
+      if (state.mode !== "watch") continue;
+      if (!state.primed) {
+        send(client, (watchSnapshotBytes ??= frame(diff.snapshot)));
+        if (clients.has(client)) state.primed = true;
+      } else if (diff.dirty) {
+        watchPatchBytes ??= encoder.encode(`event: patch\ndata: ${JSON.stringify(diff.patch)}\n\n`);
+        send(client, watchPatchBytes);
+      }
+    }
+  }
+
+  return fullDirty || watchDirty;
 }
 
 let again = false;
@@ -607,7 +650,9 @@ const listen = (at: number) =>
     },
     "/api/events": {
       GET: guarded((req) => {
-        const keepaliveMs = parseKeepaliveMs(new URL(req.url).searchParams.get("keepalive"));
+        const params = new URL(req.url).searchParams;
+        const keepaliveMs = parseKeepaliveMs(params.get("keepalive"));
+        const mode = parseStreamMode(params.get("mode"));
         let self: ReadableStreamDefaultController<Uint8Array> | undefined;
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -616,10 +661,14 @@ const listen = (at: number) =>
             const now = Date.now();
             // 묵은 스냅샷을 먼저 보내면 화면이 옛 상태를 기준 삼아, 곧이어 오는 새 스냅샷의 차이를
             // 전부 "방금 바뀐 것"으로 알린다. 신선할 때만 건네고, 아니면 바로 새로 만들어 전체를 보낸다.
-            const fresh = latest !== undefined && now - latest.at < FRESH_MS;
-            clients.set(controller, { primed: fresh, keepaliveMs, lastSentAt: now });
+            const hasBaseline = mode === "watch" ? watchTracker.hasBaseline : sentOrder !== "" || sentAgents.size > 0;
+            const fresh = latest !== undefined && now - latest.at < FRESH_MS && (mode === "watch" || hasBaseline);
+            clients.set(controller, { primed: fresh, mode, keepaliveMs, lastSentAt: now });
             if (wasEmpty) world.wakeUsage();
-            if (fresh) send(controller, frame(latest!), now);
+            if (fresh) {
+              const payload = mode === "watch" ? watchTracker.snapshot(latest!) : latest!;
+              send(controller, frame(payload), now);
+            }
             void tick(true);
           },
           cancel() {
