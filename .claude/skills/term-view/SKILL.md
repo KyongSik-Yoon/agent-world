@@ -136,7 +136,7 @@ pane 의 화면(`pane.read` 의 ANSI 줄들)을 브라우저에 다시 그린다
   상태줄(`.fit`)은 아직 CSS 가 크기를 정해 눈금을 안 쓴다 — 휴대폰 폭에서 0.2~0.64 기기 픽셀이 남아 있다(미수정).
 - **배경 깔린 줄의 블록 실금**은 `.blk{position:relative}` 로 막는다. `overflow-y:clip` 은 줄 배경 사이에 실금을 만들어 기각.
 - **글꼴과 색은 ghostty 설정을 따른다**(font-family·bold·variation·codepoint-map 을 읽어 `fc-match` 로 파일을 찾는다. 8MB 넘는 것·ttc 는 이름으로만).
-- **터미널 인라인 첨부 이미지(`web/termimages.ts`, `server/termimage.ts`, `/api/term/image`)**: Claude Code 가 Kitty 유니코드 자리표시자(`\u{10EEEE}` + 행/열 결합 문자, 전경 RGB = 이미지 ID)로 그린 `[Image #N]` 첨부 이미지는, 서버가 세션 JSONL 의 바이트 오프셋 인덱스에서 원본 이미지를 디코딩해 돌려주고 클라이언트가 첫 보이는 `.img` 칸 위에 `.term-shot-clip` / `<img>` 를 CSS 변수(`--shot-vis-rows`, `--shot-total-rows`, `--shot-row-offset`)만으로 얹어 그린다. 클릭하면 `.dlg.shot-dlg` 로 확대되며(`TermMouse` 는 `.term-shot-clip` 클릭을 SGR 마우스로 넘기지 않는다), 라벨 없는 Kitty 이미지나 세션 로그에 없는 이미지는 기존 회색 `"이미지"` 박스로 폴백한다.
+- **터미널 인라인 첨부 이미지(`web/termimages.ts`, `server/termimage.ts`, `/api/term/image`)**: Claude Code 가 Kitty 유니코드 자리표시자(`\u{10EEEE}` + 행/열 결합 문자, 전경 RGB = 이미지 ID)로 그린 `[Image #N]` 첨부 이미지는, 서버가 세션 JSONL 의 바이트 오프셋 인덱스에서 원본 이미지를 디코딩해 돌려주고 클라이언트가 첫 보이는 `.img` 칸 위에 `.term-shot-clip` / `<img>` 를 CSS 변수(`--shot-vis-rows`, `--shot-total-rows`, `--shot-row-offset`)만으로 얹어 그린다. 상자 테두리(`╭──╮`) 안의 이미지 줄들은 같은 색·공백 없는 덩어리라 `panelLinesMapped` 가 한 문단으로 이어 붙이면 1줄로 뭉개지므로 `IMAGE_CELL` 줄은 병합에서 제외하고, `renderPanel` 에서도 오른쪽 테두리 앞 1칸 여백을 생략한다. 클릭하면 `.dlg.shot-dlg` 로 확대되며(`TermMouse` 는 `.term-shot-clip` 클릭을 SGR 마우스로 넘기지 않는다), 라벨 없는 Kitty 이미지나 세션 로그에 없는 이미지는 기존 회색 `"이미지"` 박스로 폴백한다.
 
 ## 스크롤
 

@@ -1978,6 +1978,13 @@ export function panelLinesMapped(lines: readonly string[], shownLines: readonly 
     }
     const [shown, right] = splitRightBorder(shownLines[i]!);
     borders.push(right);
+    // Kitty 인라인 이미지 줄은 공백 없는 같은 색 문자열이라 다음 줄과 한 문단으로 이어 붙으면
+    // 이미지 8줄이 1줄로 뭉개져 오버레이가 1줄만 그려진다 — 이미지 줄은 절대 이어 붙이지 않는다.
+    if (line.includes(IMAGE_CELL)) {
+      out.push(shown);
+      open = -1;
+      return;
+    }
     const hang = head[0].length;
     const body = text.slice(hang, -1).trimEnd();
     const mark = LIST_MARK.exec(body)?.[0].length ?? 0;
@@ -2530,8 +2537,8 @@ export function renderPanel(raw: string, start: Style): Row {
   if (edged) {
     tail = renderLine(side.replace(/ /g, ""), right.end, true, false);
     const edge = column("edge", tail.node);
-    // 글 줄은 테두리 앞에 한 칸을 띄운다 — 접힌 글이 세로선에 붙지 않게.
-    if (!frame) {
+    // 글 줄은 테두리 앞에 한 칸을 띄운다 — 접힌 글이 세로선에 붙지 않게. 이미지 줄은 테두리에 딱 붙인다.
+    if (!frame && !raw.includes(IMAGE_CELL)) {
       const gap = document.createElement("span");
       gap.textContent = " ";
       edge.prepend(gap);

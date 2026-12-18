@@ -1113,4 +1113,27 @@ describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
     expect(bottom.node.className).toBe("tl panel");
     expect([...bottom.node.children].map((c) => c.className)).toEqual(["hang", "run", "edge"]);
   });
+
+  test("상자 테두리 안의 Kitty 인라인 이미지 줄들은 panelLinesMapped 에서 한 줄로 병합되지 않고 행마다 보존된다", () => {
+    const IMAGE_CELL = "\u{10EEEE}";
+    const rowChars = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F"];
+    const raw = [
+      "  \x1b[0m\x1b[38;2;120;120;120m╭─────────────────────────╮\x1b[0m",
+      ...rowChars.map((r) => `  \x1b[0m\x1b[38;2;120;120;120m│\x1b[0m\x1b[38;2;21;254;179m${`${IMAGE_CELL}${r}\u0305`.repeat(25)}\x1b[0m\x1b[38;2;120;120;120m│\x1b[0m`),
+      "  \x1b[0m\x1b[38;2;120;120;120m╰─────────────────────────╯\x1b[0m",
+    ];
+    const group = raw.map((line) => ({ line, text: plainText(line) }));
+    const form = boxForm(group);
+    expect(form.table).toBe(false);
+    expect(form.drop).toBeNull();
+
+    const mapped = panelLinesMapped(raw, form.lines ?? undefined);
+    expect(mapped.lines).toHaveLength(10);
+    expect(mapped.lines.every((l) => l !== null)).toBe(true);
+    expect(mapped.joins.size).toBe(0);
+
+    const imgRow = renderPanel(mapped.lines[1]!, {});
+    expect(imgRow.node.className).toBe("tl panel");
+    expect([...imgRow.node.children].map((c) => c.className)).toEqual(["hang", "flowed", "edge"]);
+  });
 });
