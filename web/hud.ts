@@ -6,6 +6,7 @@ import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
 import { STATUS_VAR, h } from "./dom.ts";
 import { STATUS_LABEL, STATUS_ORDER, bubbleText, needsAttention, statusAge } from "./format.ts";
 import { lang, t } from "./i18n.ts";
+import { bindSearchInput } from "./search.ts";
 import { UsageChip } from "./usage.ts";
 
 function matches(a: AgentView, query: string): boolean {
@@ -148,27 +149,18 @@ export class Hud {
   private readonly roster = document.getElementById("roster")!;
   private readonly panel: DetailPanel;
   private readonly usage = new UsageChip();
+  private readonly searchSync: { sync: (fromEvent?: boolean) => boolean };
 
   constructor(private readonly callbacks: HudCallbacks) {
     this.panel = new DetailPanel(this.detail, {
       act: (action) => this.callbacks.onAction(action),
       toast: (title, text, color) => this.toast(title, text, color),
     }, document.getElementById("stage") ?? undefined);
-    this.search.addEventListener("input", () => {
-      this.query = this.search.value.trim();
-      this.syncSearchClear();
+    this.searchSync = bindSearchInput(this.search, this.searchClear, (query, fromEvent) => {
+      this.query = query;
       this.applyFilter();
-      this.renderRoster();
+      if (fromEvent && this.snapshot) this.renderRoster();
     });
-    this.searchClear.addEventListener("click", () => {
-      this.search.value = "";
-      this.query = "";
-      this.syncSearchClear();
-      this.applyFilter();
-      this.renderRoster();
-      this.search.focus();
-    });
-    this.syncSearchClear();
     // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
     setInterval(() => this.refreshAges(), 15_000);
     document.addEventListener("visibilitychange", () => {
@@ -267,10 +259,6 @@ export class Hud {
     this.search.select();
   }
 
-  private syncSearchClear(): void {
-    this.searchClear.hidden = this.search.value.length === 0;
-  }
-
   private pass(a: AgentView): boolean {
     const bucket = a.status === "unknown" ? "idle" : a.status;
     return (!this.statusFilter || bucket === this.statusFilter) && matches(a, this.query);
@@ -296,6 +284,7 @@ export class Hud {
 
   private render(): void {
     if (!this.snapshot) return;
+    this.searchSync.sync(false);
     this.renderChips();
     this.renderRoster();
     this.panel.render(this.snapshot, this.selectedId);
