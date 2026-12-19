@@ -2722,6 +2722,25 @@ kbd {
   color: var(--term-fg);
 }
 
+/* 그림 묶음(term.ts 의 shotRanges): 접지 않는다. 폭을 넘으면 term.ts 가 글자 크기와 칸을 같은 비율로 줄여 건다.
+   위아래 테두리 줄은 .rule 로도 읽히므로, 흐려지거나 잘리지 않게 되돌린다(네 변이 같은 선이어야 상자로 보인다). */
+.term.flow .tl.pic {
+  overflow: visible;
+  white-space: pre;
+  opacity: 1;
+}
+
+/* 그림은 첫 줄의 칸에서 아랫줄들 위로 흘러넘친다. 줄마다 쌓임 맥락이 있어(sticky, contain) 뒤에 오는 줄이 앞에 서므로, 첫 줄을
+   앞에 세워야 그림 어디를 눌러도 크게 보기가 열린다. */
+.term .tl.shot-row {
+  position: relative;
+  z-index: 1;
+}
+
+.term.flow > .tl.shot-row {
+  position: sticky;
+}
+
 .term .img.shot-covered {
   background: transparent;
 }
@@ -2730,7 +2749,7 @@ kbd {
   content: "이미지";
   position: absolute;
   left: 1ch;
-  font-size: 0.85em;
+  font-size: max(0.85em, 8.5px);
   opacity: 0.55;
 }
 

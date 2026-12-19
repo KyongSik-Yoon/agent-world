@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, stackPanes, undropCol } from "./term.ts";
+import { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, shotRanges, stackPanes, undropCol } from "./term.ts";
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -978,5 +978,34 @@ describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
     const imgRow = renderPanel(mapped.lines[1]!, {});
     expect(imgRow.node.className).toBe("tl panel");
     expect([...imgRow.node.children].map((c) => c.className)).toEqual(["hang", "flowed", "edge"]);
+  });
+});
+
+describe("shotRanges", () => {
+  const CELL = "\u{10EEEE}\u0305\u0305";
+  const rows = (lines: string[]) => lines.map((line) => ({ line, text: plainText(line) }));
+
+  test("상자에 든 그림은 위아래 테두리까지, 테두리 없는 그림은 그림 줄만 묶는다", () => {
+    const lines = rows([
+      CELL.repeat(6),
+      CELL.repeat(6),
+      "",
+      "▌ 이미지 봐 줘",
+      "  ⎿ [Image #1]",
+      "  ╭────╮",
+      `  \x1b[38;2;120;120;120m│\x1b[38;2;1;2;3m${CELL.repeat(4)}\x1b[38;2;120;120;120m│\x1b[0m`,
+      `  \x1b[38;2;120;120;120m│\x1b[38;2;1;2;3m${CELL.repeat(4)}\x1b[38;2;120;120;120m│\x1b[0m`,
+      "  ╰────╯",
+      "  ⎿ [Image #2]",
+      "  ╭────╮",
+      `  │${CELL.repeat(4)}│`,
+    ]);
+    expect(shotRanges(lines, lines.length)).toEqual([[0, 2], [5, 9], [10, 12]]);
+    expect(shotRanges(lines, 7)).toEqual([[0, 2], [5, 7]]);
+  });
+
+  test("글이 섞인 줄과 글 상자는 그림 묶음이 아니다", () => {
+    const lines = rows(["╭──────────╮", `│ 제목 ${CELL.repeat(3)} │`, "│ 글       │", "╰──────────╯"]);
+    expect(shotRanges(lines, lines.length)).toEqual([]);
   });
 });

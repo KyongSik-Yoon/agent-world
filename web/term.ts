@@ -332,6 +332,7 @@ function cells(text: string, into: HTMLElement | DocumentFragment, rule = ""): v
       if (imgId) image.setAttribute("data-img-id", imgId);
       if (rowIdx >= 0) image.setAttribute("data-img-row", String(rowIdx));
       image.setAttribute("data-img-cols", String(width));
+      image.style.width = `calc(${width} * var(--cell, 1ch))`;
       image.textContent = " ".repeat(width);
       into.append(image);
       continue;
@@ -1522,6 +1523,31 @@ export function gridRanges(lines: readonly string[], limit: number): Array<[numb
     if (text && i - start >= 2) ranges.push([start, i]);
   }
   if (tables && ranges.length > tables) ranges.sort((a, b) => a[0] - b[0]);
+  return ranges;
+}
+
+/** 그림 자리만 든 줄(plainText 는 그림 칸을 공백으로 바꾼다). 양옆에 상자의 세로선은 있을 수 있다. 글이 섞인 줄은 아니다. */
+const SHOT_ROW = /^\s*[\u2502\u2503\u2551]?\s+[\u2502\u2503\u2551]?\s*$/;
+const SHOT_TOP = /^\s*[\u256D\u250C\u2554][\u2500\u2501\u2550]+[\u256E\u2510\u2557]\s*$/;
+const SHOT_BOTTOM = /^\s*[\u2570\u2514\u255A][\u2500\u2501\u2550]+[\u256F\u2518\u255D]\s*$/;
+
+/**
+ * 그림(kitty 자리표시)이 놓인 줄 묶음들 `[start, end)`. 상자에 든 그림이면 위아래 테두리 줄까지 넣는다.
+ * 그림은 한 줄이라도 접히면 조각나므로, 줄을 접는 화면에서 묶음째 폭에 맞춰 줄인다(TermScreen.draw).
+ * 상자 안이 공백뿐이라 gridRanges 는 이 묶음을 상자로 보지 않는다(글이 든 상자만 찾는다).
+ */
+export function shotRanges(lines: ReadonlyArray<{ text: string; line: string }>, limit: number): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const shot = (i: number) => lines[i]!.line.includes(IMAGE_CELL) && SHOT_ROW.test(lines[i]!.text);
+  for (let i = 0; i < limit; i += 1) {
+    if (!shot(i)) continue;
+    const start = i > 0 && SHOT_TOP.test(lines[i - 1]!.text) ? i - 1 : i;
+    let end = i + 1;
+    while (end < limit && shot(end)) end += 1;
+    if (end < limit && SHOT_BOTTOM.test(lines[end]!.text)) end += 1;
+    ranges.push([start, end]);
+    i = end - 1;
+  }
   return ranges;
 }
 
@@ -3182,6 +3208,8 @@ export class TermScreen {
   private lineEm = LINE_EM;
   /** ResizeObserver 가 기록한 최신 폭(px) — draw 도중 clientWidth 로 강제 리플로우를 유발하지 않게. */
   private lastWidth = 0;
+  /** 여백을 뺀 안쪽 폭(px). 여백은 자리마다 다르다(미리보기 12px, 휴대폰 전체 화면 14px). */
+  private innerWidth = 0;
   /** 지금 그림에 표 묶음(.grid)이 있다 — 폭이 바뀌면 그 글자 크기와 칸 눈금을 다시 맞춘다. */
   private gridded = false;
   /** 최근 그린 원문 줄 수·최대 칸 수 — cols/rows 메타데이터가 비어 있거나 지연돼도 클릭 좌표 경계를 놓치지 않게 한다. */
@@ -3240,6 +3268,7 @@ export class TermScreen {
       const w = this.el.clientWidth;
       const widthChanged = w !== this.lastWidth;
       if (widthChanged) this.lastWidth = w;
+      this.innerWidth = entries[0]?.contentRect.width ?? 0;
       const tailChanged = this.options.tail !== undefined && this.tailLimit() !== this.lastTail;
       if ((widthChanged && this.flowing && (this.fitFooter || this.gridded)) || (tailChanged && this.raw !== undefined)) this.redraw();
     }).observe(this.el);
@@ -4071,7 +4100,12 @@ export class TermScreen {
     const forceUnfoldFooter = footerAt >= 0 && footerAt === openCodeFooterStart(wholeTexts);
     // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
     // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
-    const grids = reflow ? gridRanges(wholeTexts, footerAt >= 0 ? footerAt : whole.length) : [];
+    const bodyEnd = footerAt >= 0 ? footerAt : whole.length;
+    const shots = reflow ? shotRanges(whole, bodyEnd) : [];
+    // 그림 묶음은 따로 맞추므로, 바로 붙은 글 상자에 딸려 들어가지 않게 빈 줄로 보여 준다.
+    const gridTexts = shots.length > 0 ? wholeTexts.slice() : wholeTexts;
+    for (const [from, to] of shots) gridTexts.fill("", from, to);
+    const grids = reflow ? gridRanges(gridTexts, bodyEnd) : [];
     if (tail && footerAt >= 0) footerAt = Math.max(0, footerAt - offset);
     // 상태줄이 하한 크기에서도 넘쳐 끝이 잘리면(넓은 pane 을 좁은 곳에서 볼 때) 줄이지 않고 펴서 접는다.
     let unfolded = false;
@@ -4196,13 +4230,31 @@ export class TermScreen {
         tuned.set(cols, fit);
         return fit;
       };
+      // 그림 묶음은 하한 없이 폭에 들어갈 때까지 줄인다 — 읽을 글이 없고, 묶음의 칸과 줄이 같은 비율로 줄어 그림이 통째로 남는다.
+      // 눈금은 재지 않고 비율로 정한다(그림 칸과 테두리는 --cell 로만 폭을 잡는다).
+      const shotFit = new Map<number, CellFit>();
+      for (const [top, bottom] of shots) {
+        let cols = 0;
+        for (let i = top; i < bottom; i += 1) cols = Math.max(cols, rawDisplayCols(whole[i]!.text));
+        const size = this.fontPx || parseFloat(getComputedStyle(this.el).fontSize);
+        const cell = this.cellPx || size * 0.62;
+        // 1px 은 반올림으로 넘쳐 화면이 옆으로 밀리지 않게 남긴다. 안쪽 폭을 아직 못 쟀으면 재는 대로 다시 그린다(gridded).
+        const k = Math.min(1, ((this.innerWidth || this.el.clientWidth - GRID_PAD) - 1) / (cols * cell));
+        if (!(k > 0)) continue;
+        // 소수 셋째 자리까지만 — 브라우저가 되돌려 주는 글자 크기와 같은 글이라야 아래에서 바뀐 줄로 알고 다시 적지 않는다.
+        const px = Math.floor(size * k * 1000) / 1000;
+        const fit: CellFit = { size: px, cell: (cell / size) * px, spacing: 0 };
+        for (let i = Math.max(top, offset); i < bottom; i += 1) shotFit.set(i - offset, fit);
+      }
       let gridded = false;
       rows.forEach((row, i) => {
         const cols = fitCols[i]!;
         const fit = cols > 0;
+        const shot = shotFit.get(i);
         row.node.classList.toggle("fit", fit && !grid[i]);
         row.node.classList.toggle("grid", fit && grid[i]!);
-        const cell = fit && grid[i] ? gridFit(cols) : undefined;
+        row.node.classList.toggle("pic", shot !== undefined);
+        const cell = shot ?? (fit && grid[i] ? gridFit(cols) : undefined);
         const style = row.node.style;
         if (cell) {
           gridded = true;

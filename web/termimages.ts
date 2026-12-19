@@ -49,8 +49,11 @@ const STRIP_ANSI = /\x1b\[[0-9;:]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1
 const IMAGE_LABEL_RE = /\[Image #(\d+)\]/g;
 const ATTACH_LINE_RE = /^\s*(?:⎿|└|\[Image #\d+\])/;
 
+/** 줄 수를 기억하는 열쇠. 같은 그림도 크게 볼 때와 작게 볼 때의 줄 수가 달라, 칸 수까지 넣어 가른다. */
+export const shotRowsKey = (paneId: string, id: string, cols: number): string => `${paneId}\0${id}\0${cols}`;
+
 /** ANSI 줄에서 첫 번째 `\u{10EEEE}` 의 Kitty 이미지 ID(전경색 문자열)와 0-based 행 번호를 읽는다. */
-export function parseKittyLine(raw: string): { id: string; row: number } | null {
+export function parseKittyLine(raw: string): { id: string; row: number; cols: number } | null {
   const at = raw.indexOf(IMAGE_CELL);
   if (at < 0) return null;
   let id = "";
@@ -62,7 +65,9 @@ export function parseKittyLine(raw: string): { id: string; row: number } | null 
   }
   const after = raw.slice(at + IMAGE_CELL.length, at + IMAGE_CELL.length + 4);
   const row = kittyRowIndex(after);
-  return { id, row };
+  let cols = 0;
+  for (let i = at; i >= 0; i = raw.indexOf(IMAGE_CELL, i + IMAGE_CELL.length)) cols += 1;
+  return { id, row, cols };
 }
 
 const TURN_BOUNDARY_RE = /^\s*(?:✻|⏺|[*•] (?:Churned|Sautéed|Brewed|Cooked|Baked|Worked|Thought))/;
@@ -70,19 +75,23 @@ const MAX_PRE_PROMPT_GAP = 8;
 
 /**
  * 화면 줄들에서 `[Image #N]` 라벨과 바로 아래(또는 사용자 프롬프트 직전) Kitty 자리표시자 블록을 짝지어
- * `id → N` 및 `id → 총 줄 수` 맵을 갱신한다. 라벨이 화면 위로 스크롤되어 사라져도 앞서 기억한 매핑을 유지한다.
+ * `id → N` 및 `id·칸 수 → 총 줄 수` 맵을 갱신한다. 라벨이 화면 위로 스크롤되어 사라져도 앞서 기억한 매핑을 유지한다.
+ * 바로 아래에 같은 폭의 아랫테두리(`╰───╯`)가 보이면 끝줄까지 본 것이라 `whole` 에 적는다 — 나뉜 화면에서는 그 줄에 옆 창의 글도 있다.
  */
 export function bindKittyImageLabels(
   paneId: string,
   scanLines: readonly string[],
   imageIds: Map<string, number>,
   imageTotalRows: Map<string, number>,
+  whole?: Set<string>,
 ): void {
   let pendingNums: number[] = [];
   let pendingGap = 99;
   let fallbackNums: number[] = [];
   let fallbackGap = 99;
   let activeId = "";
+  let activeRows = "";
+  let activeCols = 0;
   const seenInScan = new Set<string>();
   const unboundAbove: { key: string; endLine: number }[] = [];
 
@@ -92,9 +101,11 @@ export function bindKittyImageLabels(
       const parsed = parseKittyLine(raw);
       if (!parsed || !parsed.id) continue;
       const key = `${paneId}\0${parsed.id}`;
+      activeRows = shotRowsKey(paneId, parsed.id, parsed.cols);
+      activeCols = parsed.cols;
       if (parsed.row >= 0) {
-        const prev = imageTotalRows.get(key) ?? 0;
-        if (parsed.row + 1 > prev) imageTotalRows.set(key, parsed.row + 1);
+        const prev = imageTotalRows.get(activeRows) ?? 0;
+        if (parsed.row + 1 > prev) imageTotalRows.set(activeRows, parsed.row + 1);
       }
       if (parsed.id !== activeId) {
         activeId = parsed.id;
@@ -118,6 +129,10 @@ export function bindKittyImageLabels(
 
     activeId = "";
     const plain = raw.includes("\x1b") ? raw.replace(STRIP_ANSI, "") : raw;
+    if (activeRows) {
+      if (whole && plain.includes(`╰${"─".repeat(activeCols)}╯`)) whole.add(activeRows);
+      activeRows = "";
+    }
     if (unboundAbove.length > 0) {
       if (TURN_BOUNDARY_RE.test(plain)) {
         unboundAbove.length = 0;
@@ -158,8 +173,14 @@ export function bindKittyImageLabels(
 
 // ── Blob URL LRU 캐시 (전체 페이지 공유 — 미리보기·무대·전체 화면이 중복 요청하지 않는다) ────────
 
+interface Shot {
+  url: string;
+  /** 그림의 높이 ÷ 폭. */
+  aspect: number;
+}
+
 interface CacheEntry {
-  url?: string;
+  shot?: Shot;
   missingUntil?: number;
   inflight?: Promise<void>;
   listeners?: Set<() => void>;
@@ -168,17 +189,27 @@ interface CacheEntry {
 const MAX_BLOB_CACHE = 32;
 const MISS_RETRY_MS = 10_000;
 
+/** 그림의 본래 크기. 머리말만 읽으면 나온다(onload — 펼치기(decode)는 그릴 때 브라우저가 한다). 못 읽는 그림이면 null. */
+function naturalSize(url: string): Promise<{ w: number; h: number } | null> {
+  return new Promise((resolve) => {
+    const probe = new Image();
+    probe.onload = () => resolve(probe.naturalWidth > 0 && probe.naturalHeight > 0 ? { w: probe.naturalWidth, h: probe.naturalHeight } : null);
+    probe.onerror = () => resolve(null);
+    probe.src = url;
+  });
+}
+
 class TermImageCache {
   private readonly map = new Map<string, CacheEntry>();
 
-  get(paneId: string, num: number, onReady: () => void): string | undefined {
+  get(paneId: string, num: number, onReady: () => void): Shot | undefined {
     const key = `${paneId}\0${num}`;
     let entry = this.map.get(key);
     if (entry) {
       // LRU 갱신
       this.map.delete(key);
       this.map.set(key, entry);
-      if (entry.url) return entry.url;
+      if (entry.shot) return entry.shot;
       if (entry.inflight) {
         entry.listeners?.add(onReady);
         return undefined;
@@ -196,9 +227,14 @@ class TermImageCache {
           entry!.missingUntil = Date.now() + MISS_RETRY_MS;
           return;
         }
-        const blob = await res.blob();
-        if (this.map.get(key) !== entry) return;
-        entry!.url = URL.createObjectURL(blob);
+        const made = URL.createObjectURL(await res.blob());
+        const size = await naturalSize(made);
+        if (!size || this.map.get(key) !== entry) {
+          URL.revokeObjectURL(made);
+          if (!size) entry!.missingUntil = Date.now() + MISS_RETRY_MS;
+          return;
+        }
+        entry!.shot = { url: made, aspect: size.h / size.w };
       })
       .catch(() => {
         if (this.map.get(key) === entry) entry!.missingUntil = Date.now() + MISS_RETRY_MS;
@@ -207,7 +243,7 @@ class TermImageCache {
         const listeners = entry!.listeners;
         entry!.inflight = undefined;
         entry!.listeners = undefined;
-        if (entry!.url && listeners) {
+        if (entry!.shot && listeners) {
           for (const fn of listeners) fn();
         }
       });
@@ -220,7 +256,7 @@ class TermImageCache {
       if (oldestKey === undefined) break;
       const oldest = this.map.get(oldestKey);
       this.map.delete(oldestKey);
-      if (oldest?.url) URL.revokeObjectURL(oldest.url);
+      if (oldest?.shot) URL.revokeObjectURL(oldest.shot.url);
     }
   }
 }
@@ -267,11 +303,17 @@ interface RenderRowLike {
 }
 
 const MAX_ID_MAP = 128;
+/** 터미널 칸의 폭 ÷ 높이. 아래가 잘려 줄 수를 모르는 그림의 크기를 어림할 때만 쓴다(Claude Code 2.1 의 상자에서 잰 값: 95칸 26줄). */
+const CELL_ASPECT = 0.47;
 
 export class TermInlineImages {
   private readonly imageIds = new Map<string, number>();
   private readonly imageTotalRows = new Map<string, number>();
+  /** 아랫테두리까지 보아 줄 수가 확실한 그림(imageTotalRows 의 열쇠). */
+  private readonly wholeShots = new Set<string>();
   private activeEls = new Set<HTMLElement>();
+  /** 그림을 얹은 첫 줄들. 그림은 아랫줄들 위로 흘러넘치므로 이 줄을 앞에 세운다(.shot-row). */
+  private activeRows = new Set<HTMLElement>();
 
   /** 화면 갱신 뒤 Kitty 자리표시자 블록에 실제 이미지를 합성한다. 이미지가 없으면 즉시 반환한다. */
   sync(paneId: string, scanLines: readonly string[], renderedRows: readonly RenderRowLike[], onReady: () => void): void {
@@ -291,12 +333,14 @@ export class TermInlineImages {
       return;
     }
 
-    bindKittyImageLabels(paneId, scanLines, this.imageIds, this.imageTotalRows);
+    bindKittyImageLabels(paneId, scanLines, this.imageIds, this.imageTotalRows, this.wholeShots);
     this.pruneMaps();
 
     // 연속된 같은 Kitty 이미지 ID 의 .img 스팬들을 블록으로 묶는다.
     interface Block {
       imgId: string;
+      cols: number;
+      row: RenderRowLike;
       els: HTMLElement[];
       firstRow: number;
       lastRow: number;
@@ -312,6 +356,7 @@ export class TermInlineImages {
       }
       const span = row.node.querySelector<HTMLElement>(".img");
       const imgId = span?.dataset.imgId ?? "";
+      const cols = Number(span?.dataset.imgCols);
       if (!span || !imgId) {
         current = null;
         continue;
@@ -321,27 +366,38 @@ export class TermInlineImages {
       if (
         current &&
         current.imgId === imgId &&
+        current.cols === cols &&
         (rowIdx < 0 || current.lastRow < 0 || rowIdx === current.lastRow + 1)
       ) {
         current.els.push(span);
         current.lastRow = rowIdx >= 0 ? rowIdx : current.lastRow + 1;
       } else {
-        current = { imgId, els: [span], firstRow: rowIdx >= 0 ? rowIdx : 0, lastRow: rowIdx >= 0 ? rowIdx : 0 };
+        current = { imgId, cols, row, els: [span], firstRow: rowIdx >= 0 ? rowIdx : 0, lastRow: rowIdx >= 0 ? rowIdx : 0 };
         blocks.push(current);
       }
     }
 
     const nextEls = new Set<HTMLElement>();
+    const nextRows = new Set<HTMLElement>();
     for (const block of blocks) {
       const key = `${paneId}\0${block.imgId}`;
       const num = this.imageIds.get(key);
       if (num === undefined) continue;
-      const url = termImageCache.get(paneId, num, onReady);
-      if (!url) continue;
+      const shot = termImageCache.get(paneId, num, onReady);
+      if (!shot) continue;
+      const { url } = shot;
 
       const visRows = block.els.length;
-      const totalRows = Math.max(this.imageTotalRows.get(key) ?? 0, block.firstRow + visRows);
+      const rowsKey = shotRowsKey(paneId, block.imgId, block.cols);
+      let totalRows = Math.max(this.imageTotalRows.get(rowsKey) ?? 0, block.firstRow + visRows);
+      // 상자의 아랫테두리를 아직 못 본 그림은 아래가 화면에 잘린 것이다. 보이는 줄에 맞추면 그림이 쪼그라들었다가 넘길 때마다
+      // 커지므로, 그림 비율로 본래 줄 수를 어림한다.
+      if (!this.wholeShots.has(rowsKey) && /[\u2502\u2503\u2551]/.test(block.row.line)) {
+        totalRows = Math.max(totalRows, Math.round(block.cols * shot.aspect * CELL_ASPECT));
+      }
       const anchor = block.els[0]!;
+      nextRows.add(block.row.node);
+      block.row.node.classList.add("shot-row");
       const shotKey = `${url}|${block.firstRow}|${visRows}|${totalRows}|${num}`;
 
       for (let k = 0; k < block.els.length; k += 1) {
@@ -388,12 +444,16 @@ export class TermInlineImages {
       this.stripOverlay(prev);
     }
     this.activeEls = nextEls;
+    for (const prev of this.activeRows) if (!nextRows.has(prev)) prev.classList.remove("shot-row");
+    this.activeRows = nextRows;
   }
 
   /** 활성 오버레이 DOM 만 걷어 낸다(pane 전환·초기화 시). */
   clearOverlays(): void {
     for (const el of this.activeEls) this.stripOverlay(el);
     this.activeEls.clear();
+    for (const row of this.activeRows) row.classList.remove("shot-row");
+    this.activeRows.clear();
   }
 
   private stripOverlay(el: HTMLElement): void {
@@ -409,7 +469,10 @@ export class TermInlineImages {
     }
     if (this.imageTotalRows.size > MAX_ID_MAP) {
       const oldest = this.imageTotalRows.keys().next().value;
-      if (oldest !== undefined) this.imageTotalRows.delete(oldest);
+      if (oldest !== undefined) {
+        this.imageTotalRows.delete(oldest);
+        this.wholeShots.delete(oldest);
+      }
     }
   }
 }

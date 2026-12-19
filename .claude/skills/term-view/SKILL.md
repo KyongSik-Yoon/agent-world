@@ -137,6 +137,10 @@ pane 의 화면(`pane.read` 의 ANSI 줄들)을 브라우저에 다시 그린다
 - **배경 깔린 줄의 블록 실금**은 `.blk{position:relative}` 로 막는다. `overflow-y:clip` 은 줄 배경 사이에 실금을 만들어 기각.
 - **글꼴과 색은 ghostty 설정을 따른다**(font-family·bold·variation·codepoint-map 을 읽어 `fc-match` 로 파일을 찾는다. 8MB 넘는 것·ttc 는 이름으로만).
 - **터미널 인라인 첨부 이미지(`web/termimages.ts`, `server/termimage.ts`, `/api/term/image`)**: Claude Code 가 Kitty 유니코드 자리표시자(`\u{10EEEE}` + 행/열 결합 문자, 전경 RGB = 이미지 ID)로 그린 `[Image #N]` 첨부 이미지는, 서버가 세션 JSONL 의 바이트 오프셋 인덱스에서 원본 이미지를 디코딩해 돌려주고 클라이언트가 첫 보이는 `.img` 칸 위에 `.term-shot-clip` / `<img>` 를 CSS 변수(`--shot-vis-rows`, `--shot-total-rows`, `--shot-row-offset`)만으로 얹어 그린다. 상자 테두리(`╭──╮`) 안의 이미지 줄들은 같은 색·공백 없는 덩어리라 `panelLinesMapped` 가 한 문단으로 이어 붙이면 1줄로 뭉개지므로 `IMAGE_CELL` 줄은 병합에서 제외하고, `renderPanel` 에서도 오른쪽 테두리 앞 1칸 여백을 생략한다. 클릭하면 `.dlg.shot-dlg` 로 확대되며(`TermMouse` 는 `.term-shot-clip` 클릭을 SGR 마우스로 넘기지 않는다), 라벨 없는 Kitty 이미지나 세션 로그에 없는 이미지는 기존 회색 `"이미지"` 박스로 폴백한다.
+  - **줄 접기에서는 그림 묶음을 통째로 줄인다**(`shotRanges` → `.tl.pic`). 그림만 든 줄과 위아래 테두리를 한 묶음으로 잡아, 폭을 넘으면 글자 크기와 `--cell` 을 같은 비율로 줄인다(하한 없음 — 읽을 글이 없다). 그림 상자는 안이 공백뿐이라 `gridRanges` 가 상자로 보지 않고, 그대로 접으면 줄마다 `│`·그림·`│` 세 줄로 갈라졌다(Ctrl+O 로 크게 본 95칸 상자). 폭은 여백을 뺀 실제 안쪽 폭(`innerWidth`)으로 잰다 — 여백이 미리보기 12px, 휴대폰 전체 화면 14px 로 다르다.
+  - **줄 수는 그림 ID 와 칸 수를 함께 열쇠로 기억한다**(`shotRowsKey`). ID 만 쓰던 판에는 크게 본 뒤 작은 상자로 돌아오면 큰 쪽 줄 수(23줄)로 그려, 8줄 상자 안에서 그림이 아래로 밀려 사라졌다.
+  - 상자의 아랫테두리를 아직 못 본 그림(아래가 화면에 잘림)은 그림 비율과 `CELL_ASPECT` 로 본래 줄 수를 어림한다 — 보이는 줄에 맞추면 쪼그라들었다가 넘길 때마다 커진다.
+  - 그림을 얹은 첫 줄은 앞에 세운다(`.shot-row`). 줄마다 쌓임 맥락이 있어(sticky, contain) 뒤 줄이 그림을 덮고, 첫 줄을 눌러야만 크게 보기가 열렸다.
 
 ## 스크롤
 
@@ -171,6 +175,8 @@ pane 의 화면(`pane.read` 의 ANSI 줄들)을 브라우저에 다시 그린다
 | 1초마다 경과 시간이 바뀌는 줄(진행 띠·스피너)의 글자가 번쩍임 | `drawRows`·`matchRows` 는 exact-match 로 짝지은 뒤, 같은 자리의 미사용 일반 `.tl` 줄은 삭제·재생성 대신 `patchLine` 으로 바뀐 SGR 조각·텍스트 노드(`.data`)만 제자리 갱신한다. 줄 컨테이너와 앞쪽 한글(`.w2.cjk`)이 유지되고 `syncChildren` 의 `remove`/`insertBefore` 와 불필요한 `scrollTop` 쓰기도 생략된다 |
 | 상태줄 로고가 조각남, 컷마다 글이 흔들림 | `unfoldFooter`·`mascot`. 로고 칸 폭은 그림이 아니라 **글이 시작하는 칸**으로 정한다(동작 컷마다 그림 폭이 다르고 빈 컷도 있다) |
 | 선택지 커서 줄의 색·굵기가 아래 줄로 번짐(커서를 내리면 아래가 다 파랗다) | 줄 접기는 줄 끝 공백·색상 코드를 떼고(`trimTrailing`) 다음 줄은 앞줄 끝 스타일을 이어받는다. 뗀 꼬리의 `\e[0m` 은 `tailStyle` 로 반영해야 한다 — 빠지면 herdr 가 코드 없이 보내는 다음 줄들이 앞줄 색을 입는다 |
+| 첨부 그림 상자의 세로선이 두 칸에 번갈아 끊겨 서고 그림이 선 위에 겹침 | 그 줄들에 `.pic` 이 없다 — `shotRanges` 가 놓쳤다(줄에 그림 말고 글이 섞였는지, 테두리 글자가 `SHOT_TOP`·`SHOT_BOTTOM` 에 맞는지) |
+| 첨부 그림 상자가 비었거나 아래쪽에 띠만 보임 | 줄 수를 크게 잡았다 — `--shot-total-rows` 를 실제 상자의 줄 수와 견준다(`shotRowsKey`, `CELL_ASPECT`) |
 | 글이 … 로 잘림 | 배너로 읽혔다(`bannerRanges`) — 줄마다 바탕색이 깔린 묶음인지 본다 |
 | OpenCode 입력창의 `┃` 가 줄마다 계단처럼 어긋나고 배경이 글자에서 끊김 | 4가지가 겹쳐 생긴 증상(0.7.93): (1) `  ┃` 빈 줄이 `RULE_LINE` 에 걸려 `.rule` 의 `white-space: nowrap` 이 앞 공백을 날림 → `RULE_LINE` 3칸 이상·`white-space: pre`, (2) `bgLogo` 가 같은 배경 문장 공백을 로고로 세고 `╹▀▀▀…` 와 묶여 `bannerRanges` 가 `.fit`(8px) 축소 → `style.bg !== prevBg`·`BLOCK_RULE` 제외, (3) `trimTrailing` 이 회색 배경 공백을 잘라냄 → `trailingCardBg`·`renderCardLine`, (4) 배경색 오른쪽 사이드바 미분리 → `stackBgSidebar`·`openCodeFooterStart` |
 | 세로선이 줄마다 자글자글 | `cellFit` 이 걸리는 줄인지(`.fit` 은 안 걸린다. `.grid` 는 줄의 `style` 에 `--cell`·`font-size` 가 있어야 한다). 표가 아닌 글 상자가 넓은 창(`#detail.wide`)에서 `.tl.grid` 로 그려져 오른쪽 `│` 가 밀리면 `.tl.panel` 분기와 `--panel-cols`·`setDetailWide` 의 `preview.refit()` 를 본다 |
