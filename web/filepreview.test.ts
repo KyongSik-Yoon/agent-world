@@ -1,25 +1,5 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-
-// web/i18n.ts·web/key.ts 는 모듈 로드 시 document 와 location 을 읽는다.
-if (typeof globalThis.document === "undefined") {
-  (globalThis as unknown as { document: { documentElement: { lang: string } } }).document = {
-    documentElement: { lang: "ko" },
-  };
-}
-if (typeof globalThis.location === "undefined") {
-  (globalThis as unknown as { location: { hash: string; pathname: string; search: string } }).location = {
-    hash: "",
-    pathname: "/",
-    search: "",
-  };
-}
-if (typeof globalThis.window === "undefined") {
-  (globalThis as unknown as { window: { addEventListener: () => void } }).window = {
-    addEventListener() {},
-  };
-}
-
-const { clearReplyCachesForTest, getCachedFullReply, rememberFullReply, replyCacheKey } = await import("./filepreview.ts");
+import { clearReplyCachesForTest, getCachedFullReply, rememberFullReply, replyCacheKey } from "./filepreview.ts";
 
 describe("replyCacheKey", () => {
   it("keeps short replies exact and compresses long replies to a fixed-size fingerprint", () => {

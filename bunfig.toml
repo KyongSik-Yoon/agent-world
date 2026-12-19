@@ -1,0 +1,3 @@
+[test]
+# web/ 모듈이 읽히는 순간 찾는 브라우저 전역을 시험 파일보다 먼저 흉내 낸다.
+preload = ["./dev/test-dom.ts"]
