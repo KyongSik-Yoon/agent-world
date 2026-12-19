@@ -2045,7 +2045,8 @@ kbd {
   display: grid;
   grid-template-columns: 58px 15px 1fr;
   gap: 8px;
-  padding: 3px 0;
+  /* 좌우 여백은 펼친 원문 상자(.log-detail pre)의 글과 같은 자리에서 시작하게 맞춘 값이다 — 고른 줄의 바탕 끝에 시각이 붙지 않는다. */
+  padding: 3px 11px;
   /* dashed 패턴은 넓은 폭 스크롤 중 타일 경계 재페인트를 유발하므로 옅은 solid 실선 + 행 단위 레이아웃·스타일 격리를 쓴다. */
   border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
   contain: layout style;
