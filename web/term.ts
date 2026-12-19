@@ -11,6 +11,7 @@ import { tapOnPress } from "./haptic.ts";
 import { drawnClass } from "./cells.ts";
 import { type IconName, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
+import { SlowOpen } from "./slowterm.ts";
 import { IMAGE_CELL, IMAGE_ORIGIN, TermInlineImages, kittyColorFromRule, kittyRowIndex, openTermShotModal } from "./termimages.ts";
 
 interface TermTheme {
@@ -3239,6 +3240,8 @@ export class TermScreen {
     | undefined;
   /** 칸 눈금을 아직 맞추지 않았다 — 문서에 붙은 뒤 첫 그리기에서 맞춘다. */
   private untuned = true;
+  /** 첫 화면을 기다리는 중 — 그려지거나 그만두면 비운다. */
+  private opening: SlowOpen | undefined;
   /** 입력창 커서 위치(좌우 오프셋·화면에 안 보이는 끝 공백) 추적기. */
   private readonly caret = new InputCaret();
   /** 터미널 인라인 이미지(Kitty 자리표시자 → 세션 로그 원본 이미지 오버레이) 관리자. */
@@ -3522,6 +3525,9 @@ export class TermScreen {
   start(paneId: string, back = 0): void {
     const same = paneId === this.paneId && back === this.back;
     if (this.source && same) return;
+    // 끊겨서 같은 화면에 다시 붙는 것이면 처음 기다리기 시작한 때부터 이어 잰다.
+    const opening = same ? this.opening : undefined;
+    if (opening) this.opening = undefined;
     this.stop();
     this.paneId = paneId;
     this.back = back;
@@ -3532,12 +3538,15 @@ export class TermScreen {
       this.rawLineCols = [];
       this.rawMaxCols = -1;
       this.resetMessage(t("화면을 읽는 중…"));
+      this.opening = opening ?? new SlowOpen(this.options.live === true);
     }
     // 손가락으로 쓰는 기기(휴대폰·태블릿)는 흐르는 화면을 초당 4번까지만 받는다 — 배터리와 발열 때문이다(서버의 TERM_CALM_LIVE_MS).
     const calm = this.options.live && matchMedia("(pointer: coarse)").matches ? "&calm=1" : "";
-    const source = new EventSource(withKey(`/api/term?pane=${encodeURIComponent(paneId)}&back=${back}${this.options.live ? "&live=1" : ""}${calm}`));
+    const source = new EventSource(withKey(`/api/term?pane=${encodeURIComponent(paneId)}&back=${back}${this.options.live ? "&live=1" : ""}${calm}${this.opening ? `&open=${this.opening.id}` : ""}`));
     this.source = source;
+    source.addEventListener("open", () => this.opening?.head());
     source.addEventListener("screen", (e) => {
+      this.opening?.screen();
       this.raw = (JSON.parse((e as MessageEvent<string>).data) as { text: string }).text.split(/\r?\n/);
       this.rawLineCols = [];
       this.rawMaxCols = -1;
@@ -3567,6 +3576,7 @@ export class TermScreen {
     };
     source.addEventListener("gone", gone);
     source.onerror = () => {
+      this.opening?.error();
       // 오류 응답을 받은 EventSource 는 다시 붙지 않는다. pane 이 사라진 것인지(404) 서버가 잠깐 꺼진 것인지
       // 가려서, 꺼진 것이면 조금 뒤에 새로 연다.
       if (source.readyState !== EventSource.CLOSED || this.source !== source) return;
@@ -3585,6 +3595,7 @@ export class TermScreen {
 
   stop(): void {
     this.wanted = false;
+    this.opened(false);
     // 다음에 열 때는 최신 줄부터 보여 준다.
     this.pinned = true;
     this.el.classList.remove("stalled");
@@ -3597,6 +3608,12 @@ export class TermScreen {
     clearTimeout(this.restTimer);
     this.restTimer = undefined;
     this.resetCaret();
+  }
+
+  /** 첫 화면 기다리기가 끝났다. 오래 걸렸으면 알린다. */
+  private opened(drawn: boolean): void {
+    this.opening?.end(drawn);
+    this.opening = undefined;
   }
 
   private resetCaret(): void {
@@ -3692,6 +3709,7 @@ export class TermScreen {
       if (!this.raw) return;
       const began = performance.now();
       this.draw(this.raw);
+      if (this.opening) this.opened(true);
       // rAF 안에서 offsetHeight 로 강제 동기 리플로우를 일으키면 60Hz 스크롤 프레임이 33ms 로 밀린다.
       // JS 그리기 시간이 예산을 넘길 때만 백프레셔를 걸고, 배치·칠하기는 브라우저의 정상 프레임 파이프라인에 맡긴다.
       const now = performance.now();

@@ -45,6 +45,7 @@ import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
 import type { World } from "./world.ts";
+import { termAsked } from "./slowterm.ts";
 
 // herdr 는 화면을 밀어 주지 않아(읽기 요청에만 답한다) 주기적으로 읽어야 한다. 늘 빠르게 읽으면 herdr 에 짐이 되고
 // 늘 느리게 읽으면 친 글자가 한참 뒤에 보이므로, 화면이 움직이는 동안과 입력 직후에만 촘촘히 읽는다.
@@ -753,6 +754,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       GET: guarded(async (req) => {
         const url = new URL(req.url);
         const paneId = url.searchParams.get("pane") ?? "";
+        const asked = termAsked(url.searchParams.get("open"));
         const back = Math.min(MAX_BACK_LINES, Math.max(0, Number(url.searchParams.get("back")) || 0));
         // 전체 화면만 흐르는 출력을 촘촘히 따라간다. 종일 열려 있는 미리보기까지 그러면 herdr 를 쉬지 않고 읽게 된다.
         const live = url.searchParams.get("live") === "1";
@@ -800,6 +802,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
               closed: false,
               send(event: string, data: unknown): boolean {
                 this.sentAt = Date.now();
+                if (asked) asked.sentAt ??= this.sentAt;
                 return enqueue(ENCODER.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
               },
               keepalive(now: number): boolean {

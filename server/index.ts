@@ -20,6 +20,7 @@ import { raiseHerdrWindow } from "./raise.ts";
 import { addressFile, isOurs, type Address } from "./address.ts";
 import { createRelay } from "./all.ts";
 import { asAwayReport, recordAway } from "./away.ts";
+import { asSlowTermReport, recordSlowTerm } from "./slowterm.ts";
 import pkg from "../package.json";
 import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts";
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
@@ -904,6 +905,15 @@ const listen = (at: number) =>
         const report = asAwayReport(await req.json().catch(() => null));
         if (!report) return json({ error: say(L("요청 본문이 제 모양이 아닙니다.", "The request body is malformed."), langOf(req)) }, 400);
         void recordAway(report, req.headers.get("user-agent") ?? "", pkg.version);
+        return json({ ok: true });
+      }),
+    },
+    // 터미널 화면이 늦게 떴다고 화면이 알린다(web/slowterm.ts).
+    "/api/term/slow": {
+      POST: guarded(async (req) => {
+        const report = asSlowTermReport(await req.json().catch(() => null));
+        if (!report) return json({ error: say(L("요청 본문이 제 모양이 아닙니다.", "The request body is malformed."), langOf(req)) }, 400);
+        void recordSlowTerm(report, req.headers.get("user-agent") ?? "", pkg.version);
         return json({ ok: true });
       }),
     },
