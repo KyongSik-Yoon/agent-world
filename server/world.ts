@@ -505,6 +505,7 @@ export class World {
     view.model = s.model;
     view.effort = s.effort;
     if (harness.vendor === "agy" && s.model) ({ model: view.model, effort: view.effort } = splitAgyModel(s.model));
+    if (harness.sessionOrchestrator && (await harness.sessionOrchestrator(activeId))) view.orchestrator = true;
     view.permissionMode = s.permissionMode;
     if (s.codeMode) view.codeMode = true;
     view.harnessVersion = s.harnessVersion;
@@ -661,6 +662,7 @@ export class World {
         view.effort = switched.effort ?? view.effort;
       }
     }
+    if (!view.orchestrator && view.model?.toLowerCase().includes("orchestrator")) view.orchestrator = true;
 
     const terminalTitle = (pane.terminal_title_stripped ?? "").trim();
     view.title =
@@ -869,6 +871,7 @@ export class World {
         }
       }
     }
+    if (!view.orchestrator && view.model?.toLowerCase().includes("orchestrator")) view.orchestrator = true;
 
     const terminalTitle = (pane.terminal_title_stripped ?? "").trim();
     view.title =
@@ -962,6 +965,7 @@ export class World {
     view.cwd = summary.cwd ?? file.cwd ?? "";
     if (!view.model && file.harness.sessionModel) view.model = await file.harness.sessionModel(file.sessionId);
     if (!view.effort && file.harness.sessionEffort) view.effort = await file.harness.sessionEffort(file.sessionId);
+    if (!view.orchestrator && view.model?.toLowerCase().includes("orchestrator")) view.orchestrator = true;
     const place = view.cwd ? basename(view.cwd) : file.harness.vendor;
     view.workspaceId = `ext:${view.cwd || file.harness.vendor}`;
     view.workspaceLabel = place;

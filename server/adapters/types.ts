@@ -33,6 +33,8 @@ export interface Harness {
   sessionModel?(sessionId: string): Promise<string | undefined>;
   /** 로그에 사고 수준(effort)이 없을 때, 하네스가 따로 남긴 세션의 수준(Sakana sessions.db 등)을 읽는다. */
   sessionEffort?(sessionId: string): Promise<string | undefined>;
+  /** 로그 모델명만으로는 알 수 없는 Orchestrator(2모델 계획·실행) 모드 여부를 하네스 저장소에서 읽는다(AGY conversations DB 등). */
+  sessionOrchestrator?(sessionId: string): Promise<boolean | undefined>;
   /** 로그에 없는 제목을 다른 곳에서 읽는다(AGY 의 대화 요약 DB). */
   title?(sessionId: string): Promise<string | undefined>;
   /**

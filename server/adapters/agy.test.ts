@@ -220,4 +220,38 @@ describe("agyReader 컴팩션 요약", () => {
       else process.env.AGY_HOME = prevHome;
     }
   });
+
+  test("conversations DB 의 최신 executor_metadata 행에서 Orchestrator 모드 여부를 판별한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-orch-"));
+    dirs.push(dir);
+    const convDir = join(dir, "conversations");
+    await mkdir(convDir, { recursive: true });
+
+    const orchId = "11111111-2222-3333-4444-555555555555";
+    const plainId = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    const missingId = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    const enc = new TextEncoder();
+
+    const orchDb = new Database(join(convDir, `${orchId}.db`));
+    orchDb.exec("create table executor_metadata (idx integer primary key, data blob)");
+    orchDb.query("insert into executor_metadata values (?, ?)").run(0, enc.encode("header"));
+    orchDb.query("insert into executor_metadata values (?, ?)").run(1, enc.encode("...plan_execute_protocol..."));
+    orchDb.close();
+
+    const plainDb = new Database(join(convDir, `${plainId}.db`));
+    plainDb.exec("create table executor_metadata (idx integer primary key, data blob)");
+    plainDb.query("insert into executor_metadata values (?, ?)").run(0, enc.encode("standard_mode_only"));
+    plainDb.close();
+
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      expect(await agy.sessionOrchestrator!(orchId)).toBe(true);
+      expect(await agy.sessionOrchestrator!(plainId)).toBe(false);
+      expect(await agy.sessionOrchestrator!(missingId)).toBeUndefined();
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
 });

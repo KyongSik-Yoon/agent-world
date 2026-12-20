@@ -11,7 +11,7 @@ import { UsageChip } from "./usage.ts";
 
 function matches(a: AgentView, query: string): boolean {
   if (!query) return true;
-  const hay = [a.title, a.workspaceLabel, a.vendor, a.model, a.cwd, a.branch, a.paneLabel, a.tabLabel, brandFor(a.vendor).name]
+  const hay = [a.title, a.workspaceLabel, a.vendor, a.model, a.orchestrator ? "orchestrator" : "", a.cwd, a.branch, a.paneLabel, a.tabLabel, brandFor(a.vendor).name]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();

@@ -1336,6 +1336,17 @@ kbd {
   color: var(--accent);
 }
 
+.spec-top .orch-badge {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, #eab308 55%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, #facc15 16%, transparent);
+  color: color-mix(in srgb, #eab308 85%, var(--ink));
+  font: 600 10.5px/1.4 var(--font);
+  white-space: nowrap;
+}
+
 .spec-top .effort {
   display: inline-flex;
   align-items: center;

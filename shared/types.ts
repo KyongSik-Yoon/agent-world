@@ -129,6 +129,8 @@ export interface AgentView {
   codeMode?: boolean;
   /** Twin 모드(Antigravity 전용) — 보내는 지시 앞에 자동으로 `/twin ` 을 붙인다. 아이콘과 캐릭터가 두 겹으로 보인다. */
   twin?: boolean;
+  /** Antigravity Orchestrator(2모델 계획·실행) 모드 여부. 로그에는 실제 페이즈 모델만 남아 대화 DB 나 모델 이름으로 판별한다. */
+  orchestrator?: boolean;
   harnessVersion?: string;
   branch?: string;
   /** 마지막 요청의 컨텍스트 크기(입력+캐시 토큰). */

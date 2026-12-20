@@ -127,18 +127,18 @@ export function claudeTier(model: string | undefined): ClaudeTier | undefined {
 }
 
 /**
- * Antigravity(Gemini 4) 모델 계열 — 원소 체급(빠름→깊음: flash < hydrogen < argon < neon < carbon)과 Orchestrator 여부.
+ * Antigravity(Gemini 4) 모델 계열 — 원소 체급(빠름→깊음: flash < hydrogen < helium < argon < neon < carbon)과 Orchestrator 여부.
  * 원소 이름이 없는 Orchestrator(`gemini-pro-orchestrator`)는 Carbon 기반이다.
  */
-export type AgyTier = "flash" | "hydrogen" | "argon" | "neon" | "carbon";
+export type AgyTier = "flash" | "hydrogen" | "helium" | "argon" | "neon" | "carbon";
 export interface AgyLook {
   tier?: AgyTier;
   orchestrator: boolean;
 }
-export function agyLook(model: string | undefined): AgyLook {
+export function agyLook(model: string | undefined, orchestratorHint = false): AgyLook {
   const m = model?.toLowerCase() ?? "";
-  const orchestrator = m.includes("orchestrator");
-  const found = /carbon|neon|argon|hydrogen|flash/.exec(m)?.[0] as AgyTier | undefined;
+  const orchestrator = orchestratorHint || m.includes("orchestrator");
+  const found = /carbon|neon|argon|helium|hydrogen|flash/.exec(m)?.[0] as AgyTier | undefined;
   return { tier: found ?? (orchestrator ? "carbon" : undefined), orchestrator };
 }
 
@@ -154,11 +154,12 @@ export function sakanaTier(model: string | undefined): SakanaTier | undefined {
   return undefined;
 }
 
-/** 캐릭터의 차림을 가르는 것: Code Mode·Twin 모드 여부, 어느 모델인지. AgentView 를 그대로 넘기면 된다. */
+/** 캐릭터의 차림을 가르는 것: Code Mode·Twin·Orchestrator 모드 여부, 어느 모델인지. AgentView 를 그대로 넘기면 된다. */
 export interface Look {
   vendor: string;
   codeMode?: boolean;
   twin?: boolean;
+  orchestrator?: boolean;
   model?: string;
 }
 
@@ -171,7 +172,7 @@ export function tileLook(a: Look): string {
     return `claude${a.codeMode ? "-code" : ""}${tier && tier !== "opus" ? `+${tier}` : ""}`;
   }
   if (key === "agy") {
-    const { tier, orchestrator } = agyLook(a.model);
+    const { tier, orchestrator } = agyLook(a.model, a.orchestrator);
     return `agy${orchestrator ? "-orch" : ""}${a.twin ? "-twin" : ""}${tier ? `+${tier}` : ""}`;
   }
   if (key === "sakana") {

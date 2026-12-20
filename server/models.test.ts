@@ -17,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { defaultModel, modelCatalog, parseKeptAgyModels, startFlags } = await import("./models.ts");
+const { agyPresetLabel, defaultModel, groupAgyModels, modelCatalog, parseKeptAgyModels, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -50,6 +50,122 @@ test("적어 둔 목록을 기다리지 않고 내주고, 뒤에서 다시 물�
     await Bun.sleep(50);
   }
   expect(parseKeptAgyModels(await Bun.file(join(state, "agent-world", "agy-models.json")).text())).toEqual(second!.models);
+});
+
+describe("agy Orchestrator 프리셋", () => {
+  const highPresetId = "gemini-pro-orchestrator-neon:neon-high+helium-high";
+  const xhighPresetId = "gemini-pro-orchestrator-neon:neon-high+helium-xhigh";
+
+  test("groupAgyModels 와 parseKeptAgyModels 는 조건 충족 시 두 프리셋을 gemini-pro-orchestrator-neon 뒤에 삽입한다", () => {
+    const raw = [
+      "gemini-4-neon-high\tGemini Neon (High)",
+      "gemini-4-neon-medium\tGemini Neon (Medium)",
+      "gemini-helium-high\tGemini Helium (High)",
+      "gemini-helium-xhigh\tGemini Helium (XHigh)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+    ].join("\n");
+    const grouped = groupAgyModels(raw);
+    expect(grouped.map((m) => m.id)).toEqual([
+      "gemini-4-neon",
+      "gemini-helium",
+      "gemini-pro-orchestrator-neon",
+      highPresetId,
+      xhighPresetId,
+      "gemini-pro-orchestrator",
+    ]);
+    expect(agyPresetLabel(highPresetId)).toBe("Orchestrator (Neon High → Helium High)");
+    expect(agyPresetLabel(xhighPresetId)).toBe("Orchestrator (Neon High → Helium XHigh)");
+    expect(agyPresetLabel("gemini-4-neon")).toBeUndefined();
+
+    const kept = parseKeptAgyModels(
+      JSON.stringify({
+        models: [
+          { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["high"] },
+          { id: "gemini-helium", label: "Gemini Helium", efforts: ["high", "xhigh"] },
+          { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+        ],
+      }),
+    );
+    expect(kept.map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-helium", "gemini-pro-orchestrator-neon", highPresetId, xhighPresetId]);
+
+    const onlyHigh = groupAgyModels(
+      ["gemini-4-neon-high\tGemini Neon (High)", "gemini-helium-high\tGemini Helium (High)", "gemini-pro-orchestrator-neon\tOrchestrator (Neon)"].join("\n"),
+    );
+    expect(onlyHigh.map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-helium", "gemini-pro-orchestrator-neon", highPresetId]);
+
+    const missingBase = groupAgyModels(["gemini-4-neon-high\tGemini Neon (High)", "gemini-helium-xhigh\tGemini Helium (XHigh)"].join("\n"));
+    expect(missingBase.map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-helium"]);
+
+    const missingNeon = groupAgyModels(["gemini-helium-high\tGemini Helium (High)", "gemini-pro-orchestrator-neon\tOrchestrator (Neon)"].join("\n"));
+    expect(missingNeon.map((m) => m.id)).toEqual(["gemini-helium", "gemini-pro-orchestrator-neon"]);
+  });
+
+  test("startFlags 는 프리셋을 --model 과 --settings JSON 으로 풀고 기존 --settings 충돌을 거절한다", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "aw-agy-preset-"));
+    const tmpBin = join(tmp, "bin");
+    const tmpState = join(tmp, "state");
+    await Bun.$`mkdir -p ${tmpBin} ${tmpState}/agent-world`.quiet();
+    writeFileSync(
+      join(tmpState, "agent-world", "agy-models.json"),
+      JSON.stringify({
+        models: [
+          { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["high"] },
+          { id: "gemini-helium", label: "Gemini Helium", efforts: ["high", "xhigh"] },
+          { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+        ],
+      }),
+    );
+    writeFileSync(join(tmpBin, "agy"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(tmpBin, "agy"), 0o755);
+    try {
+      const script = `
+        import { ModelError, startFlags } from "./server/models.ts";
+        const high = await startFlags("agy", ${JSON.stringify(highPresetId)}, "");
+        const xhigh = await startFlags("agy", ${JSON.stringify(xhighPresetId)}, "");
+        let clashStatus = 0;
+        try {
+          await startFlags("agy", ${JSON.stringify(highPresetId)}, "", ["--settings", "{}"]);
+        } catch (e) {
+          if (e instanceof ModelError) clashStatus = e.status;
+        }
+        let clashEqStatus = 0;
+        try {
+          await startFlags("agy", ${JSON.stringify(xhighPresetId)}, "", ["--settings={}"]);
+        } catch (e) {
+          if (e instanceof ModelError) clashEqStatus = e.status;
+        }
+        console.log(JSON.stringify({ high, xhigh, clashStatus, clashEqStatus }));
+      `;
+      const proc = Bun.spawnSync([process.execPath, "-e", script], {
+        cwd: join(import.meta.dir, ".."),
+        env: { ...process.env, PATH: `${tmpBin}:${process.env.PATH ?? ""}`, XDG_STATE_HOME: tmpState },
+      });
+      expect(proc.exitCode).toBe(0);
+      const out = JSON.parse(proc.stdout.toString().trim()) as {
+        high: string[];
+        xhigh: string[];
+        clashStatus: number;
+        clashEqStatus: number;
+      };
+      expect(out.high).toEqual([
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--settings",
+        JSON.stringify({ orchestrator: { planner: "Gemini Neon (High)", executor: "Gemini Helium (High)" } }),
+      ]);
+      expect(out.xhigh).toEqual([
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--settings",
+        JSON.stringify({ orchestrator: { planner: "Gemini Neon (High)", executor: "Gemini Helium (XHigh)" } }),
+      ]);
+      expect(out.clashStatus).toBe(400);
+      expect(out.clashEqStatus).toBe(400);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("sakana 모델", () => {

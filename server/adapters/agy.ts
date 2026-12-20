@@ -557,6 +557,39 @@ function readConversationParent(sessionId: string): string | undefined {
   return undefined;
 }
 
+/** id → Orchestrator 모드 여부. WAL 모드 대응을 위해 짧은 TTL 로 다시 확인한다. */
+const ORCH_TTL_MS = 5_000;
+const orchRows = new Map<string, { at: number; orchestrator: boolean | undefined }>();
+
+/**
+ * `conversations/<id>.db` 의 최신 `executor_metadata` 행에 `plan_execute_protocol` 표식이 있으면 Orchestrator 모드다.
+ * AGY 는 Orchestrator 세션에서도 로그(`PLANNER_RESPONSE.model`)에는 실제 페이즈 모델만 기록한다.
+ */
+function readConversationOrchestrator(sessionId: string): boolean | undefined {
+  const hit = orchRows.get(sessionId);
+  if (hit && Date.now() - hit.at < (hit.orchestrator === undefined ? MISSING_TTL_MS : ORCH_TTL_MS)) return hit.orchestrator;
+  const dbPath = join(root(), "conversations", `${sessionId}.db`);
+  let db: Database | undefined;
+  let orchestrator: boolean | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const row = db.query("select data from executor_metadata order by idx desc limit 1").get() as { data?: Uint8Array } | null;
+    if (row?.data instanceof Uint8Array) {
+      orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
+    }
+  } catch {
+    // DB 파일이나 테이블이 없으면 무시한다.
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 이미 닫힌 핸들은 무시한다.
+    }
+  }
+  setBounded(orchRows, sessionId, { at: Date.now(), orchestrator }, ROWS_CACHE_MAX);
+  return orchestrator;
+}
+
 function readRow(sessionId: string): SummaryRow | null | undefined {
   const hit = rows.get(sessionId);
   if (hit && Date.now() - hit.at < (hit.row === null ? MISSING_TTL_MS : TITLE_TTL_MS)) return hit.row;
@@ -613,6 +646,9 @@ export const agy: Harness = {
     return (await findLog(sessionId))?.path ?? null;
   },
   contextWindow,
+  async sessionOrchestrator(sessionId) {
+    return SESSION_ID.test(sessionId) ? readConversationOrchestrator(sessionId) : undefined;
+  },
   async title(sessionId) {
     return SESSION_ID.test(sessionId) ? (readRow(sessionId)?.title ?? undefined) : undefined;
   },

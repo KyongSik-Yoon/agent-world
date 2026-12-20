@@ -41,6 +41,9 @@ const DEFS = `
 <radialGradient id="lg-agy-hydrogen-0" cx="56" cy="24" r="42" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#F0F9FF" stop-opacity="0.96"/><stop offset="52%" stop-color="#F0F9FF" stop-opacity="0.53"/><stop offset="100%" stop-color="#F0F9FF" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-hydrogen-1" cx="32" cy="66" r="32" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67E8F9" stop-opacity="0.94"/><stop offset="52%" stop-color="#67E8F9" stop-opacity="0.52"/><stop offset="100%" stop-color="#67E8F9" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-hydrogen-2" cx="76" cy="56" r="30" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#93C5FD" stop-opacity="0.85"/><stop offset="52%" stop-color="#93C5FD" stop-opacity="0.47"/><stop offset="100%" stop-color="#93C5FD" stop-opacity="0"/></radialGradient>
+<radialGradient id="lg-agy-helium-0" cx="56" cy="24" r="42" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.96"/><stop offset="52%" stop-color="#A7F3D0" stop-opacity="0.53"/><stop offset="100%" stop-color="#A7F3D0" stop-opacity="0"/></radialGradient>
+<radialGradient id="lg-agy-helium-1" cx="32" cy="66" r="32" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.94"/><stop offset="52%" stop-color="#2DD4BF" stop-opacity="0.52"/><stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/></radialGradient>
+<radialGradient id="lg-agy-helium-2" cx="76" cy="56" r="30" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/><stop offset="52%" stop-color="#38BDF8" stop-opacity="0.47"/><stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-argon-0" cx="32" cy="68" r="30" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#818CF8" stop-opacity="0.95"/><stop offset="52%" stop-color="#818CF8" stop-opacity="0.52"/><stop offset="100%" stop-color="#818CF8" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-argon-1" cx="56" cy="24" r="38" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#C084FC" stop-opacity="0.92"/><stop offset="52%" stop-color="#C084FC" stop-opacity="0.51"/><stop offset="100%" stop-color="#C084FC" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-argon-2" cx="74" cy="54" r="30" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#60A5FA" stop-opacity="0.88"/><stop offset="52%" stop-color="#60A5FA" stop-opacity="0.48"/><stop offset="100%" stop-color="#60A5FA" stop-opacity="0"/></radialGradient>
@@ -172,6 +175,16 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     ring: "#67E8F9",
     scale: 0.78,
   },
+  helium: {
+    base: "#0D9488",
+    grads: ["lg-agy-helium-0", "lg-agy-helium-1", "lg-agy-helium-2"],
+    moteA: "#99F6E4",
+    moteB: "#2DD4BF",
+    stroke: "#FFFFFF",
+    strokeOpacity: 0.34,
+    ring: "#FDE047",
+    scale: 0.84,
+  },
   argon: {
     base: "#5B5CF6",
     grads: ["lg-agy-argon-0", "lg-agy-argon-1", "lg-agy-argon-2"],
@@ -189,7 +202,7 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#E879F9",
     stroke: "#FFFFFF",
     strokeOpacity: 0.32,
-    ring: "#38BDF8",
+    ring: "#FDE047",
   },
   carbon: {
     base: "#56637A",
@@ -205,8 +218,9 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
 // Carbon 최상위 체급의 금빛 쌍별. 아치와 함께 뜨도록 logo-agy-levitate 안에 넣는다.
 const AGY_SPARK = `<path d="M56 2.5L59.4 10.6L67.5 14L59.4 17.4L56 25.5L52.6 17.4L44.5 14L52.6 10.6Z" fill="#FFD766" stroke="#0F172A" stroke-opacity="0.24" stroke-width="1"/><path d="M77 6.5L79 11.2L83.7 13.2L79 15.2L77 19.9L75 15.2L70.3 13.2L75 11.2Z" fill="#FFF0B3" stroke="#0F172A" stroke-opacity="0.22" stroke-width="0.9"/>`;
 
+// Planner + Executor 2모델을 상징하는 대비 언더스트로크 궤도와 쌍위성 노드. 추가 필터 없이 벡터 경로만 쓴다.
 function agyOrbit(color: string): string {
-  return `<ellipse cx="56" cy="60" rx="46" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="${color}" stroke-width="4.8" stroke-linecap="round" opacity="0.92"/><circle cx="95" cy="46" r="5" fill="#FFFFFF" stroke="${color}" stroke-width="2"/>`;
+  return `<ellipse cx="56" cy="60" rx="43" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="#0B1220" stroke-opacity="0.68" stroke-width="10.2"/><ellipse cx="56" cy="60" rx="43" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="${color}" stroke-width="5.8" stroke-linecap="round" opacity="0.98"/><circle cx="96.5" cy="46.5" r="7.5" fill="#0B1220" fill-opacity="0.68"/><circle cx="96.5" cy="46.5" r="5.2" fill="#FFFFFF" stroke="${color}" stroke-width="2.4"/><circle cx="15.5" cy="73.5" r="6.8" fill="#0B1220" fill-opacity="0.68"/><circle cx="15.5" cy="73.5" r="4.6" fill="${color}"/><circle cx="15.5" cy="73.5" r="1.9" fill="#FFFFFF"/>`;
 }
 
 /** 차림을 입힌 Antigravity 아치. 열쇠는 `agy`, `agy-orch`, `-twin`, 그 뒤에 `+carbon` 같은 원소 계열(brands.ts 의 tileLook). */
@@ -237,9 +251,9 @@ function agyLogo(key: string): { viewBox: string; body: string } {
 <g class="logo-agy-halo" opacity="0.48" filter="url(#lg-agy-glow)"${haloMoved}>${haloFill}</g>
 <circle class="logo-agy-mote-a" opacity="0" cx="50" cy="90" r="2.6" fill="${theme.moteA}"/><circle class="logo-agy-mote-b" opacity="0" cx="62" cy="92" r="2.1" fill="${theme.moteB}"/>
 <g class="logo-agy-levitate">${archMoved}${extras}</g>`;
-  // 발밑(56, 96)을 붙든 채 줄인다 — 작은 모델(flash·hydrogen·argon)도 같은 바닥에 선다.
+  // 발밑(56, 96)을 붙든 채 줄인다 — 작은 모델(flash·hydrogen·helium·argon)도 같은 바닥에 선다.
   if (theme.scale) body = `<g transform="translate(56 96) scale(${theme.scale}) translate(-56 -96)">${body}</g>`;
-  return { viewBox: hasSpark ? "2 0 108 112" : "2 4 108 108", body };
+  return { viewBox: orchestrator ? (hasSpark ? "0 0 112 112" : "0 2 112 110") : hasSpark ? "2 0 108 112" : "2 4 108 108", body };
 }
 
 interface SakanaTileTheme {

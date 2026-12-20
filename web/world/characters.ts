@@ -448,6 +448,20 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     emissive: "#000000",
     emissiveIntensity: 0,
   },
+  helium: {
+    scale: 0.84,
+    tempo: 1.15,
+    moteCount: 2,
+    base: new THREE.Color("#0D9488"),
+    blobs: [blob(56, 24, 42, "#A7F3D0", 0.96), blob(32, 66, 32, "#2DD4BF", 0.94), blob(76, 56, 30, "#38BDF8", 0.85)],
+    mote: "#99F6E4",
+    moteEmissive: "#2DD4BF",
+    ringColor: "#FDE047",
+    roughness: 0.32,
+    metalness: 0.08,
+    emissive: "#000000",
+    emissiveIntensity: 0,
+  },
   argon: {
     scale: 0.9,
     tempo: 1.08,
@@ -470,7 +484,7 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(30, 70, 32, "#22D3EE", 0.98), blob(56, 24, 38, "#F43F5E", 0.92), blob(76, 46, 32, "#D946EF", 0.92)],
     mote: "#38BDF8",
     moteEmissive: "#E879F9",
-    ringColor: "#38BDF8",
+    ringColor: "#FDE047",
     roughness: 0.32,
     metalness: 0.1,
     emissive: "#000000",
@@ -575,7 +589,7 @@ function agyPartGeos(): AgyPartGeos {
 
 function agyOrbitGeos(): { ring: THREE.BufferGeometry; sat: THREE.BufferGeometry } {
   const g = agyPartGeos();
-  if (!g.orbitRing) g.orbitRing = new THREE.TorusGeometry(AGY_ORBIT_R, 0.036, 8, 36);
+  if (!g.orbitRing) g.orbitRing = new THREE.TorusGeometry(AGY_ORBIT_R, 0.044, 8, 36);
   if (!g.orbitSat) g.orbitSat = new THREE.OctahedronGeometry(0.085, 0);
   return { ring: g.orbitRing, sat: g.orbitSat };
 }
@@ -636,7 +650,7 @@ function antigravity(seed: number): Rig {
     return spark;
   };
 
-  let orbit: { group: THREE.Group; ringMat: THREE.MeshStandardMaterial; sat: THREE.Mesh; satMat: THREE.MeshStandardMaterial } | undefined;
+  let orbit: { group: THREE.Group; ringMat: THREE.MeshStandardMaterial; sat: THREE.Mesh; sat2: THREE.Mesh; satMat: THREE.MeshStandardMaterial } | undefined;
   const orbitOf = () => {
     if (orbit) return orbit;
     const og = agyOrbitGeos();
@@ -647,9 +661,11 @@ function antigravity(seed: number): Rig {
     oGroup.add(new THREE.Mesh(og.ring, ringMat));
     const satMat = paint.mat("#FFFFFF", { emissive: "#FFD766", emissiveIntensity: 1.1, roughness: 0.2 });
     const sat = new THREE.Mesh(og.sat, satMat);
-    oGroup.add(sat);
+    const sat2 = new THREE.Mesh(og.sat, satMat);
+    sat2.scale.setScalar(0.78);
+    oGroup.add(sat, sat2);
     root.add(oGroup);
-    orbit = { group: oGroup, ringMat, sat, satMat };
+    orbit = { group: oGroup, ringMat, sat, sat2, satMat };
     return orbit;
   };
 
@@ -688,6 +704,8 @@ function antigravity(seed: number): Rig {
         const a = t * orbitSpeed + seed;
         orbit.sat.position.set(Math.cos(a) * AGY_ORBIT_R, Math.sin(a) * AGY_ORBIT_R, 0);
         orbit.sat.rotation.y = t * 2;
+        orbit.sat2.position.set(Math.cos(a + Math.PI) * AGY_ORBIT_R, Math.sin(a + Math.PI) * AGY_ORBIT_R, 0);
+        orbit.sat2.rotation.y = -t * 2;
       }
       let hover = 0.2 + Math.sin(tt * 1.75) * 0.06;
       let pitch = 0;
@@ -740,7 +758,7 @@ function antigravity(seed: number): Rig {
       if (baseEmissive > 0) archMat.emissiveIntensity = baseEmissive * (1 - a * 0.7);
     },
     setLook(look) {
-      const { tier, orchestrator } = agyLook(look.model);
+      const { tier, orchestrator } = agyLook(look.model, look.orchestrator);
       const tierKey: AgyThemeKey = tier ?? "default";
       const isTwin = look.twin === true;
       const key = `${tierKey}|${orchestrator ? 1 : 0}|${isTwin ? 1 : 0}`;

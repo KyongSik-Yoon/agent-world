@@ -1848,6 +1848,7 @@ export class DetailPanel {
       a.model,
       a.effort,
       a.twin === true,
+      a.orchestrator === true,
       a.paneId,
       Boolean(this.snapshot?.control),
       busy,
@@ -1869,6 +1870,9 @@ export class DetailPanel {
     const card = h("div", { class: "spec" });
     const top: Child[] = [];
     if (a.model) top.push(h("b", { class: "model" }, a.model));
+    if (a.orchestrator && !(a.model ?? "").toLowerCase().includes("orchestrator")) {
+      top.push(h("span", { class: "orch-badge", title: t("Orchestrator 모드") }, "Orchestrator"));
+    }
     if (a.effort) {
       const level = effortLevel(a.effort);
       const pips = h("span", { class: "pips" });

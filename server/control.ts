@@ -39,7 +39,7 @@ import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
-import { ModelError, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
+import { ModelError, agyPresetLabel, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
 import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
@@ -1296,7 +1296,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       // 고른 모델·수준은 실행 인자로 넘긴다 — 그 세션에만 적용되고 하네스의 기본값은 그대로다(models.ts).
       const model = text(body, "model", 120);
       const effort = text(body, "effort", 20);
-      const flags = await startFlags(kind, model, effort);
+      const flags = await startFlags(kind, model, effort, args as string[]);
       // Code Mode 는 체크한 주민에게만 실행 인자로 넘긴다 — 켜 두면 못 쓰는 도구가 있어 전역으로는 켜지 않는다.
       const codeMode = body.codeMode === true;
       if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
@@ -1314,7 +1314,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
       world.setTwin(paneId, twin);
       // 첫 응답 전에는 로그에 모델도 Code Mode 도 없다. 고른 값을 상세·차림에 바로 보이게 적어 둔다(world.started).
-      world.agentStarted(paneId, { model, effort, codeMode });
+      world.agentStarted(paneId, { model: kind === "agy" ? (agyPresetLabel(model) ?? model) : model, effort, codeMode });
       try {
         if (useShellFallback) {
           // 방금 만든 pane 은 셸 프롬프트가 뜨기 전에 입력을 넣으면 씹힐 수 있어 화면에 글자가 보일 때까지 잠깐 기다린다.

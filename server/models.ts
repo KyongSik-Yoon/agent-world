@@ -120,15 +120,84 @@ function agyKeptFile(): string {
   return join(stateDir(), "agy-models.json");
 }
 
+interface AgyOrchestratorPreset {
+  id: string;
+  label: string;
+  baseModel: string;
+  plannerModel: string;
+  plannerEffort: string;
+  plannerLabel: string;
+  executorModel: string;
+  executorEffort: string;
+  executorLabel: string;
+}
+
+const AGY_ORCHESTRATOR_PRESETS: readonly AgyOrchestratorPreset[] = [
+  {
+    id: "gemini-pro-orchestrator-neon:neon-high+helium-high",
+    label: "Orchestrator (Neon High → Helium High)",
+    baseModel: "gemini-pro-orchestrator-neon",
+    plannerModel: "gemini-4-neon",
+    plannerEffort: "high",
+    plannerLabel: "Gemini Neon (High)",
+    executorModel: "gemini-helium",
+    executorEffort: "high",
+    executorLabel: "Gemini Helium (High)",
+  },
+  {
+    id: "gemini-pro-orchestrator-neon:neon-high+helium-xhigh",
+    label: "Orchestrator (Neon High → Helium XHigh)",
+    baseModel: "gemini-pro-orchestrator-neon",
+    plannerModel: "gemini-4-neon",
+    plannerEffort: "high",
+    plannerLabel: "Gemini Neon (High)",
+    executorModel: "gemini-helium",
+    executorEffort: "xhigh",
+    executorLabel: "Gemini Helium (XHigh)",
+  },
+];
+
+const agyPreset = (id: string): AgyOrchestratorPreset | undefined => AGY_ORCHESTRATOR_PRESETS.find((p) => p.id === id);
+
+/** Orchestrator 프리셋 id 면 사람이 읽을 라벨을 돌려준다. */
+export function agyPresetLabel(id: string): string | undefined {
+  return agyPreset(id)?.label;
+}
+
+/**
+ * `agy models` 목록에 Neon+Helium Orchestrator 프리셋을 보탠다.
+ * 각 프리셋의 기반 모델과 플래너·실행기 모델/수준이 모두 목록에 있을 때만 `gemini-pro-orchestrator-neon` 뒤에 둔다.
+ */
+function withAgyOrchestratorPresets(models: ModelChoice[]): ModelChoice[] {
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const ready = AGY_ORCHESTRATOR_PRESETS.filter(
+    (p) =>
+      !byId.has(p.id) &&
+      byId.has(p.baseModel) &&
+      byId.get(p.plannerModel)?.efforts.includes(p.plannerEffort) === true &&
+      byId.get(p.executorModel)?.efforts.includes(p.executorEffort) === true,
+  );
+  if (ready.length === 0) return models;
+  const out: ModelChoice[] = [];
+  for (const m of models) {
+    out.push(m);
+    for (const p of ready) {
+      if (p.baseModel === m.id) out.push({ id: p.id, label: p.label, efforts: [] });
+    }
+  }
+  return out;
+}
+
 /** 파일에 적어 둔 목록. 모양이 다르면 없는 것으로 친다. */
 export function parseKeptAgyModels(raw: string): ModelChoice[] {
   try {
     const body = JSON.parse(raw) as { models?: unknown };
     if (!Array.isArray(body.models)) return [];
-    return body.models.filter(
+    const models = body.models.filter(
       (m): m is ModelChoice =>
         !!m && typeof m.id === "string" && typeof m.label === "string" && Array.isArray(m.efforts) && m.efforts.every((e: unknown) => typeof e === "string"),
     );
+    return withAgyOrchestratorPresets(models);
   } catch {
     return [];
   }
@@ -152,7 +221,7 @@ export function groupAgyModels(output: string): ModelChoice[] {
     } else if (!families.has(id)) families.set(id, { id, label, efforts: [] });
   }
   for (const f of families.values()) f.efforts.sort(byRank);
-  return [...families.values()];
+  return withAgyOrchestratorPresets([...families.values()]);
 }
 
 async function askAgyModels(): Promise<ModelChoice[]> {
@@ -505,7 +574,7 @@ async function validate(kind: string, model: string, effort: string): Promise<{ 
 }
 
 /** 띄울 때 넘길 실행 인자. 셋 다 그 세션에만 적용되고 설정 파일을 바꾸지 않는다. */
-export async function startFlags(kind: string, model: string, effort: string): Promise<string[]> {
+export async function startFlags(kind: string, model: string, effort: string, extraArgs: readonly string[] = []): Promise<string[]> {
   if (!model && !effort) return [];
   const { choice } = await validate(kind, model, effort);
   switch (kind) {
@@ -514,10 +583,24 @@ export async function startFlags(kind: string, model: string, effort: string): P
     case "codex":
       // -c 의 값은 TOML 로 읽힌다. 따옴표를 쳐 문자열로 넘긴다.
       return [...(model ? ["-m", model] : []), ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : [])];
-    case "agy":
+    case "agy": {
+      const preset = model ? agyPreset(model) : undefined;
+      if (preset) {
+        if (extraArgs.some((a) => a === "--settings" || a.startsWith("--settings="))) {
+          throw new ModelError(
+            L(
+              "이 Orchestrator 프리셋은 --settings 로 조합을 넘기는데, 실행 인자에 이미 --settings 가 있습니다. 그 설정에 orchestrator 를 직접 넣거나 실행 인자에서 --settings 를 빼 주세요.",
+              "This Orchestrator preset passes its pair through --settings, and the arguments already have one. Put orchestrator in that settings yourself, or drop --settings from the arguments.",
+            ),
+            400,
+          );
+        }
+        return ["--model", preset.baseModel, "--settings", JSON.stringify({ orchestrator: { planner: preset.plannerLabel, executor: preset.executorLabel } })];
+      }
       // 수준이 붙은 id 를 그대로 넘긴다 — 목록이 말하는 이름이라 agy 가 다르게 풀 일이 없다.
       if (choice && effort && choice.efforts.includes(effort)) return ["--model", `${choice.id}-${effort}`];
       return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+    }
     case "sakana":
       return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
     default:
