@@ -542,7 +542,7 @@ async function main(): Promise<number> {
     mkdirSync(dir);
     await $`git -C ${ROOT} archive ${compareRef} | tar -x -C ${dir}`;
     symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"));
-    builds.unshift({ label: "기준", url: await startServer(dir, "기준", socket) });
+    builds.unshift({ label: "기준", url: await startServer(dir, "기준", socket, { AGENT_WORLD_WORLDS: `곁=${side.origin}` }) });
   }
   const cdp = await startChrome();
   const load = readFileSync("/proc/loadavg", "utf8").split(" ")[0];
