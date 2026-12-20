@@ -85,6 +85,25 @@ function disclosure(label: string, summary: () => string, body: HTMLElement): { 
   return { btn, sync };
 }
 
+/**
+ * appearance: base-select 를 지원하는 브라우저에서는 <button><selectedcontent> 를 넣어 긴 항목이
+ * ::picker-icon 을 밀어내지 않고 말줄임되게 한다.
+ */
+function selectBox(): HTMLSelectElement {
+  const sel = h("select", {});
+  if (typeof CSS !== "undefined" && CSS.supports("appearance", "base-select")) {
+    sel.append(h("button", { type: "button" }, document.createElement("selectedcontent")));
+  }
+  return sel;
+}
+
+/** selectBox 의 <button><selectedcontent> 는 보존한 채 <option> 만 교체한다. */
+function setOptions(sel: HTMLSelectElement, ...options: HTMLOptionElement[]): void {
+  const first = sel.firstElementChild;
+  if (first?.tagName === "BUTTON") sel.replaceChildren(first, ...options);
+  else sel.replaceChildren(...options);
+}
+
 /** 집 짓기·새 주민 창의 칸들. 창마다 있는 것만 채운다. */
 interface FormParts {
   dir?: { box: HTMLElement; list: HTMLElement };
@@ -320,8 +339,8 @@ export class Builder {
    * 지금 값을 고른 채로 연다. Claude 는 비운 칸을 그대로 두고, Codex 는 모델을 늘 함께 보내며 비운 수준은 그 모델의 기본값이다.
    */
   private modelPick(mode: "start" | "switch"): ModelPick {
-    const model = h("select", {});
-    const effort = h("select", {});
+    const model = selectBox();
+    const effort = selectBox();
     const el = h("div", { class: "field-pair" }, field(t("모델"), model), field(t("Effort"), effort));
     // 띄울 때의 안내는 올려놓기 글로 둔다 — 창을 한 화면에 담으려고 칸 아래의 안내 줄을 없앴다.
     if (mode === "start") el.title = t("이 세션에만 적용됩니다 — 하네스의 기본값은 그대로입니다.");
@@ -339,7 +358,8 @@ export class Builder {
       const levels = choice ? choice.efforts : (catalog?.efforts ?? []);
       const keep = effort.value || (model.value === nowModel ? (now.effort ?? "") : "");
       const blank = mode === "start" ? t("기본값") : kind === "claude" ? t("지금 수준 그대로") : t("모델의 기본값");
-      effort.replaceChildren(
+      setOptions(
+        effort,
         h("option", { value: "" }, blank),
         ...levels.map((l) => h("option", { value: l }, l === choice?.defaultEffort ? t("{level} (기본)", { level: l }) : l)),
       );
@@ -361,8 +381,8 @@ export class Builder {
         catalog = null;
         el.hidden = !next;
         if (!next) return null;
-        model.replaceChildren(h("option", { value: "" }, t("목록을 불러오는 중…")));
-        effort.replaceChildren(h("option", { value: "" }, "—"));
+        setOptions(model, h("option", { value: "" }, t("목록을 불러오는 중…")));
+        setOptions(effort, h("option", { value: "" }, "—"));
         model.disabled = effort.disabled = true;
         const got = await this.catalog(next);
         if (ticket !== loading) return null;
@@ -370,7 +390,7 @@ export class Builder {
         // 띄울 때는 고를 것이 없으면 칸을 감춘다 — 실행 인자 칸이 남아 있다.
         if (!got || got.models.length === 0) {
           el.hidden = mode === "start";
-          model.replaceChildren(h("option", { value: "" }, t("모델 목록을 읽지 못했습니다")));
+          setOptions(model, h("option", { value: "" }, t("모델 목록을 읽지 못했습니다")));
           changed();
           return got;
         }
@@ -378,7 +398,7 @@ export class Builder {
         const lower = (now.model ?? "").toLowerCase();
         nowModel = got.models.find((m) => m.id.toLowerCase() === lower)?.id ?? (next === "claude" ? (got.models.find((m) => lower.includes(m.id))?.id ?? "") : "");
         const blank = mode === "start" ? t("기본값") : next === "claude" ? t("지금 모델 그대로") : null;
-        model.replaceChildren(...(blank ? [h("option", { value: "" }, blank)] : []), ...got.models.map((m) => h("option", { value: m.id }, m.label)));
+        setOptions(model, ...(blank ? [h("option", { value: "" }, blank)] : []), ...got.models.map((m) => h("option", { value: m.id }, m.label)));
         model.value = nowModel || (blank ? "" : got.models[0]!.id);
         model.disabled = false;
         fillEfforts();
@@ -503,7 +523,7 @@ export class Builder {
 
   /** 에이전트 고르기 칸들(종류·이름·인자·첫 지시)과, 그 값으로 에이전트를 띄우는 함수. */
   private agentFields(optional: boolean): { parts: Omit<FormParts, "dir" | "label" | "worktree" | "branch" | "base" | "trust" | "where">; box: HTMLElement; chosen(): boolean; check(): void; steps(): string[]; start(paneId: string, step: Step): Promise<string> } {
-    const kind = h("select", {});
+    const kind = selectBox();
     if (optional) kind.append(h("option", { value: "" }, t("없음 — 셸만 둡니다")));
     const name = h("input", { type: "text", autocomplete: "off", spellcheck: "false", pattern: "[a-z][a-z0-9_\\-]{0,31}" });
     const args = h("input", { type: "text", autocomplete: "off", spellcheck: "false", placeholder: t("예: --add-dir ~/notes") });
@@ -729,7 +749,7 @@ export class Builder {
   newAgent(workspaceId: string, paneId?: string): void {
     const snap = this.deps.snapshot();
     const ws = snap?.workspaces.find((w) => w.id === workspaceId);
-    const where = h("select", {});
+    const where = selectBox();
     if (paneId) where.append(h("option", { value: paneId }, t("이 셸 ({id})", { id: paneId })));
     else {
       where.append(h("option", { value: "" }, t("새 탭을 열어서")));

@@ -4000,6 +4000,7 @@ button.aq-opt:focus-visible {
 
 .field input:focus,
 .field select:focus,
+.field select:focus-within,
 .field textarea:focus {
   border-color: var(--accent);
   outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
@@ -4017,15 +4018,18 @@ button.aq-opt:focus-visible {
  */
 .field select {
   appearance: none;
+  min-width: 0;
   height: calc(1.4em + 18px);
   padding-right: 34px;
+  overflow: hidden;
   background: var(--panel-solid) var(--chevron) no-repeat right 11px center / 14px;
   cursor: pointer;
+  resize: none;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.field select:hover:not(:disabled, :focus) {
+.field select:hover:not(:disabled, :focus, :focus-within) {
   border-color: color-mix(in srgb, var(--ink) 24%, transparent);
 }
 
@@ -4129,6 +4133,30 @@ dialog.dlg input[type="checkbox"] {
     background-image: none;
   }
 
+  .field select > button {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: inherit;
+    outline: none;
+  }
+
+  .field select selectedcontent {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   /* 꺾쇠는 그림 하나를 돌려서 쓴다 — 펼치면 위를 본다. */
   .field select::picker-icon {
     content: "";
@@ -4150,6 +4178,8 @@ dialog.dlg input[type="checkbox"] {
   }
 
   .field select::picker(select) {
+    box-sizing: border-box;
+    max-width: calc(100vw - 24px);
     margin: 4px 0;
     padding: 4px;
     max-height: min(320px, 50dvh);
@@ -4170,6 +4200,7 @@ dialog.dlg input[type="checkbox"] {
     padding: 6px 6px;
     border-radius: 8px;
     font: 13px/1.4 var(--font);
+    white-space: normal;
     cursor: pointer;
   }
 
@@ -4646,6 +4677,7 @@ dialog.dlg hr {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .field > span,
