@@ -140,6 +140,7 @@ interface AgyTileTheme {
   stroke: string;
   strokeOpacity: number;
   ring: string;
+  ringCore: string;
   scale?: number;
 }
 
@@ -153,7 +154,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#8AB4F8",
     stroke: "#FFFFFF",
     strokeOpacity: 0.28,
-    ring: "#FFD766",
+    ring: "#F59E0B",
+    ringCore: "#FEF3C7",
   },
   flash: {
     base: "#F59E0B",
@@ -162,7 +164,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#F59E0B",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#FDE047",
+    ring: "#EA580C",
+    ringCore: "#FEF08A",
     scale: 0.68,
   },
   hydrogen: {
@@ -172,7 +175,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#67E8F9",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#67E8F9",
+    ring: "#0284C7",
+    ringCore: "#E0F2FE",
     scale: 0.78,
   },
   helium: {
@@ -182,7 +186,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#2DD4BF",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#FDE047",
+    ring: "#D97706",
+    ringCore: "#FEF3C7",
     scale: 0.84,
   },
   argon: {
@@ -192,7 +197,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#8B5CF6",
     stroke: "#FFFFFF",
     strokeOpacity: 0.32,
-    ring: "#C4B5FD",
+    ring: "#7C3AED",
+    ringCore: "#EDE9FE",
     scale: 0.9,
   },
   neon: {
@@ -202,7 +208,8 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#E879F9",
     stroke: "#FFFFFF",
     strokeOpacity: 0.32,
-    ring: "#FDE047",
+    ring: "#D97706",
+    ringCore: "#FEF08A",
   },
   carbon: {
     base: "#56637A",
@@ -211,16 +218,21 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#F59E0B",
     stroke: "#FDE68A",
     strokeOpacity: 0.42,
-    ring: "#FFD766",
+    ring: "#D97706",
+    ringCore: "#FEF3C7",
   },
 };
 
 // Carbon 최상위 체급의 금빛 쌍별. 아치와 함께 뜨도록 logo-agy-levitate 안에 넣는다.
 const AGY_SPARK = `<path d="M56 2.5L59.4 10.6L67.5 14L59.4 17.4L56 25.5L52.6 17.4L44.5 14L52.6 10.6Z" fill="#FFD766" stroke="#0F172A" stroke-opacity="0.24" stroke-width="1"/><path d="M77 6.5L79 11.2L83.7 13.2L79 15.2L77 19.9L75 15.2L70.3 13.2L75 11.2Z" fill="#FFF0B3" stroke="#0F172A" stroke-opacity="0.22" stroke-width="0.9"/>`;
 
-// Planner + Executor 2모델을 상징하는 대비 언더스트로크 궤도와 쌍위성 노드. 추가 필터 없이 벡터 경로만 쓴다.
-function agyOrbit(color: string): string {
-  return `<ellipse cx="56" cy="60" rx="43" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="#0B1220" stroke-opacity="0.68" stroke-width="10.2"/><ellipse cx="56" cy="60" rx="43" ry="15" transform="rotate(-18 56 60)" fill="none" stroke="${color}" stroke-width="5.8" stroke-linecap="round" opacity="0.98"/><circle cx="96.5" cy="46.5" r="7.5" fill="#0B1220" fill-opacity="0.68"/><circle cx="96.5" cy="46.5" r="5.2" fill="#FFFFFF" stroke="${color}" stroke-width="2.4"/><circle cx="15.5" cy="73.5" r="6.8" fill="#0B1220" fill-opacity="0.68"/><circle cx="15.5" cy="73.5" r="4.6" fill="${color}"/><circle cx="15.5" cy="73.5" r="1.9" fill="#FFFFFF"/>`;
+// Planner + Executor 2모델을 상징하는 앞·뒤 분리 궤도와 쌍위성 노드. 뒤쪽 반호는 아치 뒤로 넘겨 입체감을 살리고,
+// 어두운 외곽선 대신 채도 높은 베이스 + 밝은 내부 광택 스트로크로 라이트·다크 배경 모두에서 깔끔하게 읽히게 한다.
+function agyOrbit(ring: string, core: string): { back: string; front: string } {
+  return {
+    back: `<g transform="rotate(-19 56 59)"><path d="M11 59 A45 14.5 0 0 1 101 59" fill="none" stroke="${ring}" stroke-width="3.6" stroke-linecap="round" opacity="0.5"/></g>`,
+    front: `<g transform="rotate(-19 56 59)"><path d="M101 59 A45 14.5 0 0 1 11 59" fill="none" stroke="${ring}" stroke-width="5" stroke-linecap="round" opacity="0.96"/><path d="M101 59 A45 14.5 0 0 1 11 59" fill="none" stroke="${core}" stroke-width="1.7" stroke-linecap="round" opacity="0.88"/><circle cx="99.8" cy="55.7" r="4.8" fill="#FFFFFF" stroke="${ring}" stroke-width="2.1"/><circle cx="11" cy="59" r="3.4" fill="${ring}"/><circle cx="11" cy="59" r="1.45" fill="#FFFFFF"/></g>`,
+  };
 }
 
 /** 차림을 입힌 Antigravity 아치. 열쇠는 `agy`, `agy-orch`, `-twin`, 그 뒤에 `+carbon` 같은 원소 계열(brands.ts 의 tileLook). */
@@ -246,11 +258,15 @@ function agyLogo(key: string): { viewBox: string; body: string } {
   const archMoved = hasSpark ? `<g transform="translate(0 6)">${twinLayer}</g>` : twinLayer;
   const haloTransform = [hasSpark ? "translate(0 6)" : "", twin ? "translate(-6 4) scale(0.88)" : ""].filter(Boolean).join(" ");
   const haloMoved = haloTransform ? ` transform="${haloTransform}"` : "";
-  const extras = `${hasSpark ? AGY_SPARK : ""}${orchestrator ? agyOrbit(theme.ring) : ""}`;
+  const orbit = orchestrator ? agyOrbit(theme.ring, theme.ringCore) : undefined;
+  const orbitShift = hasSpark ? ` transform="translate(0 4)"` : "";
+  const orbitBack = orbit ? (orbitShift ? `<g${orbitShift}>${orbit.back}</g>` : orbit.back) : "";
+  const orbitFront = orbit ? (orbitShift ? `<g${orbitShift}>${orbit.front}</g>` : orbit.front) : "";
+  const extras = `${hasSpark ? AGY_SPARK : ""}${orbitFront}`;
   let body = `
 <g class="logo-agy-halo" opacity="0.48" filter="url(#lg-agy-glow)"${haloMoved}>${haloFill}</g>
 <circle class="logo-agy-mote-a" opacity="0" cx="50" cy="90" r="2.6" fill="${theme.moteA}"/><circle class="logo-agy-mote-b" opacity="0" cx="62" cy="92" r="2.1" fill="${theme.moteB}"/>
-<g class="logo-agy-levitate">${archMoved}${extras}</g>`;
+<g class="logo-agy-levitate">${orbitBack}${archMoved}${extras}</g>`;
   // 발밑(56, 96)을 붙든 채 줄인다 — 작은 모델(flash·hydrogen·helium·argon)도 같은 바닥에 선다.
   if (theme.scale) body = `<g transform="translate(56 96) scale(${theme.scale}) translate(-56 -96)">${body}</g>`;
   return { viewBox: orchestrator ? (hasSpark ? "0 0 112 112" : "0 2 112 110") : hasSpark ? "2 0 108 112" : "2 4 108 108", body };

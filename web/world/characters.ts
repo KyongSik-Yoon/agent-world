@@ -428,7 +428,7 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(31, 71, 30, "#FDE047", 0.96), blob(56, 24, 36, "#FB7185", 0.85), blob(76, 58, 30, "#38BDF8", 0.84)],
     mote: "#FDE047",
     moteEmissive: "#F59E0B",
-    ringColor: "#FDE047",
+    ringColor: "#F59E0B",
     roughness: 0.34,
     metalness: 0.08,
     emissive: "#000000",
@@ -456,7 +456,7 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(56, 24, 42, "#A7F3D0", 0.96), blob(32, 66, 32, "#2DD4BF", 0.94), blob(76, 56, 30, "#38BDF8", 0.85)],
     mote: "#99F6E4",
     moteEmissive: "#2DD4BF",
-    ringColor: "#FDE047",
+    ringColor: "#F59E0B",
     roughness: 0.32,
     metalness: 0.08,
     emissive: "#000000",
@@ -484,7 +484,7 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(30, 70, 32, "#22D3EE", 0.98), blob(56, 24, 38, "#F43F5E", 0.92), blob(76, 46, 32, "#D946EF", 0.92)],
     mote: "#38BDF8",
     moteEmissive: "#E879F9",
-    ringColor: "#FDE047",
+    ringColor: "#F59E0B",
     roughness: 0.32,
     metalness: 0.1,
     emissive: "#000000",
@@ -589,7 +589,7 @@ function agyPartGeos(): AgyPartGeos {
 
 function agyOrbitGeos(): { ring: THREE.BufferGeometry; sat: THREE.BufferGeometry } {
   const g = agyPartGeos();
-  if (!g.orbitRing) g.orbitRing = new THREE.TorusGeometry(AGY_ORBIT_R, 0.044, 8, 36);
+  if (!g.orbitRing) g.orbitRing = new THREE.TorusGeometry(AGY_ORBIT_R, 0.038, 10, 40);
   if (!g.orbitSat) g.orbitSat = new THREE.OctahedronGeometry(0.085, 0);
   return { ring: g.orbitRing, sat: g.orbitSat };
 }
