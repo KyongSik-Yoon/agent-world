@@ -18,7 +18,7 @@ import { isLargeText } from "../shared/paste.ts";
 import { extractReplyFiles, type ReplyFileEntry } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
-import { brandFor, brandTile, tileLook } from "./brands.ts";
+import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
 import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
 import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
@@ -1871,7 +1871,10 @@ export class DetailPanel {
     if (this.factsCache?.sig === sig) return this.factsCache.el;
     const card = h("div", { class: "spec" });
     const top: Child[] = [];
-    if (a.model) top.push(h("b", { class: "model" }, a.model));
+    if (a.model) {
+      const label = shortModelLabel(a.vendor, a.model);
+      top.push(h("b", label !== a.model ? { class: "model", title: a.model } : { class: "model" }, label));
+    }
     if (a.orchestrator && !(a.model ?? "").toLowerCase().includes("orchestrator")) {
       top.push(h("span", { class: "orch-badge", title: t("Orchestrator 모드") }, "Orchestrator"));
     }

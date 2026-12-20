@@ -142,6 +142,11 @@ export function agyLook(model: string | undefined, orchestratorHint = false): Ag
   return { tier: found ?? (orchestrator ? "carbon" : undefined), orchestrator };
 }
 
+/** Antigravity(agy) 의 Gemini 모델은 앞의 `gemini-` 를 떼어 짧게 보여 준다(원본 ID 는 그대로 두고 표시만 줄인다). */
+export function shortModelLabel(vendor: string, model: string): string {
+  return vendor === "agy" ? model.replace(/^gemini-/i, "") : model;
+}
+
 /** Sakana Code 모델 계열 — 시그니처 크림슨(fugu/max), 금빛 쌍별의 ultra, 사이버(cyber), 나마즈(namazu), 말린(marlin). */
 export type SakanaTier = "ultra" | "max" | "cyber" | "namazu" | "marlin";
 export function sakanaTier(model: string | undefined): SakanaTier | undefined {
