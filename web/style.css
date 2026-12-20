@@ -2307,13 +2307,41 @@ body[data-theme="night"] .spec-top .orch-badge {
   color: var(--ink-2);
 }
 
-/* 휴대폰 상태 창의 머리 위에 겹칠 때(hud.ts placeToasts): 폭을 채우고, 되돌리기 단추는 오른쪽 끝으로. */
+/* 상태 창 머리 좌우 단추 사이에 얹을 때(hud.ts placeToasts): 높이를 단추 줄에 맞춰 슬림하게, 폭은 사이 공간만 쓴다. */
 #toasts.over-head {
+  padding: 0 6px;
   align-items: stretch;
 }
 
+#toasts.over-head .toast {
+  max-width: 100%;
+  padding: 5px 10px;
+  gap: 6px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+#toasts.over-head .toast b {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #toasts.over-head .toast span {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+#toasts.over-head .toast span:empty {
+  display: none;
+}
+
+#toasts.over-head .toast.undo button {
+  margin-left: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
 }
 
 @keyframes drop {

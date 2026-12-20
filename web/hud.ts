@@ -27,7 +27,63 @@ function matches(a: AgentView, query: string): boolean {
  */
 /** 알림이 떠 있는 동안 목록과 상태 창 사이가 이보다 좁으면 알림을 그 사이에 두지 않는다. */
 const TOAST_ROOM_PX = 360;
+/** 상태 창 머리 위 중앙 공간이 이보다 좁으면 좌우 단추를 가리지 않게 머리 바로 아래로 내린다. */
+const TOAST_HEAD_MIN_PX = 140;
 const EMPTY_USAGE: UsageView[] = [];
+
+export interface ToastRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom?: number;
+  width: number;
+  height: number;
+}
+
+export interface ToastPlacement {
+  top: number;
+  left: number;
+  right: number;
+  overHead: boolean;
+}
+
+/**
+ * 상태 창 머리(.d-head) 위에 띄울 알림의 자리. 좌측 햄버거·뒤로 가기 단추와 우측 확대·닫기 단추를 피해서
+ * 그 사이 중앙 공간에 얹는다. 중앙 공간이 너무 좁으면 단추를 가리지 않도록 머리 바로 아래로 내린다.
+ */
+export function detailHeaderToastBox(
+  vw: number,
+  detail: { left: number; right: number; width: number },
+  head: { top: number; bottom: number },
+  leftButtons: readonly ToastRect[],
+  rightActions: ToastRect | null,
+): ToastPlacement {
+  let left = detail.left;
+  let right = vw - detail.right;
+  const visibleButtons: ToastRect[] = [];
+  for (const btn of leftButtons) {
+    if (btn.width > 0 && btn.height > 0) {
+      left = Math.max(left, btn.right);
+      visibleButtons.push(btn);
+    }
+  }
+  if (rightActions && rightActions.width > 0 && rightActions.height > 0) {
+    right = Math.max(right, vw - rightActions.left);
+    visibleButtons.push(rightActions);
+  }
+  const room = vw - left - right;
+  if (room < TOAST_HEAD_MIN_PX) {
+    return {
+      top: head.bottom + 6,
+      left: detail.left,
+      right: vw - detail.right,
+      overHead: false,
+    };
+  }
+  const top = visibleButtons.length > 0 ? Math.min(...visibleButtons.map((b) => b.top)) : head.top + 8;
+  const overHead = detail.width >= vw - 1 || detail.width <= 540;
+  return { top, left, right, overHead };
+}
 
 interface RowEntry {
   el: HTMLButtonElement;
@@ -478,21 +534,26 @@ export class Hud {
     // 휴대폰에서는 막대가 화면 아래에 있다 — 알림은 화면 맨 위에 띄운다.
     const bar = this.topbar.getBoundingClientRect();
     const barBelow = bar.top > window.innerHeight / 2;
-    let top = barBelow ? 0 : bar.bottom;
+    let top = (barBelow ? 0 : bar.bottom) + 8;
     let left = 0;
     let right = 0;
     let overHead = false;
+    let atTop = barBelow;
     const term = shown(document.getElementById("term-overlay"));
     const detail = shown(this.detail);
     if (term) {
-      top = document.querySelector("#term-overlay header")!.getBoundingClientRect().bottom;
+      top = document.querySelector("#term-overlay header")!.getBoundingClientRect().bottom + 8;
       left = term.left;
       right = vw - term.right;
+      atTop = false;
     } else if (detail && detail.width >= vw - 1) {
-      // 휴대폰: 상태 창이 화면 전체를 쓴다. 알림은 화면 맨 위, 상태 창 머리에 겹쳐 띄운다 — 머리 밑에 두면 할 일 단추 줄을
-      // 피하느라 화면 가운데쯤까지 내려온다. 머리의 단추(목록·닫기)는 잘못 눌려도 화면만 바뀌고 PC 에 닿지 않는다.
-      top = this.detailHeadTop();
-      overHead = true;
+      // 휴대폰: 상태 창이 화면 전체를 쓴다. 좌측 햄버거·뒤로 가기 단추와 우측 닫기 단추 사이 중앙에만 얹는다.
+      const box = this.placeOnDetailHead(vw, detail);
+      top = box.top;
+      left = box.left;
+      right = box.right;
+      overHead = box.overHead;
+      atTop = false;
     } else {
       const roster = shown(this.roster);
       const l = roster && roster.width < vw / 2 ? roster.right : 0;
@@ -501,22 +562,27 @@ export class Hud {
         left = l;
         right = r;
       } else if (detail) {
-        // 두 창 사이가 좁으면(좁은 데스크톱 창·가로로 끝까지 늘인 상태 창) 상태 창 머리에 겹쳐 띄운다 — 목록의 찾기 칸은 덮지 않고,
-        // 머리 밑에 두면 할 일 단추 줄을 피하느라 화면 가운데쯤까지 내려온다. 충분히 넓은 상태 창에서는 폭을 채우지 않고 가운데에 둔다.
-        top = this.detailHeadTop();
-        left = detail.left;
-        right = vw - detail.right;
-        overHead = detail.width <= 540;
+        // 두 창 사이가 좁으면(좁은 데스크톱 창·가로로 끝까지 늘인 상태 창) 상태 창 머리의 좌우 단추 사이에 얹는다.
+        const box = this.placeOnDetailHead(vw, detail);
+        top = box.top;
+        left = box.left;
+        right = box.right;
+        overHead = box.overHead;
+        atTop = false;
       }
     }
-    // 머리에 겹칠 때는 폭을 채운다 — 글 길이만큼이면 양옆으로 머리의 단추 끝이 삐져나온다.
     this.toasts.classList.toggle("over-head", overHead);
-    this.toasts.classList.toggle("at-top", barBelow && top === 0);
-    Object.assign(this.toasts.style, { top: `${Math.round(top) + 8}px`, left: `${Math.round(left)}px`, right: `${Math.round(right)}px` });
+    this.toasts.classList.toggle("at-top", atTop);
+    Object.assign(this.toasts.style, { top: `${Math.round(top)}px`, left: `${Math.round(left)}px`, right: `${Math.round(right)}px` });
   }
 
-  private detailHeadTop(): number {
-    return this.detail.querySelector(".d-head")!.getBoundingClientRect().top;
+  private placeOnDetailHead(vw: number, detail: DOMRect): ToastPlacement {
+    const headEl = this.detail.querySelector(".d-head")!;
+    const head = headEl.getBoundingClientRect();
+    const leftButtons = [...headEl.querySelectorAll<HTMLElement>(".btn.roster-open, .btn.detail-back")].map((el) => el.getBoundingClientRect());
+    const rightEl = headEl.querySelector<HTMLElement>(".d-head-actions") ?? headEl.querySelector<HTMLElement>(".close");
+    const rightActions = rightEl ? rightEl.getBoundingClientRect() : null;
+    return detailHeaderToastBox(vw, detail, head, leftButtons, rightActions);
   }
 
   /** stay: 누르거나 밀어 닫을 때까지 둔다(그 알림에만 남은 것을 되찾는 길이 있을 때). */
