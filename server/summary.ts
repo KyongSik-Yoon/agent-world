@@ -30,6 +30,11 @@ export interface LogSummary {
   cwd?: string;
   contextTokens?: number;
   contextWindow?: number;
+  /** Orchestrator(AGY) 페이즈별 모델 호출 집계. 꼬리 창이 중간에서 시작하면 첫 전환 전 응답을 따로 모아 앞부분 스캔 결과와 합친다. */
+  orchPhase?: "planner" | "executor";
+  orchBeforeSwitch?: number;
+  orchPlannerCalls?: number;
+  orchExecutorCalls?: number;
   recent: Activity[];
   lastPrompt?: string;
   /** 그 지시가 로그에 적힌 시각. 로그 밖의 입력 기록과 앞뒤를 견줄 때 쓴다(AGY). */

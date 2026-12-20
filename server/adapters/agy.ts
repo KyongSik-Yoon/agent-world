@@ -7,7 +7,7 @@
 // 꼬리만 읽고 이어서 읽으므로 파일이 두 배 커도 읽는 비용은 거의 같다(갱신 한 번 0.16ms 안팎으로 같았다).
 // 제목과 서브에이전트의 부모 대화는 로그에 없어서 `conversation_summaries.db` 에서 읽는다.
 import { Database } from "bun:sqlite";
-import { readdir, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -143,17 +143,113 @@ const modelKey = (model: string): string =>
     .replace(/-(low|medium|high|xhigh|max)$/, "");
 
 const seenWindows = new Map<string, number>();
+const seenSessionWindows = new Map<string, number>();
 
-async function contextWindow(_sessionId: string, model: string | undefined): Promise<number | undefined> {
+export function resetAgyWindowCacheForTest(): void {
+  seenWindows.clear();
+  seenSessionWindows.clear();
+}
+
+async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
   const got = await agyStatusPayload();
   if (got) {
     const m = got.body.model;
     const id = isRecord(m) ? (str(m.id) ?? str(m.display_name)) : str(m);
     const ctx = got.body.context_window;
     const size = isRecord(ctx) ? num(ctx.context_window_size) : undefined;
-    if (id && size && Number.isSafeInteger(size) && size > 0) seenWindows.set(modelKey(id), size);
+    if (size && Number.isSafeInteger(size) && size > 0) {
+      if (id) setBounded(seenWindows, modelKey(id), size, ROWS_CACHE_MAX);
+      const sid = str(got.body.session_id);
+      const cid = str(got.body.conversation_id);
+      if (sid) setBounded(seenSessionWindows, sid, size, ROWS_CACHE_MAX);
+      if (cid) setBounded(seenSessionWindows, cid, size, ROWS_CACHE_MAX);
+    }
   }
-  return model ? seenWindows.get(modelKey(model)) : undefined;
+  const bySession = sessionId ? seenSessionWindows.get(sessionId) : undefined;
+  if (bySession !== undefined) return bySession;
+  const byModel = model ? seenWindows.get(modelKey(model)) : undefined;
+  if (byModel !== undefined) return byModel;
+  if (SESSION_ID.test(sessionId) && (await readConversationOrchestrator(sessionId)) === true) {
+    const sizes = new Set<number>();
+    for (const [key, value] of seenWindows) {
+      if (key.includes("orchestrator")) sizes.add(value);
+    }
+    if (sizes.size === 1) return sizes.values().next().value;
+  }
+  return undefined;
+}
+
+const PREFIX_CHUNK = 64 * 1024;
+const PREFIX_LINE_KEEP = 4 * 1024;
+const TYPE_USER_INPUT = Buffer.from('"type":"USER_INPUT"');
+const TYPE_SYSTEM_MESSAGE = Buffer.from('"type":"SYSTEM_MESSAGE"');
+const TYPE_PLANNER_RESPONSE = Buffer.from('"type":"PLANNER_RESPONSE"');
+const MARK_PLAN_OFF = Buffer.from("Plan mode is off:");
+const MARK_PLAN_REVIEW = Buffer.from("[plan review]");
+const MARK_PLAN_ON = Buffer.from("Plan mode is on:");
+
+/**
+ * 긴 AGY 로그가 꼬리 창 중간에서 시작할 때, `0..end` 구간의 Planner/Executor 호출 수와 끝 시점의 페이즈를
+ * `JSON.parse` 없이 스트리밍으로 센다. 수 MB 짜리 줄도 앞 4KB 만 들고 나머지는 건너뛰어 메모리를 고정한다.
+ */
+export async function scanOrchestratorPrefix(
+  path: string,
+  end: number,
+): Promise<{ planner: number; executor: number; phase: "planner" | "executor" }> {
+  if (end <= 0) return { planner: 0, executor: 0, phase: "planner" };
+  let planner = 0;
+  let executor = 0;
+  let phase: "planner" | "executor" = "planner";
+  const handle = await open(path, "r").catch(() => undefined);
+  if (!handle) return { planner, executor, phase };
+  try {
+    const readBuf = Buffer.allocUnsafe(PREFIX_CHUNK);
+    const lineBuf = Buffer.allocUnsafe(PREFIX_LINE_KEEP);
+    let lineLen = 0;
+    let pos = 0;
+    const flushLine = (): void => {
+      if (lineLen === 0) return;
+      const head = lineBuf.subarray(0, lineLen);
+      lineLen = 0;
+      if (head.includes(TYPE_USER_INPUT)) {
+        phase = "planner";
+      } else if (head.includes(TYPE_SYSTEM_MESSAGE)) {
+        if (head.includes(MARK_PLAN_OFF)) phase = "executor";
+        else if (head.includes(MARK_PLAN_REVIEW) || head.includes(MARK_PLAN_ON)) phase = "planner";
+      } else if (head.includes(TYPE_PLANNER_RESPONSE)) {
+        if (phase === "executor") executor += 1;
+        else planner += 1;
+      }
+    };
+    while (pos < end) {
+      const want = Math.min(PREFIX_CHUNK, end - pos);
+      const { bytesRead } = await handle.read(readBuf, 0, want, pos);
+      if (bytesRead === 0) break;
+      let from = 0;
+      while (from < bytesRead) {
+        const nl = readBuf.subarray(0, bytesRead).indexOf(0x0a, from);
+        const stop = nl === -1 ? bytesRead : nl;
+        if (stop > from && lineLen < PREFIX_LINE_KEEP) {
+          const take = Math.min(stop - from, PREFIX_LINE_KEEP - lineLen);
+          readBuf.copy(lineBuf, lineLen, from, from + take);
+          lineLen += take;
+        }
+        if (nl !== -1) {
+          flushLine();
+          from = nl + 1;
+        } else {
+          break;
+        }
+      }
+      pos += bytesRead;
+    }
+    flushLine();
+    return { planner, executor, phase };
+  } catch {
+    return { planner: 0, executor: 0, phase: "planner" };
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 /**
@@ -192,6 +288,7 @@ export const agyReader: LogReader<LogSummary> = {
     const content = str(row.content) ?? "";
     switch (row.type) {
       case "USER_INPUT": {
+        s.orchPhase = "planner";
         const text = withoutModeMark(userRequest(content));
         if (!text) break;
         s.compacted = false;
@@ -228,10 +325,18 @@ export const agyReader: LogReader<LogSummary> = {
         }
         break;
       }
+      case "SYSTEM_MESSAGE": {
+        if (content.includes("Plan mode is off:")) s.orchPhase = "executor";
+        else if (content.includes("[plan review]") || content.includes("Plan mode is on:")) s.orchPhase = "planner";
+        break;
+      }
       case "PLANNER_RESPONSE": {
         s.sawAssistant = true;
         s.compacted = false;
         s.model = str(row.model) ?? s.model;
+        if (s.orchPhase === "executor") s.orchExecutorCalls = (s.orchExecutorCalls ?? 0) + 1;
+        else if (s.orchPhase === "planner") s.orchPlannerCalls = (s.orchPlannerCalls ?? 0) + 1;
+        else s.orchBeforeSwitch = (s.orchBeforeSwitch ?? 0) + 1;
         const total = (num(row.input_tokens) ?? 0) + (num(row.cache_read_tokens) ?? 0);
         if (total > 0) s.contextTokens = total;
         if (str(row.thinking)) pushActivity(s, "thinking", "", "", at);
@@ -265,6 +370,11 @@ export const agyReader: LogReader<LogSummary> = {
           }
         });
         s.turnOpen = calls.length > 0;
+        for (const call of calls) {
+          if (!isRecord(call)) continue;
+          if (call.name === "exit_plan_mode") s.orchPhase = "executor";
+          else if (call.name === "enter_plan_mode") s.orchPhase = "planner";
+        }
         break;
       }
       case "GENERIC":

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agy, agyReader, readConversationOrchestrator } from "./agy.ts";
+import { agy, agyReader, readConversationOrchestrator, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -296,5 +296,149 @@ describe("agyReader 컴팩션 요약", () => {
       if (prevHome === undefined) delete process.env.AGY_HOME;
       else process.env.AGY_HOME = prevHome;
     }
+  });
+});
+
+describe("agy contextWindow (Orchestrator)", () => {
+  const writePayload = async (body: unknown): Promise<string> => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-payload-"));
+    dirs.push(dir);
+    const path = join(dir, "last-payload.json");
+    await writeFile(path, JSON.stringify(body), "utf8");
+    return path;
+  };
+
+  const makeConvDb = async (home: string, sessionId: string, marker: string) => {
+    const convDir = join(home, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const db = new Database(join(convDir, `${sessionId}.db`));
+    db.exec("create table executor_metadata (idx integer primary key, data blob)");
+    db.query("insert into executor_metadata values (?, ?)").run(0, new TextEncoder().encode(marker));
+    db.close();
+  };
+
+  test("Orchestrator 세션은 statusLine 모델 이름이 달라도 session_id·conversation_id 로 창 크기를 돌려준다", async () => {
+    resetAgyWindowCacheForTest();
+    const prevPayload = process.env.AGENT_WORLD_AGY_PAYLOAD;
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-home-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const sid = "33333333-4444-5555-6666-777777777777";
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sid,
+        conversation_id: sid,
+        model: { id: "Orchestrator (Neon)", display_name: "Orchestrator (Neon)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+
+      expect(await agy.contextWindow!(sid, "gemini-helium-high")).toBe(1_048_576);
+      expect(await agy.contextWindow!(sid, "gemini-4-neon-high")).toBe(1_048_576);
+    } finally {
+      resetAgyWindowCacheForTest();
+      if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
+      else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("다른 Orchestrator 세션은 단일 오케스트레이터 창 크기로 폴백하고, 상이한 크기가 여럿이면 undefined 를 돌려준다", async () => {
+    resetAgyWindowCacheForTest();
+    const prevPayload = process.env.AGENT_WORLD_AGY_PAYLOAD;
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-home-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const seenA = "44444444-4444-5555-6666-777777777777";
+      const otherOrch = "55555555-4444-5555-6666-777777777777";
+      const plain = "66666666-4444-5555-6666-777777777777";
+      await makeConvDb(home, otherOrch, "...plan_execute_protocol...");
+      await makeConvDb(home, plain, "standard_mode_only");
+
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: seenA,
+        model: { id: "Orchestrator (Neon)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      await agy.contextWindow!(seenA, "gemini-4-neon-high");
+
+      // 오케스트레이터 DB 를 가진 다른 세션은 단일 창 크기로 폴백한다.
+      expect(await agy.contextWindow!(otherOrch, "gemini-helium-high")).toBe(1_048_576);
+      // 일반 세션은 오케스트레이터 창 크기로 추측하지 않는다.
+      expect(await agy.contextWindow!(plain, "gemini-helium-high")).toBeUndefined();
+
+      // 서로 다른 창 크기를 가진 오케스트레이터 모델이 관측되면 undefined.
+      const seenB = "77777777-4444-5555-6666-777777777777";
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: seenB,
+        model: { id: "Orchestrator (Carbon)" },
+        context_window: { context_window_size: 2_000_000 },
+      });
+      await agy.contextWindow!(seenB, "gemini-4-carbon-high");
+      expect(await agy.contextWindow!(otherOrch, "gemini-helium-high")).toBeUndefined();
+    } finally {
+      resetAgyWindowCacheForTest();
+      if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
+      else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+});
+
+describe("agy orchestrator call counts", () => {
+  test("USER_INPUT · exit_plan_mode · Plan mode is off · [plan review] 전환마다 Planner/Executor 호출을 센다", async () => {
+    const path = await writeLog([
+      userRow("작업 계획해줘", "2026-12-20T01:00:00Z"),
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:01Z", model: "gemini-4-neon-high", content: "분석 중" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-20T01:00:02Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "exit_plan_mode", args: { plan: '"1. 실행"' } }],
+      },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-12-20T01:00:03Z", content: "Plan mode is off: this turn runs on the execution model." },
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:04Z", model: "gemini-helium-high", content: "1단계 실행" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:05Z", model: "gemini-helium-high", content: "2단계 실행" },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-12-20T01:00:06Z", content: "[plan review] Plan mode is on: this turn runs on the planning model." },
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:07Z", model: "gemini-4-neon-high", content: "검토 완료" },
+    ]);
+    const tail = new TailedLog(path, agyReader);
+    await tail.refresh();
+    expect(tail.state.orchPlannerCalls).toBe(3);
+    expect(tail.state.orchExecutorCalls).toBe(2);
+    expect(tail.state.orchBeforeSwitch).toBeUndefined();
+  });
+
+  test("긴 로그에서 꼬리 창이 Executor 중간에 시작해도 앞부분 스캔과 합치면 전체 호출 수와 같다", async () => {
+    const bigGeneric = "x".repeat(420 * 1024);
+    const path = await writeLog([
+      userRow("시작", "2026-12-20T01:00:00Z"),
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:01Z", model: "gemini-4-neon-high", content: "계획1" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:02Z", model: "gemini-4-neon-high", tool_calls: [{ name: "exit_plan_mode", args: {} }] },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-12-20T01:00:03Z", content: "Plan mode is off: run." },
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:04Z", model: "gemini-helium-high", content: "실행1" },
+      { type: "GENERIC", created_at: "2026-12-20T01:00:05Z", content: bigGeneric },
+      // 꼬리 창(384KB)이 이 줄부터 시작해 첫 전환(USER_INPUT) 전의 Executor 응답이 orchBeforeSwitch 로 잡힌다.
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:06Z", model: "gemini-helium-high", content: "실행2" },
+      userRow("후속 질문", "2026-12-20T01:00:07Z"),
+      { type: "PLANNER_RESPONSE", created_at: "2026-12-20T01:00:08Z", model: "gemini-4-neon-high", content: "검토1" },
+    ]);
+    const tail = new TailedLog(path, agyReader);
+    await tail.refresh();
+    // 앞부분이 대용량 GENERIC 줄로 밀려 tail.start > 0 이 되고, 꼬리 창 첫 응답이 orchBeforeSwitch 로 잡힌다.
+    expect(tail.start).toBeGreaterThan(0);
+    expect(tail.state.orchBeforeSwitch).toBe(1);
+
+    const pre = await scanOrchestratorPrefix(path, tail.start);
+    expect(pre.phase).toBe("executor");
+    const before = tail.state.orchBeforeSwitch ?? 0;
+    const planner = pre.planner + (pre.phase === "planner" ? before : 0) + (tail.state.orchPlannerCalls ?? 0);
+    const executor = pre.executor + (pre.phase === "executor" ? before : 0) + (tail.state.orchExecutorCalls ?? 0);
+    expect(planner).toBe(3);
+    expect(executor).toBe(2);
   });
 });

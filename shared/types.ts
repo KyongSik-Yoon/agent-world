@@ -131,6 +131,8 @@ export interface AgentView {
   twin?: boolean;
   /** Antigravity Orchestrator(2모델 계획·실행) 모드 여부. 로그에는 실제 페이즈 모델만 남아 대화 DB 나 모델 이름으로 판별한다. */
   orchestrator?: boolean;
+  /** Orchestrator 모드에서 Planner(계획)·Executor(실행) 모델이 각각 응답한 횟수. */
+  orchestratorCalls?: { planner: number; executor: number };
   harnessVersion?: string;
   branch?: string;
   /** 마지막 요청의 컨텍스트 크기(입력+캐시 토큰). */

@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
-import { agy } from "./adapters/agy.ts";
+import { agy, scanOrchestratorPrefix } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
 import { findSakanaSession, sakana } from "./adapters/sakana.ts";
@@ -189,6 +189,9 @@ interface Tracked {
   /** 꼬리 창 앞의 문서(server/doc.ts)와 desk-look 을 알리는 행을 찾아본 로드. */
   docScan?: number;
   lookScan?: number;
+  /** 꼬리 창 앞의 AGY Orchestrator 호출 수를 찾아본 로드와 그 결과. */
+  orchScan?: number;
+  orchPrefix?: { planner: number; executor: number; phase: "planner" | "executor" };
   /** 문서 파일을 들여다본 때의 로그 시각과 그 경로, 고쳐진 시각. 로그가 움직일 때만 다시 본다. */
   doc?: { scan: number; path: string; at: number | undefined };
   /** 내놓은 글(server/artifact.ts)을 찾아본 때의 로그 시각과 찾은 것, 그 가운데 보여 주는 글. 로그가 움직일 때만 대화 폴더를 다시 본다. */
@@ -506,6 +509,22 @@ export class World {
     view.effort = s.effort;
     if (harness.vendor === "agy" && s.model) ({ model: view.model, effort: view.effort } = splitAgyModel(s.model));
     if (harness.sessionOrchestrator && (await harness.sessionOrchestrator(activeId))) view.orchestrator = true;
+    if (harness.vendor === "agy" && (view.orchestrator || view.model?.toLowerCase().includes("orchestrator"))) {
+      if (entry.tail.start > 0) {
+        if (entry.orchScan !== entry.tail.loads) {
+          entry.orchScan = entry.tail.loads;
+          entry.orchPrefix = await scanOrchestratorPrefix(entry.path, entry.tail.start);
+        }
+      } else {
+        entry.orchPrefix = undefined;
+      }
+      const pre = entry.tail.start > 0 ? entry.orchPrefix : undefined;
+      const prePhase = pre?.phase ?? "planner";
+      const before = s.orchBeforeSwitch ?? 0;
+      const planner = (pre?.planner ?? 0) + (prePhase === "planner" ? before : 0) + (s.orchPlannerCalls ?? 0);
+      const executor = (pre?.executor ?? 0) + (prePhase === "executor" ? before : 0) + (s.orchExecutorCalls ?? 0);
+      if (planner > 0 || executor > 0) view.orchestratorCalls = { planner, executor };
+    }
     view.permissionMode = s.permissionMode;
     if (s.codeMode) view.codeMode = true;
     view.harnessVersion = s.harnessVersion;

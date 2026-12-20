@@ -1849,6 +1849,8 @@ export class DetailPanel {
       a.effort,
       a.twin === true,
       a.orchestrator === true,
+      a.orchestratorCalls?.planner,
+      a.orchestratorCalls?.executor,
       a.paneId,
       Boolean(this.snapshot?.control),
       busy,
@@ -1915,6 +1917,12 @@ export class DetailPanel {
 
     const tags: Array<{ k: string; v: string; mono?: boolean }> = [];
     if (a.permissionMode) tags.push({ k: t("권한"), v: a.permissionMode });
+    if (a.orchestratorCalls) {
+      tags.push({
+        k: t("호출"),
+        v: `Planner ${a.orchestratorCalls.planner} · Executor ${a.orchestratorCalls.executor}`,
+      });
+    }
     if (a.subagents > 0) tags.push({ k: t("서브에이전트"), v: t("{n}개 실행 중", { n: a.subagents }) });
     if (a.branch) tags.push({ k: t("브랜치"), v: a.branch, mono: true });
     if (a.cwd) tags.push({ k: t("폴더"), v: shortPath(a.cwd), mono: true });
