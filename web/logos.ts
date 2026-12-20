@@ -5,6 +5,9 @@
 // 63% 로 뛰었다(will-change 로도 줄지 않았다). 그래서 한 바퀴를 미리 그림 띠로 구워 두고, 그 띠를 한 칸씩 옮겨
 // 보여 준다 — 옮기는 일은 합성기가 하므로 다시 칠하지 않는다. 칸은 장면이 그리는 프레임에 맞춰 넘긴다(beat.ts).
 
+import type { AgyTier } from "./brands.ts";
+import { COMETS, cometTaper, ORBIT_PAINTS, ORBIT_TILT, type Comet, type OrbitPaint } from "./orbit.ts";
+
 const NS = "http://www.w3.org/2000/svg";
 
 const CLAWD_BODY = "M8 11H34V19H38V23H34V31H31.5V27H30V31H27.5V27H14.5V31H12V27H10.5V31H8V23H4V19H8Z";
@@ -20,6 +23,19 @@ const SAKANA_FIN =
   "M33.8 36.4C29.4 34.8 25.2 36.8 25.2 40.4C25.2 43.2 29.8 43.2 33.8 39.2Z";
 const SAKANA_SPINES =
   "M42.8 18.8L45.4 15.6L46.8 20.2M22.2 22.8L19.4 19.8L24.4 20.2M18.8 28.6L15.2 27.2L19.4 25.6M20.8 43.8L17.4 45.8L22.2 46.2";
+
+/** 타일(112×112 좌표)에서 궤도가 놓이는 자리와 굵기. 허리 높이에 둬 아치의 두 다리를 가리지 않는다. */
+const ORBIT_2D = { cx: 56, cy: 46.5, rx: 45, ry: 12.5, width: 7.8, pearl: 7.8 } as const;
+
+/** 궤도 꼬리의 빛깔. 양 끝(앞뒤가 만나는 곳)은 앞뒤가 같은 색이라 이음매가 없고, 앞은 가운데가 밝고 뒤는 가운데가 그늘진다. */
+function orbitDefs(name: string, p: OrbitPaint): string {
+  const along = `x1="${-ORBIT_2D.rx}" y1="0" x2="${ORBIT_2D.rx}" y2="0" gradientUnits="userSpaceOnUse"`;
+  const stops = (list: ReadonlyArray<readonly [number, string, number?]>): string =>
+    list.map(([at, color, alpha]) => `<stop offset="${at}%" stop-color="${color}"${alpha === undefined ? "" : ` stop-opacity="${alpha}"`}/>`).join("");
+  return `<linearGradient id="lg-orbit-${name}-front" ${along}>${stops([[0, p.deep], [26, p.band], [74, p.band], [100, p.deep]])}</linearGradient>
+<linearGradient id="lg-orbit-${name}-back" ${along}>${stops([[0, p.deep], [30, p.deep, 0.78], [70, p.deep, 0.78], [100, p.deep]])}</linearGradient>
+<linearGradient id="lg-orbit-${name}-light" ${along}>${stops([[0, p.light, 0], [30, p.light, 0.95], [72, p.light, 0.95], [98, p.light, 0]])}</linearGradient>`;
+}
 
 /** 모든 로고가 같이 쓰는 그라디언트·필터·오려 내기. 문서에 한 번만 둔다. */
 const DEFS = `
@@ -56,6 +72,11 @@ const DEFS = `
 <radialGradient id="lg-agy-carbon-3" cx="56" cy="16" r="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FDE68A" stop-opacity="0.88"/><stop offset="52%" stop-color="#FDE68A" stop-opacity="0.48"/><stop offset="100%" stop-color="#FDE68A" stop-opacity="0"/></radialGradient>
 <linearGradient id="lg-agy-sheen" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="32%" stop-color="#FFFFFF" stop-opacity="0.16"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.82"/><stop offset="68%" stop-color="#D2E3FC" stop-opacity="0.22"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
 <radialGradient id="lg-agy-glint" cx="0.5" cy="0.5" r="0.5"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.68"/><stop offset="42%" stop-color="#FFF8E1" stop-opacity="0.28"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
+${orbitDefs("gold", ORBIT_PAINTS.default)}
+${orbitDefs("sky", ORBIT_PAINTS.flash)}
+<radialGradient id="lg-orbit-pearl-shade" cx="0.4" cy="0.36" r="0.66"><stop offset="42%" stop-color="#0B1030" stop-opacity="0"/><stop offset="100%" stop-color="#0B1030" stop-opacity="0.46"/></radialGradient>
+<radialGradient id="lg-orbit-pearl-light" cx="0.35" cy="0.3" r="0.46"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/><stop offset="34%" stop-color="#FFFFFF" stop-opacity="0.62"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
+<filter id="lg-orbit-soft" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="2.2"/></filter>
 <clipPath id="lg-sakana-body"><path d="${SAKANA_BODY}"/></clipPath>
 <filter id="lg-sakana-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.4"/></filter>
 <linearGradient id="lg-sakana-default" x1="20" y1="18" x2="50" y2="49" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="48%" stop-color="#E10600"/><stop offset="100%" stop-color="#96060B"/></linearGradient>
@@ -139,8 +160,6 @@ interface AgyTileTheme {
   moteB: string;
   stroke: string;
   strokeOpacity: number;
-  ring: string;
-  ringCore: string;
   scale?: number;
 }
 
@@ -154,8 +173,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#8AB4F8",
     stroke: "#FFFFFF",
     strokeOpacity: 0.28,
-    ring: "#F59E0B",
-    ringCore: "#FEF3C7",
   },
   flash: {
     base: "#F59E0B",
@@ -164,8 +181,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#F59E0B",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#EA580C",
-    ringCore: "#FEF08A",
     scale: 0.68,
   },
   hydrogen: {
@@ -175,8 +190,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#67E8F9",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#0284C7",
-    ringCore: "#E0F2FE",
     scale: 0.78,
   },
   helium: {
@@ -186,8 +199,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#2DD4BF",
     stroke: "#FFFFFF",
     strokeOpacity: 0.34,
-    ring: "#D97706",
-    ringCore: "#FEF3C7",
     scale: 0.84,
   },
   argon: {
@@ -197,8 +208,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#8B5CF6",
     stroke: "#FFFFFF",
     strokeOpacity: 0.32,
-    ring: "#7C3AED",
-    ringCore: "#EDE9FE",
     scale: 0.9,
   },
   neon: {
@@ -208,8 +217,6 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#E879F9",
     stroke: "#FFFFFF",
     strokeOpacity: 0.32,
-    ring: "#D97706",
-    ringCore: "#FEF08A",
   },
   carbon: {
     base: "#56637A",
@@ -218,25 +225,84 @@ const AGY_THEMES: Record<string, AgyTileTheme> = {
     moteB: "#F59E0B",
     stroke: "#FDE68A",
     strokeOpacity: 0.42,
-    ring: "#D97706",
-    ringCore: "#FEF3C7",
   },
 };
 
 // Carbon 최상위 체급의 금빛 쌍별. 아치와 함께 뜨도록 logo-agy-levitate 안에 넣는다.
 const AGY_SPARK = `<path d="M56 2.5L59.4 10.6L67.5 14L59.4 17.4L56 25.5L52.6 17.4L44.5 14L52.6 10.6Z" fill="#FFD766" stroke="#0F172A" stroke-opacity="0.24" stroke-width="1"/><path d="M77 6.5L79 11.2L83.7 13.2L79 15.2L77 19.9L75 15.2L70.3 13.2L75 11.2Z" fill="#FFF0B3" stroke="#0F172A" stroke-opacity="0.22" stroke-width="0.9"/>`;
 
-// Planner + Executor 2모델을 상징하는 앞·뒤 분리 궤도와 쌍위성 노드. 뒤쪽 반호는 아치 뒤로 넘겨 입체감을 살리고,
-// 어두운 외곽선 대신 채도 높은 베이스 + 밝은 내부 광택 스트로크로 라이트·다크 배경 모두에서 깔끔하게 읽히게 한다.
-function agyOrbit(ring: string, core: string): { back: string; front: string } {
+// Orchestrator 의 궤도(orbit.ts): 구슬 둘이 꼬리를 끌며 아치의 허리를 돈다. 굵기가 고른 선으로 그리면 빛 받는 몸 위에 철사를
+// 얹은 것처럼 겉돈다 — 꼬리는 끝이 뾰족한 면으로 채우고, 몸에는 꼬리의 그늘을 드리워 실제로 앞을 지나가게 한다.
+interface OrbitLayers {
+  back: string;
+  front: string;
+  /** 아치 위에 떨어지는 앞쪽 꼬리와 구슬의 그늘(아치 모양으로 오려 쓴다). */
+  shade: string;
+}
+
+/** 꼬리 한 도막의 윤곽. from..to 는 구슬에서 꼬리 쪽으로 잰 각도, width 는 꼬리 굵기에 대한 비율, rise 는 위로 치우친 정도. */
+function cometPath(comet: Comet, head: number, from: number, to: number, width = 1, rise = 0): string {
+  const { rx, ry } = ORBIT_2D;
+  const steps = Math.max(3, Math.ceil((to - from) / 0.11));
+  const outer: string[] = [];
+  const inner: string[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const back = from + ((to - from) * i) / steps;
+    const a = head + back;
+    // 앞으로 나올수록 굵고 뒤로 물러날수록 가늘다.
+    const half = (ORBIT_2D.width / 2) * comet.size ** 0.5 * cometTaper(1 - back / comet.sweep) * (1 + 0.2 * Math.sin(a));
+    const nx = ry * Math.cos(a);
+    const ny = rx * Math.sin(a);
+    const n = Math.hypot(nx, ny);
+    const x = rx * Math.cos(a);
+    const y = ry * Math.sin(a) - half * rise;
+    const w = (half * width) / n;
+    outer.push(`${(x + nx * w).toFixed(2)} ${(y + ny * w).toFixed(2)}`);
+    inner.push(`${(x - nx * w).toFixed(2)} ${(y - ny * w).toFixed(2)}`);
+  }
+  return `M${outer.join("L")}L${inner.reverse().join("L")}Z`;
+}
+
+/** 궤도를 아치 뒤·앞으로 갈라 그린다. turn 은 한 바퀴(0…1) 가운데 어디인가 — 띠를 구울 때 칸마다 다르다. */
+function agyOrbit(paint: OrbitPaint, band: string, turn: number): OrbitLayers {
+  const { cx, cy, rx, ry } = ORBIT_2D;
+  const layers = { back: "", front: "", shade: "" };
+  const pearls = { back: "", front: "" };
+  COMETS.forEach((comet, i) => {
+    const head = (((comet.head - turn * Math.PI * 2) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    // 양 끝(0, π)에서 앞뒤가 바뀐다 — 거기서 도막을 끊는다. 이음매가 비치지 않게 조금 겹친다.
+    const cuts = [0, ...[1, 2, 3].map((k) => k * Math.PI - head).filter((c) => c > 0 && c < comet.sweep), comet.sweep];
+    for (let k = 0; k + 1 < cuts.length; k += 1) {
+      const from = cuts[k]!;
+      const to = cuts[k + 1]!;
+      const side = Math.sin(head + (from + to) / 2) >= 0 ? "front" : "back";
+      const a = Math.max(0, from - 0.05);
+      const b = Math.min(comet.sweep, to + 0.05);
+      const d = cometPath(comet, head, a, b);
+      layers[side] += `<path d="${d}" fill="url(#lg-orbit-${band}-${side})"/>`;
+      if (side === "front") {
+        layers.front += `<path d="${cometPath(comet, head, a, b, 0.3, 0.42)}" fill="url(#lg-orbit-${band}-light)"/>`;
+        layers.shade += `<path d="${d}"/>`;
+      }
+    }
+    const depth = Math.sin(head);
+    const side = depth >= 0 ? "front" : "back";
+    const r = (ORBIT_2D.pearl * comet.size * (1 + 0.13 * depth)).toFixed(2);
+    // 궤도 묶음은 기울어 있다 — 구슬의 빛은 아치와 같은 왼쪽 위에서 오도록 되돌려 세운다.
+    const at = `translate(${(rx * Math.cos(head)).toFixed(2)} ${(ry * depth).toFixed(2)}) rotate(${((ORBIT_TILT * 180) / Math.PI).toFixed(1)}) scale(${r})`;
+    pearls[side] += `<g transform="${at}"><circle r="1" fill="${paint.pearls[i]}"/><circle r="1" fill="url(#lg-orbit-pearl-shade)"/><circle r="1" fill="url(#lg-orbit-pearl-light)"/></g>`;
+    if (side === "front") layers.shade += `<circle cx="${(rx * Math.cos(head)).toFixed(2)}" cy="${(ry * depth).toFixed(2)}" r="${r}"/>`;
+  });
+  const place = `transform="translate(${cx} ${cy}) rotate(${((-ORBIT_TILT * 180) / Math.PI).toFixed(1)})"`;
   return {
-    back: `<g transform="rotate(-19 56 59)"><path d="M11 59 A45 14.5 0 0 1 101 59" fill="none" stroke="${ring}" stroke-width="3.6" stroke-linecap="round" opacity="0.5"/></g>`,
-    front: `<g transform="rotate(-19 56 59)"><path d="M101 59 A45 14.5 0 0 1 11 59" fill="none" stroke="${ring}" stroke-width="5" stroke-linecap="round" opacity="0.96"/><path d="M101 59 A45 14.5 0 0 1 11 59" fill="none" stroke="${core}" stroke-width="1.7" stroke-linecap="round" opacity="0.88"/><circle cx="99.8" cy="55.7" r="4.8" fill="#FFFFFF" stroke="${ring}" stroke-width="2.1"/><circle cx="11" cy="59" r="3.4" fill="${ring}"/><circle cx="11" cy="59" r="1.45" fill="#FFFFFF"/></g>`,
+    back: `<g ${place}>${layers.back}${pearls.back}</g>`,
+    front: `<g ${place}>${layers.front}${pearls.front}</g>`,
+    shade: `<g clip-path="url(#lg-agy-clip)"><g transform="translate(0 4)" filter="url(#lg-orbit-soft)" opacity="0.5"><g ${place} fill="#0B1030">${layers.shade}</g></g></g>`,
   };
 }
 
 /** 차림을 입힌 Antigravity 아치. 열쇠는 `agy`, `agy-orch`, `-twin`, 그 뒤에 `+carbon` 같은 원소 계열(brands.ts 의 tileLook). */
-function agyLogo(key: string): { viewBox: string; body: string } {
+function agyLogo(key: string, turn = 0): { viewBox: string; body: string } {
   const [base = "", tier] = key.split("+");
   const orchestrator = base.includes("-orch");
   const twin = base.includes("-twin");
@@ -251,22 +317,21 @@ function agyLogo(key: string): { viewBox: string; body: string } {
     <g transform="rotate(-24 56 56)"><rect class="logo-agy-sheen" opacity="0" x="-92" y="-28" width="52" height="168" fill="url(#lg-agy-sheen)"/></g>
   </g>
   <path d="${AGY_ARCH}" fill="none" stroke="${theme.stroke}" stroke-opacity="${theme.strokeOpacity}" stroke-width="2.4"/>`;
+  // 궤도는 아치와 같은 자리·크기로 움직이도록 아치 바로 앞뒤에 끼운다.
+  const orbitKey = tier && AGY_THEMES[tier] ? (tier as AgyTier) : "default";
+  const orbit = orchestrator ? agyOrbit(ORBIT_PAINTS[orbitKey], orbitKey === "flash" ? "sky" : "gold", turn) : undefined;
+  const main = orbit ? `${orbit.back}${archCore}${orbit.shade}${orbit.front}` : archCore;
   // Twin 모드: 뒤쪽 우상단에 반투명 쌍둥이 아치를 한 겹 겹친다. 추가 필터 없이 벡터 경로만 써서 굽기·표시 비용이 같다.
   const twinLayer = twin
-    ? `<g opacity="0.46" transform="translate(56 56) translate(15 -6) scale(0.84) translate(-56 -56)"><g clip-path="url(#lg-agy-clip)">${rects}</g><path d="${AGY_ARCH}" fill="none" stroke="${theme.stroke}" stroke-opacity="0.65" stroke-width="3"/></g><g transform="translate(56 56) translate(-9 5) scale(0.86) translate(-56 -56)">${archCore}</g>`
-    : archCore;
+    ? `<g opacity="0.46" transform="translate(56 56) translate(15 -6) scale(0.84) translate(-56 -56)"><g clip-path="url(#lg-agy-clip)">${rects}</g><path d="${AGY_ARCH}" fill="none" stroke="${theme.stroke}" stroke-opacity="0.65" stroke-width="3"/></g><g transform="translate(56 56) translate(-9 5) scale(0.86) translate(-56 -56)">${main}</g>`
+    : main;
   const archMoved = hasSpark ? `<g transform="translate(0 6)">${twinLayer}</g>` : twinLayer;
   const haloTransform = [hasSpark ? "translate(0 6)" : "", twin ? "translate(-6 4) scale(0.88)" : ""].filter(Boolean).join(" ");
   const haloMoved = haloTransform ? ` transform="${haloTransform}"` : "";
-  const orbit = orchestrator ? agyOrbit(theme.ring, theme.ringCore) : undefined;
-  const orbitShift = hasSpark ? ` transform="translate(0 4)"` : "";
-  const orbitBack = orbit ? (orbitShift ? `<g${orbitShift}>${orbit.back}</g>` : orbit.back) : "";
-  const orbitFront = orbit ? (orbitShift ? `<g${orbitShift}>${orbit.front}</g>` : orbit.front) : "";
-  const extras = `${hasSpark ? AGY_SPARK : ""}${orbitFront}`;
   let body = `
 <g class="logo-agy-halo" opacity="0.48" filter="url(#lg-agy-glow)"${haloMoved}>${haloFill}</g>
 <circle class="logo-agy-mote-a" opacity="0" cx="50" cy="90" r="2.6" fill="${theme.moteA}"/><circle class="logo-agy-mote-b" opacity="0" cx="62" cy="92" r="2.1" fill="${theme.moteB}"/>
-<g class="logo-agy-levitate">${orbitBack}${archMoved}${extras}</g>`;
+<g class="logo-agy-levitate">${archMoved}${hasSpark ? AGY_SPARK : ""}</g>`;
   // 발밑(56, 96)을 붙든 채 줄인다 — 작은 모델(flash·hydrogen·helium·argon)도 같은 바닥에 선다.
   if (theme.scale) body = `<g transform="translate(56 96) scale(${theme.scale}) translate(-56 -96)">${body}</g>`;
   return { viewBox: orchestrator ? (hasSpark ? "0 0 112 112" : "0 2 112 110") : hasSpark ? "2 0 108 112" : "2 4 108 108", body };
@@ -405,6 +470,8 @@ interface Logo {
   /** 타일을 채우도록 둘레의 빈 곳을 조금 잘라 본다(좌표계는 그대로다). */
   viewBox: string;
   body: string;
+  /** 칸마다 모양 자체가 바뀌는 로고(궤도를 도는 구슬)가 그 칸의 그림을 준다. 없으면 body 를 움직임(MOTION)만 달리해 쓴다. */
+  bodyAt?: (frame: number) => string;
   /** 한 바퀴의 길이(초)와 그것을 나눈 칸 수 — 한 칸이 240ms. */
   seconds: number;
   frames: number;
@@ -424,6 +491,7 @@ function logoOf(key: string): Logo | undefined {
   } else if (/^agy(-orch)?(-twin)?(\+\w+)?$/.test(key)) {
     const built = agyLogo(key);
     logo = { viewBox: built.viewBox, body: built.body, seconds: 3.6, frames: 15, motion: "agy" };
+    if (key.startsWith("agy-orch")) logo.bodyAt = (frame) => agyLogo(key, frame / 15).body;
     LOGOS.set(key, logo);
   } else if (/^sakana(\+\w+)?$/.test(key)) {
     const built = sakanaLogo(key);
@@ -474,7 +542,7 @@ async function bake(key: string): Promise<string | null> {
     let cells = "";
     for (let i = 0; i < logo.frames; i += 1) {
       const t = ((i / logo.frames) * logo.seconds).toFixed(4);
-      cells += `<svg x="${i * FRAME_PX}" y="0" width="${FRAME_PX}" height="${FRAME_PX}" viewBox="${logo.viewBox}" style="--t:-${t}s">${logo.body}</svg>`;
+      cells += `<svg x="${i * FRAME_PX}" y="0" width="${FRAME_PX}" height="${FRAME_PX}" viewBox="${logo.viewBox}" style="--t:-${t}s">${logo.bodyAt?.(i) ?? logo.body}</svg>`;
     }
     const sheet = `<svg xmlns="${NS}" width="${canvas.width}" height="${FRAME_PX}"><defs>${DEFS}</defs><style>${MOTION[logo.motion]}</style>${cells}</svg>`;
     const svgUrl = URL.createObjectURL(new Blob([sheet], { type: "image/svg+xml;charset=utf-8" }));

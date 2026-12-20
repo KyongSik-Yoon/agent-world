@@ -8,6 +8,7 @@ import * as THREE from "three";
 import { SVGLoader } from "three/addons/loaders/SVGLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
+import { COMETS, cometTaper, ORBIT_PAINTS, ORBIT_TILT } from "../orbit.ts";
 import { agyLook, brandFor, brandKey, claudeTier, sakanaTier, type AgyTier, type Brand, type ClaudeTier, type Look, type SakanaTier } from "../brands.ts";
 
 export type Pose = "walk" | "work" | "idle" | "sleep" | "cheer" | "alert";
@@ -58,16 +59,20 @@ class Paint {
     return mat;
   }
 
-  vertexMat(opts: THREE.MeshStandardMaterialParameters = {}): THREE.MeshStandardMaterial {
+  /** glow 를 주면 꼭짓점마다 제 색으로 그만큼 스스로 빛난다(emissive 하나로 켜면 색이 다른 부품까지 한 빛깔로 물든다). */
+  vertexMat(opts: THREE.MeshStandardMaterialParameters = {}, glow = 0): THREE.MeshStandardMaterial {
     const uDim = { value: this.amount * 0.62 };
     const mat = new THREE.MeshStandardMaterial({ color: "#FFFFFF", vertexColors: true, roughness: 0.78, metalness: 0.02, flatShading: true, ...opts });
-    mat.customProgramCacheKey = () => "vertex-dim";
+    mat.customProgramCacheKey = () => (glow ? `vertex-dim-glow-${glow}` : "vertex-dim");
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uDim = uDim;
       shader.uniforms.uDimTarget = DIM_TARGET_UNIFORM;
       shader.fragmentShader =
         "uniform float uDim;\nuniform vec3 uDimTarget;\n" +
         shader.fragmentShader.replace("#include <color_fragment>", "#ifdef USE_COLOR\n\tdiffuseColor.rgb *= mix( vColor, uDimTarget, uDim );\n#endif");
+      if (glow) {
+        shader.fragmentShader = shader.fragmentShader.replace("#include <emissivemap_fragment>", `totalEmissiveRadiance += vColor * ${glow.toFixed(3)} * ( 1.0 - uDim );`);
+      }
     };
     this.vertexMats.push({ mat, uDim });
     return mat;
@@ -387,7 +392,6 @@ interface AgyTheme {
   blobs: readonly AgyBlob[];
   mote: string;
   moteEmissive: string;
-  ringColor: string;
   roughness: number;
   metalness: number;
   emissive: string;
@@ -414,7 +418,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     ],
     mote: "#8AB4F8",
     moteEmissive: "#669DF6",
-    ringColor: "#FFD766",
     roughness: 0.34,
     metalness: 0.08,
     emissive: "#000000",
@@ -428,7 +431,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(31, 71, 30, "#FDE047", 0.96), blob(56, 24, 36, "#FB7185", 0.85), blob(76, 58, 30, "#38BDF8", 0.84)],
     mote: "#FDE047",
     moteEmissive: "#F59E0B",
-    ringColor: "#F59E0B",
     roughness: 0.34,
     metalness: 0.08,
     emissive: "#000000",
@@ -442,7 +444,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(56, 24, 42, "#F0F9FF", 0.96), blob(32, 66, 32, "#67E8F9", 0.94), blob(76, 56, 30, "#93C5FD", 0.85)],
     mote: "#CFFAFE",
     moteEmissive: "#22D3EE",
-    ringColor: "#67E8F9",
     roughness: 0.32,
     metalness: 0.08,
     emissive: "#000000",
@@ -456,7 +457,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(56, 24, 42, "#A7F3D0", 0.96), blob(32, 66, 32, "#2DD4BF", 0.94), blob(76, 56, 30, "#38BDF8", 0.85)],
     mote: "#99F6E4",
     moteEmissive: "#2DD4BF",
-    ringColor: "#F59E0B",
     roughness: 0.32,
     metalness: 0.08,
     emissive: "#000000",
@@ -470,7 +470,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(32, 68, 30, "#818CF8", 0.95), blob(56, 24, 38, "#C084FC", 0.92), blob(74, 54, 30, "#60A5FA", 0.88)],
     mote: "#C4B5FD",
     moteEmissive: "#8B5CF6",
-    ringColor: "#C4B5FD",
     roughness: 0.34,
     metalness: 0.08,
     emissive: "#000000",
@@ -484,7 +483,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     blobs: [blob(30, 70, 32, "#22D3EE", 0.98), blob(56, 24, 38, "#F43F5E", 0.92), blob(76, 46, 32, "#D946EF", 0.92)],
     mote: "#38BDF8",
     moteEmissive: "#E879F9",
-    ringColor: "#F59E0B",
     roughness: 0.32,
     metalness: 0.1,
     emissive: "#000000",
@@ -504,7 +502,6 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
     ],
     mote: "#FDE68A",
     moteEmissive: "#F59E0B",
-    ringColor: "#FFD766",
     roughness: 0.24,
     metalness: 0.28,
     emissive: "#2B2418",
@@ -513,7 +510,9 @@ const AGY_THEMES: Record<AgyThemeKey, AgyTheme> = {
 };
 
 const AGY_SCALE = 1.25 / 78;
-const AGY_ORBIT_R = 0.75;
+// 궤도는 허리 높이에 둔다 — 카메라가 내려다보므로 앞쪽이 눈 아래로 내려와 얼굴을 가리지 않는다.
+const AGY_ORBIT_R = 0.7;
+const AGY_ORBIT_Y = 0.72;
 
 let agyBaseArch: THREE.BufferGeometry | undefined;
 const agyArchGeos = new Map<AgyThemeKey, THREE.BufferGeometry>();
@@ -571,8 +570,6 @@ interface AgyPartGeos {
   eyes: THREE.BufferGeometry;
   pupils: THREE.BufferGeometry;
   mote: THREE.BufferGeometry;
-  orbitRing?: THREE.BufferGeometry;
-  orbitSat?: THREE.BufferGeometry;
 }
 let agyPartGeosCache: AgyPartGeos | undefined;
 
@@ -587,11 +584,61 @@ function agyPartGeos(): AgyPartGeos {
   return agyPartGeosCache;
 }
 
-function agyOrbitGeos(): { ring: THREE.BufferGeometry; sat: THREE.BufferGeometry } {
-  const g = agyPartGeos();
-  if (!g.orbitRing) g.orbitRing = new THREE.TorusGeometry(AGY_ORBIT_R, 0.038, 10, 40);
-  if (!g.orbitSat) g.orbitSat = new THREE.OctahedronGeometry(0.085, 0);
-  return { ring: g.orbitRing, sat: g.orbitSat };
+const agyOrbitGeos = new Map<AgyThemeKey, THREE.BufferGeometry>();
+
+/**
+ * Orchestrator 의 궤도(orbit.ts): 구슬 둘과 그 꼬리를 꼭짓점 색으로 한 덩어리에 담는다 — 통째로 돌리기만 하면 되고 그리기도 한 번이다.
+ * 각도는 오른쪽(+x)에서 앞(+z)으로 잰다. y 축으로 돌리면 각도가 줄어 구슬이 앞장서고 꼬리가 따라온다.
+ */
+function agyOrbitGeometry(key: AgyThemeKey): THREE.BufferGeometry {
+  const hit = agyOrbitGeos.get(key);
+  if (hit) return hit;
+  const ALONG = 40;
+  const AROUND = 8;
+  const paint = ORBIT_PAINTS[key];
+  const deep = new THREE.Color(paint.deep);
+  const band = new THREE.Color(paint.band);
+  const light = new THREE.Color(paint.light);
+  const c = new THREE.Color();
+  const parts: THREE.BufferGeometry[] = [];
+  COMETS.forEach((comet, which) => {
+    const position: number[] = [];
+    const normal: number[] = [];
+    const color: number[] = [];
+    const index: number[] = [];
+    for (let i = 0; i <= ALONG; i += 1) {
+      const u = 1 - i / ALONG;
+      const a = comet.head + (1 - u) * comet.sweep;
+      const r = 0.047 * comet.size ** 0.5 * cometTaper(u);
+      // 꼬리 끝은 그늘진 색, 가운데는 제 색, 구슬 가까이는 빛을 머금은 색.
+      if (u < 0.5) c.copy(deep).lerp(band, u * 2);
+      else c.copy(band).lerp(light, (u - 0.5) * 0.4);
+      for (let j = 0; j < AROUND; j += 1) {
+        const p = (j / AROUND) * Math.PI * 2;
+        const out = Math.cos(p);
+        const up = Math.sin(p);
+        position.push(Math.cos(a) * (AGY_ORBIT_R + out * r), up * r, Math.sin(a) * (AGY_ORBIT_R + out * r));
+        normal.push(Math.cos(a) * out, up, Math.sin(a) * out);
+        color.push(c.r, c.g, c.b);
+        if (i === ALONG) continue;
+        const next = (j + 1) % AROUND;
+        const at = i * AROUND;
+        index.push(at + j, at + next, at + AROUND + j, at + next, at + AROUND + next, at + AROUND + j);
+      }
+    }
+    const tail = new THREE.BufferGeometry();
+    tail.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
+    tail.setAttribute("normal", new THREE.Float32BufferAttribute(normal, 3));
+    tail.setAttribute("color", new THREE.Float32BufferAttribute(color, 3));
+    tail.setIndex(index);
+    const pearl = fillVertexColor(new THREE.SphereGeometry(0.115 * comet.size, 18, 14), paint.pearls[which]!);
+    pearl.deleteAttribute("uv");
+    pearl.translate(Math.cos(comet.head) * AGY_ORBIT_R, 0, Math.sin(comet.head) * AGY_ORBIT_R);
+    parts.push(tail, pearl);
+  });
+  const geo = mergeOwned(parts);
+  agyOrbitGeos.set(key, geo);
+  return geo;
 }
 
 function antigravity(seed: number): Rig {
@@ -622,7 +669,7 @@ function antigravity(seed: number): Rig {
     return mote;
   });
 
-  // Carbon 최상위 체급의 금빛 쌍별과 Orchestrator 사선 궤도 고리 — 해당 모델 주민에게만 지연 생성해 일반 AGY 드로우콜을 늘리지 않는다.
+  // Carbon 최상위 체급의 금빛 쌍별과 Orchestrator 의 궤도(구슬 둘과 꼬리) — 해당 모델 주민에게만 지연 생성해 일반 AGY 드로우콜을 늘리지 않는다.
   const SPARK_Y = 1.44;
   let scale = 1;
   let tempo = 1;
@@ -650,22 +697,19 @@ function antigravity(seed: number): Rig {
     return spark;
   };
 
-  let orbit: { group: THREE.Group; ringMat: THREE.MeshStandardMaterial; sat: THREE.Mesh; sat2: THREE.Mesh; satMat: THREE.MeshStandardMaterial } | undefined;
+  // 기울기는 바깥 묶음이, 도는 것은 안쪽 메시가 맡는다 — 한 번에 돌리면 기울기까지 함께 돌아 버린다.
+  let orbit: { tilt: THREE.Group; mesh: THREE.Mesh } | undefined;
+  let orbitAt = 0;
   const orbitOf = () => {
     if (orbit) return orbit;
-    const og = agyOrbitGeos();
-    const oGroup = new THREE.Group();
-    oGroup.position.set(0, 0.66, 0);
-    oGroup.rotation.set(Math.PI / 2 - 0.34, 0, 0.24);
-    const ringMat = paint.mat("#FFD766", { emissive: "#FFD766", emissiveIntensity: 0.65, roughness: 0.26, metalness: 0.28, flatShading: false });
-    oGroup.add(new THREE.Mesh(og.ring, ringMat));
-    const satMat = paint.mat("#FFFFFF", { emissive: "#FFD766", emissiveIntensity: 1.1, roughness: 0.2 });
-    const sat = new THREE.Mesh(og.sat, satMat);
-    const sat2 = new THREE.Mesh(og.sat, satMat);
-    sat2.scale.setScalar(0.78);
-    oGroup.add(sat, sat2);
-    root.add(oGroup);
-    orbit = { group: oGroup, ringMat, sat, sat2, satMat };
+    const mat = paint.vertexMat({ flatShading: false, roughness: 0.3, metalness: 0.1 }, 0.42);
+    const mesh = new THREE.Mesh(agyOrbitGeometry("default"), mat);
+    mesh.rotation.y = seed;
+    const tilt = new THREE.Group();
+    tilt.position.y = AGY_ORBIT_Y;
+    tilt.add(mesh);
+    root.add(tilt);
+    orbit = { tilt, mesh };
     return orbit;
   };
 
@@ -699,13 +743,12 @@ function antigravity(seed: number): Rig {
         spark.children[1]!.rotation.y = -t * 2.3;
         spark.position.y = SPARK_Y + Math.sin(t * 2.2 + seed) * 0.035;
       }
-      if (orbit?.group.visible) {
-        const orbitSpeed = pose === "sleep" ? 0.25 : pose === "work" ? 2.3 : pose === "cheer" ? 3.2 : 1.05;
-        const a = t * orbitSpeed + seed;
-        orbit.sat.position.set(Math.cos(a) * AGY_ORBIT_R, Math.sin(a) * AGY_ORBIT_R, 0);
-        orbit.sat.rotation.y = t * 2;
-        orbit.sat2.position.set(Math.cos(a + Math.PI) * AGY_ORBIT_R, Math.sin(a + Math.PI) * AGY_ORBIT_R, 0);
-        orbit.sat2.rotation.y = -t * 2;
+      if (orbit?.tilt.visible) {
+        // 빠르기를 시각에 곱하면 자세가 바뀔 때 구슬이 딴 자리로 튄다 — 흐른 만큼만 더해 간다.
+        const speed = pose === "sleep" ? 0.25 : pose === "work" ? 2.3 : pose === "cheer" ? 3.2 : 1.05;
+        orbit.mesh.rotation.y = (orbit.mesh.rotation.y + Math.min(0.5, Math.max(0, t - orbitAt)) * speed) % (Math.PI * 2);
+        orbitAt = t;
+        orbit.tilt.rotation.z = ORBIT_TILT + Math.sin(t * 0.8 + seed) * 0.045;
       }
       let hover = 0.2 + Math.sin(tt * 1.75) * 0.06;
       let pitch = 0;
@@ -791,12 +834,10 @@ function antigravity(seed: number): Rig {
 
       if (orchestrator) {
         const o = orbitOf();
-        o.group.visible = true;
-        paint.recolor(o.ringMat, theme.ringColor);
-        o.ringMat.emissive.set(theme.ringColor);
-        o.satMat.emissive.set(theme.ringColor);
+        o.tilt.visible = true;
+        o.mesh.geometry = agyOrbitGeometry(tierKey);
       } else if (orbit) {
-        orbit.group.visible = false;
+        orbit.tilt.visible = false;
       }
 
       if (isTwin) {
