@@ -76,7 +76,6 @@ ${orbitDefs("gold", ORBIT_PAINTS.default)}
 ${orbitDefs("sky", ORBIT_PAINTS.flash)}
 <radialGradient id="lg-orbit-pearl-shade" cx="0.4" cy="0.36" r="0.66"><stop offset="42%" stop-color="#0B1030" stop-opacity="0"/><stop offset="100%" stop-color="#0B1030" stop-opacity="0.46"/></radialGradient>
 <radialGradient id="lg-orbit-pearl-light" cx="0.35" cy="0.3" r="0.46"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/><stop offset="34%" stop-color="#FFFFFF" stop-opacity="0.62"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
-<filter id="lg-orbit-soft" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="2.2"/></filter>
 <clipPath id="lg-sakana-body"><path d="${SAKANA_BODY}"/></clipPath>
 <filter id="lg-sakana-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.4"/></filter>
 <linearGradient id="lg-sakana-default" x1="20" y1="18" x2="50" y2="49" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="48%" stop-color="#E10600"/><stop offset="100%" stop-color="#96060B"/></linearGradient>
@@ -297,7 +296,7 @@ function agyOrbit(paint: OrbitPaint, band: string, turn: number): OrbitLayers {
   return {
     back: `<g ${place}>${layers.back}${pearls.back}</g>`,
     front: `<g ${place}>${layers.front}${pearls.front}</g>`,
-    shade: `<g clip-path="url(#lg-agy-clip)"><g transform="translate(0 4)" filter="url(#lg-orbit-soft)" opacity="0.5"><g ${place} fill="#0B1030">${layers.shade}</g></g></g>`,
+    shade: `<g clip-path="url(#lg-agy-clip)"><g transform="translate(0 3.5)" opacity="0.28"><g ${place} fill="#0B1030">${layers.shade}</g></g></g>`,
   };
 }
 

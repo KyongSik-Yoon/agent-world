@@ -557,22 +557,36 @@ function readConversationParent(sessionId: string): string | undefined {
   return undefined;
 }
 
-/** id → Orchestrator 모드 여부. WAL 모드 대응을 위해 짧은 TTL 로 다시 확인한다. */
+/** DB 경로 → Orchestrator 모드 여부와 파일 스탬프. TTL 이 지나도 db/-wal 의 mtime·size 가 같으면 SQLite 를 다시 열지 않는다. */
 const ORCH_TTL_MS = 5_000;
-const orchRows = new Map<string, { at: number; orchestrator: boolean | undefined }>();
+const orchRows = new Map<string, { at: number; stamp: string; orchestrator: boolean | undefined }>();
 
 /**
  * `conversations/<id>.db` 의 최신 `executor_metadata` 행에 `plan_execute_protocol` 표식이 있으면 Orchestrator 모드다.
  * AGY 는 Orchestrator 세션에서도 로그(`PLANNER_RESPONSE.model`)에는 실제 페이즈 모델만 기록한다.
  */
-function readConversationOrchestrator(sessionId: string): boolean | undefined {
-  const hit = orchRows.get(sessionId);
-  if (hit && Date.now() - hit.at < (hit.orchestrator === undefined ? MISSING_TTL_MS : ORCH_TTL_MS)) return hit.orchestrator;
+export async function readConversationOrchestrator(
+  sessionId: string,
+  now = Date.now(),
+  openDb: (path: string) => Database = (p) => new Database(p, { readonly: true }),
+): Promise<boolean | undefined> {
   const dbPath = join(root(), "conversations", `${sessionId}.db`);
+  const hit = orchRows.get(dbPath);
+  if (hit && now - hit.at < (hit.orchestrator === undefined ? MISSING_TTL_MS : ORCH_TTL_MS)) return hit.orchestrator;
+  const [dbSt, walSt] = await Promise.all([stat(dbPath).catch(() => null), stat(`${dbPath}-wal`).catch(() => null)]);
+  if (!dbSt) {
+    setBounded(orchRows, dbPath, { at: now, stamp: "", orchestrator: undefined }, ROWS_CACHE_MAX);
+    return undefined;
+  }
+  const stamp = `${dbSt.mtimeMs}:${dbSt.size}|${walSt ? `${walSt.mtimeMs}:${walSt.size}` : "-"}`;
+  if (hit && hit.stamp === stamp) {
+    hit.at = now;
+    return hit.orchestrator;
+  }
   let db: Database | undefined;
   let orchestrator: boolean | undefined;
   try {
-    db = new Database(dbPath, { readonly: true });
+    db = openDb(dbPath);
     const row = db.query("select data from executor_metadata order by idx desc limit 1").get() as { data?: Uint8Array } | null;
     if (row?.data instanceof Uint8Array) {
       orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
@@ -586,7 +600,7 @@ function readConversationOrchestrator(sessionId: string): boolean | undefined {
       // 이미 닫힌 핸들은 무시한다.
     }
   }
-  setBounded(orchRows, sessionId, { at: Date.now(), orchestrator }, ROWS_CACHE_MAX);
+  setBounded(orchRows, dbPath, { at: now, stamp, orchestrator }, ROWS_CACHE_MAX);
   return orchestrator;
 }
 

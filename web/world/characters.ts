@@ -593,8 +593,8 @@ const agyOrbitGeos = new Map<AgyThemeKey, THREE.BufferGeometry>();
 function agyOrbitGeometry(key: AgyThemeKey): THREE.BufferGeometry {
   const hit = agyOrbitGeos.get(key);
   if (hit) return hit;
-  const ALONG = 40;
-  const AROUND = 8;
+  const ALONG = 28;
+  const AROUND = 6;
   const paint = ORBIT_PAINTS[key];
   const deep = new THREE.Color(paint.deep);
   const band = new THREE.Color(paint.band);
@@ -631,7 +631,7 @@ function agyOrbitGeometry(key: AgyThemeKey): THREE.BufferGeometry {
     tail.setAttribute("normal", new THREE.Float32BufferAttribute(normal, 3));
     tail.setAttribute("color", new THREE.Float32BufferAttribute(color, 3));
     tail.setIndex(index);
-    const pearl = fillVertexColor(new THREE.SphereGeometry(0.115 * comet.size, 18, 14), paint.pearls[which]!);
+    const pearl = fillVertexColor(new THREE.SphereGeometry(0.115 * comet.size, 12, 10), paint.pearls[which]!);
     pearl.deleteAttribute("uv");
     pearl.translate(Math.cos(comet.head) * AGY_ORBIT_R, 0, Math.sin(comet.head) * AGY_ORBIT_R);
     parts.push(tail, pearl);
@@ -700,10 +700,10 @@ function antigravity(seed: number): Rig {
   // 기울기는 바깥 묶음이, 도는 것은 안쪽 메시가 맡는다 — 한 번에 돌리면 기울기까지 함께 돌아 버린다.
   let orbit: { tilt: THREE.Group; mesh: THREE.Mesh } | undefined;
   let orbitAt = 0;
-  const orbitOf = () => {
+  const orbitOf = (tierKey: AgyThemeKey) => {
     if (orbit) return orbit;
     const mat = paint.vertexMat({ flatShading: false, roughness: 0.3, metalness: 0.1 }, 0.42);
-    const mesh = new THREE.Mesh(agyOrbitGeometry("default"), mat);
+    const mesh = new THREE.Mesh(agyOrbitGeometry(tierKey), mat);
     mesh.rotation.y = seed;
     const tilt = new THREE.Group();
     tilt.position.y = AGY_ORBIT_Y;
@@ -833,7 +833,7 @@ function antigravity(seed: number): Rig {
       else if (spark) spark.visible = false;
 
       if (orchestrator) {
-        const o = orbitOf();
+        const o = orbitOf(tierKey);
         o.tilt.visible = true;
         o.mesh.geometry = agyOrbitGeometry(tierKey);
       } else if (orbit) {

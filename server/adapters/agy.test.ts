@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agy, agyReader } from "./agy.ts";
+import { agy, agyReader, readConversationOrchestrator } from "./agy.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -249,6 +249,49 @@ describe("agyReader 컴팩션 요약", () => {
       expect(await agy.sessionOrchestrator!(orchId)).toBe(true);
       expect(await agy.sessionOrchestrator!(plainId)).toBe(false);
       expect(await agy.sessionOrchestrator!(missingId)).toBeUndefined();
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("conversations DB 와 WAL 이 바뀌지 않았으면 TTL 경과 후에도 SQLite 를 다시 열지 않고 변경 시에만 재조회한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-orch-cache-"));
+    dirs.push(dir);
+    const convDir = join(dir, "conversations");
+    await mkdir(convDir, { recursive: true });
+
+    const sid = "22222222-3333-4444-5555-666666666666";
+    const dbPath = join(convDir, `${sid}.db`);
+    const enc = new TextEncoder();
+
+    const setupDb = new Database(dbPath);
+    setupDb.exec("create table executor_metadata (idx integer primary key, data blob)");
+    setupDb.query("insert into executor_metadata values (?, ?)").run(0, enc.encode("standard_mode_only"));
+    setupDb.close();
+
+    let openCount = 0;
+    const countingOpen = (path: string) => {
+      openCount += 1;
+      return new Database(path, { readonly: true });
+    };
+
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      const t0 = 1_000_000;
+      expect(await readConversationOrchestrator(sid, t0, countingOpen)).toBe(false);
+      expect(openCount).toBe(1);
+
+      expect(await readConversationOrchestrator(sid, t0 + 10_000, countingOpen)).toBe(false);
+      expect(openCount).toBe(1);
+
+      const updateDb = new Database(dbPath);
+      updateDb.query("insert into executor_metadata values (?, ?)").run(1, enc.encode("...plan_execute_protocol..."));
+      updateDb.close();
+
+      expect(await readConversationOrchestrator(sid, t0 + 20_000, countingOpen)).toBe(true);
+      expect(openCount).toBe(2);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_HOME;
       else process.env.AGY_HOME = prevHome;
