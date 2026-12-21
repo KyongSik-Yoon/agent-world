@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { AgyDialogs, agyDialogKind, OPEN_RECHECK_MS, type AgyDialogKind } from "./dialog.ts";
+import { AgyDialogs, agyDialogKind, agyScreenWorking, OPEN_RECHECK_MS, type AgyDialogKind } from "./dialog.ts";
 import { Pusher } from "./push.ts";
 import { sameAgentView } from "./world.ts";
 
@@ -136,6 +136,128 @@ describe("AgyDialogs.check 재확인 간격 및 screenOverride", () => {
     screen = idleScreen;
     expect(await dialogs.check("p1", "2:200")).toBe("none");
     expect(reads).toBe(1);
+  });
+
+  test("working: true 감지 후 OPEN_RECHECK_MS 동안 IPC 를 생략하고 경과 후·key 변경 시 재확인하며, 확인 창을 우선한다", async () => {
+    const rule = "─".repeat(40);
+    const workingScreen = [
+      "⢿  2/6 steps · Running command... 2s",
+      "  ⎿  ✓ 1단계",
+      "     ✓ 2단계",
+      "     ● 3단계",
+      "     ○ 4단계",
+      "     ○ 5단계",
+      "     ○ 6단계",
+      rule,
+      ">",
+      rule,
+      "   status line 1",
+      "   status line 2",
+      "   status line 3",
+    ].join("\n");
+    const doneScreen = ["작업 완료", rule, ">", rule, "   status line 1"].join("\n");
+    const dialogAndSpinner = [
+      "⢿  Running command...",
+      rule,
+      "> 1. A",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "   status line",
+    ].join("\n");
+
+    let now = 30_000;
+    let screen = workingScreen;
+    let reads = 0;
+    const dialogs = new AgyDialogs(
+      async () => {
+        reads += 1;
+        return screen;
+      },
+      () => now,
+    );
+
+    expect(await dialogs.checkState("p1", "1:100")).toEqual({ dialog: "none", working: true });
+    expect(reads).toBe(1);
+    // 확인 창이 아니므로 now() / nowKind() 는 false / "none" 을 돌려준다.
+    expect(await dialogs.now("p1")).toBe(false);
+    expect(await dialogs.nowKind("p1")).toBe("none");
+    expect(reads).toBe(3);
+
+    // OPEN_RECHECK_MS 이내 같은 key 는 IPC 생략.
+    now += 1_000;
+    screen = doneScreen;
+    expect(await dialogs.checkState("p1", "1:100")).toEqual({ dialog: "none", working: true });
+    expect(reads).toBe(3);
+
+    // OPEN_RECHECK_MS 경과 후 재확인해 working: false 로 복귀.
+    now += OPEN_RECHECK_MS;
+    expect(await dialogs.checkState("p1", "1:100")).toEqual({ dialog: "none", working: false });
+    expect(reads).toBe(4);
+
+    // 다시 working 감지 후 key 변경 시 즉시 재확인.
+    screen = workingScreen;
+    expect(await dialogs.checkState("p1", "2:200")).toEqual({ dialog: "none", working: true });
+    expect(reads).toBe(5);
+    screen = doneScreen;
+    expect(await dialogs.checkState("p1", "3:300")).toEqual({ dialog: "none", working: false });
+    expect(reads).toBe(6);
+
+    // 확인 창과 스피너가 공존하면 dialog 가 우선하고 working 은 false.
+    expect(await dialogs.checkState("p1", "4:400", dialogAndSpinner)).toEqual({ dialog: "question", working: false });
+  });
+});
+
+describe("agyScreenWorking", () => {
+  const rule = "─".repeat(40);
+  const status3 = ["   status 1", "   status 2", "   status 3"];
+
+  test("체크리스트 6~8단계로 스피너가 12줄 위로 밀려나도 true 를 반환한다", () => {
+    const screen = [
+      "● Ran 2 commands",
+      "⢿  2/7 steps · Running command... 4s",
+      "  ⎿  ✓ 1단계",
+      "     ✓ 2단계",
+      "     ● 3단계",
+      "     ○ 4단계",
+      "     ○ 5단계",
+      "     ○ 6단계",
+      "     ○ 7단계",
+      "     ○ 8단계",
+      rule,
+      ">",
+      rule,
+      ...status3,
+    ].join("\n");
+    expect(agyScreenWorking(screen)).toBe(true);
+  });
+
+  test("체크리스트가 여러 줄로 줄바꿈돼 20줄 위로 밀려도 true 를 반환한다", () => {
+    const wrapped = Array.from({ length: 16 }, (_, i) => (i === 0 ? "  ⎿  ✓ 항목 1" : `     줄바꿈 ${i + 1}`));
+    const screen = ["⣯  작업 중...", ...wrapped, rule, ">", rule, ...status3].join("\n");
+    expect(agyScreenWorking(screen)).toBe(true);
+  });
+
+  test("팁 줄 바로 위 스피너와 프롬프트 박스 바로 위 스피너도 true 를 반환한다", () => {
+    const withTip = ["⣯  Running command...", "└ Tip: Use /voice to record", rule, ">", rule, ...status3].join("\n");
+    const direct = ["⣟  Thinking...", rule, ">", rule, ...status3].join("\n");
+    expect(agyScreenWorking(withTip)).toBe(true);
+    expect(agyScreenWorking(direct)).toBe(true);
+  });
+
+  test("완료 화면·모바일 상태줄 점자 로고·본문 상단의 오래된 점자 문자는 false 를 반환한다", () => {
+    const done = ["커밋·푸시 완료했습니다.", "• 항목 1", rule, ">", rule, ...status3].join("\n");
+    const mobileBraille = ["완료했습니다.", rule, ">", rule, "   ⣷⣾⣿ status 1", "   ⣽⣻ status 2"].join("\n");
+    const staleInBody = [
+      "⢿  예전 출력의 점자",
+      "● Ran 1 command",
+      "  ⎿  ✓ 체크리스트 잔여물",
+      rule,
+      ">",
+      rule,
+      ...status3,
+    ].join("\n");
+    expect(agyScreenWorking(done)).toBe(false);
+    expect(agyScreenWorking(mobileBraille)).toBe(false);
+    expect(agyScreenWorking(staleInBody)).toBe(false);
   });
 });
 

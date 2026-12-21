@@ -705,18 +705,20 @@ export class World {
     }
     if (card?.plan) view.plan = await this.planOf(pane.pane_id, card, view.sessionId);
     if (card?.questions && card.since !== undefined) view.ask = { card: card.since, questions: card.questions };
-    // 하나 더: agy 의 질문·권한 창은 상태줄에 밀려 herdr 의 규칙에 걸리지 않고, herdr 는 쉬는 것으로 본다(dialog.ts).
-    // 화면에 그 창이 떠 있으면 확인 필요로 올린다 — "완료" 알림 대신 무엇을 묻는지가 간다.
+    // 하나 더: agy 의 질문·권한 창은 상태줄에 밀려 herdr 의 규칙에 걸리지 않고, `update_steps` 체크리스트가 길어지면
+    // 작업 중 점자 스피너도 herdr 의 12줄 탐색 범위 밖으로 밀려 done/idle 로 떨어진다(dialog.ts).
     // 상태줄을 꺼 둔 agy 는 herdr 가 처음부터 blocked 로 올리므로, ask_question 대기 중이면 그때도 질문 창인지 본다.
     const checkAgyDialog = harness?.vendor === "agy" && (status === "done" || status === "idle" || (status === "blocked" && Boolean(summary?.agyAsk)));
     if (checkAgyDialog) {
       const cachedScreen = this.screenReader?.(pane.pane_id);
-      const dialogKind = await this.dialogs.check(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`, cachedScreen);
-      if (dialogKind !== "none" && (status === "done" || status === "idle")) {
+      const screenState = await this.dialogs.checkState(pane.pane_id, `${pane.state_change_seq ?? 0}:${view.logUpdatedAt ?? 0}`, cachedScreen);
+      if (screenState.dialog !== "none" && (status === "done" || status === "idle")) {
         status = "blocked";
         view.statusSource = "dialog";
+      } else if (screenState.working && (status === "done" || status === "idle")) {
+        status = "working";
       }
-      if (!view.ask && dialogKind === "question" && summary?.agyAsk) {
+      if (!view.ask && screenState.dialog === "question" && summary?.agyAsk) {
         view.ask = { card: summary.agyAsk.card, questions: summary.agyAsk.questions };
       }
     } else this.dialogs.forget(pane.pane_id);
