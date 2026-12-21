@@ -297,6 +297,66 @@ describe("agyReader 컴팩션 요약", () => {
       else process.env.AGY_HOME = prevHome;
     }
   });
+
+  test("executor_metadata 가 비어 있으면 gen_metadata 최신 행 앞 64KB 로 Orchestrator 여부를 판정하고, 기록 후에는 executor_metadata 를 우선한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-orch-gen-"));
+    dirs.push(dir);
+    const convDir = join(dir, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const enc = new TextEncoder();
+
+    const firstTurnId = "10000000-2222-3333-4444-555555555555";
+    const oldOnlyId = "20000000-2222-3333-4444-555555555555";
+    const bigBlobId = "30000000-2222-3333-4444-555555555555";
+    const overrideId = "40000000-2222-3333-4444-555555555555";
+    const emptyId = "50000000-2222-3333-4444-555555555555";
+
+    const createTables = (db: Database) => {
+      db.exec("create table executor_metadata (idx integer primary key, data blob)");
+      db.exec("create table gen_metadata (idx integer primary key, data blob)");
+    };
+
+    const firstTurnDb = new Database(join(convDir, `${firstTurnId}.db`));
+    createTables(firstTurnDb);
+    firstTurnDb.query("insert into gen_metadata values (?, ?)").run(0, enc.encode("header"));
+    firstTurnDb.query("insert into gen_metadata values (?, ?)").run(1, enc.encode("...plan_execute_protocol..."));
+    firstTurnDb.close();
+
+    const oldOnlyDb = new Database(join(convDir, `${oldOnlyId}.db`));
+    createTables(oldOnlyDb);
+    oldOnlyDb.query("insert into gen_metadata values (?, ?)").run(0, enc.encode("...plan_execute_protocol..."));
+    oldOnlyDb.query("insert into gen_metadata values (?, ?)").run(1, enc.encode("standard_mode_only"));
+    oldOnlyDb.close();
+
+    const bigBlobDb = new Database(join(convDir, `${bigBlobId}.db`));
+    createTables(bigBlobDb);
+    const bigPayload = `${"a".repeat(6_000)}plan_execute_protocol${"b".repeat(80_000)}`;
+    bigBlobDb.query("insert into gen_metadata values (?, ?)").run(0, enc.encode(bigPayload));
+    bigBlobDb.close();
+
+    const overrideDb = new Database(join(convDir, `${overrideId}.db`));
+    createTables(overrideDb);
+    overrideDb.query("insert into executor_metadata values (?, ?)").run(0, enc.encode("standard_mode_only"));
+    overrideDb.query("insert into gen_metadata values (?, ?)").run(0, enc.encode("...plan_execute_protocol..."));
+    overrideDb.close();
+
+    const emptyDb = new Database(join(convDir, `${emptyId}.db`));
+    createTables(emptyDb);
+    emptyDb.close();
+
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      expect(await readConversationOrchestrator(firstTurnId)).toBe(true);
+      expect(await readConversationOrchestrator(oldOnlyId)).toBe(false);
+      expect(await readConversationOrchestrator(bigBlobId)).toBe(true);
+      expect(await readConversationOrchestrator(overrideId)).toBe(false);
+      expect(await readConversationOrchestrator(emptyId)).toBeUndefined();
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
 });
 
 describe("agy contextWindow (Orchestrator)", () => {

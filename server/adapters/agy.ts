@@ -669,10 +669,13 @@ function readConversationParent(sessionId: string): string | undefined {
 
 /** DB 경로 → Orchestrator 모드 여부와 파일 스탬프. TTL 이 지나도 db/-wal 의 mtime·size 가 같으면 SQLite 를 다시 열지 않는다. */
 const ORCH_TTL_MS = 5_000;
+/** 첫 턴 진행 중 `gen_metadata` 최신 행에서 읽을 앞부분 바이트 수(표식은 수 KB 안에 적힌다). */
+const GEN_META_PREFIX_BYTES = 65_536;
 const orchRows = new Map<string, { at: number; stamp: string; orchestrator: boolean | undefined }>();
 
 /**
  * `conversations/<id>.db` 의 최신 `executor_metadata` 행에 `plan_execute_protocol` 표식이 있으면 Orchestrator 모드다.
+ * 첫 턴이 끝나기 전에는 `executor_metadata` 가 비어 있으므로 `gen_metadata` 최신 행 앞 64KB 를 폴백으로 읽는다.
  * AGY 는 Orchestrator 세션에서도 로그(`PLANNER_RESPONSE.model`)에는 실제 페이즈 모델만 기록한다.
  */
 export async function readConversationOrchestrator(
@@ -697,12 +700,28 @@ export async function readConversationOrchestrator(
   let orchestrator: boolean | undefined;
   try {
     db = openDb(dbPath);
-    const row = db.query("select data from executor_metadata order by idx desc limit 1").get() as { data?: Uint8Array } | null;
-    if (row?.data instanceof Uint8Array) {
-      orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
+    try {
+      const row = db.query("select data from executor_metadata order by idx desc limit 1").get() as { data?: Uint8Array } | null;
+      if (row?.data instanceof Uint8Array) {
+        orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
+      }
+    } catch {
+      // 테이블이 없거나 읽지 못하면 아래 gen_metadata 폴백으로 이어간다.
+    }
+    if (orchestrator === undefined) {
+      try {
+        const row = db.query("select substr(data, 1, ?) as data from gen_metadata order by idx desc limit 1").get(GEN_META_PREFIX_BYTES) as {
+          data?: Uint8Array;
+        } | null;
+        if (row?.data instanceof Uint8Array) {
+          orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
+        }
+      } catch {
+        // gen_metadata 테이블이 없거나 읽지 못하면 무시한다.
+      }
     }
   } catch {
-    // DB 파일이나 테이블이 없으면 무시한다.
+    // DB 파일을 열지 못하면 무시한다.
   } finally {
     try {
       db?.close();
