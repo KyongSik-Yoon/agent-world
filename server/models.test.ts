@@ -17,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { agyPresetLabel, defaultModel, groupAgyModels, modelCatalog, parseKeptAgyModels, startFlags } = await import("./models.ts");
+const { agyPresetLabel, defaultModel, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -32,6 +32,7 @@ test("모양이 다른 파일은 없는 것으로 친다", () => {
 });
 
 test("적어 둔 목록을 기다리지 않고 내주고, 뒤에서 다시 물어 바꾼다", async () => {
+  await resetAgyModelsForTest();
   // 가짜 agy 는 1초가 걸린다. 그보다 먼저 답이 오면 기다리지 않은 것이다.
   const t0 = performance.now();
   const first = await modelCatalog("agy");

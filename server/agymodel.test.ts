@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { agyModelSaid, applyAgyModel, isAgyDefault, recoverAgySettings } from "./agymodel.ts";
 import { agyComposer } from "./composer.ts";
+import { resetAgyModelsForTest } from "./models.ts";
 import { World } from "./world.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -25,7 +26,11 @@ async function fakeAgy(options: { draft?: string; argv?: string[]; writeDelayMs?
   const settings = join(dir, "settings.json");
   await writeFile(settings, ORIGINAL);
   await chmod(settings, 0o640);
-  const env: Record<string, string> = { AGY_HOME: dir, XDG_STATE_HOME: join(dir, "state"), HERDR_SOCKET_PATH: join(dir, "herdr.sock") };
+  // 월드가 모델 목록을 물을 때 이 PC 의 진짜 agy 를 띄우지 않게 한다.
+  await mkdir(join(dir, "bin"));
+  await writeFile(join(dir, "bin", "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await resetAgyModelsForTest();
+  const env: Record<string, string> = { PATH: `${join(dir, "bin")}:${process.env.PATH}`, AGY_HOME: dir, XDG_STATE_HOME: join(dir, "state"), HERDR_SOCKET_PATH: join(dir, "herdr.sock") };
   const kept = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
   Object.assign(process.env, env);
   const panes = new Map<string, { input: string; log: string[]; model: string; pair?: unknown }>();
@@ -74,6 +79,7 @@ async function fakeAgy(options: { draft?: string; argv?: string[]; writeDelayMs?
   const terminal = { id: "term-1", status: "idle" };
   await new Promise<void>((resolve) => server.listen(env.HERDR_SOCKET_PATH, resolve));
   cleanups.push(async () => {
+    await resetAgyModelsForTest();
     for (const [k, v] of Object.entries(kept)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;

@@ -118,6 +118,12 @@ let agyCache: { at: number; ttl: number; models: ModelChoice[] } | undefined;
 let agyLoading: Promise<ModelChoice[]> | undefined;
 let agyKeptRead: Promise<void> | undefined;
 
+/** 시험끼리 모델 목록이 새지 않게 비운다. 묻는 중이면 그 답이 뒤늦게 들어오지 않도록 끝난 뒤에 비운다. */
+export async function resetAgyModelsForTest(): Promise<void> {
+  await agyLoading;
+  agyCache = agyKeptRead = undefined;
+}
+
 function agyKeptFile(): string {
   return join(stateDir(), "agy-models.json");
 }
