@@ -52,6 +52,20 @@ export function claudeComposer(screen: string): string | undefined {
 }
 
 /**
+ * agy 화면에서 입력창(`>` 로 시작하는, 가로줄 두 개 사이)의 글. 명령 후보나 선택 창은 아래 가로줄 밑에 그려져 섞이지 않는다.
+ * 입력창이 없으면(확인 창 등) undefined.
+ */
+export function agyComposer(screen: string): string | undefined {
+  const lines = screen.split(/\r?\n/).map(stripAnsi);
+  for (let end = lines.length - 1; end > 1; end -= 1) {
+    if (!RULE.test(lines[end]!)) continue;
+    const start = lines.slice(0, end).findLastIndex((l) => RULE.test(l));
+    if (start >= 0 && /^>/.test(lines[start + 1] ?? "") && end > start + 1) return lines.slice(start + 1, end).join("\n");
+  }
+  return undefined;
+}
+
+/**
  * 방금 넣은 글 앞에 쓰던 글이 있는지. box 는 글을 넣은 뒤의 입력창, mark 는 넣은 글 첫 줄의 앞머리(공백을 뺀 것)다.
  * 빈 입력창은 `❯` 뿐이고, 붙인 이미지는 `[Image #N]` 으로 글 앞에 선다. 긴 붙여넣기는 `[Pasted text #N …]` 로 접힌다.
  */

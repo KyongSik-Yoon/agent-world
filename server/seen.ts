@@ -1,4 +1,4 @@
-// 월드가 pane 마다 적어 두는 기록 세 가지.
+// 월드가 pane 마다 적어 두는 기록들.
 //
 // - 확인 기록(SeenStore): herdr 는 화면을 그 pane 으로 옮겼을 때만 "봤다"고 친다. 월드에서 응답을 다 읽어도 완료로
 //   남으므로, 월드가 따로 적어 둔다: pane 과 그때의 herdr 상태 변경 번호, 그리고 로그 응답 지문(stamp).
@@ -13,6 +13,7 @@
 import { readFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { AgyPick } from "./agymodel.ts";
 import { herdrSessionTag } from "./herdr.ts";
 import { stateDir, writePrivate } from "./key.ts";
 import { L, say, type Text } from "./text.ts";
@@ -257,6 +258,46 @@ export class TwinStore extends PaneStore<true> {
   /** 그 pane 에 Twin 모드(`/twin ` 자동 접두사)가 켜져 있는지. */
   has(paneId: string): boolean {
     return this.marks.get(paneId) === true;
+  }
+}
+
+/** agy 세션 하나가 쓰던 모델. */
+export interface AgyModelMark {
+  session: string;
+  /** 이 모델로 돌고 있는 터미널. herdr 가 되살리면 pane id 는 같고 이것만 바뀐다. */
+  terminal: string;
+  /** 모델을 정할 때 로그가 말하던 것. 로그가 다른 것을 말하기 시작하면 그것이 새 모델이다. */
+  seen: string;
+  pick: AgyPick;
+}
+
+const isAgyModelMark = (v: unknown): v is AgyModelMark => {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as Partial<AgyModelMark>;
+  const pair = m.pick?.pair;
+  return (
+    typeof m.session === "string" &&
+    typeof m.terminal === "string" &&
+    typeof m.seen === "string" &&
+    typeof m.pick?.model === "string" &&
+    m.pick.model !== "" &&
+    (pair === undefined || (typeof pair?.planner === "string" && typeof pair.executor === "string"))
+  );
+};
+
+/** agy pane 이 쓰던 모델. herdr 가 되살린 세션은 기본값으로 뜨므로, 이것을 보고 다시 건다(agymodel.ts). */
+export class AgyModelStore extends PaneStore<AgyModelMark> {
+  constructor() {
+    super("agy-session-models", isAgyModelMark, L("agy 모델 기록 저장 실패:", "Could not save the agy model marks:"));
+  }
+
+  get(paneId: string): AgyModelMark | undefined {
+    return this.marks.get(paneId);
+  }
+
+  override set(paneId: string, value: AgyModelMark | null): void {
+    if (value && Bun.deepEquals(this.marks.get(paneId), value)) return;
+    super.set(paneId, value);
   }
 }
 

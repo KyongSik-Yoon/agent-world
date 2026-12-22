@@ -1,17 +1,19 @@
 // 모델과 사고 수준(effort) 고르기: 하네스마다 고를 수 있는 목록, 띄울 때 넘길 실행 인자, 떠 있는 세션을 그 세션에만 바꾸기.
 //
 // 바꾼 값이 다음에 띄울 세션의 기본값까지 바꾸지 않게 한다. 월드는 에이전트 여럿을 함께 다루므로, 한 주민의 모델을 바꿨다고
-// 다음에 들일 주민이 조용히 따라 바뀌면 안 된다. 하네스마다 그 길이 다르다(Claude 2.1.327, Codex 0.170, agy 1.5.10 에서 확인):
+// 다음에 들일 주민이 조용히 따라 바뀌면 안 된다. 하네스마다 그 길이 다르다(Claude 2.1.327, Codex 0.170, agy 1.6.1 에서 확인):
 //   - Claude: `/model <별칭>`·`/effort <수준>` 은 settings.json 의 기본값까지 바꾼다. 인자 없는 `/model` 이 여는 선택 창에서
 //     모델과 수준을 맞춘 뒤 `s` 를 누르면 그 세션에만 적용된다. 그래서 화면을 읽으며 그 창을 조작한다.
 //   - Codex: `/model <slug> --reasoning=<수준>` 은 그 세션에만 적용된다(인자 없이 여는 선택 창은 config.toml 에 저장한다).
-//   - agy: `/model`·`/effort`·선택 창 모두 settings.json 에 저장하고, 그 세션에만 바꾸는 길이 없다. 띄울 때만 고른다.
+//   - agy: `/model`·`/effort`·선택 창 모두 settings.json 에 저장하고, 떠 있는 다른 세션은 그 파일을 다시 읽지
+//     않는다. 그래서 `/model <slug>` 을 보낸 뒤 파일의 값을 되돌려 그 세션에만 남긴다(agymodel.ts).
 // 띄울 때 넘기는 실행 인자(--model·--effort, -m·-c)는 셋 다 그 세션에만 적용된다.
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { LIVE_MODEL_KINDS, type ModelCatalog, type ModelChoice } from "../shared/types.ts";
+import { type AgyPick, agyDefaultPair, applyAgyModel } from "./agymodel.ts";
 import { claudeModelId } from "./adapters/claude.ts";
 import { sakanaHome } from "./adapters/sakana.ts";
 import { claudeComposer, squash } from "./composer.ts";
@@ -336,6 +338,37 @@ async function agyModels(): Promise<ModelChoice[]> {
   return agyCache && agyCache.models.length > 0 ? agyCache.models : asking;
 }
 
+const AGY_LEVELS: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" };
+
+/** 모델 이름(`gemini-4-neon-high`)을 agy 가 settings.json 과 화면에 적는 이름(`Gemini Neon (High)`)으로. 목록에 없거나 수준이 빠졌으면 undefined. */
+export function agyLabel(slug: string): string | undefined {
+  const { model, effort } = splitAgyModel(slug);
+  const found = agyCache?.models.find((m) => m.id === model);
+  if (!found) return undefined;
+  if (effort) return `${found.label} (${AGY_LEVELS[effort]})`;
+  return found.efforts.length === 0 ? found.label : undefined;
+}
+
+/** 목록을 아직 읽지 않았으면 읽고 나서 이름을 찾는다. */
+export async function agyLabelOf(slug: string): Promise<string | undefined> {
+  await agyModels();
+  return agyLabel(slug);
+}
+
+/** 로그에서 본 것으로 그 세션이 쓰는 모델을 정한다. 무엇인지 가를 수 없으면 undefined. */
+export async function agyPickFromLog(seen: { model?: string; orchestrator?: boolean; planner?: string; executor?: string }, before?: AgyPick): Promise<AgyPick | undefined> {
+  if (!seen.orchestrator) return seen.model ? { model: seen.model } : undefined;
+  await agyModels();
+  // 로그에는 계획·실행 모델만 있다. 어느 Orchestrator 인지는 계획 모델의 이름에서 온다(`Orchestrator (Neon)`).
+  const planner = seen.planner ? agyLabel(seen.planner) : undefined;
+  const family = planner && / (\S+) \(/.exec(planner)?.[1];
+  const base = family && agyCache?.models.find((m) => m.label === `Orchestrator (${family})`)?.id;
+  if (!planner || !base) return undefined;
+  // 아직 실행까지 가지 않은 턴이면 실행 모델을 모른다. 앞서 알던 짝, 없으면 기본값의 짝에서 가져온다.
+  const executor = (seen.executor && agyLabel(seen.executor)) || (before?.pair?.planner === planner ? before.pair.executor : (await agyDefaultPair())?.executor);
+  return executor ? { model: base, pair: { planner, executor } } : undefined;
+}
+
 let agySplitAskedAt = 0;
 
 /**
@@ -633,7 +666,7 @@ export function codeModeFlags(kind: string, args: string[]): string[] {
 
 const POLL_MS = 100;
 
-async function until<T>(read: () => Promise<T | undefined>, ms: number): Promise<T | undefined> {
+export async function until<T>(read: () => Promise<T | undefined>, ms: number): Promise<T | undefined> {
   const end = Date.now() + ms;
   for (;;) {
     const got = await read();
@@ -644,20 +677,22 @@ async function until<T>(read: () => Promise<T | undefined>, ms: number): Promise
 }
 
 /** 입력창에 넣은 글자를 그만큼 지운다 — 쓰던 글은 그대로 남는다. */
-async function erase(paneId: string, chars: number): Promise<void> {
+export async function erase(paneId: string, chars: number): Promise<void> {
   for (let left = chars; left > 0; left -= 64) await herdrInput(paneId, undefined, Array<string>(Math.min(64, left)).fill("backspace"));
 }
 
-const DRAFT = L(
+export const DRAFT = L(
   "입력창에 쓰던 글이 있어 모델을 바꾸지 않았습니다. 그 글을 보내거나 지운 뒤 다시 해 주세요.",
   "There is unsent text in the agent's input, so the model was not changed. Send or clear it, then try again.",
 );
-const NO_INPUT = L("에이전트의 입력창이 보이지 않습니다. 대화상자가 떠 있는지 터미널 화면을 확인해 주세요.", "The agent's input is not on screen. Check the terminal for an open dialog.");
-const unconfirmed = (what: Text): ModelError => new ModelError(what, 504, "model_unconfirmed");
+export const NO_INPUT = L("에이전트의 입력창이 보이지 않습니다. 대화상자가 떠 있는지 터미널 화면을 확인해 주세요.", "The agent's input is not on screen. Check the terminal for an open dialog.");
+export const unconfirmed = (what: Text): ModelError => new ModelError(what, 504, "model_unconfirmed");
 
 export interface Switched {
   model?: string;
   effort?: string;
+  /** agy: 되살아났을 때 다시 걸 모델. */
+  pick?: AgyPick;
 }
 
 /** Claude 선택 창: `s to use this session only` 가 보이면 열려 있다. */
@@ -803,6 +838,17 @@ async function switchCodex(paneId: string, model: string, effort: string): Promi
   return { model, effort: changed[2] ?? effort };
 }
 
+/** agy: 고른 모델을 `/model` 에 넣을 이름으로 풀어 보낸다. 수준은 이름에 붙고, Orchestrator 프리셋은 짝이 따로 간다. */
+async function switchAgy(paneId: string, model: string, effort: string): Promise<Switched> {
+  if (!model) throw new ModelError(L("Antigravity 는 모델을 함께 골라야 합니다.", "Antigravity needs a model to switch to."), 400);
+  const preset = agyPreset(model);
+  const pick: AgyPick = preset ? { model: preset.baseModel, pair: { planner: preset.plannerLabel, executor: preset.executorLabel } } : { model: effort ? `${model}-${effort}` : model };
+  const said = await applyAgyModel(paneId, pick, agyLabel(pick.model));
+  // 수준을 비우면 agy 가 그 모델의 기본 수준을 고른다. 무엇이 됐는지는 결과 줄의 이름에 있다.
+  const level = / \((low|medium|high|xhigh|max)\)$/i.exec(said)?.[1]?.toLowerCase();
+  return preset ? { model: preset.label, pick } : { model, effort: level, pick: level && !effort ? { model: `${model}-${level}` } : pick };
+}
+
 /**
  * 떠 있는 세션의 모델·수준을 그 세션에만 바꾼다. 부르는 쪽이 그 pane 이 일하는 중이거나 질문에 막혀 있지 않은지 먼저 본다.
  * 비운 값은 그대로 둔다(Codex 는 모델을 늘 함께 보낸다).
@@ -817,5 +863,6 @@ export async function switchModel(paneId: string, kind: string, model: string, e
       "not_live",
     );
   }
+  if (kind === "agy") return switchAgy(paneId, model, effort);
   return kind === "claude" ? switchClaude(paneId, model, effort) : switchCodex(paneId, model, effort);
 }

@@ -1884,7 +1884,7 @@ export class DetailPanel {
       for (let i = 1; i <= 5; i += 1) pips.append(h("i", i <= level ? { class: "on" } : {}));
       top.push(h("span", { class: "effort", title: t("Effort") }, level > 0 ? pips : null, a.effort));
     }
-    // 모델은 턴 사이에만 바꾼다. 그 세션에만 바꾸는 길이 없는 하네스(agy)는 띄울 때만 고른다.
+    // 모델은 턴 사이에만 바꾼다. 그 세션에만 바꾸는 길이 없는 하네스는 띄울 때만 고른다.
     let change: HTMLButtonElement | null = null;
     if (a.paneId && this.snapshot?.control && LIVE_MODEL_KINDS.includes(a.vendor)) {
       change = this.button(t("바꾸기…"), () => this.callbacks.act({ type: "model", agent: this.latestAgent(a) }), {

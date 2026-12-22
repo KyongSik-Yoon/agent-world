@@ -203,10 +203,9 @@ export interface ModelChoice {
 }
 
 /**
- * 떠 있는 세션의 모델을 그 세션에만 바꿀 수 있는 하네스. agy 는 바꾸면 다음 세션의 기본값까지 바뀌어 띄울 때만 고른다
- * (server/models.ts 머리말).
+ * 떠 있는 세션의 모델을 그 세션에만 바꿀 수 있는 하네스(server/models.ts 머리말).
  */
-export const LIVE_MODEL_KINDS: readonly string[] = ["claude", "codex"];
+export const LIVE_MODEL_KINDS: readonly string[] = ["claude", "codex", "agy"];
 
 export interface ModelCatalog {
   kind: string;

@@ -39,6 +39,7 @@ import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
 import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
+import { agySwitchDone } from "./agymodel.ts";
 import { ModelError, agyPresetLabel, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
 import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
@@ -613,6 +614,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
    * 상태줄을 켠 agy 의 질문·권한 창도 herdr 가 쉬는 것으로 알아 거절하지 않는다 — 지시가 창에 들어가 질문에 답해 버린다.
    */
   const refuseIfAsking = async (paneId: string): Promise<void> => {
+    await agySwitchDone(paneId);
     if (await world.waitingOnCard(paneId)) throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
   };
 
@@ -1372,7 +1374,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const switched = await switchModel(paneId, (pane?.agent ?? "").toLowerCase(), text(body, "model", 120), text(body, "effort", 20));
       world.modelSwitched(paneId, switched);
       poke(paneId);
-      return { switched };
+      return { switched: { model: switched.model, effort: switched.effort } };
     }),
 
     // ── 관리 ─────────────────────────────────────────────────────────────────────────────────────

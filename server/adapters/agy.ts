@@ -334,9 +334,13 @@ export const agyReader: LogReader<LogSummary> = {
         s.sawAssistant = true;
         s.compacted = false;
         s.model = str(row.model) ?? s.model;
-        if (s.orchPhase === "executor") s.orchExecutorCalls = (s.orchExecutorCalls ?? 0) + 1;
-        else if (s.orchPhase === "planner") s.orchPlannerCalls = (s.orchPlannerCalls ?? 0) + 1;
-        else s.orchBeforeSwitch = (s.orchBeforeSwitch ?? 0) + 1;
+        if (s.orchPhase === "executor") {
+          s.orchExecutorCalls = (s.orchExecutorCalls ?? 0) + 1;
+          s.orchExecutorModel = s.model;
+        } else if (s.orchPhase === "planner") {
+          s.orchPlannerCalls = (s.orchPlannerCalls ?? 0) + 1;
+          s.orchPlannerModel = s.model;
+        } else s.orchBeforeSwitch = (s.orchBeforeSwitch ?? 0) + 1;
         const total = (num(row.input_tokens) ?? 0) + (num(row.cache_read_tokens) ?? 0);
         if (total > 0) s.contextTokens = total;
         if (str(row.thinking)) pushActivity(s, "thinking", "", "", at);

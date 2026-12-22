@@ -11,6 +11,7 @@ import index from "../web/index.html";
 import allIndex from "../web/all.html";
 import { FILTER_KINDS, TOOL_CATEGORIES, type ActivityFilter, type ToolCategory } from "../shared/activity.ts";
 import type { ActivityKind, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import { recoverAgySettings } from "./agymodel.ts";
 import { controlRoutes } from "./control.ts";
 import { fontRoutes } from "./fonts.ts";
 import { termFontRoutes } from "./termfont.ts";
@@ -64,6 +65,8 @@ const FRESH_MS = 2_500;
 const READONLY = process.env.AGENT_WORLD_READONLY === "1";
 const DEV = process.env.AGENT_WORLD_DEV === "1";
 
+// 앞 서버가 agy 의 기본 모델을 되돌리기 전에 죽었으면 이어서 되돌린다.
+if (!READONLY) void recoverAgySettings();
 const world = new World(!READONLY, process.env.AGENT_WORLD_OUTSIDE === "1");
 /** 화면을 닫아 둔 브라우저에 보내는 알림. 구독이 없으면 아무 일도 하지 않는다. */
 const pusher = new Pusher(READONLY, (id) => world.planText(id), (paneId) => world.askCard(paneId));

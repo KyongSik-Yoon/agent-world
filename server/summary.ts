@@ -35,6 +35,9 @@ export interface LogSummary {
   orchBeforeSwitch?: number;
   orchPlannerCalls?: number;
   orchExecutorCalls?: number;
+  /** 페이즈마다 마지막으로 응답한 모델 — 되살린 세션에 같은 짝을 다시 거는 데 쓴다. */
+  orchPlannerModel?: string;
+  orchExecutorModel?: string;
   recent: Activity[];
   lastPrompt?: string;
   /** 그 지시가 로그에 적힌 시각. 로그 밖의 입력 기록과 앞뒤를 견줄 때 쓴다(AGY). */

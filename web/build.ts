@@ -355,9 +355,10 @@ export class Builder {
 
     const fillEfforts = () => {
       const choice = catalog?.models.find((m) => m.id === model.value);
-      const levels = choice ? choice.efforts : (catalog?.efforts ?? []);
+      // agy 는 수준만 따로 바꿀 수 없다 — 모델을 골라야 수준 칸이 열린다.
+      const levels = choice ? choice.efforts : mode === "switch" && kind === "agy" ? [] : (catalog?.efforts ?? []);
       const keep = effort.value || (model.value === nowModel ? (now.effort ?? "") : "");
-      const blank = mode === "start" ? t("기본값") : kind === "claude" ? t("지금 수준 그대로") : t("모델의 기본값");
+      const blank = mode === "start" ? t("기본값") : kind === "claude" || (kind === "agy" && !model.value) ? t("지금 수준 그대로") : t("모델의 기본값");
       setOptions(
         effort,
         h("option", { value: "" }, blank),
@@ -396,8 +397,9 @@ export class Builder {
         }
         // 로그가 말하는 지금 모델을 목록에서 찾는다. Claude 는 별칭(opus)으로, 로그는 id(claude-opus-5-5)로 적는다.
         const lower = (now.model ?? "").toLowerCase();
-        nowModel = got.models.find((m) => m.id.toLowerCase() === lower)?.id ?? (next === "claude" ? (got.models.find((m) => lower.includes(m.id))?.id ?? "") : "");
-        const blank = mode === "start" ? t("기본값") : next === "claude" ? t("지금 모델 그대로") : null;
+        nowModel = got.models.find((m) => m.id.toLowerCase() === lower || m.label.toLowerCase() === lower)?.id ?? (next === "claude" ? (got.models.find((m) => lower.includes(m.id))?.id ?? "") : "");
+        // Orchestrator 로 도는 agy 는 로그에 계획·실행 모델만 있어 목록의 어느 것인지 모를 수 있다. 엉뚱한 첫 모델을 골라 두지 않는다.
+        const blank = mode === "start" ? t("기본값") : next === "claude" || (next === "agy" && !nowModel) ? t("지금 모델 그대로") : null;
         setOptions(model, ...(blank ? [h("option", { value: "" }, blank)] : []), ...got.models.map((m) => h("option", { value: m.id }, m.label)));
         model.value = nowModel || (blank ? "" : got.models[0]!.id);
         model.disabled = false;
@@ -824,7 +826,9 @@ export class Builder {
       submit.disabled = pick.unchanged();
     });
     submit.disabled = true;
-    void pick.load(a.vendor, { model: a.model, effort: a.effort });
+    // Orchestrator 로 도는 agy 의 로그 모델은 그 턴의 계획·실행 모델이지 고른 모델이 아니다.
+    const phase = a.vendor === "agy" && a.orchestrator && !a.model?.toLowerCase().includes("orchestrator");
+    void pick.load(a.vendor, phase ? {} : { model: a.model, effort: a.effort });
   }
 
   rename(kind: TargetKind, id: string, current: string, what: string): void {

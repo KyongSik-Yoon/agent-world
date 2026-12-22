@@ -240,6 +240,8 @@ export interface HerdrAgentSession {
 
 export interface HerdrPane {
   pane_id: string;
+  /** 터미널마다 새로 붙는다 — herdr 를 다시 켜 되살린 pane 은 pane_id 가 같아도 이것이 다르다. */
+  terminal_id?: string;
   workspace_id: string;
   tab_id: string;
   focused?: boolean;
@@ -327,6 +329,12 @@ export async function herdrScreen(paneId: string): Promise<string> {
 
 /** 새 pane 의 셸이 준비되기를 기다려 주는 시간. */
 const SHELL_READY_MS = 8000;
+
+/** 그 pane 앞에서 도는 프로그램의 실행 인자(이름 자신은 뺀다). 그 이름의 프로그램이 없으면 undefined. */
+export async function herdrPaneArgs(paneId: string, name: string): Promise<string[] | undefined> {
+  const r = await herdrRpc<{ process_info?: { foreground_processes?: Array<{ name?: string; argv?: string[] }> } }>("pane.process_info", { pane_id: paneId });
+  return r.process_info?.foreground_processes?.find((p) => p.name === name)?.argv?.slice(1);
+}
 
 export type TermSource = "visible" | "recent";
 

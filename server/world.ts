@@ -17,15 +17,16 @@ import type { AskedQuestion } from "./ask.ts";
 import { AskingPanes, answerCard, type Card } from "./asking.ts";
 import { checkedOutBranch } from "./branch.ts";
 import { AgyDialogs } from "./dialog.ts";
-import { herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
-import { asText, type Lang, type Text } from "./text.ts";
+import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
+import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyFileContext } from "./reply-files.ts";
 import { findReview, readReview } from "./review.ts";
-import { ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
-import { defaultModel, splitAgyModel } from "./models.ts";
+import { type AgyPick, applyAgyModel, isAgyDefault } from "./agymodel.ts";
+import { AgyModelStore, ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
+import { agyLabelOf, agyPickFromLog, defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
 import { activityText, currentPending, findActivityText, markCut, oneLine, readActivitiesBefore, readFullReply, refOf, refPos, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
@@ -105,6 +106,9 @@ const LOCAL_COMMAND =
 
 /** 에이전트 시작 직후 herdr 감지 전환 중 스냅샷에서 잠깐 빠져도 고른 모델·수준을 지우지 않는 여유. */
 const STARTED_GRACE_MS = 15_000;
+/** 되살아난 agy 에 쓰던 모델을 다시 걸지 못했을 때(확인 창이 떠 있거나 쓰던 글이 있다) 다시 해 보는 간격과 횟수. */
+const AGY_RESTORE_RETRY_MS = 20_000;
+const AGY_RESTORE_TRIES = 3;
 /** 셸 실행 폴백으로 띄운 에이전트가 세션 파일을 끝내 만들지 못했을 때 빈 셸로 되돌리는 상한. */
 const SHELL_BOOT_TIMEOUT_MS = 65_000;
 /** 셸 폴백 pane 의 신뢰 프롬프트 감지를 위한 화면 폴링 간격(screenReader 미연결 시). */
@@ -337,6 +341,10 @@ export class World {
   private readonly names = new NameStore();
   /** Twin 모드(Antigravity 전용)를 켠 pane 들. 지시 앞에 `/twin ` 을 자동으로 붙인다. */
   private readonly twins = new TwinStore();
+  /** agy pane 이 쓰던 모델. herdr 가 되살린 세션에 다시 건다. */
+  private readonly agyModels = new AgyModelStore();
+  /** 되살아난 agy 세션에 모델을 다시 거는 중이거나 실패해 쉬는 pane(pane → 해 본 횟수와 다음에 해 볼 시각). */
+  private readonly agyRestoring = new Map<string, { terminal: string; tries: number; nextAt: number; running?: boolean }>();
   /** herdr 매니페스트가 없어 셸 폴백으로 띄운 에이전트 pane 들. */
   private readonly shellAgents = new ShellAgentStore();
   /** 셸 폴백 에이전트를 멈췄을 때의 마지막 로그 시각 — 그 뒤로 로그가 움직이지 않으면 turnOpen 을 무시한다. */
@@ -671,6 +679,9 @@ export class World {
       }
     }
 
+    // 아래에서 바꾼 모델을 덮어 보이기 전에 — 여기서는 로그가 말하는 그대로를 본다.
+    if (view.vendor === "agy") await this.keepAgyModel(pane, view);
+
     const switched = this.switched.get(pane.pane_id);
     if (switched) {
       const now = { model: view.model, effort: view.effort, session: view.sessionId };
@@ -679,6 +690,12 @@ export class World {
       else {
         view.model = switched.model ?? view.model;
         view.effort = switched.effort ?? view.effort;
+        // Orchestrator 인지는 대화 DB 에서 읽어, 다음 턴까지는 바꾸기 전의 것을 말한다.
+        if (vendor === "agy" && switched.model) {
+          view.orchestrator = switched.model.toLowerCase().includes("orchestrator") || undefined;
+          if (view.orchestrator) view.effort = undefined;
+          else view.orchestratorCalls = undefined;
+        }
       }
     }
     if (!view.orchestrator && view.model?.toLowerCase().includes("orchestrator")) view.orchestrator = true;
@@ -1055,7 +1072,7 @@ export class World {
 
   private async build(active: boolean): Promise<WorldSnapshot> {
     this.used = new Set();
-    await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load(), this.shellAgents.load()]);
+    await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load(), this.agyModels.load(), this.shellAgents.load()]);
     let snap: HerdrSnapshot | undefined;
     let herdrError: Text | undefined;
     try {
@@ -1169,6 +1186,8 @@ export class World {
       this.names.prune(alive);
       this.closed.prune(alive);
       this.twins.prune(alive);
+      this.agyModels.prune(alive);
+      for (const id of this.agyRestoring.keys()) if (!alive.has(id)) this.agyRestoring.delete(id);
       this.shellAgents.prune(alive);
       this.dialogs.prune(alive);
       for (const id of this.shellStoppedAt.keys()) if (!alive.has(id) || !this.shellAgents.has(id)) this.shellStoppedAt.delete(id);
@@ -1337,8 +1356,67 @@ export class World {
     this.twins.set(paneId, on ? true : null);
   }
 
+  /**
+   * agy pane 이 쓰는 모델을 적어 두고, herdr 가 되살린 pane(터미널만 바뀐 같은 세션)이면 쓰던 모델을 다시 건다.
+   * 다시 걸기 전에는 로그가 말하는 것을 적지 않는다 — 되살아난 뒤 기본값으로 돈 턴이 쓰던 모델을 덮는다.
+   */
+  private async keepAgyModel(pane: HerdrPane, view: AgentView): Promise<void> {
+    const terminal = pane.terminal_id;
+    const session = view.sessionId;
+    const s = this.tracked.get(`agy:${session}`)?.tail.state;
+    if (!terminal || !session || !s) return;
+    const mark = this.agyModels.get(pane.pane_id);
+    const seen = this.agySeen(s, view.orchestrator === true);
+    if (mark && mark.session === session && mark.terminal !== terminal) {
+      if (this.control && view.status !== "working" && view.status !== "blocked") this.restoreAgyModel(pane.pane_id, terminal, seen, mark.pick);
+      return;
+    }
+    if (!s.model || (mark && mark.session === session && mark.seen === seen)) return;
+    const pick = await agyPickFromLog(
+      { model: s.model, orchestrator: view.orchestrator, planner: s.orchPlannerModel, executor: s.orchExecutorModel },
+      mark?.session === session ? mark.pick : undefined,
+    );
+    if (pick) this.agyModels.set(pane.pane_id, { session, terminal, seen, pick });
+  }
+
+  private agySeen(s: { model?: string; orchPlannerModel?: string; orchExecutorModel?: string }, orchestrator: boolean): string {
+    return orchestrator ? `${s.orchPlannerModel ?? ""}>${s.orchExecutorModel ?? ""}` : (s.model ?? "");
+  }
+
+  private restoreAgyModel(paneId: string, terminal: string, seen: string, pick: AgyPick): void {
+    let job = this.agyRestoring.get(paneId);
+    if (!job || job.terminal !== terminal) this.agyRestoring.set(paneId, (job = { terminal, tries: 0, nextAt: 0 }));
+    if (job.running || Date.now() < job.nextAt) return;
+    job.running = true;
+    job.tries += 1;
+    const done = () => {
+      this.agyRestoring.delete(paneId);
+      const mark = this.agyModels.get(paneId);
+      if (mark) this.agyModels.set(paneId, { ...mark, terminal, seen });
+    };
+    void (async () => {
+      try {
+        // 사람이 모델을 골라 다시 띄운 세션이면 그것을 따르고, 기본값이 쓰던 모델과 같으면 칠 것이 없다.
+        const args = await herdrPaneArgs(paneId, "agy");
+        if (args === undefined) throw new Error("agy is not in the foreground");
+        const label = await agyLabelOf(pick.model);
+        const chosen = args.some((a) => /^--(model|settings)(=|$)/.test(a));
+        if (!chosen && !(await isAgyDefault(pick, label))) await applyAgyModel(paneId, pick, label);
+        done();
+      } catch (e) {
+        job.running = false;
+        job.nextAt = Date.now() + AGY_RESTORE_RETRY_MS;
+        if (job.tries < AGY_RESTORE_TRIES) return;
+        console.error(say(L(`되살아난 agy(${paneId})에 쓰던 모델 ${pick.model} 을 다시 걸지 못했습니다:`, `Could not put the model ${pick.model} back on the restored agy (${paneId}):`)), (e as Error).message);
+        done();
+      }
+    })();
+  }
+
   /** 그 세션의 모델·수준을 바꿨다고 적는다. 다음 응답이 로그에 적힐 때까지 바꾼 값을 보인다. */
-  modelSwitched(paneId: string, to: { model?: string; effort?: string }): void {
+  modelSwitched(paneId: string, to: { model?: string; effort?: string; pick?: AgyPick }): void {
+    const mark = this.agyModels.get(paneId);
+    if (to.pick && mark) this.agyModels.set(paneId, { ...mark, pick: to.pick });
     this.switched.set(paneId, { model: to.model, effort: to.effort });
   }
 
