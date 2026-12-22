@@ -1969,7 +1969,8 @@ export class DetailPanel {
   }
 
   /** 할 일은 한 줄에: 앞의 큰 단추 하나와 뒤의 아이콘 단추들. 완료면 큰 단추는 "확인 완료"이고 herdr 로 옮겨 가기는
-   *  아이콘으로 물러난다 — 큰 단추가 둘이면 휴대폰 폭에서 아이콘 묶음이 다음 줄로 밀려 줄이 하나 더 생긴다. */
+   *  아이콘으로 물러난다 — 큰 단추가 둘이면 휴대폰 폭에서 아이콘 묶음이 다음 줄로 밀려 줄이 하나 더 생긴다. "변경 읽기"도
+   *  그래서 아이콘 묶음에 두고, 창이 넓을 때만 글을 붙인다. */
   private actions(a: AgentView): HTMLElement {
     const control = this.snapshot?.control === true;
     const repo = this.snapshot !== undefined && inRepo(a, this.snapshot);
@@ -1994,7 +1995,14 @@ export class DetailPanel {
     } else {
       row.append(this.button(t("herdr 에서 열기"), openHerdr, { cls: "btn primary", icon: "open", disabled: !a.paneId || !control, title: openTitle }));
     }
-    if (repo) row.append(this.button(t("변경 읽기"), () => this.callbacks.act({ type: "diff", agent: this.latestAgent(a) }), { cls: "btn", icon: "diff", title: t("이 브랜치가 바꾼 코드와 MR 설명을 읽고, 줄에 댓글을 달아 묻습니다 (G)") }));
+    if (repo) {
+      const diff = this.tool("diff", t("변경 읽기"), () => this.callbacks.act({ type: "diff", agent: this.latestAgent(a) }));
+      diff.title = `${t("변경 읽기")} — ${t("이 브랜치가 바꾼 코드와 MR 설명을 읽고, 줄에 댓글을 달아 묻습니다 (G)")}`;
+      // 글은 창이 넓을 때만 보인다(style.css 의 .named).
+      diff.classList.add("named");
+      diff.append(h("span", {}, t("변경 읽기")));
+      tools.prepend(diff);
+    }
     if (a.sessionId) {
       const id = a.sessionId;
       tools.append(this.tool("copy", t("세션 ID 복사"), () => this.copy(id, id)));

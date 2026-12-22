@@ -1446,25 +1446,24 @@ body[data-theme="night"] .spec-top .orch-badge {
   padding: 8px 10px;
 }
 
-/* 큰 단추 옆의 아이콘 단추 묶음. 자리가 모자라면 묶음째 다음 줄 오른쪽으로 내려간다. */
-.actions:has(> .tools) {
-  flex-wrap: wrap;
-}
-
 /* 큰 단추는 남는 폭을 채우되 여기까지만. 휴대폰 폭에서는 닿지 않아 그대로 꽉 차고, 넓은 창에서는 막대처럼 늘어나지 않는다. */
 .actions:has(> .tools) > .btn {
   max-width: 220px;
 }
 
+/* 큰 단추 옆의 아이콘 단추 묶음. 늘 한 줄이다 — 자리가 모자라면 다음 줄로 내려가지 않고 아이콘 단추가 조금씩 좁아진다. */
 .actions > .tools {
   display: flex;
+  flex: 0 1 auto;
   gap: 4px;
+  min-width: 0;
   margin-left: auto;
 }
 
 .actions > .tools .btn {
-  flex: none;
+  flex: 0 1 auto;
   width: 34px;
+  min-width: 24px;
   min-height: 34px;
   padding: 0;
   color: var(--ink-2);
@@ -1481,6 +1480,25 @@ body[data-theme="night"] .spec-top .orch-badge {
 .actions > .tools .btn > .ico {
   width: 17px;
   height: 17px;
+}
+
+.actions > .tools .named > span {
+  display: none;
+}
+
+/* 창을 넓게 끌어 두었으면 "변경 읽기"는 글까지 보인다. */
+@container detail (min-width: 500px) {
+  .actions > .tools .named {
+    display: inline-flex;
+    flex: none;
+    width: auto;
+    padding: 0 11px;
+    color: var(--ink);
+  }
+
+  .actions > .tools .named > span {
+    display: inline;
+  }
 }
 
 /* 덜 쓰는 일들: 테두리 없는 작은 단추로 한 줄에. 지우는 일(닫기·철거)은 오른쪽 끝에 떨어뜨려 둔다. */
