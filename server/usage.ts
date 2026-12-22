@@ -655,6 +655,16 @@ function view(vendor: string, reading: Reading | undefined, now: number): UsageV
   ];
 }
 
+/** 시험끼리 앞서 읽은 사용량이 새지 않게, 이 모듈이 붙들고 있는 값을 모두 비운다. */
+export function resetUsageForTest(): void {
+  smallRead.clear();
+  claudeAccount = claudeHeld = claudeApi = undefined;
+  codexNewest = codexRead = codexLast = undefined;
+  agyPayloadCache = agyPayloadInflight = agyLast = undefined;
+  sakanaApi = undefined;
+  claudeApiNextAt = sakanaApiNextAt = 0;
+}
+
 export class UsageWatch {
   private views: UsageView[] = [];
   private checkedAt = 0;

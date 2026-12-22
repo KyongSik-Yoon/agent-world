@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { UsageWatch, agyStatusPayload, claudeWindows, sakanaUsage, usageWindows } from "./usage.ts";
+import { UsageWatch, agyStatusPayload, claudeWindows, resetUsageForTest, sakanaUsage, usageWindows } from "./usage.ts";
 
 const SAVED_ENV_KEYS = [
   "AGENT_WORLD_AGY_PAYLOAD",
@@ -24,6 +24,7 @@ let savedEnv: Record<string, string | undefined> = {};
 let tempDir = "";
 
 beforeEach(async () => {
+  resetUsageForTest();
   savedEnv = {};
   for (const key of SAVED_ENV_KEYS) savedEnv[key] = process.env[key];
   tempDir = await mkdtemp(join(tmpdir(), "aw-usage-test-"));
