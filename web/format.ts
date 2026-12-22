@@ -160,6 +160,13 @@ export function clock(iso: string): string {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString(lang === "en" ? "en-GB" : "ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
+/** 날과 때를 짧게: 오늘이면 때만. */
+export function moment(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date(now).toDateString() ? time : `${d.toLocaleDateString(lang === "en" ? "en-GB" : "ko-KR", { month: "short", day: "numeric" })} ${time}`;
+}
+
 const EFFORT_LEVEL: Record<string, number> = { minimal: 1, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 
 /** effort 를 5칸 눈금으로. 모르는 값이면 0. */

@@ -1599,22 +1599,22 @@ export class World {
   }
 
   /** 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. */
-  private readonly diffFiles = new Map<string, { root: string; paths: Set<string> }>();
+  private readonly diffFiles = new Map<string, { root: string; paths: Set<string>; rev?: string }>();
 
   /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것. git 저장소가 아니면 undefined. */
   async diffView(agentId: string): Promise<DiffView | undefined> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
     const read = cwd ? await readDiff(cwd) : undefined;
     if (!read) return undefined;
-    this.diffFiles.set(agentId, { root: read.root, paths: new Set(read.view.files.map((f) => f.path)) });
+    this.diffFiles.set(agentId, { root: read.root, rev: read.rev, paths: new Set(read.view.files.map((f) => f.path)) });
     return read.view;
   }
 
-  /** 그 변경에 든 파일의 지금 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
+  /** 그 변경에 든 파일의 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
   async diffFile(agentId: string, path: string): Promise<string | undefined> {
     if (!this.diffFiles.has(agentId)) await this.diffView(agentId);
     const known = this.diffFiles.get(agentId);
-    return known?.paths.has(path) ? readDiffFile(known.root, path) : undefined;
+    return known?.paths.has(path) ? readDiffFile(known.root, path, known.rev) : undefined;
   }
 
   /** 그 브랜치로 열린 MR·PR 의 제목과 설명. */

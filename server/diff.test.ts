@@ -87,6 +87,81 @@ describe("readDiff", () => {
     expect(await readDiffFile(root, ".env")).toBeUndefined();
   });
 
+  describe("이미 들어간 변경", () => {
+    const at = (cwd: string, ...args: string[]): string => {
+      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+      return r.stdout.toString().trim();
+    };
+    let mine = "";
+    let other = "";
+    const put = (cwd: string, name: string, text: string): void => {
+      writeFileSync(join(cwd, name), text);
+      at(cwd, "add", ".");
+      at(cwd, "commit", "-qm", name);
+    };
+    const seen = async (): Promise<object> => {
+      const v = (await readDiff(mine))!.view;
+      return { base: v.base, landed: v.landed?.how, files: v.files.map((f) => f.path) };
+    };
+    beforeAll(() => {
+      const hub = join(dir, "hub.git");
+      mine = join(dir, "mine");
+      other = join(dir, "other");
+      at(dir, "init", "-q", "--bare", "-b", "main", hub);
+      at(dir, "clone", "-q", hub, mine);
+      put(mine, "base.ts", "0\n");
+      at(mine, "push", "-q", "-u", "origin", "main");
+      at(dir, "clone", "-q", hub, other);
+      at(mine, "remote", "set-head", "origin", "main");
+    });
+
+    test("main 을 올린 뒤에는 마지막으로 올린 것을, 받아 온 남의 변경은 빼고 읽는다", async () => {
+      put(mine, "pushed.ts", "하나\n둘\n");
+      expect(await seen()).toEqual({ base: "origin/main", landed: undefined, files: ["pushed.ts"] });
+      at(mine, "push", "-q");
+      const got = await readDiff(mine);
+      expect(got?.view.files.map((f) => f.path)).toEqual(["pushed.ts"]);
+      expect(got?.view.landed).toMatchObject({ how: "push", to: at(mine, "rev-parse", "HEAD").slice(0, 9) });
+      expect(Math.abs(Date.now() - got!.view.landed!.at)).toBeLessThan(60_000);
+
+      // 남이 올린 것을 받아 왔다. 그 사이 같은 파일이 고쳐져도, 펼친 글은 올린 때의 것이다.
+      at(other, "pull", "-q");
+      put(other, "pushed.ts", "남이 고침\n");
+      at(other, "push", "-q");
+      at(mine, "pull", "-q");
+      const later = await readDiff(mine);
+      expect(later?.view.landed?.to).toBe(got!.view.landed!.to);
+      expect(await readDiffFile(mine, "pushed.ts", later!.rev)).toBe("하나\n둘\n");
+      expect(await readDiffFile(mine, "없는.ts", later!.rev)).toBeUndefined();
+      expect(await readDiffFile(mine, ".env", later!.rev)).toBeUndefined();
+
+      // 커밋 전의 고침이 생기면 다시 그것을 읽는다.
+      writeFileSync(join(mine, "base.ts"), "1\n");
+      expect(await seen()).toEqual({ base: "origin/main", landed: undefined, files: ["base.ts"] });
+      at(mine, "checkout", "-q", "base.ts");
+    });
+
+    test("합친 브랜치에서는 그 브랜치의 변경만 읽고, 갓 딴 브랜치는 비워 둔다", async () => {
+      at(mine, "checkout", "-qb", "fix/a");
+      put(mine, "fix.ts", "고침\n");
+      at(mine, "checkout", "-q", "main");
+      put(mine, "aside.ts", "그 사이 main 에 들어간 것\n");
+      at(mine, "merge", "-q", "--no-ff", "-m", "merge fix/a", "fix/a");
+      put(mine, "after.ts", "그 뒤\n");
+      at(mine, "push", "-q");
+      at(mine, "checkout", "-q", "fix/a");
+      const got = await readDiff(mine);
+      expect(got?.view.landed?.how).toBe("merge");
+      expect(got?.view.files.map((f) => f.path)).toEqual(["fix.ts"]);
+
+      at(mine, "checkout", "-qb", "fresh", "main~1");
+      expect(await seen()).toEqual({ base: "origin/main", landed: undefined, files: [] });
+      at(mine, "checkout", "-qb", "fresh2", "main");
+      expect(await seen()).toEqual({ base: "origin/main", landed: undefined, files: [] });
+    });
+  });
+
   test("git 저장소가 아니면 없다", async () => {
     expect(await readDiff(dir)).toBeUndefined();
   });
@@ -95,6 +170,8 @@ describe("readDiff", () => {
 test("mrFrom 은 glab·gh 의 답을 한 모양으로 읽는다", () => {
   expect(mrFrom("gitlab", [{ iid: 7, title: "T", web_url: "https://g/x/-/merge_requests/7", description: "D", target_branch: "main", draft: false }])).toEqual({ forge: "gitlab", id: 7, title: "T", url: "https://g/x/-/merge_requests/7", body: "D", target: "main", draft: false });
   expect(mrFrom("github", [{ number: 3, title: "T", url: "https://github.com/a/b/pull/3", body: null, baseRefName: "dev", isDraft: true }])).toMatchObject({ id: 3, body: "", target: "dev", draft: true });
+  expect(mrFrom("gitlab", [{ iid: 7, web_url: "https://g/7", state: "merged" }])).toMatchObject({ merged: true });
+  expect(mrFrom("github", [{ number: 3, url: "https://github.com/a/b/pull/3", state: "OPEN" }])?.merged).toBeUndefined();
   expect(mrFrom("gitlab", [])).toBeUndefined();
   expect(mrFrom("gitlab", [{ iid: 1, web_url: "javascript:1" }])).toBeUndefined();
 });

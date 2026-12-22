@@ -40,11 +40,23 @@ export interface DiffView {
   /** 견준 곳의 이름(origin/main 등). */
   base: string;
   files: DiffFile[];
+  /** 견줄 것이 남지 않아(이미 올렸거나 합쳤다) 그때 들어간 변경을 대신 실었다. */
+  landed?: Landed;
   /** 파일이 너무 많거나 커서 뒤를 싣지 못했다. */
   cut?: boolean;
 }
 
-/** 이 브랜치로 열린 MR(GitLab) 또는 PR(GitHub). */
+/** 이미 base 에 들어간 변경. push: 이 PC 에서 base 로 마지막에 올린 것, merge: 이 브랜치를 base 에 합친 것. */
+export interface Landed {
+  how: "push" | "merge";
+  /** 들어간 때(ms). */
+  at: number;
+  /** 변경의 앞뒤 커밋(짧은 해시). */
+  from: string;
+  to: string;
+}
+
+/** 이 브랜치로 열린 MR(GitLab) 또는 PR(GitHub). 열린 것이 없으면 지금 커밋 그대로 합쳐진 것. */
 export interface MergeRequest {
   forge: "gitlab" | "github";
   id: number;
@@ -53,6 +65,7 @@ export interface MergeRequest {
   body: string;
   target: string;
   draft: boolean;
+  merged?: boolean;
 }
 
 /** `/api/diff/mr` 의 답. why: 열린 것이 없음, 물어볼 도구(glab·gh)가 없음, 도구가 실패함(로그인·네트워크). */

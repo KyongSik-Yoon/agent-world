@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
-import type { DiffFile, DiffHunk, DiffView, MergeRequest, MrAnswer } from "../shared/diff.ts";
+import type { DiffFile, DiffHunk, DiffView, Landed, MergeRequest, MrAnswer } from "../shared/diff.ts";
 import { isSensitive } from "./reply-files.ts";
 
 /** git 출력 상한. 넘으면 뒤의 파일은 싣지 않는다. */
@@ -219,6 +219,64 @@ async function untracked(root: string, path: string): Promise<Parsed | undefined
 export interface ReadDiff {
   root: string;
   view: DiffView;
+  /** 이미 들어간 변경이면 그 끝 커밋. 파일 원문을 작업 폴더가 아니라 여기서 읽어야 줄이 맞는다. */
+  rev?: string;
+}
+
+interface Range {
+  from: string;
+  to: string;
+  how: Landed["how"];
+  at: number;
+}
+
+/**
+ * 견줄 것이 하나도 없을 때 대신 보여 줄, 이미 base 에 들어간 변경. 올리고 나서 "무엇을 바꿨지" 하고 여는 일이 많다.
+ *
+ * - base 와 같은 이름의 브랜치(main)에 앉아 있으면: 이 PC 에서 마지막으로 올린 것. git 이 원격 브랜치의 움직임을 적어 둔 기록
+ *   (reflog)에서 읽는다. 받아 온 것(fetch·pull)은 남의 변경이라 세지 않는다.
+ * - 그 밖의 브랜치면: 이 브랜치를 합친 커밋을 찾아, 합치기 직전과 견준다. 합친 커밋의 본줄기에 이미 이 자리가 있으면 갓 따서 아직
+ *   커밋이 없는 브랜치다 — 남의 변경을 제 것처럼 보이지 않게 비워 둔다.
+ */
+async function landedOf(repo: Repo, base: string): Promise<Range | undefined> {
+  const { root, branch, remote } = repo;
+  if (!branch || base === "∅" || base === "HEAD") return undefined;
+  const remoteBase = remote !== undefined && base.startsWith(`${remote}/`);
+  const ref = remoteBase ? `refs/remotes/${base}` : `refs/heads/${base}`;
+  const isAncestor = async (a: string, b: string): Promise<boolean> => (await git(root, ["merge-base", "--is-ancestor", a, b])).ok;
+  if (base === (remoteBase ? `${remote}/${branch}` : branch)) {
+    if (!remoteBase) return undefined;
+    const log = (await git(root, ["reflog", "show", "-n", "100", "--date=unix", "--format=%H%x09%gd%x09%gs", ref])).out.split("\n").map((l) => l.split("\t"));
+    const i = log.findIndex((l) => l[2]?.includes("by push"));
+    const [to, when] = log[i] ?? [];
+    const old = log[i + 1]?.[0];
+    if (!to || !old || !(await isAncestor(to, "HEAD"))) return undefined;
+    // 덮어써 올렸으면(force) 앞의 커밋이 줄기에 없다 — 갈라진 자리부터 본다.
+    const from = await line(root, ["merge-base", old, to]);
+    return from && from !== to ? { from, to, how: "push", at: Number(/@\{(\d+)\}/.exec(when ?? "")?.[1] ?? 0) * 1000 } : undefined;
+  }
+  const merge = (await git(root, ["rev-list", "--merges", "--ancestry-path", "--topo-order", "--reverse", `HEAD..${ref}`])).out.split("\n", 1)[0];
+  if (!merge || (await isAncestor("HEAD", `${merge}^1`))) return undefined;
+  const [from, to, at] = await Promise.all([line(root, ["merge-base", `${merge}^1`, "HEAD"]), line(root, ["rev-parse", "HEAD"]), line(root, ["show", "-s", "--format=%ct", merge])]);
+  return from && to && from !== to ? { from, to, how: "merge", at: Number(at) * 1000 } : undefined;
+}
+
+// 접두어·문맥 줄 수·이름 바뀜 찾기는 사람마다 설정이 달라 여기서 못 박는다. histogram 은 옮긴 괄호 줄에 덜 휘둘려 읽기 좋다.
+const DIFF = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--inter-hunk-context=4", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty"];
+
+/** 견준 결과를 파일로. 비밀이 든 파일은 내용을 뺀다. */
+async function filesOf(root: string, revs: string[]): Promise<{ files: Parsed[]; cut: boolean }> {
+  const diff = await git(root, [...DIFF, ...revs, "--"]);
+  if (!diff.ok) throw new Error("git diff failed");
+  const files = parseDiff(diff.out);
+  // 잘린 출력의 마지막 파일은 토막이 덜 온 것이라 믿을 수 없다.
+  if (diff.cut) files.pop();
+  for (const f of files) {
+    if (!isSensitive(join(root, f.path))) continue;
+    f.secret = true;
+    f.hunks = [];
+  }
+  return { files, cut: diff.cut };
 }
 
 /** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). git 저장소가 아니면 undefined. */
@@ -228,40 +286,42 @@ export async function readDiff(cwd: string): Promise<ReadDiff | undefined> {
   const { root, branch } = repo;
   const base = await baseOf(repo, branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined);
   const [diff, dirtyOut, newOut] = await Promise.all([
-    // 접두어·문맥 줄 수·이름 바뀜 찾기는 사람마다 설정이 달라 여기서 못 박는다. histogram 은 옮긴 괄호 줄에 덜 휘둘려 읽기 좋다.
-    git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--inter-hunk-context=4", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty", base.sha, "--"]),
+    filesOf(root, [base.sha]),
     git(root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"]),
     git(root, ["ls-files", "-z", "--others", "--exclude-standard"]),
   ]);
-  if (!diff.ok) throw new Error("git diff failed");
   const dirty = new Set(names(dirtyOut.out));
-  const parsed = parseDiff(diff.out);
-  let cut = diff.cut;
-  // 잘린 출력의 마지막 파일은 토막이 덜 온 것이라 믿을 수 없다.
-  if (diff.cut) parsed.pop();
-  for (const f of parsed) {
-    if (dirty.has(f.path)) f.dirty = true;
-    if (isSensitive(join(root, f.path))) {
-      f.secret = true;
-      f.hunks = [];
-    }
-  }
+  let { files: parsed, cut } = diff;
+  for (const f of parsed) if (dirty.has(f.path)) f.dirty = true;
   for (const path of names(newOut.out)) {
     if (parsed.length >= MAX_FILES) break;
     const f = await untracked(root, path);
     if (f) parsed.push(f);
   }
+  const range = parsed.length === 0 && !cut ? await landedOf(repo, base.name) : undefined;
+  if (range) ({ files: parsed, cut } = await filesOf(root, [range.from, range.to]));
+  // 합쳤지만 결국 달라진 것이 없으면 보여 줄 것도 없다.
+  const landed: Landed | undefined = range && parsed.length > 0 ? { how: range.how, at: range.at, from: range.from.slice(0, 9), to: range.to.slice(0, 9) } : undefined;
   if (parsed.length >= MAX_FILES) cut = true;
   const files: DiffFile[] = parsed
     .slice(0, MAX_FILES)
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     .map((f) => ({ ...f, hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
-  const sig = digest("sha1", JSON.stringify([branch, base, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
-  return { root, view: { sig, branch, base: base.name, files, ...(cut ? { cut } : {}) } };
+  const sig = digest("sha1", JSON.stringify([branch, base, landed, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
+  return { root, view: { sig, branch, base: base.name, files, ...(landed ? { landed } : {}), ...(cut ? { cut } : {}) }, ...(landed ? { rev: range!.to } : {}) };
 }
 
-/** 변경에 든 파일의 지금 글 — 접어 둔 사이 줄을 펼칠 때 쓴다. 저장소 밖을 가리키는 링크와 큰 파일, 비밀은 읽지 않는다. */
-export async function readDiffFile(root: string, path: string): Promise<string | undefined> {
+/**
+ * 변경에 든 파일의 글 — 접어 둔 사이 줄을 펼칠 때 쓴다. rev 를 주면 그 커밋의 것, 없으면 지금 작업 폴더의 것. 저장소 밖을 가리키는
+ * 링크와 큰 파일, 비밀은 읽지 않는다.
+ */
+export async function readDiffFile(root: string, path: string, rev?: string): Promise<string | undefined> {
+  if (rev !== undefined) {
+    if (isSensitive(join(root, path))) return undefined;
+    // git show 는 저장소에 적힌 textconv 를 띄운다 — cat-file 은 담긴 글 그대로 준다.
+    const r = await run(["git", "cat-file", "blob", `${rev}:${path}`], root, GIT_TIMEOUT_MS, MAX_TEXT_BYTES, { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" });
+    return r.ok && !r.cut ? r.out.replace(/\r\n/g, "\n") : undefined;
+  }
   try {
     const [top, full] = await Promise.all([realpath(root), realpath(join(root, path))]);
     if (!full.startsWith(top + sep) || isSensitive(full)) return undefined;
@@ -288,7 +348,8 @@ export function mrFrom(forge: MergeRequest["forge"], raw: unknown): MergeRequest
   const id = Number(m[lab ? "iid" : "number"]);
   const url = s(lab ? "web_url" : "url");
   if (!Number.isInteger(id) || !/^https?:\/\//.test(url)) return undefined;
-  return { forge, id, title: s("title"), url, body: s(lab ? "description" : "body"), target: s(lab ? "target_branch" : "baseRefName"), draft: m[lab ? "draft" : "isDraft"] === true };
+  const merged = s("state").toLowerCase() === "merged";
+  return { forge, id, title: s("title"), url, body: s(lab ? "description" : "body"), target: s(lab ? "target_branch" : "baseRefName"), draft: m[lab ? "draft" : "isDraft"] === true, ...(merged ? { merged } : {}) };
 }
 
 async function askForge(repo: Repo): Promise<MrAnswer> {
@@ -302,21 +363,30 @@ async function askForge(repo: Repo): Promise<MrAnswer> {
   const forge = /(?:^|[/@.])github\.com[:/]/.test(url) ? "github" : "gitlab";
   const bin = Bun.which(forge === "github" ? "gh" : "glab");
   if (!bin) return { why: "tool" };
-  for (const head of heads) {
-    const cmd = forge === "github" ? [bin, "pr", "list", "--head", head, "--state", "open", "--limit", "1", "--json", "number,title,url,body,baseRefName,isDraft"] : [bin, "mr", "list", "--source-branch", head, "-P", "1", "-F", "json"];
-    const r = await run(cmd, root, FORGE_TIMEOUT_MS, MAX_TEXT_BYTES, { NO_PROMPT: "1", GH_PROMPT_DISABLED: "1", GLAB_CHECK_UPDATE: "false", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" });
-    if (!r.ok) return { why: "failed" };
-    try {
-      const mr = mrFrom(forge, JSON.parse(r.out || "[]"));
-      if (mr) return { mr };
-    } catch {
-      return { why: "failed" };
+  const sha = await line(root, ["rev-parse", "HEAD"]);
+  // 열린 것이 없으면 합쳐진 것을 찾는다 — 합친 뒤에도 무엇을 왜 바꿨는지 읽는다.
+  for (const merged of [false, true]) {
+    for (const head of heads) {
+      const cmd =
+        forge === "github"
+          ? [bin, "pr", "list", "--head", head, "--state", merged ? "merged" : "open", "--limit", "1", "--json", "number,title,url,body,baseRefName,isDraft,state,headRefOid"]
+          : [bin, "mr", "list", "--source-branch", head, ...(merged ? ["--merged"] : []), "-P", "1", "-F", "json"];
+      const r = await run(cmd, root, FORGE_TIMEOUT_MS, MAX_TEXT_BYTES, { NO_PROMPT: "1", GH_PROMPT_DISABLED: "1", GLAB_CHECK_UPDATE: "false", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" });
+      if (!r.ok) return { why: "failed" };
+      try {
+        const raw = JSON.parse(r.out || "[]") as Array<Record<string, unknown>>;
+        const mr = mrFrom(forge, raw);
+        // 같은 이름을 다시 쓴 브랜치에 예전 MR 의 설명을 붙이지 않는다 — 합쳐진 커밋이 지금 자리와 같을 때만.
+        if (mr && (!merged || raw[0]?.[forge === "github" ? "headRefOid" : "sha"] === sha)) return { mr };
+      } catch {
+        return { why: "failed" };
+      }
     }
   }
   return { why: "none" };
 }
 
-/** 이 폴더의 브랜치로 열린 MR·PR. 1분 동안 기억하고, fresh 면 다시 묻는다. */
+/** 이 폴더의 브랜치로 열린(없으면 이 커밋 그대로 합쳐진) MR·PR. 1분 동안 기억하고, fresh 면 다시 묻는다. */
 export async function readMr(cwd: string, fresh = false): Promise<MrAnswer> {
   const repo = await repoAt(cwd);
   if (!repo?.branch) return { why: "none" };

@@ -82,6 +82,9 @@ describe("댓글", () => {
         "Also:\n\n테스트도",
       ].join("\n\n"),
     );
+    const landed = { at: 0, from: "aaaaaaaaa", to: "bbbbbbbbb" };
+    expect(composeDiffPrompt("머리말", { branch: "main", base: "origin/main", landed: { how: "push", ...landed } }, [note(2, 2)], "")).toContain("Comments on changes already pushed to origin/main, git range aaaaaaaaa..bbbbbbbbb. Each");
+    expect(composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "MR !12", landed: { how: "merge", ...landed } }, [note(2, 2)], "")).toContain("already merged from branch fix/x into origin/main (MR !12), git range");
     expect(composeDiffPrompt("머리말", { base: "main" }, [], "설명해 줘")).toBe("머리말\n\n설명해 줘");
     expect(composeDiffPrompt("머리말", { base: "main" }, [note(2, 2)], "/simplify 해 줘").startsWith("/simplify")).toBe(true);
   });

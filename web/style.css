@@ -3627,9 +3627,12 @@ body[data-theme="night"] {
   --df-word: 40%;
 }
 
-dialog.dlg.plan-dlg.df-dlg {
-  width: min(1560px, 96vw);
-  height: 92dvh;
+/* 휴대폰에서는 다른 읽기 창처럼 화면 폭을 다 쓴다(plan-dlg). */
+@media (min-width: 761px) {
+  dialog.dlg.plan-dlg.df-dlg {
+    width: min(1560px, 96vw);
+    height: 92dvh;
+  }
 }
 
 .df-dlg .df-branch {
@@ -3927,6 +3930,46 @@ dialog.dlg.plan-dlg.df-dlg {
 .df-chip.deleted {
   background: color-mix(in srgb, var(--df-del) 14%, transparent);
   color: var(--hl-del);
+}
+
+.df-chip.landed {
+  background: color-mix(in srgb, var(--done) 18%, transparent);
+  color: var(--hl-add);
+}
+
+.plan-dlg .names .sub .df-chip.landed {
+  margin-right: 7px;
+  color: var(--hl-add);
+  font: 600 11px var(--font);
+}
+
+/* 이미 들어간 변경이라는 알림. 아직 올리지 않은 것으로 잘못 읽지 않게 코드 위에 둔다. */
+.df-landed {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--done) 9%, transparent);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.df-landed[hidden] {
+  display: none;
+}
+
+.df-landed b {
+  color: var(--ink);
+}
+
+.df-landed .ico {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--done);
 }
 
 .df-title .df-chip {

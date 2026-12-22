@@ -18,6 +18,7 @@ import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt, tokenizeLine } from "./highlight.ts";
 import { t } from "./i18n.ts";
 import { noteEditor, noteRow } from "./line-notes.ts";
+import { moment } from "./format.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
 /** 화면에 그린 줄 하나. 접힌 줄을 펼쳐 다시 그려도 이 개체는 그대로라, 커서와 고른 범위가 자리를 잃지 않는다. */
@@ -87,6 +88,7 @@ export class DiffReader {
   private about!: HTMLElement;
   private sub!: HTMLElement;
   private bar!: HTMLElement;
+  private landed!: HTMLElement;
   private mrLink!: HTMLAnchorElement;
   private tabs!: Record<"files" | "about" | "code", HTMLButtonElement>;
   private ui: { note: HTMLTextAreaElement; send: HTMLButtonElement; count: HTMLButtonElement; slash: HTMLElement; error: HTMLElement } | undefined;
@@ -164,6 +166,7 @@ export class DiffReader {
     this.list = h("nav", { class: "df-list", "aria-label": t("바뀐 파일") });
     this.about = h("div", { class: "prose df-about" }, h("p", { class: "plan-wait" }, t("MR 설명을 읽는 중…")));
     this.main = h("div", { class: "df-main", tabindex: "-1" }, h("p", { class: "plan-wait" }, t("변경을 읽는 중…")));
+    this.landed = h("p", { class: "df-landed", hidden: "" });
     this.bar = h("div", { class: "df-bar", role: "status", hidden: "" });
     const dlg = h("dialog", { class: "dlg plan-dlg df-dlg", "aria-label": t("변경 읽기") }, head, h("div", { class: "df-grid" }, tabs, this.list, this.about, this.main), this.bar);
     dlg.append(this.canComment ? this.footer(a) : h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
@@ -311,8 +314,12 @@ export class DiffReader {
     void get<DiffView | { same: true }>(`/api/diff?${this.query({ have })}`)
       .then((got) => {
         if (this.dlg !== dlg || "same" in got) return;
-        // 고쳤다가 되돌렸으면 새로 볼 것이 없다.
-        this.next = got.sig === this.view?.sig ? undefined : got;
+        // 읽던 것을 그대로 올렸거나 합쳤으면 코드는 같다 — 머리의 말만 바꾼다. 고쳤다가 되돌렸으면 새로 볼 것이 없다.
+        if (this.view && sameFiles(this.view, got)) {
+          this.view = got;
+          this.next = undefined;
+          this.renderSub(got);
+        } else this.next = got.sig === this.view?.sig ? undefined : got;
         this.updateBar();
       })
       .catch(() => {});
@@ -331,6 +338,18 @@ export class DiffReader {
     this.painted = [];
     this.onEls = [];
     this.cmtEls = [];
+  }
+
+  /** 머리의 버금줄과, 이미 들어간 변경이면 그것을 알리는 줄. */
+  private renderSub(view: DiffView): void {
+    const adds = view.files.reduce((s, f) => s + f.add, 0);
+    const dels = view.files.reduce((s, f) => s + f.del, 0);
+    const l = view.landed;
+    this.sub.replaceChildren(...(l ? [h("span", { class: "df-chip landed" }, l.how === "merge" ? t("이미 합침") : t("이미 올림"))] : []), h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
+    this.landed.hidden = !l;
+    if (!l) return;
+    const at = { base: view.base, when: moment(l.at) };
+    this.landed.replaceChildren(icon("check"), h("span", {}, h("b", {}, l.how === "merge" ? t("이미 {base} 에 합친 변경입니다 — {when}", at) : t("이미 {base} 에 올린 변경입니다 — {when}", at)), " ", l.how === "merge" ? t("새로 바뀐 것이 없어 이 브랜치가 합쳐질 때의 것을 보여 줍니다.") : t("새로 바뀐 것이 없어 이 PC 에서 마지막에 올린 것을 보여 줍니다.")));
   }
 
   /** 새 판을 그린다. 다시 그리는 것이면 읽던 줄이 같은 높이에 오게 한다. */
@@ -352,9 +371,7 @@ export class DiffReader {
     this.next = undefined;
     this.current = this.aim = undefined;
 
-    const adds = view.files.reduce((s, f) => s + f.add, 0);
-    const dels = view.files.reduce((s, f) => s + f.del, 0);
-    this.sub.replaceChildren(h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
+    this.renderSub(view);
     this.tabs.files.replaceChildren(t("파일"), h("b", {}, String(view.files.length)));
 
     const seen = this.draft()?.seen ?? {};
@@ -369,8 +386,8 @@ export class DiffReader {
       return u;
     });
     this.list.replaceChildren(...this.files.map((u) => u.item));
-    if (this.files.length === 0) this.main.replaceChildren(h("p", { class: "plan-wait" }, t("{base} 와 견주어 바뀐 것이 없습니다.", { base: view.base })));
-    else this.main.replaceChildren(...this.files.map((u) => u.el));
+    if (this.files.length === 0) this.main.replaceChildren(h("p", { class: "plan-wait" }, t("{base} 에서 바뀐 것이 없습니다.", { base: view.base })));
+    else this.main.replaceChildren(this.landed, ...this.files.map((u) => u.el));
     if (view.cut) this.main.append(h("p", { class: "plan-wait" }, t("변경이 너무 커서 뒤쪽 파일은 싣지 못했습니다.")));
     for (const u of this.files) this.syncFile(u);
     if (this.ui) {
@@ -683,7 +700,7 @@ export class DiffReader {
     this.mrLink.replaceChildren(icon("open"), h("span", {}, label));
     const top = this.about.scrollTop;
     const body = m.body.replace(/<!--[\s\S]*?-->/g, "").trim();
-    this.about.replaceChildren(h("div", { class: "df-title" }, m.draft ? h("span", { class: "df-chip" }, "Draft") : null, m.title), body ? prose(body) : h("p", { class: "plan-wait" }, t("설명이 비어 있습니다.")));
+    this.about.replaceChildren(h("div", { class: "df-title" }, m.merged ? h("span", { class: "df-chip landed" }, t("이미 합침")) : m.draft ? h("span", { class: "df-chip" }, "Draft") : null, m.title), body ? prose(body) : h("p", { class: "plan-wait" }, t("설명이 비어 있습니다.")));
     const files = this.view?.files ?? [];
     for (const link of this.about.querySelectorAll("a")) {
       if (!codeLink(link.href, files)) continue;
@@ -1296,8 +1313,8 @@ export class DiffReader {
     const sent = [...d.notes];
     const said = d.text;
     const text = composeDiffPrompt(
-      t("이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요."),
-      { branch: view.branch, base: view.base, ...(m ? { mr: `${m.forge === "gitlab" ? "MR !" : "PR #"}${m.id}` } : {}) },
+      view.landed ? t("이미 들어간 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.") : t("이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요."),
+      { branch: view.branch, base: view.base, landed: view.landed, ...(m ? { mr: `${m.forge === "gitlab" ? "MR !" : "PR #"}${m.id}` } : {}) },
       sent,
       said,
     );
@@ -1359,6 +1376,11 @@ export class DiffReader {
 /** 댓글에 적어 둘 줄. 칠할 자리(marks)는 빼고 담는다. */
 function quote(r: Row): Row {
   return { k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t };
+}
+
+/** 두 판의 코드가 줄까지 같은지. 커밋 전 표시도 같아야 한다 — 파일 머리에 그려져 있다. */
+function sameFiles(a: DiffView, b: DiffView): boolean {
+  return a.files.length === b.files.length && a.files.every((f, i) => f.path === b.files[i]!.path && f.hash === b.files[i]!.hash && f.dirty === b.files[i]!.dirty);
 }
 
 function counts(add: number, del: number): HTMLElement[] {
