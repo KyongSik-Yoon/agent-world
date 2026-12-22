@@ -1905,7 +1905,7 @@ export class DetailPanel {
       });
       twinBtn.setAttribute("aria-pressed", String(on));
     }
-    if (top.length > 0 || change || twinBtn) card.append(h("div", { class: "spec-top" }, ...top, change, twinBtn));
+    if (top.length > 0 || change || twinBtn) card.append(h("div", { class: "spec-top" }, ...top, change || twinBtn ? h("span", { class: "spec-acts" }, twinBtn, change) : null));
     if (a.contextTokens) {
       const used = a.contextWindow ? Math.round((a.contextTokens / a.contextWindow) * 100) : 0;
       const text = a.contextWindow ? `${tokens(a.contextTokens)} / ${tokens(a.contextWindow)} · ${used}%` : t("{n} 토큰", { n: tokens(a.contextTokens) });

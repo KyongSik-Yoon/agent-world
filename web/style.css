@@ -1302,10 +1302,19 @@ kbd {
   font-weight: 700;
 }
 
+/* 줄 끝의 단추들(Twin, 모델 바꾸기). 한 덩어리로 오른쪽 끝에 붙인다 — 좁아서 줄이 바뀌어도 같이 넘어간다. */
+.spec-top .spec-acts {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
 /* 줄 끝의 작은 동작(모델 바꾸기). 글자는 11px 이지만 누를 자리는 넓히고, 바깥 여백을 그만큼 빼서 줄 높이는 그대로 둔다. */
 .spec-top .link {
   flex: none;
-  margin: -8px -6px -8px auto;
+  margin: -8px -6px;
   padding: 8px 6px;
   border: 0;
   background: none;
@@ -1322,7 +1331,6 @@ kbd {
 
 .spec-top .twin-toggle {
   flex: none;
-  margin-left: auto;
   padding: 2px 7px;
   border: 1px solid var(--line);
   border-radius: 999px;
