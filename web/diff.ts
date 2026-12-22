@@ -354,27 +354,27 @@ export class DiffReader {
   }
 
   /**
-   * 어느 브랜치의 변경인지. 머리에는 늘 적고, 폴더의 지금 코드가 아닌 것(다른 브랜치, 이미 들어간 것)이면 코드 바로 위에 크게 한 번
-   * 더 적는다 — 지금 브랜치의 고침으로 잘못 읽지 않게.
+   * 어느 브랜치의 변경인지. 머리에는 이름만 늘 적고, 폴더의 지금 코드가 아닌 것(다른 브랜치, 이미 들어간 것)이면 그 까닭을 코드 바로
+   * 위에 이름과 함께 크게 적는다 — 지금 브랜치의 고침으로 잘못 읽지 않게. 머리에 딱지를 달아 같은 말을 되풀이하지 않는다.
    */
   private renderSub(view: DiffView): void {
     const adds = view.files.reduce((s, f) => s + f.add, 0);
     const dels = view.files.reduce((s, f) => s + f.del, 0);
     const { landed: l, away } = view;
-    const chips = [away && h("span", { class: "df-chip away" }, t("다른 브랜치")), l && h("span", { class: "df-chip landed" }, l.how === "merge" ? t("이미 합침") : t("이미 올림"))].filter((c) => c !== undefined);
-    this.sub.replaceChildren(...chips, h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
+    const way = (): HTMLElement => h("span", { class: "df-way" }, h("b", {}, view.branch ?? "HEAD"), " ", h("span", {}, `→ ${view.base}`));
+    this.sub.replaceChildren(way(), h("span", { class: "df-sum" }, ...counts(adds, dels)));
     this.target.hidden = !l && !away;
     if (this.target.hidden) return;
     const what = l && (l.how === "merge" ? t("이미 합친 변경입니다 — {when}.", { when: moment(l.at) }) : t("이미 올린 변경입니다 — {when}.", { when: moment(l.at) }));
     const why = away
       ? away.here
-        ? t("폴더는 지금 {here} 브랜치에 있고 거기에는 바뀐 것이 없어, 이 폴더에서 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { here: away.here, when: moment(away.at) })
-        : t("폴더는 지금 브랜치 없이 커밋 하나를 꺼내 두었고 거기에는 바뀐 것이 없어, 이 폴더에서 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { when: moment(away.at) })
+        ? t("지금 브랜치({here})에는 바뀐 것이 없어, 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { here: away.here, when: moment(away.at) })
+        : t("지금은 브랜치 없이 커밋 하나를 꺼내 두었고 바뀐 것이 없어, 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { when: moment(away.at) })
       : l?.how === "merge"
         ? t("새로 바뀐 것이 없어 이 브랜치가 합쳐질 때의 것을 보여 줍니다.")
         : t("새로 바뀐 것이 없어 이 PC 에서 마지막에 올린 것을 보여 줍니다.");
     this.target.classList.toggle("away", away !== undefined);
-    this.target.replaceChildren(icon(away ? "branch" : "check"), h("div", {}, h("div", { class: "of" }, h("b", {}, view.branch ?? "HEAD"), " → ", view.base), h("p", {}, what ? h("b", {}, what) : null, what ? " " : "", why)));
+    this.target.replaceChildren(icon(away ? "branch" : "check"), h("div", {}, way(), h("p", {}, what ? h("b", {}, what) : null, what ? " " : "", why)));
   }
 
   /** 새 판을 그린다. 다시 그리는 것이면 읽던 줄이 같은 높이에 오게 한다. */

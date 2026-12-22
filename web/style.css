@@ -3635,9 +3635,14 @@ body[data-theme="night"] {
   }
 }
 
-.plan-dlg .names .sub .df-branch {
+.plan-dlg .names .sub .df-way b {
   color: var(--ink);
+  font: inherit;
   font-weight: 600;
+}
+
+.df-dlg .sub .df-sum {
+  margin-left: 12px;
 }
 
 .df-dlg :is(.ct, .sub) .add {
@@ -3938,24 +3943,6 @@ body[data-theme="night"] {
   color: var(--hl-add);
 }
 
-.df-chip.away {
-  background: color-mix(in srgb, var(--working) 22%, transparent);
-  color: var(--hl-type);
-}
-
-.plan-dlg .names .sub .df-chip {
-  margin-right: 7px;
-  font: 600 11px var(--font);
-}
-
-.plan-dlg .names .sub .df-chip.landed {
-  color: var(--hl-add);
-}
-
-.plan-dlg .names .sub .df-chip.away {
-  color: var(--hl-type);
-}
-
 /* 어느 브랜치의 변경인지. 폴더의 지금 코드가 아닐 때 코드 바로 위에 크게 적는다. */
 .df-target {
   --tone: var(--done);
@@ -3985,13 +3972,17 @@ body[data-theme="night"] {
   color: var(--tone);
 }
 
-.df-target .of {
+.df-target .df-way {
   font: 13px/1.6 var(--mono);
   overflow-wrap: anywhere;
 }
 
-.df-target .of b {
+.df-target .df-way b {
   font-size: 14.5px;
+}
+
+.df-target .df-way span {
+  display: inline-block;
 }
 
 .df-target b {
@@ -4311,6 +4302,59 @@ body[data-theme="night"] {
   }
 }
 
+/* 휴대폰에서는 단추 옆에 브랜치 이름이 들어갈 폭이 없다 — 이름 줄을 제목과 단추 아래에 폭 가득 둔다. 그래도 길면 자르지 않고
+   다음 줄로 넘긴다. 잘리면 어느 브랜치인지 알 수 없다. */
+@media (max-width: 760px) {
+  .df-dlg > header {
+    flex-wrap: wrap;
+    row-gap: 7px;
+  }
+
+  .df-dlg > header .names {
+    display: contents;
+  }
+
+  .df-dlg > header .names > b {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .df-dlg > header .names > .sub {
+    flex: 0 0 100%;
+    order: 1;
+  }
+
+  .plan-dlg.df-dlg .names .sub :is(span, b) {
+    font-size: 11px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .plan-dlg.df-dlg .names .sub > span:not(.plan-keys) {
+    display: flex;
+    flex: 1;
+    gap: 8px;
+  }
+
+  .df-dlg .sub .df-way {
+    flex: 1;
+  }
+
+  .df-dlg .sub .df-sum {
+    flex: none;
+    margin-left: 0;
+  }
+
+  .df-target .df-way {
+    font-size: 12px;
+  }
+
+  .df-target .df-way b {
+    font-size: 13.5px;
+  }
+}
+
 /* 좁은 화면에서는 파일·설명·코드를 한 번에 하나씩 본다. 번호는 새 줄(뺀 줄은 옛 줄) 하나만 둔다. */
 @media (max-width: 900px) {
   .df-dlg .df-grid,
@@ -4329,12 +4373,6 @@ body[data-theme="night"] {
     min-height: 36px;
   }
 
-  /* 브랜치 이름은 잘리면 어느 것인지 알 수 없다 — 좁으면 다음 줄로 넘긴다. */
-  .plan-dlg.df-dlg .names .sub > span {
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-    white-space: normal;
-  }
 
   .df-tab.code {
     display: block;
