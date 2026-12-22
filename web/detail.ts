@@ -24,7 +24,7 @@ import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
-import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, shortPath, statusAge, tokens } from "./format.ts";
+import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
@@ -42,6 +42,7 @@ export type Action =
   | { type: "artifact"; agent: AgentView }
   | { type: "review"; agent: AgentView }
   | { type: "doc"; agent: AgentView }
+  | { type: "diff"; agent: AgentView }
   | { type: "reply"; agent: AgentView }
   | { type: "reply-files"; agent: AgentView }
   | { type: "activity-view"; agent: AgentView; target: ActivityOpen }
@@ -1971,7 +1972,8 @@ export class DetailPanel {
    *  아이콘으로 물러난다 — 큰 단추가 둘이면 휴대폰 폭에서 아이콘 묶음이 다음 줄로 밀려 줄이 하나 더 생긴다. */
   private actions(a: AgentView): HTMLElement {
     const control = this.snapshot?.control === true;
-    const sig = `${a.id}|${a.status}|${a.paneId ?? ""}|${a.sessionId ?? ""}|${a.workspaceId}|${control ? 1 : 0}|${touchFirst.matches ? 1 : 0}`;
+    const repo = this.snapshot !== undefined && inRepo(a, this.snapshot);
+    const sig = `${a.id}|${a.status}|${a.paneId ?? ""}|${a.sessionId ?? ""}|${a.workspaceId}|${control ? 1 : 0}|${touchFirst.matches ? 1 : 0}|${repo ? 1 : 0}`;
     if (this.actionsCache?.sig === sig) return this.actionsCache.el;
     const row = h("div", { class: "actions" });
     const tools = h("div", { class: "tools" });
@@ -1992,6 +1994,7 @@ export class DetailPanel {
     } else {
       row.append(this.button(t("herdr 에서 열기"), openHerdr, { cls: "btn primary", icon: "open", disabled: !a.paneId || !control, title: openTitle }));
     }
+    if (repo) row.append(this.button(t("변경 읽기"), () => this.callbacks.act({ type: "diff", agent: this.latestAgent(a) }), { cls: "btn", icon: "diff", title: t("이 브랜치가 바꾼 코드와 MR 설명을 읽고, 줄에 댓글을 달아 묻습니다 (G)") }));
     if (a.sessionId) {
       const id = a.sessionId;
       tools.append(this.tool("copy", t("세션 ID 복사"), () => this.copy(id, id)));

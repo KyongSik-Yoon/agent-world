@@ -7,6 +7,7 @@ export type GlobalShortcut =
   | "seen"
   | "review"
   | "doc"
+  | "diff"
   | "reply"
   | "next"
   | "home"
@@ -27,6 +28,7 @@ const CODE_MAP: Record<string, GlobalShortcut> = {
   KeyD: "seen",
   KeyR: "review",
   KeyM: "doc",
+  KeyG: "diff",
   KeyA: "reply",
   KeyN: "next",
   KeyH: "home",
@@ -41,6 +43,7 @@ const KEY_FALLBACK: Record<string, GlobalShortcut> = {
   d: "seen",
   r: "review",
   m: "doc",
+  g: "diff",
   a: "reply",
   n: "next",
   h: "home",

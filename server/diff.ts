@@ -229,7 +229,7 @@ export async function readDiff(cwd: string): Promise<ReadDiff | undefined> {
   const base = await baseOf(repo, branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined);
   const [diff, dirtyOut, newOut] = await Promise.all([
     // 접두어·문맥 줄 수·이름 바뀜 찾기는 사람마다 설정이 달라 여기서 못 박는다. histogram 은 옮긴 괄호 줄에 덜 휘둘려 읽기 좋다.
-    git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty", base.sha, "--"]),
+    git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--inter-hunk-context=4", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty", base.sha, "--"]),
     git(root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"]),
     git(root, ["ls-files", "-z", "--others", "--exclude-standard"]),
   ]);

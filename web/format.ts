@@ -1,5 +1,5 @@
 // 스냅샷의 값을 사람이 읽는 한국어 문구로 바꾼다 — 말풍선, 로스터, 상세 패널이 같이 쓴다.
-import type { Activity, AgentStatus, AgentView } from "../shared/types.ts";
+import type { Activity, AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
 import type { IconName } from "./dom.ts";
 import { lang, t } from "./i18n.ts";
 
@@ -16,6 +16,13 @@ export const STATUS_ORDER: AgentStatus[] = ["blocked", "done", "working", "idle"
 
 export function needsAttention(status: AgentStatus): boolean {
   return status === "blocked" || status === "done";
+}
+
+/** 이 에이전트가 git 저장소에서 일하는지 — 그렇지 않으면 읽을 변경이 없다. */
+export function inRepo(a: AgentView, snapshot: WorldSnapshot): boolean {
+  if (a.branch) return true;
+  const ws = snapshot.workspaces.find((w) => w.id === a.workspaceId);
+  return ws?.worktree !== undefined || ws?.inRepo === true;
 }
 
 // 활동 줄 틀: {what} 자리에 대상이 들어간다(영어는 동사가 앞에 와서 문장째로 풀어야 한다). 빈 틀이면 대상만 쓴다.

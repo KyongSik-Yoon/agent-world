@@ -1,0 +1,99 @@
+import { describe, expect, test } from "bun:test";
+import type { DiffFile } from "../shared/diff.ts";
+import { type DiffNote, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
+
+const file = (over: Partial<DiffFile>): DiffFile => ({ path: "a.kt", status: "modified", add: 0, del: 0, hunks: [], hash: "", sha1: "a".repeat(40), sha256: "b".repeat(64), ...over });
+const cut = (t: string, marks: Array<[number, number]> | undefined): string[] => (marks ?? []).map(([a, b]) => t.slice(a, b));
+
+describe("줄 안에서 달라진 글자", () => {
+  test("고친 짝에서 다른 낱말만 적는다", () => {
+    const rows = hunkRows({ o: 10, n: 20, head: "", lines: [" fun a() {", "-  val executor = x", "-  gone()", "+  val scope = x", "+  brandNew(1, 2)", " }"] });
+    expect(rows.map((r) => [r.k, r.o, r.n])).toEqual([["ctx", 10, 20], ["del", 11, undefined], ["del", 12, undefined], ["add", undefined, 21], ["add", undefined, 22], ["ctx", 13, 23]]);
+    expect(cut(rows[1]!.t, rows[1]!.marks)).toEqual(["executor"]);
+    expect(cut(rows[3]!.t, rows[3]!.marks)).toEqual(["scope"]);
+    // 닮지 않은 줄은 지우고 새로 쓴 것이라 칠하지 않는다.
+    expect(rows[2]!.marks).toBeUndefined();
+    expect(rows[4]!.marks).toBeUndefined();
+  });
+
+  test("줄 수가 달라도 닮은 줄끼리 짝짓는다", () => {
+    const rows = hunkRows({ o: 1, n: 1, head: "", lines: ["-return foo(bar)", "+// 새로 넣은 설명", "+return foo(baz)"] });
+    expect(rows[1]!.marks).toBeUndefined();
+    expect(cut(rows[2]!.t, rows[2]!.marks)).toEqual(["baz"]);
+  });
+
+  test("조사가 같으면 앞의 낱말만, 이어진 낱말은 한 덩어리로", () => {
+    const a = "백그라운드 스레드에서 갱신";
+    const b = "백그라운드 코루틴에서 갱신";
+    const m = wordDiff(a, b);
+    expect(cut(a, m.x)).toEqual(["스레드"]);
+    expect(cut(b, m.y)).toEqual(["코루틴"]);
+    expect(wordDiff("    go()", "        go()")).toEqual({ x: [], y: [[4, 8]] });
+    expect(cut("x new two y", wordDiff("x old y", "x new two y").y)).toEqual(["new two"]);
+  });
+});
+
+describe("접힌 줄", () => {
+  test("토막 사이와 끝, 옛 번호와의 차이", () => {
+    const f = file({ hunks: [
+      { o: 5, n: 5, head: "class A", lines: [" a", "+b", "+c", " d", " e", " f"] },
+      { o: 20, n: 22, head: "fun z", lines: [" p", "-q", " r"] },
+    ] });
+    expect(gapsOf(f)).toEqual([{ from: 1, to: 4, shift: 0, head: "class A" }, { from: 11, to: 21, shift: -2, head: "fun z" }, undefined]);
+    expect(gapsOf(file({ hunks: [{ o: 1, n: 1, head: "", lines: ["-x", " a", " b", " c"] }] }))).toEqual([undefined, { from: 4, shift: 1, head: "" }]);
+    expect(gapsOf(file({ status: "added", hunks: [{ o: 0, n: 1, head: "", lines: ["+x"] }] }))).toEqual([]);
+  });
+});
+
+test("주석 한가운데서 시작한 토막을 알아본다", () => {
+  const rows = (...t: string[]): Row[] => t.map((x) => ({ k: "ctx", t: x }));
+  expect(opensInComment(rows(" * 설명", " */", "fun a()"))).toBe(true);
+  expect(opensInComment(rows("/** 한 줄 */", "fun a()"))).toBe(false);
+  expect(opensInComment(rows("fun a()"))).toBe(false);
+});
+
+test("들여쓰기 폭", () => {
+  expect(indentOf("    x")).toBe(4);
+  expect(indentOf("\t\tx")).toBe(8);
+  expect(indentOf(" ".repeat(60))).toBe(24);
+});
+
+describe("댓글", () => {
+  const rows = hunkRows({ o: 1, n: 1, head: "", lines: [" }", "-old", "+new", " }", " tail"] });
+  const note = (from: number, to: number, body = "왜?"): DiffNote => ({ path: "src/a.kt", rows: rows.slice(from, to + 1), body });
+
+  test("줄이 밀려도 다시 찾고, 같은 글이 여럿이면 가까운 것, 없으면 놓친다", () => {
+    expect(locate(note(1, 2), rows)).toEqual([1, 2]);
+    expect(locate(note(3, 3), rows)).toEqual([3, 3]);
+    expect(locate(note(1, 2), [{ k: "add", n: 1, t: "위에 끼움" }, ...rows])).toEqual([2, 3]);
+    expect(locate(note(2, 2), rows.filter((r) => r.t !== "new"))).toBeUndefined();
+  });
+
+  test("보낼 글: 경로와 줄, 부호 붙은 인용, 뺀 줄은 옛 번호라고 적는다", () => {
+    expect(rowSpan(rows.slice(0, 4))).toBe("1–3");
+    expect(rowSpan([rows[1]!])).toBe("−2");
+    const text = composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "!12" }, [note(1, 2), note(1, 1, "살려 줘")], "테스트도");
+    expect(text).toBe(
+      [
+        "머리말",
+        "Comments on the diff of branch fix/x against origin/main (!12). Each quotes the diff lines as I saw them: line number, + added / - deleted, text.",
+        "src/a.kt:2\n```\n2 - old\n2 + new\n```\n왜?",
+        "src/a.kt:2 (deleted lines, old numbering)\n```\n2 - old\n```\n살려 줘",
+        "Also:\n\n테스트도",
+      ].join("\n\n"),
+    );
+    expect(composeDiffPrompt("머리말", { base: "main" }, [], "설명해 줘")).toBe("머리말\n\n설명해 줘");
+    expect(composeDiffPrompt("머리말", { base: "main" }, [note(2, 2)], "/simplify 해 줘").startsWith("/simplify")).toBe(true);
+  });
+});
+
+describe("설명 속 코드 링크", () => {
+  const files = [file({ path: "x/Pool.kt", sha1: "c7f28f2e33558b055329e162b7567dffc75dc21d" }), file({ path: "Pool.kt", sha1: "1".repeat(40) })];
+  test("GitLab·GitHub·파일 보기 주소", () => {
+    expect(codeLink("https://g.example:443/a/b/-/merge_requests/1/diffs#c7f28f2e33558b055329e162b7567dffc75dc21d_56_64", files)).toEqual({ file: 0, o: 56, n: 64 });
+    expect(codeLink(`https://github.com/a/b/pull/1/files#diff-${"b".repeat(64)}R9`, files)).toEqual({ file: 0, n: 9 });
+    expect(codeLink("https://g.example/a/b/-/blob/feat/y/x/Pool.kt#L12", files)).toEqual({ file: 0, n: 12 });
+    expect(codeLink("https://g.example/a/b/-/issues/3", files)).toBeUndefined();
+    expect(codeLink("그냥 글", files)).toBeUndefined();
+  });
+});

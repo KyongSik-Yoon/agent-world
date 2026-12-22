@@ -11,6 +11,7 @@ describe("resolveGlobalShortcut", () => {
     expect(resolveGlobalShortcut({ code: "KeyD", key: "ㅇ", shiftKey: false })).toBe("seen");
     expect(resolveGlobalShortcut({ code: "KeyR", key: "ㄱ", shiftKey: false })).toBe("review");
     expect(resolveGlobalShortcut({ code: "KeyM", key: "ㅡ", shiftKey: false })).toBe("doc");
+    expect(resolveGlobalShortcut({ code: "KeyG", key: "ㅎ", shiftKey: false })).toBe("diff");
     expect(resolveGlobalShortcut({ code: "KeyA", key: "ㅁ", shiftKey: false })).toBe("reply");
     expect(resolveGlobalShortcut({ code: "Backquote", key: "Process", shiftKey: false })).toBe("terminal");
     expect(resolveGlobalShortcut({ code: "Slash", key: "/", shiftKey: false })).toBe("search");

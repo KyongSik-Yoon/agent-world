@@ -76,6 +76,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 - **Antigravity Artifacts** — Artifacts awaiting approval (`/artifact to review`) and research/audit reports open in the same reader with `Approve and proceed`, `Ask for changes`, and line comments.
 - **Review Reports (`desk-review`)** — After `/desk-review:simplify-review`, press `R` (`Read review`) to inspect open findings, fixes, and skipped cleanups on desktop or phone, check items, add notes, and click `Fix` to dispatch them back to the agent.
 - **Markdown Previews (`desk-look`)** — Markdown documents written or previewed by Claude get `Read` (`M`) in the status window with live reload and line-comment replies. Review, document, and artifact cards show age (`"3h ago"`) and can be dismissed with `×`.
+- **Read Changes (MR/PR review)** — `Read changes` (`G`) shows every file the agent's branch changed in one window: the file list or the MR description on the left, the diff on the right, and code links in the description jump to that line. Line comments use the same keys as the other readers (`J`/`K`, `Shift`, `C`, `I`); `N`/`P` hop between changes, `←`/`→` between files, `L` opens the whole file, and `V` marks it viewed. `Send comment` (`Ctrl+Enter`) sends the comments to the agent only — nothing is posted to GitLab or GitHub. Code comes from local git, so uncommitted edits show too; the description needs `glab` or `gh`.
 
 ### Build Workspaces, Worktrees & Usage Tracking
 
@@ -121,7 +122,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 | `R` | Read `desk-review` report | `T` | Cycle Day / Night theme |
 | `M` | Read `desk-look` document | `Esc` | Close active window / panel |
 | `A` | Read the last reply in a large view | `Alt`+`1`–`9` | Select the Nth agent in the roster, top to bottom |
-| `J` / `K` | Select the next / previous agent in the roster | | |
+| `J` / `K` | Select the next / previous agent in the roster | `G` | Read changes (branch diff & MR description) |
 
 Shortcuts are disabled while typing in an input or terminal.
 

@@ -25,6 +25,7 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
+import { noteEditor, noteRow } from "./line-notes.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -790,46 +791,28 @@ export class PlanReader {
   }
 
   private noteRow(c: LineNote): HTMLElement {
-    const del = h("button", { class: "btn icon", type: "button", title: t("댓글 지우기"), "aria-label": t("댓글 지우기") }, icon("trash"));
-    del.addEventListener("click", () => {
+    return noteRow(span(c), c.body, () => {
       const notes = this.draft().notes;
       const idx = notes.indexOf(c);
       if (idx >= 0) notes.splice(idx, 1);
       this.decorate();
       this.updateFoot();
     });
-    return h("div", { class: "plan-cmt" }, h("span", { class: "where" }, span(c)), h("span", { class: "say" }, c.body), del);
   }
 
   private pickRow(pick: { from: number; to: number }): HTMLElement {
-    const input = h("textarea", { class: "rv-note", rows: "1", placeholder: t("{lines} 줄에 댓글 — Enter 로 달기", { lines: span(pick) }), "aria-label": t("줄 댓글") });
-    const add = (): void => {
-      const body = input.value.trim();
-      if (!body) return;
-      const notes = this.draft().notes;
-      notes.push({ ...pick, body });
-      notes.sort((x, y) => x.to - y.to || x.from - y.from);
-      this.setPick(undefined);
-      this.updateFoot();
-    };
-    input.addEventListener("input", () => this.revealEdit());
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        add();
-      }
+    const row = noteEditor(span(pick), {
+      add: (body) => {
+        const notes = this.draft().notes;
+        notes.push({ ...pick, body });
+        notes.sort((x, y) => x.to - y.to || x.from - y.from);
+        this.setPick(undefined);
+        this.updateFoot();
+      },
+      cancel: () => this.setPick(undefined),
+      reveal: () => this.revealEdit(),
     });
-    const ok = h("button", { class: "btn primary", type: "button" }, t("달기"));
-    ok.addEventListener("click", add);
-    const cancel = h("button", { class: "btn", type: "button" }, t("취소"));
-    cancel.addEventListener("click", () => this.setPick(undefined));
-    const row = h("div", { class: "plan-cmt edit" }, input, ok, cancel);
     this.editRow = row;
-    // 키로 열면 커서가 화면 끝에 있을 수 있다 — 칸이 잘리지 않게 보이는 데까지만 굴린다.
-    queueMicrotask(() => {
-      input.focus({ preventScroll: true });
-      this.revealEdit();
-    });
     return row;
   }
 

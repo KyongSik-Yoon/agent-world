@@ -1,0 +1,323 @@
+// 변경 읽기 창(diff.ts)의 계산 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
+import type { DiffFile, DiffHunk } from "../shared/diff.ts";
+import { composeWithLeadingSlash } from "../shared/slash.ts";
+
+export type RowKind = "ctx" | "add" | "del";
+
+/** 화면의 한 줄. 옛 파일의 줄 번호(o)와 새 파일의 줄 번호(n) — 더한 줄에는 o 가, 뺀 줄에는 n 이 없다. */
+export interface Row {
+  k: RowKind;
+  o?: number;
+  n?: number;
+  t: string;
+  /** 짝이 되는 줄과 견주어 실제로 달라진 글자 범위([시작, 끝)). */
+  marks?: Array<[number, number]>;
+}
+
+/** 줄에 단 말. 줄 번호만 믿지 않고 단 때의 줄들을 함께 든다 — 코드가 바뀐 뒤에도 그 줄을 다시 찾고, 못 찾아도 무엇에 단 말인지 남는다. */
+export interface DiffNote {
+  path: string;
+  rows: Row[];
+  body: string;
+}
+
+/** 두 토막 사이에 접힌 줄들. 새 파일의 줄 범위(from–to, 끝 포함)이고, to 가 없으면 파일 끝까지다. */
+export interface Gap {
+  from: number;
+  to?: number;
+  /** 옛 줄 번호 = 새 줄 번호 + shift. */
+  shift: number;
+  /** 아래 토막의 둘레 이름(함수·클래스). */
+  head: string;
+}
+
+export function hunkRows(h: DiffHunk): Row[] {
+  let { o, n } = h;
+  const rows: Row[] = [];
+  for (const raw of h.lines) {
+    const t = raw.slice(1);
+    if (raw[0] === "+") rows.push({ k: "add", n: n++, t });
+    else if (raw[0] === "-") rows.push({ k: "del", o: o++, t });
+    else if (raw[0] !== "\\") rows.push({ k: "ctx", o: o++, n: n++, t });
+  }
+  markChanges(rows);
+  return rows;
+}
+
+/** 토막마다 그 위에 접힌 줄과, 마지막 토막 아래에 접힌 줄. 없는 자리는 undefined. 통째로 더하거나 뺀 파일에는 접힌 줄이 없다. */
+export function gapsOf(f: DiffFile): Array<Gap | undefined> {
+  if (f.status === "added" || f.status === "deleted" || f.hunks.length === 0) return [];
+  const out: Array<Gap | undefined> = [];
+  let next = 1;
+  let shift = 0;
+  let tail = 0;
+  for (const h of f.hunks) {
+    out.push(h.n > next ? { from: next, to: h.n - 1, shift: h.o - h.n, head: h.head } : undefined);
+    let adds = 0;
+    let dels = 0;
+    tail = 0;
+    for (const l of h.lines) {
+      if (l[0] === "\\") continue;
+      if (l[0] === "+") adds += 1;
+      else if (l[0] === "-") dels += 1;
+      tail = l[0] === " " ? tail + 1 : 0;
+    }
+    const size = h.lines.filter((l) => l[0] === " ").length;
+    next = h.n + size + adds;
+    shift = h.o + size + dels - next;
+  }
+  // 뒤따르는 문맥이 세 줄이 안 되면 파일이 거기서 끝난 것이다. 앞부분만 받은 파일의 뒤는 접힌 문맥이 아니라 받지 못한 변경이다.
+  out.push(tail >= 3 && !f.cut ? { from: next, shift, head: "" } : undefined);
+  return out;
+}
+
+// ── 줄 안에서 달라진 글자 ──────────────────────────────────────────────
+
+const WORD = /[\p{L}\p{N}_$]+|\s+|[^\p{L}\p{N}_$\s]/gu;
+const HANGUL = /[가-힣]/;
+const HANGUL_OR_SPACE = /[가-힣\s]/;
+/** 이만큼은 닮아야 고친 줄로 보고 글자를 견준다. 아니면 지우고 새로 쓴 줄이라 군데군데 칠하면 더 어지럽다. */
+const ALIKE = 0.5;
+
+const wordsOf = (t: string): string[] => t.match(WORD) ?? [];
+const solid = (words: readonly string[]): string[] => words.filter((w) => w.trim());
+const len = (words: readonly string[]): number => words.reduce((s, w) => s + w.length, 0);
+
+/**
+ * 두 줄이 닮은 정도(0–1): 함께 든 낱말의 글자 수와 개수를 반씩 본다. 글자만 세면 긴 이름 하나를 바꾼 짧은 줄이 남남이 되고, 개수만
+ * 세면 괄호·쉼표만 같은 줄이 짝이 된다. 빈칸은 치지 않는다 — 들여쓰기만 바뀐 줄은 같은 줄이다.
+ */
+function alike(a: readonly string[], b: readonly string[]): number {
+  const total = len(a) + len(b);
+  if (total === 0) return 0;
+  const left = new Map<string, number>();
+  for (const w of a) left.set(w, (left.get(w) ?? 0) + 1);
+  let common = 0;
+  let count = 0;
+  for (const w of b) {
+    const n = left.get(w) ?? 0;
+    if (n > 0) {
+      left.set(w, n - 1);
+      common += w.length;
+      count += 1;
+    }
+  }
+  return common / total + count / (a.length + b.length);
+}
+
+/** 이어진 뺀 줄들과 더한 줄들 가운데 고친 짝을 차례를 지키며 고른다(닮은 정도의 합이 가장 큰 짝맞춤). */
+function pairs(dels: readonly Row[], adds: readonly Row[]): Array<[Row, Row]> {
+  const a = dels.map((r) => solid(wordsOf(r.t)));
+  const b = adds.map((r) => solid(wordsOf(r.t)));
+  const n = a.length;
+  const m = b.length;
+  // 큰 덩어리를 통째로 갈아 쓴 것은 짝을 찾지 않는다 — 줄 수의 곱만큼 견주게 된다.
+  if (n * m > 2500) return [];
+  const w = m + 1;
+  const best = new Float64Array((n + 1) * w);
+  const sim = new Float64Array(n * m);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      const s = alike(a[i]!, b[j]!);
+      sim[i * m + j] = s;
+      const take = s >= ALIKE ? s + best[(i + 1) * w + j + 1]! : 0;
+      best[i * w + j] = Math.max(take, best[(i + 1) * w + j]!, best[i * w + j + 1]!);
+    }
+  }
+  const out: Array<[Row, Row]> = [];
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    const s = sim[i * m + j]!;
+    if (s >= ALIKE && best[i * w + j] === s + best[(i + 1) * w + j + 1]!) out.push([dels[i++]!, adds[j++]!]);
+    else if (best[i * w + j] === best[(i + 1) * w + j]) i += 1;
+    else j += 1;
+  }
+  return out;
+}
+
+/** 고친 두 줄에서 서로 다른 글자 범위. */
+export function wordDiff(x: string, y: string): { x: Array<[number, number]>; y: Array<[number, number]> } {
+  const a = wordsOf(x);
+  const b = wordsOf(y);
+  const out = { x: [] as Array<[number, number]>, y: [] as Array<[number, number]> };
+  if (a.length * b.length > 90_000) return out;
+  const w = b.length + 1;
+  const lcs = new Uint16Array((a.length + 1) * w);
+  for (let i = a.length - 1; i >= 0; i -= 1) for (let j = b.length - 1; j >= 0; j -= 1) lcs[i * w + j] = a[i] === b[j] ? lcs[(i + 1) * w + j + 1]! + 1 : Math.max(lcs[(i + 1) * w + j]!, lcs[i * w + j + 1]!);
+
+  let i = 0;
+  let j = 0;
+  let xi = 0;
+  let yj = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      xi += a[i++]!.length;
+      yj += b[j++]!.length;
+      continue;
+    }
+    const [x0, y0] = [xi, yj];
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i] === b[j]) break;
+      if (j >= b.length || (i < a.length && lcs[(i + 1) * w + j]! >= lcs[i * w + j + 1]!)) xi += a[i++]!.length;
+      else yj += b[j++]!.length;
+    }
+    // 우리말은 낱말에 조사가 붙어 있다 — '스레드에서'와 '코루틴에서'는 앞쪽만 다르다. 앞뒤로 같은 한글은 칠하지 않는다.
+    // 들여쓰기도 앞에서부터 같은 만큼은 뺀다 — 네 칸 더 들여 쓴 줄은 그 네 칸만 칠한다.
+    let [s, xe, ye] = [0, xi, yj];
+    while (x0 + s < xe && y0 + s < ye && x[x0 + s] === y[y0 + s] && HANGUL_OR_SPACE.test(x[x0 + s]!)) s += 1;
+    while (xe > x0 + s && ye > y0 + s && x[xe - 1] === y[ye - 1] && HANGUL.test(x[xe - 1]!)) {
+      xe -= 1;
+      ye -= 1;
+    }
+    push(out.x, x, x0 + s, xe);
+    push(out.y, y, y0 + s, ye);
+  }
+  return out;
+}
+
+/** 범위를 잇는다. 사이에 빈칸만 있으면 한 덩어리로 — 낱말마다 끊어 칠하면 얼룩덜룩하다. */
+function push(to: Array<[number, number]>, text: string, from: number, end: number): void {
+  // 끝에 묻어 온 빈칸은 뺀다. 빈칸만 달라졌으면(들여쓰기) 그대로 둔다.
+  if (text.slice(from, end).trim()) {
+    while (/\s/.test(text[from]!)) from += 1;
+    while (/\s/.test(text[end - 1]!)) end -= 1;
+  }
+  if (end <= from) return;
+  const last = to.at(-1);
+  if (last && !text.slice(last[1], from).trim()) last[1] = end;
+  else to.push([from, end]);
+}
+
+/** 이어진 뺀 줄·더한 줄 덩어리마다 고친 짝을 찾아 달라진 글자를 적는다. */
+export function markChanges(rows: Row[]): void {
+  for (let i = 0; i < rows.length; ) {
+    if (rows[i]!.k !== "del") {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < rows.length && rows[j]!.k === "del") j += 1;
+    let e = j;
+    while (e < rows.length && rows[e]!.k === "add") e += 1;
+    if (e > j) {
+      for (const [d, a] of pairs(rows.slice(i, j), rows.slice(j, e))) {
+        const m = wordDiff(d.t, a.t);
+        if (m.x.length) d.marks = m.x;
+        if (m.y.length) a.marks = m.y;
+      }
+    }
+    i = e;
+  }
+}
+
+/** 여러 줄 주석의 한가운데서 시작한 토막인지 — 여는 표시 없이 닫는 표시가 먼저 나오면 그렇다. */
+export function opensInComment(rows: readonly Row[]): boolean {
+  for (const r of rows) {
+    const close = r.t.indexOf("*/");
+    const open = r.t.indexOf("/*");
+    if (close >= 0 && (open < 0 || close < open)) return true;
+    if (open >= 0) return false;
+  }
+  return false;
+}
+
+/** 줄 앞 빈칸의 폭(칸). 접힌 줄을 그만큼 들여 이어 적어야 어디까지가 한 줄인지 보인다. */
+export function indentOf(text: string): number {
+  let n = 0;
+  for (const ch of text) {
+    if (ch === "\t") n += 4;
+    else if (ch === " ") n += 1;
+    else break;
+  }
+  return Math.min(n, 24);
+}
+
+// ── 댓글 ─────────────────────────────────────────────────────────────
+
+const same = (a: Row, b: Row): boolean => a.k === b.k && a.t === b.t;
+const near = (a: Row, b: Row): number => (a.n !== undefined && b.n !== undefined ? Math.abs(a.n - b.n) : a.o !== undefined && b.o !== undefined ? Math.abs(a.o - b.o) : 1e9);
+
+/** 댓글이 달린 줄들이 지금 어디 있는지([처음, 끝] 차례). 같은 글이 여럿이면 단 때의 줄 번호에서 가장 가까운 것. 없으면 undefined. */
+export function locate(note: DiffNote, rows: readonly Row[]): [number, number] | undefined {
+  const want = note.rows;
+  let best: [number, number] | undefined;
+  let gap = Infinity;
+  for (let i = 0; i + want.length <= rows.length; i += 1) {
+    if (!same(rows[i]!, want[0]!) || !want.every((r, k) => same(rows[i + k]!, r))) continue;
+    const d = near(rows[i]!, want[0]!);
+    if (d < gap) {
+      gap = d;
+      best = [i, i + want.length - 1];
+    }
+  }
+  return best;
+}
+
+/** 줄 범위를 글로. 새 파일의 줄 번호를 쓰고, 뺀 줄에만 단 것이면 옛 번호 앞에 − 를 붙인다. */
+export function rowSpan(rows: readonly Row[]): string {
+  const ns = rows.flatMap((r) => r.n ?? []);
+  const nums = ns.length ? ns : rows.flatMap((r) => r.o ?? []);
+  const [a, b] = [nums[0], nums.at(-1)];
+  return `${ns.length ? "" : "−"}${a}${a === b ? "" : `–${b}`}`;
+}
+
+const SIGN: Record<RowKind, string> = { ctx: " ", add: "+", del: "-" };
+
+/** 댓글 하나: 경로:줄, 울타리 친 줄들(번호·부호 붙임), 댓글. */
+function block(note: DiffNote): string {
+  const width = Math.max(...note.rows.map((r) => String(r.n ?? r.o ?? "").length));
+  const quoted: string[] = [];
+  let prev: Row | undefined;
+  for (const r of note.rows) {
+    // 접힌 줄을 건너 고른 범위다.
+    if (prev?.n !== undefined && r.n !== undefined && r.n > prev.n + 1) quoted.push(`${" ".repeat(width)}   ⋮`);
+    quoted.push(`${String(r.n ?? r.o ?? "").padStart(width)} ${SIGN[r.k]} ${r.t}`.trimEnd());
+    prev = r;
+  }
+  const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((x) => x.length)));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  const gone = note.rows.every((r) => r.k === "del");
+  return `${note.path}:${rowSpan(note.rows).replace("−", "")}${gone ? " (deleted lines, old numbering)" : ""}\n${fence}\n${quoted.join("\n")}\n${fence}\n${note.body}`;
+}
+
+/** 줄 댓글과 덧붙인 말을 에이전트에게 보낼 지시로 엮는다. 덧붙인 말이 `/스킬` 로 시작하면 그것을 맨 앞에 둔다. */
+export function composeDiffPrompt(head: string, about: { branch?: string; base: string; mr?: string }, notes: readonly DiffNote[], extra: string): string {
+  const wish = extra.trim();
+  const where = `Comments on the diff of ${about.branch ? `branch ${about.branch}` : "HEAD"} against ${about.base}${about.mr ? ` (${about.mr})` : ""}. Each quotes the diff lines as I saw them: line number, + added / - deleted, text.`;
+  const context = notes.length ? [head, where, ...notes.map(block)].join("\n\n") : head;
+  if (!wish) return context;
+  return composeWithLeadingSlash(wish, context, "Also:") ?? `${context}\n\n${notes.length ? "Also:\n\n" : ""}${wish}`;
+}
+
+// ── MR 설명 속의 코드 링크 ─────────────────────────────────────────────
+
+/** 설명의 링크가 이 변경의 어느 파일·줄을 가리키는지. 바깥 링크면 undefined. */
+export function codeLink(href: string, files: readonly DiffFile[]): { file: number; o?: number; n?: number } | undefined {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return undefined;
+  }
+  const num = (s: string | undefined): number | undefined => (s ? Number(s) || undefined : undefined);
+  const hash = decodeURIComponent(url.hash.slice(1));
+  // GitLab 의 변경 탭: #<경로의 SHA-1>_<옛 줄>_<새 줄>. 앞에 diff-content- 가 붙기도 한다.
+  const lab = /(?:^|-)([0-9a-f]{40})(?:_(\d+)_(\d+))?/.exec(hash);
+  // GitHub 의 파일 탭: #diff-<경로의 SHA-256>R12 (L 은 옛 쪽).
+  const hub = /^diff-([0-9a-f]{64})(?:([LR])(\d+))?/.exec(hash);
+  if (hub) {
+    const file = files.findIndex((f) => f.sha256 === hub[1]);
+    return file < 0 ? undefined : { file, ...(hub[2] === "L" ? { o: num(hub[3]) } : { n: num(hub[3]) }) };
+  }
+  if (lab) {
+    const file = files.findIndex((f) => f.sha1 === lab[1]);
+    return file < 0 ? undefined : { file, o: num(lab[2]), n: num(lab[3]) };
+  }
+  // 파일 보기: …/blob/<가지>/<경로>#L12. 가지 이름에 / 가 들 수 있어 경로의 끝으로 맞춘다.
+  const path = decodeURIComponent(url.pathname);
+  if (!/\/blob\//.test(path)) return undefined;
+  let file = -1;
+  files.forEach((f, i) => {
+    if (path.endsWith(`/${f.path}`) && (file < 0 || f.path.length > files[file]!.path.length)) file = i;
+  });
+  return file < 0 ? undefined : { file, n: num(/^L(\d+)/.exec(hash)?.[1]) };
+}

@@ -6,7 +6,7 @@ import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
 import { type Action, workspaceKey } from "./detail.ts";
 import { STATUS_VAR, h, icon, store, stored } from "./dom.ts";
-import { STATUS_LABEL, bubbleText, fileSize, needsAttention } from "./format.ts";
+import { STATUS_LABEL, bubbleText, fileSize, inRepo, needsAttention } from "./format.ts";
 import { Hud } from "./hud.ts";
 import { lang, localizeStatic, t, setLang } from "./i18n.ts";
 import { acceptKey, key, withKey } from "./key.ts";
@@ -14,6 +14,7 @@ import { keepReplyKey } from "./replykey.ts";
 import { setSolo } from "./beat.ts";
 import { setRosterVisible } from "./logos.ts";
 import { swipeToClose } from "./sheet.ts";
+import { DiffReader } from "./diff.ts";
 import { PlanReader } from "./plan.ts";
 import { FilePreviewModal } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
@@ -43,6 +44,7 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [kbd("C"), " ", t("말 걸기")],
     [kbd("`"), " ", t("터미널")],
     [kbd("D"), " ", t("확인 완료")],
+    [kbd("G"), " ", t("변경 읽기")],
     [kbd("B"), " ", t("집 짓기")],
     [kbd("Enter"), " ", t("herdr 로")],
     [kbd("Esc"), " ", t("닫기")],
@@ -126,6 +128,18 @@ reviewReader.onSend = async (a, text) => {
   hud.toast(t("고칠 항목을 보냈습니다"), a.title, "var(--accent)");
   hud.trackSent(a.paneId, text, was);
 };
+
+// 이 브랜치가 바꾼 것을 읽고 줄 댓글로 묻는 창. 보내도 열어 두므로, 보냈다는 것은 창 안에서 알린다.
+const diffReader = new DiffReader();
+diffReader.onClose = () => terminal.focus();
+diffReader.canSend = () => hud.latest?.control === true;
+diffReader.onSend = async (a, text) => {
+  if (!a.paneId) throw new Error(t("이 세션은 herdr 밖에서 돌아 지시를 보낼 pane 이 없습니다."));
+  const was = hud.latest?.agents.find((x) => x.paneId === a.paneId);
+  await post("/api/prompt", { paneId: a.paneId, text });
+  hud.trackSent(a.paneId, text, was);
+};
+diffReader.onReply = (a) => planReader.open(a, "reply");
 
 // 마우스·손가락으로 누른 단추에는 초점을 남기지 않는다. 첫 화면은 단축키로 쓰는 화면이라, 초점이 남으면 다음 키에 그 단추에
 // 초점 테두리가 잔영처럼 뜨고 Enter 가 그 단추를 다시 누른다. Tab 으로 옮긴 초점과 키로 누른 것(detail 0)은 그대로 두고,
@@ -343,6 +357,9 @@ function act(action: Action): void {
       break;
     case "reply":
       planReader.open(action.agent, "reply");
+      break;
+    case "diff":
+      diffReader.open(action.agent);
       break;
     case "reply-files":
       filePreview.openList(action.agent);
@@ -716,6 +733,7 @@ function applyVisual(snapshot: WorldSnapshot): void {
   }
   planReader.sync(snapshot.agents);
   reviewReader.sync(snapshot.agents);
+  diffReader.sync(snapshot.agents);
   builder.observe(snapshot);
   restoreView(snapshot);
   selectWanted(snapshot);
@@ -1248,6 +1266,11 @@ window.addEventListener("keydown", (e) => {
     case "doc": {
       const a = hud.selected;
       if (a?.doc && a.status !== "blocked") planReader.open(a, "doc");
+      break;
+    }
+    case "diff": {
+      const a = hud.selected;
+      if (a && hud.latest && inRepo(a, hud.latest)) diffReader.open(a);
       break;
     }
     case "reply": {

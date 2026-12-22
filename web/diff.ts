@@ -1,0 +1,1367 @@
+// 이 에이전트의 브랜치가 바꾼 것을 읽고, 줄에 댓글을 달아 그 에이전트에게 묻거나 고치게 하는 창.
+//
+// 코드 리뷰를 GitLab 창과 월드를 오가며 하던 것을 한 창으로 모은다. 왼쪽 칸에 파일 목록이나 MR 설명, 오른쪽에 바뀐 코드가 있고,
+// 설명 속의 코드 링크는 오른쪽에서 그 줄로 간다. 댓글은 GitLab 에 남기지 않는다 — 모아서 지시 하나로 에이전트에게 보낸다.
+//
+// 손놀림은 크게 보기 창(plan.ts)의 줄 보기와 같게 둔다: J/K·화살표로 커서, Shift 로 범위, C·Enter·더블클릭·줄 번호로 댓글, I 로 글 칸,
+// Ctrl+Enter 로 보내기, L 로 보기 바꾸기(여기서는 바뀐 곳만 ↔ 파일 전체). 여기에 변경을 훑는 키만 보탠다: N/P 다음·이전 변경,
+// ←/→ 파일(파일 미리보기와 같다), V 봤음(다음 파일로), S 왼쪽 칸 바꾸기.
+//
+// 보내도 창은 닫지 않는다. 읽던 자리에서 답을 기다리다가, 답이 오면 그 자리에서 열어 보고(A) 이어서 읽는다. 읽는 동안 코드가
+// 바뀌어도 저절로 바꿔 그리지 않는다 — 읽던 줄이 눈앞에서 움직인다. 바뀌었다고만 알리고, 누르면(R) 새로 그린다.
+import type { DiffFile, DiffView, MrAnswer } from "../shared/diff.ts";
+import { parseLeadingSlash } from "../shared/slash.ts";
+import type { AgentView } from "../shared/types.ts";
+import { get } from "./api.ts";
+import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, opensInComment, rowSpan } from "./diff-text.ts";
+import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { type HighlightLang, createHighlightState, langOfExt, tokenizeLine } from "./highlight.ts";
+import { t } from "./i18n.ts";
+import { noteEditor, noteRow } from "./line-notes.ts";
+import { SkillPicker, supportsSkills } from "./skills.ts";
+
+/** 화면에 그린 줄 하나. 접힌 줄을 펼쳐 다시 그려도 이 개체는 그대로라, 커서와 고른 범위가 자리를 잃지 않는다. */
+interface Line {
+  r: Row;
+  u: FileUi;
+  i: number;
+  el: HTMLElement;
+}
+
+interface FileUi {
+  f: DiffFile;
+  i: number;
+  lang: HighlightLang;
+  el: HTMLElement;
+  /** 자리를 잃은 댓글과 코드가 드는 곳. */
+  lost: HTMLElement;
+  code: HTMLElement;
+  fold: HTMLButtonElement;
+  whole: HTMLButtonElement | undefined;
+  viewed: HTMLInputElement;
+  item: HTMLButtonElement;
+  badge: HTMLElement;
+  /** 위에서부터 차례로: 그린 줄들, 또는 접힌 자리. */
+  parts: Array<Line[] | Gap>;
+  lines: Line[];
+  drawn: boolean;
+  folded: boolean;
+  /** L 로 파일 전체를 편 상태. */
+  full: boolean;
+}
+
+/** 한 브랜치를 읽으며 적던 것. 새로고침해도 남게 이 기기에 적어 둔다 — 큰 변경은 한자리에서 다 읽지 못한다. */
+interface Draft {
+  at: number;
+  text: string;
+  notes: DiffNote[];
+  /** 봤다고 표시한 파일과 그때의 지문. 그 뒤로 고쳐지면 지문이 달라 저절로 풀린다. */
+  seen: Record<string, string>;
+}
+
+const DRAFTS_KEY = "agent-world.diff-drafts";
+const SIDE_KEY = "agent-world.diff-side";
+const MAX_DRAFTS = 20;
+/** 이보다 긴 파일과, 앞에서부터 세어 이만큼을 넘긴 뒤의 파일은 접어 둔다. */
+const FOLD_ROWS = 1200;
+const FOLD_TOTAL = 12_000;
+/** 한 번에 그리는 줄 수. 나머지는 이어서 나눠 그린다. */
+const DRAW_ROWS = 600;
+/** 화면 밖 파일의 높이를 어림하는 한 줄의 높이. */
+const LINE_PX = 21;
+/** 접힌 줄이 이만큼까지면 한 번에, 넘으면 STEP 줄씩 편다. */
+const GAP_ALL = 60;
+const GAP_STEP = 30;
+const GAP_MAX = 6000;
+/** 창이 열린 동안 코드가 바뀌었는지 다시 묻는 가장 짧은 간격. */
+const CHECK_MS = 3000;
+/** 사람이 읽으라고 쓴 것이 아닌 파일. */
+const GENERATED = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|gradle\.lockfile|[^/]+\.min\.(?:js|css)|[^/]+\.map)$/;
+
+const isGap = (p: Line[] | Gap): p is Gap => !Array.isArray(p);
+
+export class DiffReader {
+  private dlg: HTMLDialogElement | undefined;
+  private main!: HTMLElement;
+  private list!: HTMLElement;
+  private about!: HTMLElement;
+  private sub!: HTMLElement;
+  private bar!: HTMLElement;
+  private mrLink!: HTMLAnchorElement;
+  private tabs!: Record<"files" | "about" | "code", HTMLButtonElement>;
+  private ui: { note: HTMLTextAreaElement; send: HTMLButtonElement; count: HTMLButtonElement; slash: HTMLElement; error: HTMLElement } | undefined;
+  private skills: SkillPicker | undefined;
+
+  private agent: AgentView | undefined;
+  private canComment = false;
+  private view: DiffView | undefined;
+  /** 읽는 사이 바뀐 새 판 — 누를 때까지 들고만 있는다. */
+  private next: DiffView | undefined;
+  private mr: MrAnswer | undefined;
+  private files: FileUi[] = [];
+  private current: FileUi | undefined;
+  /** 키나 목록으로 고른 파일과 그때의 스크롤 자리. 짧은 파일은 끝까지 굴려도 맨 위에 오지 않아, 굴린 자리만으로는 고른 파일을 알 수 없다. */
+  private aim: { u: FileUi; top: number } | undefined;
+  private drawTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private cur: Line | undefined;
+  private anchor: Line | undefined;
+  private painted: HTMLElement[] = [];
+  private pick: { a: Line; b: Line } | undefined;
+  private onEls: HTMLElement[] = [];
+  private cmtEls: HTMLElement[] = [];
+  private lostTop: HTMLElement | undefined;
+  private editRow: HTMLElement | undefined;
+  private lastNote = -1;
+
+  private drafts: Record<string, Draft> | undefined;
+  private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private sending = false;
+  /** 보낸 뒤의 답을 기다린다: 그때의 마지막 응답. */
+  private asked: { reply: string | undefined; started: boolean } | undefined;
+  private checkedAt = 0;
+  private checkedLog: number | undefined;
+  private checkTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onClose: (() => void) | undefined;
+  canSend: () => boolean = () => false;
+  /** 지시를 보낸다. 닿지 않으면 던진다 — 적던 것은 그대로 둔다. */
+  onSend: ((a: AgentView, text: string) => Promise<void>) | undefined;
+  /** 마지막 응답을 이 창 위에 연다. */
+  onReply: ((a: AgentView) => void) | undefined;
+
+  get isOpen(): boolean {
+    return this.dlg !== undefined;
+  }
+
+  open(a: AgentView): void {
+    this.dlg?.close();
+    this.agent = a;
+    this.view = this.next = this.mr = this.asked = this.current = this.aim = undefined;
+    this.files = [];
+    this.sending = false;
+    this.lastNote = -1;
+    this.checkedAt = Date.now();
+    this.checkedLog = a.logUpdatedAt;
+    this.resetMarks();
+    this.canComment = this.canSend() && this.onSend !== undefined && a.paneId !== undefined;
+
+    const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
+    const reload = h("button", { class: "btn icon", type: "button", title: t("변경을 다시 읽습니다 (R)"), "aria-label": t("다시 읽기") }, icon("refresh"));
+    this.mrLink = h("a", { class: "btn df-mr", target: "_blank", rel: "noreferrer", hidden: "" });
+    this.sub = h("span", {}, t("변경을 읽는 중…"));
+    const keys = h("span", { class: "plan-keys" }, this.canComment ? t("더블클릭 댓글 · J K 이동 · C 댓글 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명 · I 글 칸") : t("J K 이동 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명"));
+    const head = h("header", {}, icon("diff"), h("div", { class: "names" }, h("b", {}, t("변경 — {title}", { title: a.title })), h("div", { class: "sub" }, this.sub, keys)), this.mrLink, reload, close);
+
+    const tab = (key: "files" | "about" | "code", label: string): HTMLButtonElement => {
+      const b = h("button", { type: "button", role: "tab", class: `df-tab ${key}` }, label);
+      b.addEventListener("click", () => this.show(key));
+      return b;
+    };
+    this.tabs = { files: tab("files", t("파일")), about: tab("about", t("설명")), code: tab("code", t("코드")) };
+    const tabs = h("div", { class: "df-tabs", role: "tablist" }, this.tabs.files, this.tabs.about, this.tabs.code);
+    this.list = h("nav", { class: "df-list", "aria-label": t("바뀐 파일") });
+    this.about = h("div", { class: "prose df-about" }, h("p", { class: "plan-wait" }, t("MR 설명을 읽는 중…")));
+    this.main = h("div", { class: "df-main", tabindex: "-1" }, h("p", { class: "plan-wait" }, t("변경을 읽는 중…")));
+    this.bar = h("div", { class: "df-bar", role: "status", hidden: "" });
+    const dlg = h("dialog", { class: "dlg plan-dlg df-dlg", "aria-label": t("변경 읽기") }, head, h("div", { class: "df-grid" }, tabs, this.list, this.about, this.main), this.bar);
+    dlg.append(this.canComment ? this.footer(a) : h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
+    this.dlg = dlg;
+    this.show(stored(SIDE_KEY) === "about" ? "about" : "files");
+    this.show("code");
+
+    close.addEventListener("click", () => dlg.close());
+    reload.addEventListener("click", () => this.reload());
+    // 창 밖(뒤 배경)을 누르면 닫는다.
+    dlg.addEventListener("click", (e) => {
+      if (e.target !== dlg) return;
+      const box = dlg.getBoundingClientRect();
+      if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
+    });
+    // 이 안에서 누른 키는 월드의 단축키도, 터미널로 가는 입력도 아니다.
+    dlg.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      this.onKey(e);
+    });
+    // 스킬 목록이나 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
+    dlg.addEventListener("cancel", (e) => {
+      if (this.skills?.isOpen) {
+        e.preventDefault();
+        this.skills.close();
+      } else if (this.pick) {
+        e.preventDefault();
+        this.setPick(undefined);
+      }
+    });
+    this.bindMain(this.main);
+    this.about.addEventListener("click", (e) => this.onAboutClick(e));
+    this.main.addEventListener("scroll", () => this.follow(), { passive: true });
+
+    // 휴대폰 자판이 올라오면 코드 칸이 줄어든다 — 적던 댓글 칸이 가려지지 않게 다시 굴린다(plan.ts 와 같다).
+    const stop = new AbortController();
+    let lastH = 0;
+    const ro = new ResizeObserver(([entry]) => {
+      const now = entry?.contentRect.height ?? 0;
+      if (lastH > 0 && now < lastH - 1) this.revealEdit();
+      lastH = now;
+    });
+    ro.observe(this.main);
+    visualViewport?.addEventListener(
+      "resize",
+      () => {
+        const vv = visualViewport!;
+        dlg.style.maxHeight = Math.abs(vv.scale - 1) < 0.01 && vv.height < innerHeight - 1 ? `${Math.floor(vv.height)}px` : "";
+      },
+      { signal: stop.signal },
+    );
+    dlg.addEventListener("close", () => {
+      stop.abort();
+      ro.disconnect();
+      dlg.remove();
+      if (this.dlg !== dlg) return;
+      clearTimeout(this.drawTimer);
+      clearTimeout(this.checkTimer);
+      this.checkTimer = undefined;
+      this.save();
+      this.skills?.close();
+      this.skills = this.ui = this.dlg = this.agent = this.view = this.next = this.current = undefined;
+      this.files = [];
+      this.resetMarks();
+      this.onClose?.();
+    });
+    document.body.append(dlg);
+    dlg.showModal();
+    this.main.focus();
+    this.load();
+    this.loadMr(false);
+  }
+
+  /** 새 스냅샷에 맞춘다: 에이전트가 사라졌으면 닫고, 로그가 움직였으면 코드도 바뀌었는지 묻고, 기다리던 답이 왔는지 본다. */
+  sync(agents: readonly AgentView[]): void {
+    if (!this.dlg || !this.agent) return;
+    const a = agents.find((x) => x.id === this.agent!.id);
+    if (!a) return this.dlg.close();
+    this.agent = a;
+    if (this.asked && !this.asked.started && (a.status === "working" || a.lastReply !== this.asked.reply)) this.asked.started = true;
+    this.updateBar();
+    if (a.logUpdatedAt === this.checkedLog || !this.view || this.checkTimer !== undefined) return;
+    this.checkTimer = setTimeout(
+      () => {
+        this.checkTimer = undefined;
+        this.check();
+      },
+      Math.max(0, this.checkedAt + CHECK_MS - Date.now()),
+    );
+  }
+
+  // ── 받아 오기 ──────────────────────────────────────────────────────
+
+  private query(extra: Record<string, string> = {}): string {
+    return new URLSearchParams({ agent: this.agent?.id ?? "", ...extra }).toString();
+  }
+
+  private load(): void {
+    const dlg = this.dlg;
+    void get<DiffView>(`/api/diff?${this.query()}`)
+      .then((view) => {
+        if (this.dlg !== dlg) return;
+        this.apply(view);
+        // 견줄 곳은 MR 의 대상 브랜치가 정한다. 설명이 먼저 왔으면 이 판은 이미 그것과 견준 것일 수도, 아닐 수도 있다.
+        this.matchTarget();
+      })
+      .catch((e: Error) => {
+        if (this.dlg !== dlg || this.view) return;
+        this.sub.textContent = "";
+        this.main.replaceChildren(h("p", { class: "plan-wait" }, t("변경을 읽지 못했습니다."), " ", e.message));
+      });
+  }
+
+  private loadMr(fresh: boolean): void {
+    const dlg = this.dlg;
+    void get<MrAnswer>(`/api/diff/mr?${this.query(fresh ? { fresh: "1" } : {})}`)
+      .catch((): MrAnswer => ({ why: "failed" }))
+      .then((mr) => {
+        if (this.dlg !== dlg) return;
+        this.mr = mr;
+        this.renderAbout();
+        this.matchTarget();
+      });
+  }
+
+  /** 처음 판은 MR 을 모른 채 기본 브랜치와 견준 것이다 — MR 의 대상이 다른 브랜치면(쌓아 올린 MR) 다시 읽는다. */
+  private matched = "";
+  private matchTarget(): void {
+    const { view, mr } = this;
+    const target = mr?.mr?.target;
+    if (!view || !target || view.base === target || view.base.endsWith(`/${target}`)) return;
+    const key = `${view.sig}:${target}`;
+    // 그 브랜치를 받아 둔 적이 없으면 다시 읽어도 같다. 되풀이하지 않는다.
+    if (this.matched === key) return;
+    this.matched = key;
+    this.load();
+  }
+
+  private check(): void {
+    const dlg = this.dlg;
+    const have = (this.next ?? this.view)?.sig;
+    if (!dlg || !have) return;
+    this.checkedAt = Date.now();
+    this.checkedLog = this.agent?.logUpdatedAt;
+    void get<DiffView | { same: true }>(`/api/diff?${this.query({ have })}`)
+      .then((got) => {
+        if (this.dlg !== dlg || "same" in got) return;
+        // 고쳤다가 되돌렸으면 새로 볼 것이 없다.
+        this.next = got.sig === this.view?.sig ? undefined : got;
+        this.updateBar();
+      })
+      .catch(() => {});
+  }
+
+  private reload(): void {
+    if (this.next) this.apply(this.next);
+    else this.load();
+    this.loadMr(true);
+  }
+
+  // ── 그리기 ─────────────────────────────────────────────────────────
+
+  private resetMarks(): void {
+    this.cur = this.anchor = this.pick = this.editRow = this.lostTop = undefined;
+    this.painted = [];
+    this.onEls = [];
+    this.cmtEls = [];
+  }
+
+  /** 새 판을 그린다. 다시 그리는 것이면 읽던 줄이 같은 높이에 오게 한다. */
+  private apply(view: DiffView): void {
+    if (this.view?.sig === view.sig && this.view.base === view.base) {
+      this.next = undefined;
+      return this.updateBar();
+    }
+    const again = this.view !== undefined;
+    const top = this.firstVisible();
+    const mark = again && top ? { path: top.u.f.path, row: top.r, dy: top.el.getBoundingClientRect().top } : undefined;
+    const folds = new Map(this.files.map((u) => [u.f.path, { folded: u.folded, hash: u.f.hash }]));
+    clearTimeout(this.drawTimer);
+    this.resetMarks();
+    this.view = view;
+    this.next = undefined;
+    this.current = this.aim = undefined;
+
+    const adds = view.files.reduce((s, f) => s + f.add, 0);
+    const dels = view.files.reduce((s, f) => s + f.del, 0);
+    this.sub.replaceChildren(h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
+    this.tabs.files.replaceChildren(t("파일"), h("b", {}, String(view.files.length)));
+
+    const seen = this.draft()?.seen ?? {};
+    let total = 0;
+    this.files = view.files.map((f, i) => {
+      const u = this.fileUi(f, i);
+      const size = f.hunks.reduce((s, x) => s + x.lines.length, 0);
+      total += size;
+      const was = folds.get(f.path);
+      u.viewed.checked = seen[f.path] === f.hash;
+      u.folded = was && was.hash === f.hash ? was.folded : u.viewed.checked || size > FOLD_ROWS || total > FOLD_TOTAL || GENERATED.test(f.path);
+      return u;
+    });
+    this.list.replaceChildren(...this.files.map((u) => u.item));
+    if (this.files.length === 0) this.main.replaceChildren(h("p", { class: "plan-wait" }, t("{base} 와 견주어 바뀐 것이 없습니다.", { base: view.base })));
+    else this.main.replaceChildren(...this.files.map((u) => u.el));
+    if (view.cut) this.main.append(h("p", { class: "plan-wait" }, t("변경이 너무 커서 뒤쪽 파일은 싣지 못했습니다.")));
+    for (const u of this.files) this.syncFile(u);
+    if (this.ui) {
+      const d = this.draft();
+      if (d && this.ui.note.value !== d.text) this.ui.note.value = d.text;
+    }
+
+    const at = mark ? this.files.find((u) => u.f.path === mark.path) : undefined;
+    this.drawSome(at);
+    if (at && mark) {
+      const i = locate({ path: mark.path, rows: [mark.row], body: "" }, at.lines.map((l) => l.r))?.[0];
+      const el = i === undefined ? at.el : at.lines[i]!.el;
+      this.main.scrollTop += el.getBoundingClientRect().top - (i === undefined ? this.main.getBoundingClientRect().top : mark.dy);
+    } else this.main.scrollTop = 0;
+    this.renderAbout();
+    this.decorate();
+    this.follow();
+    this.updateBar();
+    this.updateFoot();
+  }
+
+  /** 접지 않은 파일을 앞에서부터 그린다. 큰 변경이 창을 멈추지 않게 나눠 그리되, 찾기(Ctrl+F)가 닿도록 끝까지 다 그린다. */
+  private drawSome(first?: FileUi): void {
+    if (first && !first.folded) this.draw(first);
+    let rows = 0;
+    for (const u of this.files) {
+      if (u.drawn || u.folded) continue;
+      if (rows > DRAW_ROWS) {
+        this.drawTimer = setTimeout(() => {
+          this.drawSome();
+          this.decorate();
+        }, 0);
+        return;
+      }
+      // 읽던 자리 위에 그려 넣어 높이가 늘면 그만큼 굴려 자리를 지킨다(브라우저의 스크롤 고정이 해 준다).
+      this.draw(u);
+      rows += u.lines.length;
+    }
+  }
+
+  private fileUi(f: DiffFile, i: number): FileUi {
+    const cut = f.path.lastIndexOf("/") + 1;
+    const name = f.path.slice(cut);
+    const badge = h("span", { class: "df-notes", hidden: "" });
+    const state = f.status === "added" ? t("새 파일") : f.status === "deleted" ? t("지움") : f.status === "renamed" ? t("이름 바뀜") : "";
+    const item = h("button", { class: `df-item ${f.status}`, type: "button", title: f.path }, h("span", { class: "nm" }, name), badge, h("span", { class: "ct" }, ...counts(f.add, f.del)), h("span", { class: "dir" }, h("bdi", {}, f.path.slice(0, Math.max(0, cut - 1)))));
+    const fold = h("button", { class: "btn icon df-fold", type: "button" }, icon("chevron"));
+    const viewed = h("input", { type: "checkbox" });
+    const canWhole = gapsOf(f).some((g) => g !== undefined);
+    const whole = canWhole ? h("button", { class: "btn df-whole", type: "button", "aria-pressed": "false", title: t("바뀐 곳만 보기와 파일 전체 보기를 오갑니다 (L)") }, icon("tall"), h("span", {}, t("파일 전체"))) : undefined;
+    const head = h(
+      "header",
+      { class: "df-head" },
+      fold,
+      h("div", { class: "df-path", title: f.old ? `${f.old} → ${f.path}` : f.path }, h("span", { class: "dir" }, h("bdi", {}, f.path.slice(0, cut))), h("b", {}, name), f.old ? h("span", { class: "was" }, t("전: {name}", { name: f.old })) : null),
+      state ? h("span", { class: `df-chip ${f.status}` }, state) : null,
+      f.dirty ? h("span", { class: "df-chip", title: t("아직 커밋하지 않은 고침이 들어 있습니다 — MR 에는 아직 없습니다") }, t("커밋 전")) : null,
+      h("span", { class: "ct" }, ...counts(f.add, f.del)),
+      whole,
+      h("label", { class: "df-seen", title: t("봤다고 표시하고 접습니다. 뒤에 고쳐지면 표시가 풀립니다 (V)") }, viewed, h("span", {}, t("봤음"))),
+    );
+    const lost = h("div", { class: "df-lost" });
+    const code = h("div", { class: "df-code" });
+    const el = h("section", { class: "df-file", "data-f": String(i), "aria-label": f.path }, head, lost, code);
+    const u: FileUi = { f, i, lang: langOfExt(/\.([^./]+)$/.exec(name)?.[1] ?? name), el, lost, code, fold, whole, viewed, item, badge, parts: [], lines: [], drawn: false, folded: false, full: false };
+    const gaps = gapsOf(f);
+    f.hunks.forEach((hunk, k) => {
+      if (gaps[k]) u.parts.push(gaps[k]!);
+      u.parts.push(hunkRows(hunk).map((r) => ({ r, u, i: 0, el: code })));
+    });
+    const tail = gaps[f.hunks.length];
+    if (tail) u.parts.push(tail);
+
+    fold.addEventListener("click", () => this.setFolded(u, !u.folded));
+    // 머리의 빈 곳을 눌러도 접고 편다.
+    head.addEventListener("click", (e) => {
+      if (e.target instanceof Element && !e.target.closest("button, label, input") && !window.getSelection()?.toString()) this.setFolded(u, !u.folded);
+    });
+    whole?.addEventListener("click", () => void this.toggleWhole(u));
+    viewed.addEventListener("change", () => this.setViewed(u, viewed.checked));
+    item.addEventListener("click", () => {
+      this.toFile(u);
+      this.show("code");
+    });
+    return u;
+  }
+
+  /** 파일 머리와 목록 줄의 상태(접힘·봤음)를 맞춘다. */
+  private syncFile(u: FileUi): void {
+    u.el.classList.toggle("folded", u.folded);
+    u.fold.setAttribute("aria-expanded", String(!u.folded));
+    u.fold.title = u.folded ? t("펴기") : t("접기");
+    u.fold.setAttribute("aria-label", u.fold.title);
+    u.item.classList.toggle("seen", u.viewed.checked);
+    u.whole?.setAttribute("aria-pressed", String(u.full));
+  }
+
+  private draw(u: FileUi): void {
+    u.drawn = true;
+    const { f } = u;
+    const note = (text: string): HTMLElement => h("p", { class: "df-none" }, text);
+    if (f.secret) return u.code.replaceChildren(note(t("비밀이 든 파일로 보여 내용을 싣지 않았습니다.")));
+    if (f.binary) return u.code.replaceChildren(note(t("글이 아닌 파일이라 내용을 보여 줄 수 없습니다.")));
+    if (u.parts.length === 0) return u.code.replaceChildren(note(f.cut ? t("파일이 너무 커서 싣지 않았습니다.") : f.status === "renamed" ? t("이름만 바뀌었습니다.") : f.status === "modified" ? t("권한만 바뀌었습니다.") : t("빈 파일입니다.")));
+    const out = document.createDocumentFragment();
+    u.lines = [];
+    // 옛 줄과 새 줄은 주석이 따로 열리고 닫힌다 — 색칠 상태도 따로 이어 간다.
+    const olds = createHighlightState();
+    const news = createHighlightState();
+    let joined = false;
+    for (const part of u.parts) {
+      if (isGap(part)) {
+        out.append(this.gapRow(u, part));
+        joined = false;
+        continue;
+      }
+      if (!joined) olds.block = news.block = (u.lang === "js" || u.lang === "code" || u.lang === "css") && opensInComment(part.map((l) => l.r)) ? "/*" : "";
+      joined = true;
+      for (const l of part) {
+        const { r } = l;
+        l.i = u.lines.length;
+        u.lines.push(l);
+        const tx = document.createElement("span");
+        tx.className = "tx";
+        const ind = indentOf(r.t);
+        if (ind) tx.style.setProperty("--in", String(ind));
+        paint(tx, r, u.lang, r.k === "del" ? olds : news);
+        if (r.k === "ctx") olds.block = news.block;
+        const ln = document.createElement("button");
+        ln.type = "button";
+        ln.className = "ln";
+        // 줄마다 단추라 Tab 이 수천 번 걸린다 — 키로는 J/K 와 C 로 단다.
+        ln.tabIndex = -1;
+        if (r.o !== undefined) ln.dataset.o = String(r.o);
+        if (r.n !== undefined) ln.dataset.n = String(r.n);
+        ln.setAttribute("aria-label", t("이 줄에 댓글"));
+        const row = document.createElement("div");
+        row.className = `df-row ${r.k}`;
+        row.dataset.i = String(l.i);
+        row.append(ln, tx);
+        l.el = row;
+        out.append(row);
+      }
+    }
+    if (f.cut) out.append(note(t("줄이 너무 많아 앞부분만 보여 줍니다.")));
+    // 화면 밖의 파일은 브라우저가 그리지 않는다(content-visibility). 스크롤 막대가 튀지 않게 어림한 높이를 준다 — 한 번 그린 뒤로는 잰 높이를 쓴다.
+    u.code.style.containIntrinsicHeight = `auto ${Math.round(u.lines.length * LINE_PX)}px`;
+    u.code.replaceChildren(out);
+  }
+
+  /** 접힌 줄 자리. 누르면 아래 토막에 붙은 쪽부터(파일 끝이면 위에서부터) 편다. */
+  private gapRow(u: FileUi, gap: Gap): HTMLElement {
+    const size = gap.to === undefined ? undefined : gap.to - gap.from + 1;
+    const btn = h("button", { class: "df-gap", type: "button", title: t("접힌 줄을 폅니다") }, icon("tall"), h("span", {}, size === undefined ? t("아래 줄 더 보기") : t("{n}줄 접힘", { n: size })), gap.head ? h("code", {}, gap.head) : null);
+    btn.addEventListener("click", () => void this.expand(u, [gap], false));
+    return btn;
+  }
+
+  private readonly texts = new Map<string, Promise<string[]>>();
+  /** 그 파일의 지금 글(줄 배열). 같은 판을 읽는 동안은 한 번만 받는다. */
+  private textOf(u: FileUi): Promise<string[]> {
+    const key = `${this.view?.sig}\0${u.f.path}`;
+    let p = this.texts.get(key);
+    if (!p) {
+      p = get<{ text: string }>(`/api/diff/file?${this.query({ path: u.f.path })}`).then(({ text }) => {
+        const src = text.split("\n");
+        if (src.at(-1) === "") src.pop();
+        return src;
+      });
+      p.catch(() => this.texts.delete(key));
+      if (this.texts.size > 30) this.texts.clear();
+      this.texts.set(key, p);
+    }
+    return p;
+  }
+
+  /** 접힌 줄을 편다. all 이면 통째로, 아니면 길 때는 조금씩. 보던 줄은 제자리에 둔다. */
+  private async expand(u: FileUi, gaps: readonly Gap[], all: boolean): Promise<void> {
+    const view = this.view;
+    let src: string[];
+    try {
+      src = await this.textOf(u);
+    } catch (e) {
+      return this.showError((e as Error).message);
+    }
+    if (this.view !== view || !this.files.includes(u)) return;
+    // 읽어 온 뒤로 파일이 바뀌었으면 줄이 어긋난다. 보이는 줄로 맞춰 보고, 다르면 새 판을 읽게 한다.
+    if (u.parts.some((p) => !isGap(p) && p.some((l) => l.r.n !== undefined && src[l.r.n - 1]?.replace(/\r$/, "") !== l.r.t))) {
+      this.texts.clear();
+      this.check();
+      return this.showError(t("이 파일이 그새 바뀌었습니다. 새로 보기를 눌러 주세요."));
+    }
+    for (const gap of gaps) {
+      const at = u.parts.indexOf(gap);
+      if (at < 0) continue;
+      const end = Math.min(gap.to ?? src.length, src.length);
+      const size = end - gap.from + 1;
+      const step = all ? GAP_MAX : size <= GAP_ALL ? size : GAP_STEP;
+      const down = gap.to === undefined;
+      const from = down ? gap.from : Math.max(gap.from, end - step + 1);
+      const to = down ? Math.min(end, gap.from + step - 1) : end;
+      const lines: Line[] = [];
+      for (let n = from; n <= to; n += 1) lines.push({ r: { k: "ctx", o: n + gap.shift, n, t: (src[n - 1] ?? "").replace(/\r$/, "") }, u, i: 0, el: u.code });
+      const rest: Gap | undefined = down ? (to < end ? { ...gap, from: to + 1 } : undefined) : from > gap.from ? { ...gap, to: from - 1 } : undefined;
+      u.parts.splice(at, 1, ...(down ? [...(lines.length ? [lines] : []), ...(rest ? [rest] : [])] : [...(rest ? [rest] : []), ...(lines.length ? [lines] : [])]));
+    }
+    this.redraw(u);
+  }
+
+  /** 파일 하나를 다시 그리되, 보던 줄(커서가 보이면 커서)을 같은 높이에 둔다. */
+  private redraw(u: FileUi): void {
+    const hold = this.cur && this.visible(this.cur) ? this.cur : this.firstVisible();
+    const y = hold?.el.getBoundingClientRect().top;
+    this.draw(u);
+    this.decorate();
+    this.paintCursor();
+    if (hold && y !== undefined && hold.el.isConnected) this.main.scrollTop += hold.el.getBoundingClientRect().top - y;
+    this.syncFile(u);
+  }
+
+  /** 바뀐 곳만 ↔ 파일 전체. */
+  private async toggleWhole(u: FileUi): Promise<void> {
+    if (!u.whole) return;
+    if (!u.full) {
+      this.setFolded(u, false);
+      u.full = true;
+      await this.expand(u, u.parts.filter(isGap), true);
+      u.full = !u.parts.some((p) => isGap(p));
+      return this.syncFile(u);
+    }
+    // 처음 토막으로 되돌린다. 줄 개체를 다시 쓰므로 커서가 남은 줄에 있으면 그대로다.
+    const kept = new Map(u.lines.map((l) => [`${l.r.o ?? ""}:${l.r.n ?? ""}`, l]));
+    const fresh = this.fileUi(u.f, u.i);
+    const hold = this.firstVisible();
+    u.parts = fresh.parts.map((p) => (isGap(p) ? p : p.map((l) => kept.get(`${l.r.o ?? ""}:${l.r.n ?? ""}`) ?? { ...l, u })));
+    u.full = false;
+    const lines = new Set(u.parts.flatMap((p) => (isGap(p) ? [] : p)));
+    const drop = (l: Line | undefined): boolean => l !== undefined && l.u === u && !lines.has(l);
+    if (drop(this.cur)) this.cur = this.anchor = undefined;
+    if (drop(this.anchor)) this.anchor = undefined;
+    if (this.pick && (drop(this.pick.a) || drop(this.pick.b))) this.pick = undefined;
+    this.redraw(u);
+    // 보던 줄이 접혀 사라졌으면 그 아래 첫 변경으로 간다.
+    if (hold?.u === u && !lines.has(hold)) {
+      const n = hold.r.n ?? 0;
+      const to = u.lines.find((l) => (l.r.n ?? 0) >= n) ?? u.lines.at(-1);
+      if (to) this.reveal(to);
+    }
+  }
+
+  private setFolded(u: FileUi, folded: boolean): void {
+    if (u.folded === folded) return;
+    // 길게 읽던 파일을 접으면 머리가 화면 위로 사라진 채 아래 파일이 올라온다 — 접은 파일의 머리를 보이는 자리에 둔다.
+    const above = u.el.getBoundingClientRect().top < this.main.getBoundingClientRect().top;
+    u.folded = folded;
+    if (!folded && !u.drawn) this.draw(u);
+    if (folded && this.cur?.u === u) this.cur = this.anchor = undefined;
+    if (folded && this.pick?.a.u === u) this.pick = undefined;
+    this.syncFile(u);
+    this.decorate();
+    this.paintCursor();
+    if (folded && above) u.el.scrollIntoView({ block: "start" });
+    this.follow();
+  }
+
+  private setViewed(u: FileUi, on: boolean): void {
+    u.viewed.checked = on;
+    const d = this.draft();
+    if (d) {
+      if (on) d.seen[u.f.path] = u.f.hash;
+      else delete d.seen[u.f.path];
+      this.saveSoon();
+    }
+    this.setFolded(u, on);
+    this.syncFile(u);
+  }
+
+  private renderAbout(): void {
+    const { mr } = this;
+    if (!mr) return;
+    const m = mr.mr;
+    this.mrLink.hidden = !m;
+    this.tabs.about.classList.toggle("none", !m);
+    if (!m) {
+      const why = mr.why === "tool" ? t("MR 설명을 읽으려면 이 PC 에 glab(GitLab)이나 gh(GitHub)가 있어야 합니다.") : mr.why === "failed" ? t("MR 을 묻지 못했습니다. 이 PC 의 glab·gh 로그인과 네트워크를 확인해 주세요.") : t("이 브랜치로 열린 MR 이 없습니다.");
+      this.about.replaceChildren(h("p", { class: "plan-wait" }, why));
+      return;
+    }
+    const label = m.forge === "gitlab" ? `!${m.id}` : `#${m.id}`;
+    this.mrLink.href = m.url;
+    this.mrLink.title = m.title;
+    this.mrLink.replaceChildren(icon("open"), h("span", {}, label));
+    const top = this.about.scrollTop;
+    const body = m.body.replace(/<!--[\s\S]*?-->/g, "").trim();
+    this.about.replaceChildren(h("div", { class: "df-title" }, m.draft ? h("span", { class: "df-chip" }, "Draft") : null, m.title), body ? prose(body) : h("p", { class: "plan-wait" }, t("설명이 비어 있습니다.")));
+    const files = this.view?.files ?? [];
+    for (const link of this.about.querySelectorAll("a")) {
+      if (!codeLink(link.href, files)) continue;
+      link.classList.add("df-jump");
+      link.title = t("옆의 코드에서 이 줄로 갑니다");
+    }
+    this.about.scrollTop = top;
+  }
+
+  /** 왼쪽 칸(넓은 화면)·지금 보이는 칸(좁은 화면)을 바꾼다. */
+  private show(key: "files" | "about" | "code"): void {
+    const dlg = this.dlg;
+    if (!dlg) return;
+    dlg.dataset.view = key;
+    if (key !== "code") {
+      dlg.dataset.side = key;
+      store(SIDE_KEY, key);
+    }
+    for (const k of ["files", "about", "code"] as const) this.tabs[k].setAttribute("aria-selected", String(k === key || k === dlg.dataset.side));
+    this.tabs.code.setAttribute("aria-selected", String(key === "code"));
+  }
+
+  // ── 자리 ───────────────────────────────────────────────────────────
+
+  /** 붙어 있는 파일 머리에 가리지 않는 코드 칸의 위아래. */
+  private frame(): { top: number; bottom: number } {
+    const box = this.main.getBoundingClientRect();
+    return { top: box.top + (this.current?.el.firstElementChild?.clientHeight ?? 40), bottom: box.bottom };
+  }
+
+  private visible(l: Line): boolean {
+    if (l.u.folded || !l.el.isConnected) return false;
+    const { top, bottom } = this.frame();
+    const r = l.el.getBoundingClientRect();
+    return r.bottom > top + 4 && r.top < bottom - 4;
+  }
+
+  private firstVisible(): Line | undefined {
+    const { top } = this.frame();
+    for (const u of this.files) {
+      if (u.folded || !u.lines.length || u.el.getBoundingClientRect().bottom <= top) continue;
+      let lo = 0;
+      let hi = u.lines.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (u.lines[mid]!.el.getBoundingClientRect().bottom > top + 4) hi = mid;
+        else lo = mid + 1;
+      }
+      if (u.lines[lo]) return u.lines[lo];
+    }
+    return undefined;
+  }
+
+  /** 지금 읽는 파일을 밝힌다: 방금 고른 파일이 있으면 그것, 그 뒤로 굴렸으면 맨 위에 걸린 파일. */
+  private follow(aim?: FileUi): void {
+    if (aim) this.aim = { u: aim, top: this.main.scrollTop };
+    else if (this.aim && Math.abs(this.aim.top - this.main.scrollTop) > 2) this.aim = undefined;
+    let now = this.aim?.u;
+    if (!now) {
+      const top = this.main.getBoundingClientRect().top + 8;
+      now = this.files[0];
+      for (const u of this.files) {
+        if (u.el.getBoundingClientRect().top > top) break;
+        now = u;
+      }
+    }
+    if (now === this.current) return;
+    for (const el of [this.current?.item, this.current?.el]) el?.classList.remove("cur");
+    this.current = now;
+    for (const el of [now?.item, now?.el]) el?.classList.add("cur");
+    // 목록이 숨어 있으면 굴리지 않는다. scrollIntoView 는 바깥(창)까지 굴릴 수 있어 목록만 움직인다.
+    if (now && this.list.clientHeight > 0) {
+      const box = this.list.getBoundingClientRect();
+      const r = now.item.getBoundingClientRect();
+      if (r.top < box.top) this.list.scrollTop += r.top - box.top;
+      else if (r.bottom > box.bottom) this.list.scrollTop += r.bottom - box.bottom;
+    }
+  }
+
+  private toFile(u: FileUi): void {
+    this.main.scrollTop += u.el.getBoundingClientRect().top - this.main.getBoundingClientRect().top;
+    this.cur = this.anchor = undefined;
+    this.paintCursor();
+    this.follow(u);
+    this.main.focus({ preventScroll: true });
+  }
+
+  /** 커서가 없을 때 키가 시작하는 줄: 고른 파일의 보이는 첫 줄, 없으면 화면의 첫 줄. */
+  private entry(): Line | undefined {
+    const u = this.aim?.u;
+    return (u && !u.folded ? u.lines.find((l) => this.visible(l)) : undefined) ?? this.firstVisible();
+  }
+
+  /** 줄을 화면 위쪽 4분의 1쯤에 둔다 — 이어질 내용이 아래로 넉넉히 보이게. 이미 그 언저리에 보이면 굴리지 않는다. */
+  private reveal(l: Line): void {
+    const { top, bottom } = this.frame();
+    const r = l.el.getBoundingClientRect();
+    if (r.top < top + 8 || r.bottom > top + (bottom - top) * 0.6) this.main.scrollTop += r.top - (top + (bottom - top) * 0.22);
+  }
+
+  /** 열린 파일의 줄을 가로질러 옆 줄. 파일 끝에서는 다음(이전) 파일로 넘어간다. */
+  private beside(l: Line, dir: 1 | -1): Line | undefined {
+    const near = l.u.lines[l.i + dir];
+    if (near) return near;
+    for (let i = l.u.i + dir; i >= 0 && i < this.files.length; i += dir) {
+      const u = this.files[i]!;
+      if (u.folded) continue;
+      if (!u.drawn) this.draw(u);
+      const next = dir > 0 ? u.lines[0] : u.lines.at(-1);
+      if (next) return next;
+    }
+    return undefined;
+  }
+
+  /** 커서를 한 줄 옮긴다. 커서가 없거나 굴려서 화면 밖에 두었으면 지금 보이는 첫 줄에 놓는다. */
+  private move(dir: 1 | -1, extend: boolean): void {
+    const at = this.cur;
+    const fresh = !at || !this.visible(at);
+    // 범위는 한 파일 안에서만 넓힌다.
+    const to = fresh ? this.entry() : extend ? at.u.lines[at.i + dir] : this.beside(at, dir);
+    if (!to) return;
+    if (!extend || fresh) this.anchor = undefined;
+    else this.anchor ??= at;
+    this.cur = to;
+    this.paintCursor();
+    this.nearest(to.el);
+    this.follow(to.u);
+  }
+
+  /** 붙은 머리를 셈에 넣어, 보이는 데까지만 굴린다. */
+  private nearest(el: HTMLElement): void {
+    const { top, bottom } = this.frame();
+    const r = el.getBoundingClientRect();
+    if (r.top < top) this.main.scrollTop -= top - r.top;
+    else if (r.bottom > bottom) this.main.scrollTop += Math.min(r.bottom - bottom, r.top - top);
+  }
+
+  /** 다음·이전 변경 덩어리의 첫 줄로. */
+  private hop(dir: 1 | -1): void {
+    let at = this.cur && this.visible(this.cur) ? this.cur : undefined;
+    const starts = (l: Line): boolean => l.r.k !== "ctx" && (l.i === 0 || l.u.lines[l.i - 1]!.r.k === "ctx");
+    if (!at) {
+      at = this.entry();
+      if (at && dir > 0 && starts(at)) return this.land(at);
+    }
+    while (at) {
+      at = this.beside(at, dir);
+      if (at && starts(at)) return this.land(at);
+    }
+  }
+
+  private land(l: Line): void {
+    this.cur = l;
+    this.anchor = undefined;
+    this.paintCursor();
+    this.reveal(l);
+    this.follow(l.u);
+  }
+
+  private step(dir: 1 | -1): void {
+    const at = this.current;
+    if (!at) return;
+    // 파일 중간을 읽다가 ← 를 누르면 먼저 이 파일의 머리로 간다.
+    const inside = at.el.getBoundingClientRect().top < this.main.getBoundingClientRect().top - 40;
+    const to = dir < 0 && inside ? at : this.files[at.i + dir];
+    if (to) this.toFile(to);
+  }
+
+  /** 커서(와 넓힌 범위)를 칠한다 — 다시 그리지 않고 클래스만 옮긴다. */
+  private paintCursor(): void {
+    for (const el of this.painted) el.classList.remove("cur");
+    this.painted = this.range().map((l) => l.el);
+    for (const el of this.painted) el.classList.add("cur");
+  }
+
+  private range(): Line[] {
+    const { cur } = this;
+    if (!cur) return [];
+    const from = this.anchor?.u === cur.u ? this.anchor : cur;
+    return cur.u.lines.slice(Math.min(from.i, cur.i), Math.max(from.i, cur.i) + 1);
+  }
+
+  // ── 누르기와 키 ────────────────────────────────────────────────────
+
+  private lineAt(target: EventTarget | null): Line | undefined {
+    const row = target instanceof Element ? target.closest<HTMLElement>(".df-row") : null;
+    const u = row ? this.files[Number(row.closest<HTMLElement>(".df-file")?.dataset.f)] : undefined;
+    return row ? u?.lines[Number(row.dataset.i)] : undefined;
+  }
+
+  /** 줄 번호를 누르면 댓글, 줄을 누르면 커서, Shift 로 범위, 더블클릭이면 댓글 — 크게 보기 창과 같다. */
+  private bindMain(main: HTMLElement): void {
+    let kept: { anchor: Line; cur: Line; at: number } | undefined;
+    main.addEventListener("click", (e) => {
+      const line = this.lineAt(e.target);
+      if (!line) return;
+      if (e.target instanceof Element && e.target.closest(".ln")) {
+        if (!this.canComment) return;
+        const p = this.pick;
+        // 고른 범위가 있으면 같은 파일의 다른 줄을 눌러 넓힌다. 하나만 고른 줄을 다시 누르면 접는다.
+        if (!p || p.a.u !== line.u) this.setPick({ a: line, b: line });
+        else if (p.a === line && p.b === line) this.setPick(undefined);
+        else this.setPick({ a: line.i < p.a.i ? line : p.a, b: line.i > p.b.i ? line : p.b });
+        return;
+      }
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && !e.shiftKey) return;
+      if (e.shiftKey && this.cur?.u === line.u) {
+        sel?.removeAllRanges();
+        this.anchor ??= this.cur;
+        kept = undefined;
+      } else {
+        // 넓힌 범위 안을 더블클릭하면 첫 클릭이 범위를 접는다 — 뒤따르는 dblclick 이 되살리게 잠깐 들고 있는다.
+        if (e.detail === 1) kept = this.anchor && this.cur && this.range().includes(line) ? { anchor: this.anchor, cur: this.cur, at: performance.now() } : undefined;
+        this.anchor = undefined;
+      }
+      this.cur = line;
+      this.paintCursor();
+      this.follow(line.u);
+    });
+    main.addEventListener("dblclick", (e) => {
+      const line = this.lineAt(e.target);
+      if (!line || !this.canComment || (e.target instanceof Element && e.target.closest(".ln"))) return;
+      window.getSelection()?.removeAllRanges();
+      if (kept && performance.now() - kept.at < 600) ({ anchor: this.anchor, cur: this.cur } = kept);
+      else {
+        this.cur = line;
+        this.anchor = undefined;
+      }
+      kept = undefined;
+      this.openAtCursor();
+    });
+  }
+
+  private onAboutClick(e: MouseEvent): void {
+    const link = e.target instanceof Element ? e.target.closest("a") : null;
+    // Ctrl·가운데 단추로 누르면 평소처럼 새 탭에 연다.
+    if (!link || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    const to = codeLink(link.href, this.view?.files ?? []);
+    if (!to) return;
+    e.preventDefault();
+    void this.jump(to);
+  }
+
+  /** 설명의 링크가 가리키는 줄로. 접혀 있으면 펴고, 그 줄이 접힌 문맥 안이면 그 자리도 편다. */
+  private async jump(to: { file: number; o?: number; n?: number }): Promise<void> {
+    const u = this.files[to.file];
+    if (!u) return;
+    this.show("code");
+    if (!u.drawn && u.folded) this.draw(u);
+    this.setFolded(u, false);
+    if (!u.drawn) this.draw(u);
+    const find = (): Line | undefined => (to.n !== undefined ? u.lines.find((l) => l.r.n === to.n) : undefined) ?? (to.o !== undefined && to.n === undefined ? u.lines.find((l) => l.r.o === to.o) : undefined);
+    let line = find();
+    if (!line && to.n !== undefined) {
+      const n = to.n;
+      const gap = u.parts.find((p): p is Gap => isGap(p) && n >= p.from && n <= (p.to ?? Infinity));
+      if (gap) {
+        await this.expand(u, [gap], true);
+        line = find();
+      }
+    }
+    if (!line) return this.toFile(u);
+    // 그 파일의 머리를 붙은 자리로 셈하고 굴린다.
+    this.follow(u);
+    this.land(line);
+    this.main.focus({ preventScroll: true });
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    const target = e.target as HTMLElement;
+    if (e.isComposing || target.matches("textarea, input:not([type=checkbox]), select")) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === "Enter" && mod) {
+      e.preventDefault();
+      void this.send();
+      return;
+    }
+    // Ctrl+C·Ctrl+F 같은 조합은 그대로 둔다. 글자는 자판 자리(code)로 받는다 — 한글 상태에서도 같은 키다.
+    if (mod || e.altKey) return;
+    switch (e.code) {
+      case "KeyJ":
+      case "ArrowDown":
+        this.move(1, e.shiftKey);
+        break;
+      case "KeyK":
+      case "ArrowUp":
+        this.move(-1, e.shiftKey);
+        break;
+      case "KeyN":
+        this.hop(e.shiftKey ? -1 : 1);
+        break;
+      case "KeyP":
+        this.hop(-1);
+        break;
+      case "ArrowRight":
+        this.step(1);
+        break;
+      case "ArrowLeft":
+        this.step(-1);
+        break;
+      case "Enter":
+        // 단추 위의 Enter 는 그 단추의 것이다. 커서가 보일 때만 연다.
+        if (target.matches("button, a") || !this.canComment || !this.cur || !this.visible(this.cur)) return;
+        this.openAtCursor();
+        break;
+      case "KeyC":
+        if (!this.canComment) return;
+        this.openAtCursor();
+        break;
+      case "KeyL": {
+        const u = this.cur && this.visible(this.cur) ? this.cur.u : this.current;
+        if (u) void this.toggleWhole(u);
+        break;
+      }
+      case "KeyV": {
+        const u = this.cur && this.visible(this.cur) ? this.cur.u : this.current;
+        if (!u) break;
+        const seen = !u.viewed.checked;
+        this.setViewed(u, seen);
+        // 다 봤으면 다음 파일로 — V 만 눌러 차례로 훑는다.
+        if (seen) this.toFile(this.files[u.i + 1] ?? u);
+        break;
+      }
+      case "KeyS":
+        this.show(this.dlg?.dataset.side === "about" ? "files" : "about");
+        break;
+      case "KeyR":
+        this.reload();
+        break;
+      case "KeyA":
+        if (this.agent?.lastReply) this.onReply?.(this.agent);
+        break;
+      case "KeyI":
+      case "Slash":
+        if (!this.ui) return;
+        this.ui.note.focus();
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
+
+  // ── 댓글 ───────────────────────────────────────────────────────────
+
+  private openAtCursor(): void {
+    if (!this.cur || !this.visible(this.cur)) {
+      this.anchor = undefined;
+      this.cur = this.entry();
+    }
+    this.paintCursor();
+    const rows = this.range();
+    if (!rows.length) return;
+    this.anchor = undefined;
+    this.setPick({ a: rows[0]!, b: rows.at(-1)! });
+  }
+
+  private setPick(pick: { a: Line; b: Line } | undefined): void {
+    this.pick = pick;
+    this.decorate();
+    if (!pick) this.main.focus({ preventScroll: true });
+  }
+
+  private revealEdit(): void {
+    if (this.editRow?.isConnected) this.nearest(this.editRow);
+  }
+
+  /** 단 댓글과 적는 칸을 제자리에 둔다. 코드는 다시 그리지 않는다. */
+  private decorate(): void {
+    // 적던 칸은 떼었다 붙이면 글과 초점을 잃는다 — 같은 자리를 고른 것이면 그대로 둔다.
+    const pick = this.pick;
+    const keepEdit = pick && this.editRow?.isConnected && this.editRow.dataset.at === `${pick.a.u.i}:${pick.a.i}-${pick.b.i}` ? this.editRow : undefined;
+    const typed = !keepEdit && pick ? this.editRow?.querySelector("textarea")?.value : undefined;
+    for (const el of this.cmtEls) if (el !== keepEdit) el.remove();
+    this.cmtEls = keepEdit ? [keepEdit] : [];
+    for (const el of this.onEls) el.classList.remove("on");
+    this.onEls = [];
+    this.lostTop?.remove();
+    this.lostTop = undefined;
+    const light = (ls: readonly Line[]): void => {
+      for (const l of ls) {
+        l.el.classList.add("on");
+        this.onEls.push(l.el);
+      }
+    };
+    const put = (after: Element, row: HTMLElement): void => {
+      // 같은 줄에 단 것은 단 차례로 잇는다.
+      while (after.nextElementSibling?.classList.contains("plan-cmt") && after.nextElementSibling !== keepEdit) after = after.nextElementSibling;
+      after.after(row);
+      this.cmtEls.push(row);
+    };
+    const notes = this.draft()?.notes ?? [];
+    const lostFiles: HTMLElement[] = [];
+    const tally = new Map<FileUi, number>();
+    for (const note of notes) {
+      const u = this.files.find((x) => x.f.path === note.path);
+      const row = noteRow(rowSpan(note.rows), note.body, () => {
+        const i = notes.indexOf(note);
+        if (i >= 0) notes.splice(i, 1);
+        this.saveSoon();
+        this.decorate();
+        this.updateFoot();
+      });
+      this.rowOf.set(note, row);
+      if (u) tally.set(u, (tally.get(u) ?? 0) + 1);
+      if (u && !u.drawn) continue;
+      const at = u && locate(note, u.lines.map((l) => l.r));
+      if (u && at) {
+        light(u.lines.slice(at[0], at[1] + 1));
+        put(u.lines[at[1]]!.el, row);
+        continue;
+      }
+      // 그 줄이 지금 변경에 없다(고쳐졌거나 접힌 문맥이다). 댓글은 살려 두고, 무엇에 단 말인지 그 줄을 함께 보인다.
+      row.classList.add("lost");
+      row.querySelector(".say")!.prepend(h("code", {}, note.rows.at(-1)!.t.trim() || " "));
+      row.querySelector<HTMLElement>(".where")!.title = t("지금 보이는 변경에 없는 줄입니다. 단 때의 줄을 그대로 인용해 보냅니다.");
+      if (u) {
+        u.lost.append(row);
+        this.cmtEls.push(row);
+      } else {
+        row.querySelector(".where")!.textContent = `${note.path.slice(note.path.lastIndexOf("/") + 1)}:${rowSpan(note.rows)}`;
+        lostFiles.push(row);
+      }
+    }
+    if (lostFiles.length) {
+      this.lostTop = h("div", { class: "df-lost" }, ...lostFiles);
+      this.main.prepend(this.lostTop);
+    }
+    for (const u of this.files) {
+      const n = tally.get(u) ?? 0;
+      u.badge.hidden = n === 0;
+      u.badge.textContent = n ? String(n) : "";
+    }
+    if (!pick) {
+      this.editRow = undefined;
+      return;
+    }
+    const rows = pick.a.u.lines.slice(pick.a.i, pick.b.i + 1);
+    light(rows);
+    if (keepEdit) return;
+    const edit = noteEditor(rowSpan(rows.map((l) => l.r)), {
+      add: (body) => {
+        const d = this.draft();
+        if (!d) return;
+        d.notes.push({ path: pick.a.u.f.path, rows: rows.map(({ r }) => ({ k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t })), body });
+        this.sortNotes(d);
+        this.saveSoon();
+        this.setPick(undefined);
+        this.updateFoot();
+      },
+      cancel: () => this.setPick(undefined),
+      reveal: () => this.revealEdit(),
+    });
+    edit.dataset.at = `${pick.a.u.i}:${pick.a.i}-${pick.b.i}`;
+    // 범위를 넓히느라 새로 만든 칸이면 적던 글을 옮긴다.
+    if (typed) edit.querySelector("textarea")!.value = typed;
+    this.editRow = edit;
+    put(pick.b.el, edit);
+  }
+
+  private readonly rowOf = new WeakMap<DiffNote, HTMLElement>();
+
+  /** 댓글을 파일과 줄 차례로 둔다 — 보내는 글이 읽은 차례와 같게. */
+  private sortNotes(d: Draft): void {
+    const order = new Map(this.files.map((u) => [u.f.path, u.i]));
+    const at = (n: DiffNote): number => n.rows.findLast((r) => r.n !== undefined)?.n ?? n.rows.at(-1)?.o ?? 0;
+    d.notes.sort((x, y) => (order.get(x.path) ?? 1e9) - (order.get(y.path) ?? 1e9) || at(x) - at(y));
+  }
+
+  /** 아래의 "줄 댓글 n개"를 누를 때마다 다음 댓글로 간다 — 보내기 전에 훑어보게. */
+  private nextNote(): void {
+    const notes = this.draft()?.notes ?? [];
+    if (!notes.length) return;
+    this.lastNote = (this.lastNote + 1) % notes.length;
+    const note = notes[this.lastNote]!;
+    const u = this.files.find((x) => x.f.path === note.path);
+    if (u?.folded) this.setFolded(u, false);
+    this.show("code");
+    const el = this.rowOf.get(note);
+    if (el?.isConnected) this.main.scrollTop += el.getBoundingClientRect().top - (this.main.getBoundingClientRect().top + this.main.clientHeight * 0.4);
+  }
+
+  // ── 적던 것 ────────────────────────────────────────────────────────
+
+  /** 이 폴더의 이 브랜치에 적던 것. 변경을 받기 전에는 어느 브랜치인지 몰라 없다. */
+  private draft(): Draft | undefined {
+    const { agent, view } = this;
+    if (!agent || !view) return undefined;
+    if (!this.drafts) {
+      try {
+        const saved: unknown = JSON.parse(stored(DRAFTS_KEY) ?? "{}");
+        this.drafts = saved && typeof saved === "object" ? (saved as Record<string, Draft>) : {};
+      } catch {
+        this.drafts = {};
+      }
+    }
+    const key = `${agent.cwd}\n${view.branch ?? ""}`;
+    const d = this.drafts[key];
+    if (d && Array.isArray(d.notes) && d.seen) return d;
+    return (this.drafts[key] = { at: Date.now(), text: "", notes: [], seen: {} });
+  }
+
+  private saveSoon(): void {
+    const d = this.draft();
+    if (d) d.at = Date.now();
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => this.save(), 400);
+  }
+
+  private save(): void {
+    clearTimeout(this.saveTimer);
+    if (!this.drafts) return;
+    const kept = Object.entries(this.drafts)
+      .filter(([, d]) => d.text.trim() || d.notes.length || Object.keys(d.seen).length)
+      .sort(([, a], [, b]) => b.at - a.at)
+      .slice(0, MAX_DRAFTS);
+    store(DRAFTS_KEY, kept.length ? JSON.stringify(Object.fromEntries(kept)) : null);
+  }
+
+  // ── 보내기 ─────────────────────────────────────────────────────────
+
+  private footer(a: AgentView): HTMLElement {
+    const note = h("textarea", { rows: "1", placeholder: t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다"), "aria-label": t("코멘트") });
+    const send = h("button", { class: "btn primary", type: "button", title: t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("코멘트 보내기")));
+    const count = h("button", { class: "plan-count df-count", type: "button", hidden: "", title: t("누를 때마다 다음 댓글로 갑니다") });
+    const slash = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
+    const error = h("p", { class: "rv-error", role: "alert", hidden: "" });
+    const skills = supportsSkills(a.vendor)
+      ? new SkillPicker(note, {
+          availableHeight: () => this.main.clientHeight - 16,
+          onPick: (value) => {
+            note.value = value;
+            note.dispatchEvent(new Event("input"));
+          },
+        })
+      : undefined;
+    skills?.setAgent(a.id);
+    this.skills = skills;
+    this.ui = { note, send, count, slash, error };
+    note.addEventListener("input", () => {
+      const d = this.draft();
+      if (d) {
+        d.text = note.value;
+        this.saveSoon();
+      }
+      skills?.update();
+      this.updateFoot();
+    });
+    note.addEventListener("blur", () => skills?.close());
+    // Ctrl/⌘+Enter 로 보낸다. 그냥 Enter 는 줄바꿈이다 — 여러 줄로 적는 일이 많다.
+    note.addEventListener("keydown", (e) => {
+      if (skills?.onKey(e)) return;
+      if ((e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter") && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+        skills?.close();
+        e.preventDefault();
+        void this.send();
+      }
+    });
+    send.addEventListener("click", () => void this.send());
+    count.addEventListener("click", () => this.nextNote());
+    growCompose(note);
+    this.updateFoot();
+    // 글 칸과 그것을 보내는 단추는 한 상자에 바로 담는다(받아쓰기·단추 누르기 도구가 그래야 듣는다).
+    return h("footer", { class: "plan-foot df-foot" }, ...(skills ? [skills.el] : []), error, count, slash, h("div", { class: "compose" }, note, send));
+  }
+
+  private updateFoot(): void {
+    const ui = this.ui;
+    if (!ui) return;
+    const d = this.draft();
+    const n = d?.notes.length ?? 0;
+    ui.count.hidden = n === 0;
+    ui.count.textContent = t("줄 댓글 {n}개", { n });
+    const slash = parseLeadingSlash(d?.text ?? "");
+    ui.slash.hidden = !slash;
+    if (slash) ui.slash.textContent = t("{cmd} 맨 앞 전송", { cmd: slash.command });
+    ui.send.disabled = this.sending || !d || (!d.text.trim() && n === 0);
+    ui.send.lastElementChild!.textContent = this.sending ? t("보내는 중…") : t("코멘트 보내기");
+    ui.note.readOnly = !d;
+  }
+
+  private showError(message: string): void {
+    const el = this.ui?.error;
+    if (!el) return;
+    el.textContent = message;
+    el.hidden = !message;
+  }
+
+  private async send(): Promise<void> {
+    const { agent, view, ui, dlg } = this;
+    const d = this.draft();
+    if (!agent || !view || !ui || !d || !this.onSend || ui.send.disabled) return;
+    const m = this.mr?.mr;
+    const sent = [...d.notes];
+    const said = d.text;
+    const text = composeDiffPrompt(
+      t("이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요."),
+      { branch: view.branch, base: view.base, ...(m ? { mr: `${m.forge === "gitlab" ? "MR !" : "PR #"}${m.id}` } : {}) },
+      sent,
+      said,
+    );
+    this.sending = true;
+    this.showError("");
+    this.updateFoot();
+    try {
+      await this.onSend(agent, text);
+      // 보내는 사이에 더 적은 것은 남긴다.
+      d.notes = d.notes.filter((n) => !sent.includes(n));
+      if (d.text === said) d.text = "";
+      this.save();
+      if (this.dlg !== dlg) return;
+      this.asked = { reply: agent.lastReply, started: false };
+      ui.note.value = d.text;
+      ui.note.dispatchEvent(new Event("input"));
+      this.lastNote = -1;
+      this.decorate();
+      this.main.focus({ preventScroll: true });
+    } catch (e) {
+      if (this.dlg === dlg) this.showError((e as Error).message);
+    } finally {
+      if (this.dlg === dlg) {
+        this.sending = false;
+        this.updateFoot();
+        this.updateBar();
+      }
+    }
+  }
+
+  /** 글 칸 위의 알림 줄: 보낸 것을 읽는 중인지, 답이 왔는지, 코드가 바뀌었는지. */
+  private updateBar(): void {
+    const { agent: a, asked } = this;
+    const out: HTMLElement[] = [];
+    const link = (cls: string, label: string, button: string, run: () => void): HTMLElement => {
+      const b = h("button", { class: "btn", type: "button" }, button);
+      b.addEventListener("click", run);
+      return h("div", { class: `df-say ${cls}` }, h("span", {}, label), b);
+    };
+    if (a && asked) {
+      if (a.status === "blocked") out.push(h("div", { class: "df-say ask" }, h("span", {}, t("에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요."))));
+      else if (a.status === "working" || !asked.started) out.push(h("div", { class: "df-say" }, h("span", {}, t("보냈습니다. 에이전트가 읽고 있어요…"))));
+      else if (a.lastReply && a.lastReply !== asked.reply)
+        out.push(
+          link("done", t("답이 왔어요."), t("답 읽기 (A)"), () => {
+            if (this.agent) this.onReply?.(this.agent);
+          }),
+        );
+    }
+    if (this.next) out.push(link("new", t("읽는 사이 코드가 바뀌었어요."), t("새로 보기 (R)"), () => this.reload()));
+    const sig = out.map((el) => el.textContent).join("|");
+    if (this.bar.dataset.sig === sig) return;
+    this.bar.dataset.sig = sig;
+    this.bar.hidden = out.length === 0;
+    this.bar.replaceChildren(...out);
+  }
+}
+
+function counts(add: number, del: number): HTMLElement[] {
+  return [...(add ? [h("span", { class: "add" }, `+${add}`)] : []), ...(del ? [h("span", { class: "del" }, `−${del}`)] : [])];
+}
+
+/** 한 줄을 색칠해 채운다. 달라진 글자(marks)는 .wd 로 감싼다. */
+function paint(to: HTMLElement, r: Row, lang: HighlightLang, state: ReturnType<typeof createHighlightState>): void {
+  if (!r.t) {
+    to.append(" ");
+    return;
+  }
+  const marks = r.marks ?? [];
+  let at = 0;
+  let m = 0;
+  let word: HTMLElement | undefined;
+  const put = (text: string, kind: string, hit: boolean): void => {
+    // 이어진 글자는 색이 갈려도 한 덩어리로 감싼다 — 낱말마다 모서리가 둥글면 얼룩진다.
+    if (!hit) word = undefined;
+    else if (!word) {
+      word = document.createElement("span");
+      word.className = "wd";
+      to.append(word);
+    }
+    const into = word ?? to;
+    if (!kind) {
+      into.append(text);
+      return;
+    }
+    const s = document.createElement("span");
+    s.className = `hl-${kind}`;
+    s.textContent = text;
+    into.append(s);
+  };
+  for (const [kind, text] of tokenizeLine(r.t, lang, state)) {
+    let from = 0;
+    while (from < text.length) {
+      while (m < marks.length && marks[m]![1] <= at + from) m += 1;
+      const mark = marks[m];
+      const pos = at + from;
+      const hit = mark !== undefined && pos >= mark[0];
+      const stop = Math.min(text.length, (mark ? (hit ? mark[1] : mark[0]) : Infinity) - at);
+      put(text.slice(from, stop), kind, hit);
+      from = stop;
+    }
+    at += text.length;
+  }
+}
