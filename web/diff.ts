@@ -102,6 +102,7 @@ export class DiffReader {
   private current: FileUi | undefined;
   /** 키나 목록으로 고른 파일과 그때의 스크롤 자리. 짧은 파일은 끝까지 굴려도 맨 위에 오지 않아, 굴린 자리만으로는 고른 파일을 알 수 없다. */
   private aim: { u: FileUi; top: number } | undefined;
+  private awake: FileUi | undefined;
   private drawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private cur: Line | undefined;
@@ -378,12 +379,9 @@ export class DiffReader {
     }
 
     const at = mark ? this.files.find((u) => u.f.path === mark.path) : undefined;
+    this.awake = undefined;
+    if (at) this.wake(at);
     this.drawSome(at);
-    if (at && mark) {
-      const i = locate({ path: mark.path, rows: [mark.row], body: "" }, at.lines.map((l) => l.r))?.[0];
-      const el = i === undefined ? at.el : at.lines[i]!.el;
-      this.main.scrollTop += el.getBoundingClientRect().top - (i === undefined ? this.main.getBoundingClientRect().top : mark.dy);
-    } else this.main.scrollTop = 0;
     this.renderAbout();
     this.cur = cursor && this.linesOf(cursor)?.[0];
     this.paintCursor();
@@ -393,6 +391,11 @@ export class DiffReader {
     else if (editing?.body.trim()) this.draft()?.notes.push({ ...editing, body: editing.body.trim() });
     this.decorate();
     if (spot && this.editRow) this.editRow.querySelector("textarea")!.value = editing!.body;
+    // 댓글까지 놓은 뒤에 굴린다 — 그 전에는 아래가 모자라 끝까지 못 굴릴 수 있다.
+    if (at && mark) {
+      const line = this.linesOf({ path: mark.path, rows: [mark.row], body: "" })?.[0];
+      this.main.scrollTop += (line?.el ?? at.el).getBoundingClientRect().top - (line ? mark.dy : this.main.getBoundingClientRect().top);
+    } else this.main.scrollTop = 0;
     this.follow();
     this.updateBar();
     this.updateFoot();
@@ -760,7 +763,19 @@ export class DiffReader {
     }
   }
 
+  /**
+   * 갈 파일은 화면 밖이라도 진짜 높이로 펴 둔다. 어림한 높이로 자리를 재면, 접힌 긴 줄이 많은 파일의 끝 쪽 줄은 아래에 잘려 닿지 못한다.
+   * 한 번에 하나만 편다 — 앞의 것은 이미 그려져 잰 높이가 남아 있다.
+   */
+  private wake(u: FileUi): void {
+    if (this.awake === u) return;
+    if (this.awake) this.awake.code.style.contentVisibility = "";
+    this.awake = u;
+    u.code.style.contentVisibility = "visible";
+  }
+
   private toFile(u: FileUi): void {
+    this.wake(u);
     this.main.scrollTop += u.el.getBoundingClientRect().top - this.main.getBoundingClientRect().top;
     this.cur = this.anchor = undefined;
     this.paintCursor();
@@ -776,6 +791,7 @@ export class DiffReader {
 
   /** 줄을 화면 위쪽 4분의 1쯤에 둔다 — 이어질 내용이 아래로 넉넉히 보이게. 이미 그 언저리에 보이면 굴리지 않는다. */
   private reveal(l: Line): void {
+    this.wake(l.u);
     const { top, bottom } = this.frame();
     const r = l.el.getBoundingClientRect();
     if (r.top < top + 8 || r.bottom > top + (bottom - top) * 0.6) this.main.scrollTop += r.top - (top + (bottom - top) * 0.22);
@@ -805,6 +821,7 @@ export class DiffReader {
     if (!extend || fresh) this.anchor = undefined;
     else this.anchor ??= at;
     this.cur = to;
+    this.wake(to.u);
     this.paintCursor();
     this.nearest(to.el);
     this.follow(to.u);
@@ -1159,6 +1176,7 @@ export class DiffReader {
     const note = notes[this.lastNote]!;
     const u = this.files.find((x) => x.f.path === note.path);
     if (u?.folded) this.setFolded(u, false);
+    if (u) this.wake(u);
     this.show("code");
     const el = this.rowOf.get(note);
     if (el?.isConnected) this.main.scrollTop += el.getBoundingClientRect().top - (this.main.getBoundingClientRect().top + this.main.clientHeight * 0.4);
