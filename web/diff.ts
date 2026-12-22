@@ -339,8 +339,11 @@ export class DiffReader {
       return this.updateBar();
     }
     const again = this.view !== undefined;
-    const top = this.firstVisible();
+    const top = this.pick?.b ?? (this.cur && this.visible(this.cur) ? this.cur : this.firstVisible());
     const mark = again && top ? { path: top.u.f.path, row: top.r, dy: top.el.getBoundingClientRect().top } : undefined;
+    // 적던 댓글과 커서는 새 판의 같은 줄로 옮긴다.
+    const editing = this.pick && { path: this.pick.a.u.f.path, rows: this.pick.a.u.lines.slice(this.pick.a.i, this.pick.b.i + 1).map((l) => quote(l.r)), body: this.editRow?.querySelector("textarea")?.value ?? "" };
+    const cursor = this.cur && { path: this.cur.u.f.path, rows: [this.cur.r], body: "" };
     const folds = new Map(this.files.map((u) => [u.f.path, { folded: u.folded, hash: u.f.hash }]));
     clearTimeout(this.drawTimer);
     this.resetMarks();
@@ -382,10 +385,26 @@ export class DiffReader {
       this.main.scrollTop += el.getBoundingClientRect().top - (i === undefined ? this.main.getBoundingClientRect().top : mark.dy);
     } else this.main.scrollTop = 0;
     this.renderAbout();
+    this.cur = cursor && this.linesOf(cursor)?.[0];
+    this.paintCursor();
+    const spot = editing && this.linesOf(editing);
+    if (spot) this.pick = { a: spot[0]!, b: spot.at(-1)! };
+    // 그 줄이 사라졌으면 적던 글을 댓글로 남긴다 — 단 때의 줄과 함께 파일 머리 밑에 보인다.
+    else if (editing?.body.trim()) this.draft()?.notes.push({ ...editing, body: editing.body.trim() });
     this.decorate();
+    if (spot && this.editRow) this.editRow.querySelector("textarea")!.value = editing!.body;
     this.follow();
     this.updateBar();
     this.updateFoot();
+  }
+
+  /** 댓글이 가리키는 줄들을 지금 판에서 찾는다. 접힌 파일이면 찾지 않는다. */
+  private linesOf(note: DiffNote): Line[] | undefined {
+    const u = this.files.find((x) => x.f.path === note.path);
+    if (!u || u.folded) return undefined;
+    if (!u.drawn) this.draw(u);
+    const at = locate(note, u.lines.map((l) => l.r));
+    return at && u.lines.slice(at[0], at[1] + 1);
   }
 
   /** 접지 않은 파일을 앞에서부터 그린다. 큰 변경이 창을 멈추지 않게 나눠 그리되, 찾기(Ctrl+F)가 닿도록 끝까지 다 그린다. */
@@ -1107,7 +1126,7 @@ export class DiffReader {
       add: (body) => {
         const d = this.draft();
         if (!d) return;
-        d.notes.push({ path: pick.a.u.f.path, rows: rows.map(({ r }) => ({ k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t })), body });
+        d.notes.push({ path: pick.a.u.f.path, rows: rows.map((l) => quote(l.r)), body });
         this.sortNotes(d);
         this.saveSoon();
         this.setPick(undefined);
@@ -1317,6 +1336,11 @@ export class DiffReader {
     this.bar.hidden = out.length === 0;
     this.bar.replaceChildren(...out);
   }
+}
+
+/** 댓글에 적어 둘 줄. 칠할 자리(marks)는 빼고 담는다. */
+function quote(r: Row): Row {
+  return { k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t };
 }
 
 function counts(add: number, del: number): HTMLElement[] {
