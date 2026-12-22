@@ -57,7 +57,7 @@ function looksBinary(b: Uint8Array): boolean {
 const SAFE_ENV_NAMES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist"]);
 
 /** 프로젝트 안이라도 미리보기로 내주면 안 되는 민감 파일인가. */
-function isSensitive(realPath: string): boolean {
+export function isSensitive(realPath: string): boolean {
   const parts = realPath.split(sep);
   if (parts.includes(".git") || parts.includes(".ssh") || parts.includes(".gnupg")) return true;
   const name = basename(realPath).toLowerCase();

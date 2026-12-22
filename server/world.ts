@@ -6,6 +6,7 @@ import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
+import type { DiffView, MrAnswer } from "../shared/diff.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
 import { agy, scanOrchestratorPrefix } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
@@ -21,6 +22,7 @@ import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSn
 import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
+import { readDiff, readDiffFile, readMr } from "./diff.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyFileContext } from "./reply-files.ts";
 import { findReview, readReview } from "./review.ts";
@@ -1243,6 +1245,7 @@ export class World {
     for (const a of agents) if (a.name) reserved.add(a.name);
 
     for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
+    for (const id of this.diffFiles.keys()) if (!alive.has(id)) this.diffFiles.delete(id);
     for (const a of agents) {
       const ws = workspaces.get(a.workspaceId);
       const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
@@ -1593,6 +1596,31 @@ export class World {
     const entry = key ? this.tracked.get(key) : undefined;
     const mark = entry?.tail.state.review;
     return entry && mark ? readReview(entry.path, mark) : undefined;
+  }
+
+  /** 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. */
+  private readonly diffFiles = new Map<string, { root: string; paths: Set<string> }>();
+
+  /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것. git 저장소가 아니면 undefined. */
+  async diffView(agentId: string): Promise<DiffView | undefined> {
+    const cwd = this.replyFileContexts.get(agentId)?.cwd;
+    const read = cwd ? await readDiff(cwd) : undefined;
+    if (!read) return undefined;
+    this.diffFiles.set(agentId, { root: read.root, paths: new Set(read.view.files.map((f) => f.path)) });
+    return read.view;
+  }
+
+  /** 그 변경에 든 파일의 지금 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
+  async diffFile(agentId: string, path: string): Promise<string | undefined> {
+    if (!this.diffFiles.has(agentId)) await this.diffView(agentId);
+    const known = this.diffFiles.get(agentId);
+    return known?.paths.has(path) ? readDiffFile(known.root, path) : undefined;
+  }
+
+  /** 그 브랜치로 열린 MR·PR 의 제목과 설명. */
+  async diffMr(agentId: string, fresh: boolean): Promise<MrAnswer> {
+    const cwd = this.replyFileContexts.get(agentId)?.cwd;
+    return cwd ? readMr(cwd, fresh) : { why: "none" };
   }
 
   /** 마지막 응답 전문. 스냅샷 상한(8,000자)에서 잘렸을 때만 로그 행을 다시 읽어 복원한다. */

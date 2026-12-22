@@ -33,6 +33,8 @@ import { World, sameAgentView } from "./world.ts";
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
 const NO_REVIEW = L("마지막 턴에 남은 리뷰 보고가 없습니다.", "There is no review report from the last turn.");
 const NO_ARTIFACT = L("읽을 아티팩트가 없습니다.", "There is no artifact to read.");
+const NO_DIFF = L("git 저장소가 아니라 읽을 변경이 없습니다.", "This folder is not a git repository, so there are no changes to read.");
+const NO_DIFF_FILE = L("이 파일의 나머지 줄은 읽을 수 없습니다.", "The rest of this file cannot be read.");
 const NO_DOC = L("읽을 문서가 없습니다.", "There is no document to read.");
 const NO_PLAN = L("승인을 기다리는 플랜이 없습니다.", "There is no plan waiting for approval.");
 const NO_ACTIVITY = L("그 활동은 이제 로그에서 찾을 수 없습니다.", "That activity can no longer be found in the log.");
@@ -853,6 +855,41 @@ const listen = (at: number) =>
         try {
           const review = await world.reviewText(new URL(req.url).searchParams.get("agent") ?? "");
           return review ? json(review) : json({ error: say(NO_REVIEW, langOf(req)) }, 404);
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
+    // 이 브랜치가 바꾼 것 — 스냅샷에는 싣지 않고 `변경 읽기` 창이 열려 있을 때만 git 을 돌린다. have 가 같으면 그대로라고만 답한다.
+    "/api/diff": {
+      GET: guarded(async (req) => {
+        const params = new URL(req.url).searchParams;
+        try {
+          const view = await world.diffView(params.get("agent") ?? "");
+          if (!view) return json({ error: say(NO_DIFF, langOf(req)) }, 404);
+          return json(params.get("have") === view.sig ? { same: true } : view);
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
+    "/api/diff/file": {
+      GET: guarded(async (req) => {
+        const params = new URL(req.url).searchParams;
+        try {
+          const text = await world.diffFile(params.get("agent") ?? "", params.get("path") ?? "");
+          return text === undefined ? json({ error: say(NO_DIFF_FILE, langOf(req)) }, 404) : json({ text });
+        } catch (e) {
+          return json({ error: (e as Error).message }, 500);
+        }
+      }),
+    },
+    // MR·PR 의 제목과 설명은 glab·gh 가 바깥에 물어 온다. 느리거나 닿지 않아도 코드는 먼저 보이게 따로 받는다.
+    "/api/diff/mr": {
+      GET: guarded(async (req) => {
+        const params = new URL(req.url).searchParams;
+        try {
+          return json(await world.diffMr(params.get("agent") ?? "", params.get("fresh") === "1"));
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
         }

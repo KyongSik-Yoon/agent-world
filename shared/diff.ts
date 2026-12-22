@@ -1,0 +1,62 @@
+// 변경 읽기(server/diff.ts → web/diff.ts)가 주고받는 모양.
+
+/** diff 한 토막. lines 는 git 이 준 그대로 첫 글자가 종류다(' ' 그대로, '+' 더함, '-' 뺌, '\' 파일 끝 줄바꿈 없음). */
+export interface DiffHunk {
+  /** 첫 줄의 번호 — 옛 파일과 새 파일. */
+  o: number;
+  n: number;
+  /** git 이 찾은 둘레의 이름(함수·클래스 줄). */
+  head: string;
+  lines: string[];
+}
+
+export interface DiffFile {
+  path: string;
+  /** 이름이 바뀌었으면 앞의 이름. */
+  old?: string;
+  status: "added" | "deleted" | "modified" | "renamed";
+  add: number;
+  del: number;
+  hunks: DiffHunk[];
+  binary?: boolean;
+  /** 아직 커밋하지 않은 고침이 들어 있다(MR 에는 아직 없다). */
+  dirty?: boolean;
+  /** 줄이 너무 많아 앞부분만 실었다. */
+  cut?: boolean;
+  /** 비밀이 든 파일로 보여 내용을 싣지 않았다. */
+  secret?: boolean;
+  /** 이 파일의 변경을 가리는 지문 — '봤음' 표시가 고쳐진 뒤에는 풀리게 한다. */
+  hash: string;
+  /** 경로의 해시 — MR 설명의 코드 링크가 파일을 이것으로 가리킨다(GitLab 은 SHA-1, GitHub 은 SHA-256). */
+  sha1: string;
+  sha256: string;
+}
+
+export interface DiffView {
+  /** 이 변경 전체의 지문. 화면이 들고 있는 것과 같으면 다시 보내지 않는다. */
+  sig: string;
+  /** 체크아웃한 브랜치. 브랜치 없이 커밋을 직접 꺼냈으면 없다. */
+  branch?: string;
+  /** 견준 곳의 이름(origin/main 등). */
+  base: string;
+  files: DiffFile[];
+  /** 파일이 너무 많거나 커서 뒤를 싣지 못했다. */
+  cut?: boolean;
+}
+
+/** 이 브랜치로 열린 MR(GitLab) 또는 PR(GitHub). */
+export interface MergeRequest {
+  forge: "gitlab" | "github";
+  id: number;
+  title: string;
+  url: string;
+  body: string;
+  target: string;
+  draft: boolean;
+}
+
+/** `/api/diff/mr` 의 답. why: 열린 것이 없음, 물어볼 도구(glab·gh)가 없음, 도구가 실패함(로그인·네트워크). */
+export interface MrAnswer {
+  mr?: MergeRequest;
+  why?: "none" | "tool" | "failed";
+}
