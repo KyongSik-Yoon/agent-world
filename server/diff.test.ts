@@ -162,6 +162,84 @@ describe("readDiff", () => {
     });
   });
 
+  describe("이 폴더에서 하던 다른 브랜치", () => {
+    const at = (cwd: string, ...args: string[]): string => {
+      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+      return r.stdout.toString().trim();
+    };
+    const put = (cwd: string, name: string, text: string): void => {
+      writeFileSync(join(cwd, name), text);
+      at(cwd, "add", ".");
+      at(cwd, "commit", "-qm", name);
+    };
+    let work = "";
+    const seen = async (cwd = work): Promise<object> => {
+      const v = (await readDiff(cwd))!.view;
+      return { branch: v.branch, here: v.away && (v.away.here ?? "(없음)"), landed: v.landed?.how, files: v.files.map((f) => f.path) };
+    };
+    beforeAll(() => {
+      const hub = join(dir, "hub2.git");
+      work = join(dir, "work");
+      at(dir, "init", "-q", "--bare", "-b", "main", hub);
+      at(dir, "clone", "-q", hub, work);
+      put(work, "base.ts", "0\n");
+      at(work, "push", "-q", "-u", "origin", "main");
+      at(work, "remote", "set-head", "origin", "main");
+      at(work, "checkout", "-qb", "task");
+    });
+
+    test("고치고 처음 브랜치로 돌아왔으면 고친 브랜치를 그 이름과 함께 읽는다", async () => {
+      expect(await seen()).toEqual({ branch: "task", here: undefined, landed: undefined, files: [] });
+      at(work, "checkout", "-qb", "fix/tmp");
+      put(work, "fix.ts", "고침\n");
+      expect(await seen()).toEqual({ branch: "fix/tmp", here: undefined, landed: undefined, files: ["fix.ts"] });
+      // 이름을 바꿔도, 커밋 하나를 꺼내 봤다가 와도 되짚는다.
+      at(work, "branch", "-m", "fix/b");
+      at(work, "checkout", "-q", "--detach", "main");
+      expect(await seen()).toEqual({ branch: "fix/b", here: "(없음)", landed: undefined, files: ["fix.ts"] });
+      at(work, "checkout", "-q", "task");
+      expect(await seen()).toEqual({ branch: "fix/b", here: "task", landed: undefined, files: ["fix.ts"] });
+      const got = await readDiff(work);
+      expect(Math.abs(Date.now() - got!.view.away!.at)).toBeLessThan(60_000);
+      expect(await readDiffFile(work, "fix.ts", got!.rev)).toBe("고침\n");
+
+      // 지금 브랜치에 고친 것이 생기면 그것을 읽는다.
+      writeFileSync(join(work, "base.ts"), "1\n");
+      expect(await seen()).toEqual({ branch: "task", here: undefined, landed: undefined, files: ["base.ts"] });
+      at(work, "checkout", "-q", "base.ts");
+    });
+
+    test("새로 딴 워크트리에는 다른 폴더에서 하던 일을 보이지 않는다", async () => {
+      const side = join(dir, "side");
+      at(work, "worktree", "add", "-q", "-b", "side", side, "main");
+      expect(await seen(side)).toEqual({ branch: "side", here: undefined, landed: undefined, files: [] });
+    });
+
+    test("그 브랜치가 합쳐진 뒤에는 합친 변경으로, 지운 뒤에는 비워 둔다", async () => {
+      const other = join(dir, "other2");
+      at(work, "push", "-q", "origin", "fix/b");
+      at(dir, "clone", "-q", join(dir, "hub2.git"), other);
+      put(other, "aside.ts", "그 사이\n");
+      at(other, "merge", "-q", "--no-ff", "-m", "merge", "origin/fix/b");
+      at(other, "push", "-q");
+      at(work, "fetch", "-q");
+      expect(await seen()).toEqual({ branch: "fix/b", here: "task", landed: "merge", files: ["fix.ts"] });
+      at(work, "branch", "-qD", "fix/b");
+      expect(await seen()).toEqual({ branch: "task", here: undefined, landed: undefined, files: [] });
+    });
+
+    test("합치는 커밋 없이 브랜치에서 바로 main 으로 올린 것도 읽는다", async () => {
+      at(work, "checkout", "-qb", "quick", "origin/main");
+      put(work, "quick.ts", "바로\n");
+      at(work, "push", "-q", "origin", "HEAD:main");
+      expect(await seen()).toEqual({ branch: "quick", here: undefined, landed: "push", files: ["quick.ts"] });
+      const side = join(dir, "side2");
+      at(work, "worktree", "add", "-q", "-b", "side2", side, "origin/main");
+      expect(await seen(side)).toEqual({ branch: "side2", here: undefined, landed: undefined, files: [] });
+    });
+  });
+
   test("git 저장소가 아니면 없다", async () => {
     expect(await readDiff(dir)).toBeUndefined();
   });

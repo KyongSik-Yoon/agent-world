@@ -88,7 +88,7 @@ export class DiffReader {
   private about!: HTMLElement;
   private sub!: HTMLElement;
   private bar!: HTMLElement;
-  private landed!: HTMLElement;
+  private target!: HTMLElement;
   private mrLink!: HTMLAnchorElement;
   private tabs!: Record<"files" | "about" | "code", HTMLButtonElement>;
   private ui: { note: HTMLTextAreaElement; send: HTMLButtonElement; count: HTMLButtonElement; slash: HTMLElement; error: HTMLElement } | undefined;
@@ -140,7 +140,7 @@ export class DiffReader {
   open(a: AgentView): void {
     this.dlg?.close();
     this.agent = a;
-    this.view = this.next = this.mr = this.asked = this.current = this.aim = undefined;
+    this.view = this.next = this.mr = this.mrOf = this.asked = this.current = this.aim = undefined;
     this.files = [];
     this.sending = false;
     this.lastNote = -1;
@@ -166,7 +166,7 @@ export class DiffReader {
     this.list = h("nav", { class: "df-list", "aria-label": t("바뀐 파일") });
     this.about = h("div", { class: "prose df-about" }, h("p", { class: "plan-wait" }, t("MR 설명을 읽는 중…")));
     this.main = h("div", { class: "df-main", tabindex: "-1" }, h("p", { class: "plan-wait" }, t("변경을 읽는 중…")));
-    this.landed = h("p", { class: "df-landed", hidden: "" });
+    this.target = h("div", { class: "df-target", hidden: "" });
     this.bar = h("div", { class: "df-bar", role: "status", hidden: "" });
     const dlg = h("dialog", { class: "dlg plan-dlg df-dlg", "aria-label": t("변경 읽기") }, head, h("div", { class: "df-grid" }, tabs, this.list, this.about, this.main), this.bar);
     dlg.append(this.canComment ? this.footer(a) : h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
@@ -237,7 +237,6 @@ export class DiffReader {
     dlg.showModal();
     this.main.focus();
     this.load();
-    this.loadMr(false);
   }
 
   /** 새 스냅샷에 맞춘다: 에이전트가 사라졌으면 닫고, 로그가 움직였으면 코드도 바뀌었는지 묻고, 기다리던 답이 왔는지 본다. */
@@ -270,22 +269,35 @@ export class DiffReader {
       .then((view) => {
         if (this.dlg !== dlg) return;
         this.apply(view);
+        this.askMr();
         // 견줄 곳은 MR 의 대상 브랜치가 정한다. 설명이 먼저 왔으면 이 판은 이미 그것과 견준 것일 수도, 아닐 수도 있다.
         this.matchTarget();
       })
       .catch((e: Error) => {
         if (this.dlg !== dlg || this.view) return;
+        this.loadMr(false);
         this.sub.textContent = "";
         this.main.replaceChildren(h("p", { class: "plan-wait" }, t("변경을 읽지 못했습니다."), " ", e.message));
       });
   }
 
+  /** 보이는 변경의 브랜치가 정해지거나 바뀌면 그 브랜치의 MR 을 묻는다 — 어느 브랜치를 보일지는 서버가 코드를 읽고 정한다. */
+  private mrOf: string | undefined;
+  private askMr(): void {
+    const of = this.view?.branch ?? "";
+    if (this.mrOf === of) return;
+    this.mrOf = of;
+    this.loadMr(false);
+  }
+
   private loadMr(fresh: boolean): void {
     const dlg = this.dlg;
+    const of = this.mrOf;
     void get<MrAnswer>(`/api/diff/mr?${this.query(fresh ? { fresh: "1" } : {})}`)
       .catch((): MrAnswer => ({ why: "failed" }))
       .then((mr) => {
-        if (this.dlg !== dlg) return;
+        // 그 사이 다른 브랜치로 바뀌었으면 앞 브랜치의 답이다.
+        if (this.dlg !== dlg || this.mrOf !== of) return;
         this.mr = mr;
         this.renderAbout();
         this.matchTarget();
@@ -319,6 +331,7 @@ export class DiffReader {
           this.view = got;
           this.next = undefined;
           this.renderSub(got);
+          this.askMr();
         } else this.next = got.sig === this.view?.sig ? undefined : got;
         this.updateBar();
       })
@@ -340,16 +353,28 @@ export class DiffReader {
     this.cmtEls = [];
   }
 
-  /** 머리의 버금줄과, 이미 들어간 변경이면 그것을 알리는 줄. */
+  /**
+   * 어느 브랜치의 변경인지. 머리에는 늘 적고, 폴더의 지금 코드가 아닌 것(다른 브랜치, 이미 들어간 것)이면 코드 바로 위에 크게 한 번
+   * 더 적는다 — 지금 브랜치의 고침으로 잘못 읽지 않게.
+   */
   private renderSub(view: DiffView): void {
     const adds = view.files.reduce((s, f) => s + f.add, 0);
     const dels = view.files.reduce((s, f) => s + f.del, 0);
-    const l = view.landed;
-    this.sub.replaceChildren(...(l ? [h("span", { class: "df-chip landed" }, l.how === "merge" ? t("이미 합침") : t("이미 올림"))] : []), h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
-    this.landed.hidden = !l;
-    if (!l) return;
-    const at = { base: view.base, when: moment(l.at) };
-    this.landed.replaceChildren(icon("check"), h("span", {}, h("b", {}, l.how === "merge" ? t("이미 {base} 에 합친 변경입니다 — {when}", at) : t("이미 {base} 에 올린 변경입니다 — {when}", at)), " ", l.how === "merge" ? t("새로 바뀐 것이 없어 이 브랜치가 합쳐질 때의 것을 보여 줍니다.") : t("새로 바뀐 것이 없어 이 PC 에서 마지막에 올린 것을 보여 줍니다.")));
+    const { landed: l, away } = view;
+    const chips = [away && h("span", { class: "df-chip away" }, t("다른 브랜치")), l && h("span", { class: "df-chip landed" }, l.how === "merge" ? t("이미 합침") : t("이미 올림"))].filter((c) => c !== undefined);
+    this.sub.replaceChildren(...chips, h("span", { class: "df-branch" }, view.branch ?? "HEAD"), " → ", view.base, adds || dels ? " · " : "", ...counts(adds, dels));
+    this.target.hidden = !l && !away;
+    if (this.target.hidden) return;
+    const what = l && (l.how === "merge" ? t("이미 합친 변경입니다 — {when}.", { when: moment(l.at) }) : t("이미 올린 변경입니다 — {when}.", { when: moment(l.at) }));
+    const why = away
+      ? away.here
+        ? t("폴더는 지금 {here} 브랜치에 있고 거기에는 바뀐 것이 없어, 이 폴더에서 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { here: away.here, when: moment(away.at) })
+        : t("폴더는 지금 브랜치 없이 커밋 하나를 꺼내 두었고 거기에는 바뀐 것이 없어, 이 폴더에서 마지막으로 커밋한 브랜치를 보여 줍니다({when}).", { when: moment(away.at) })
+      : l?.how === "merge"
+        ? t("새로 바뀐 것이 없어 이 브랜치가 합쳐질 때의 것을 보여 줍니다.")
+        : t("새로 바뀐 것이 없어 이 PC 에서 마지막에 올린 것을 보여 줍니다.");
+    this.target.classList.toggle("away", away !== undefined);
+    this.target.replaceChildren(icon(away ? "branch" : "check"), h("div", {}, h("div", { class: "of" }, h("b", {}, view.branch ?? "HEAD"), " → ", view.base), h("p", {}, what ? h("b", {}, what) : null, what ? " " : "", why)));
   }
 
   /** 새 판을 그린다. 다시 그리는 것이면 읽던 줄이 같은 높이에 오게 한다. */
@@ -386,8 +411,8 @@ export class DiffReader {
       return u;
     });
     this.list.replaceChildren(...this.files.map((u) => u.item));
-    if (this.files.length === 0) this.main.replaceChildren(h("p", { class: "plan-wait" }, t("{base} 에서 바뀐 것이 없습니다.", { base: view.base })));
-    else this.main.replaceChildren(this.landed, ...this.files.map((u) => u.el));
+    if (this.files.length === 0) this.main.replaceChildren(h("p", { class: "plan-wait" }, t("{branch} 브랜치에는 {base} 에서 바뀐 것이 없습니다.", { branch: view.branch ?? "HEAD", base: view.base })));
+    else this.main.replaceChildren(this.target, ...this.files.map((u) => u.el));
     if (view.cut) this.main.append(h("p", { class: "plan-wait" }, t("변경이 너무 커서 뒤쪽 파일은 싣지 못했습니다.")));
     for (const u of this.files) this.syncFile(u);
     if (this.ui) {
@@ -690,7 +715,7 @@ export class DiffReader {
     this.mrLink.hidden = !m;
     this.tabs.about.classList.toggle("none", !m);
     if (!m) {
-      const why = mr.why === "tool" ? t("MR 설명을 읽으려면 이 PC 에 glab(GitLab)이나 gh(GitHub)가 있어야 합니다.") : mr.why === "failed" ? t("MR 을 묻지 못했습니다. 이 PC 의 glab·gh 로그인과 네트워크를 확인해 주세요.") : t("이 브랜치로 열린 MR 이 없습니다.");
+      const why = mr.why === "tool" ? t("MR 설명을 읽으려면 이 PC 에 glab(GitLab)이나 gh(GitHub)가 있어야 합니다.") : mr.why === "failed" ? t("MR 을 묻지 못했습니다. 이 PC 의 glab·gh 로그인과 네트워크를 확인해 주세요.") : t("{branch} 브랜치로 열린 MR 이 없습니다.", { branch: this.view?.branch ?? "HEAD" });
       this.about.replaceChildren(h("p", { class: "plan-wait" }, why));
       return;
     }
@@ -1313,8 +1338,8 @@ export class DiffReader {
     const sent = [...d.notes];
     const said = d.text;
     const text = composeDiffPrompt(
-      view.landed ? t("이미 들어간 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.") : t("이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요."),
-      { branch: view.branch, base: view.base, landed: view.landed, ...(m ? { mr: `${m.forge === "gitlab" ? "MR !" : "PR #"}${m.id}` } : {}) },
+      view.away && !view.landed ? t("{branch} 브랜치의 변경에 단 코멘트입니다(폴더의 지금 브랜치가 아닙니다). 묻는 것에는 답만 하고, 고쳐 달라는 것만 그 브랜치에서 고쳐 주세요.", { branch: view.branch ?? "HEAD" }) : view.landed ? t("이미 들어간 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.") : t("이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요."),
+      { branch: view.branch, base: view.base, landed: view.landed, away: view.away, ...(m ? { mr: `${m.forge === "gitlab" ? "MR !" : "PR #"}${m.id}` } : {}) },
       sent,
       said,
     );

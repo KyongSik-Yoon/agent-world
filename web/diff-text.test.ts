@@ -82,6 +82,8 @@ describe("댓글", () => {
         "Also:\n\n테스트도",
       ].join("\n\n"),
     );
+    const away = composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", away: { here: "task", at: 0 } }, [note(2, 2)], "");
+    expect(away).toContain("Comments on the diff of branch fix/x against origin/main. This is not what is checked out: the folder is on branch task, so read and edit these lines on branch fix/x. Each");
     const landed = { at: 0, from: "aaaaaaaaa", to: "bbbbbbbbb" };
     expect(composeDiffPrompt("머리말", { branch: "main", base: "origin/main", landed: { how: "push", ...landed } }, [note(2, 2)], "")).toContain("Comments on changes already pushed to origin/main, git range aaaaaaaaa..bbbbbbbbb. Each");
     expect(composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "MR !12", landed: { how: "merge", ...landed } }, [note(2, 2)], "")).toContain("already merged from branch fix/x into origin/main (MR !12), git range");

@@ -1599,14 +1599,14 @@ export class World {
   }
 
   /** 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. */
-  private readonly diffFiles = new Map<string, { root: string; paths: Set<string>; rev?: string }>();
+  private readonly diffFiles = new Map<string, { root: string; branch?: string; paths: Set<string>; rev?: string }>();
 
   /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것. git 저장소가 아니면 undefined. */
   async diffView(agentId: string): Promise<DiffView | undefined> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
     const read = cwd ? await readDiff(cwd) : undefined;
     if (!read) return undefined;
-    this.diffFiles.set(agentId, { root: read.root, rev: read.rev, paths: new Set(read.view.files.map((f) => f.path)) });
+    this.diffFiles.set(agentId, { root: read.root, branch: read.view.branch, rev: read.rev, paths: new Set(read.view.files.map((f) => f.path)) });
     return read.view;
   }
 
@@ -1617,10 +1617,10 @@ export class World {
     return known?.paths.has(path) ? readDiffFile(known.root, path, known.rev) : undefined;
   }
 
-  /** 그 브랜치로 열린 MR·PR 의 제목과 설명. */
+  /** 방금 읽어 준 변경의 브랜치로 열린 MR·PR 의 제목과 설명. */
   async diffMr(agentId: string, fresh: boolean): Promise<MrAnswer> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    return cwd ? readMr(cwd, fresh) : { why: "none" };
+    return cwd ? readMr(cwd, fresh, this.diffFiles.get(agentId)?.branch) : { why: "none" };
   }
 
   /** 마지막 응답 전문. 스냅샷 상한(8,000자)에서 잘렸을 때만 로그 행을 다시 읽어 복원한다. */

@@ -35,8 +35,10 @@ export interface DiffFile {
 export interface DiffView {
   /** 이 변경 전체의 지문. 화면이 들고 있는 것과 같으면 다시 보내지 않는다. */
   sig: string;
-  /** 체크아웃한 브랜치. 브랜치 없이 커밋을 직접 꺼냈으면 없다. */
+  /** 이 변경의 브랜치. 보통 체크아웃한 브랜치이고, 브랜치 없이 커밋을 직접 꺼냈으면 없다. */
   branch?: string;
+  /** 체크아웃한 브랜치에는 볼 것이 없어, 이 폴더에서 마지막으로 커밋한 다른 브랜치(branch)를 대신 실었다. */
+  away?: Away;
   /** 견준 곳의 이름(origin/main 등). */
   base: string;
   files: DiffFile[];
@@ -46,7 +48,14 @@ export interface DiffView {
   cut?: boolean;
 }
 
-/** 이미 base 에 들어간 변경. push: 이 PC 에서 base 로 마지막에 올린 것, merge: 이 브랜치를 base 에 합친 것. */
+export interface Away {
+  /** 폴더가 지금 있는 브랜치. 브랜치 없이 커밋을 직접 꺼냈으면 없다. */
+  here?: string;
+  /** 그 다른 브랜치에 마지막으로 커밋한 때(ms). */
+  at: number;
+}
+
+/** 이미 base 에 들어간 변경. push: 이 PC 에서 base 로 올린 것, merge: 이 브랜치를 base 에 합친 것. */
 export interface Landed {
   how: "push" | "merge";
   /** 들어간 때(ms). */

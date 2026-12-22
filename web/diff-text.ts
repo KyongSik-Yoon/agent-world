@@ -1,5 +1,5 @@
 // 변경 읽기 창(diff.ts)의 계산 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
-import type { DiffFile, DiffHunk, Landed } from "../shared/diff.ts";
+import type { Away, DiffFile, DiffHunk, Landed } from "../shared/diff.ts";
 import { composeWithLeadingSlash } from "../shared/slash.ts";
 
 export type RowKind = "ctx" | "add" | "del";
@@ -280,12 +280,14 @@ function block(note: DiffNote): string {
 }
 
 /** 줄 댓글과 덧붙인 말을 에이전트에게 보낼 지시로 엮는다. 덧붙인 말이 `/스킬` 로 시작하면 그것을 맨 앞에 둔다. */
-export function composeDiffPrompt(head: string, about: { branch?: string; base: string; mr?: string; landed?: Landed }, notes: readonly DiffNote[], extra: string): string {
+export function composeDiffPrompt(head: string, about: { branch?: string; base: string; mr?: string; landed?: Landed; away?: Away }, notes: readonly DiffNote[], extra: string): string {
   const wish = extra.trim();
   const of = about.branch ? `branch ${about.branch}` : "HEAD";
   const mr = about.mr ? ` (${about.mr})` : "";
   const subject = about.landed ? `changes already ${about.landed.how === "merge" ? `merged from ${of} into` : "pushed to"} ${about.base}${mr}, git range ${about.landed.from}..${about.landed.to}` : `the diff of ${of} against ${about.base}${mr}`;
-  const where = `Comments on ${subject}. Each quotes the diff lines as I saw them: line number, + added / - deleted, text.`;
+  // 폴더에 꺼내 둔 코드와 다른 코드에 단 댓글이다. 어느 브랜치인지 못 박지 않으면 지금 브랜치에서 고친다.
+  const elsewhere = about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit these lines on ${of}.` : "";
+  const where = `Comments on ${subject}.${elsewhere} Each quotes the diff lines as I saw them: line number, + added / - deleted, text.`;
   const context = notes.length ? [head, where, ...notes.map(block)].join("\n\n") : head;
   if (!wish) return context;
   return composeWithLeadingSlash(wish, context, "Also:") ?? `${context}\n\n${notes.length ? "Also:\n\n" : ""}${wish}`;
