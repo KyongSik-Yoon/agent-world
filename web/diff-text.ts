@@ -10,6 +10,8 @@ export interface Row {
   o?: number;
   n?: number;
   t: string;
+  /** 너무 길어 뺀 뒷부분의 글자 수. t 는 앞부분이다. */
+  more?: number;
   /** 짝이 되는 줄과 견주어 실제로 달라진 글자 범위([시작, 끝)). */
   marks?: Array<[number, number]>;
 }
@@ -34,14 +36,28 @@ export interface Gap {
 export function hunkRows(h: DiffHunk): Row[] {
   let { o, n } = h;
   const rows: Row[] = [];
-  for (const raw of h.lines) {
-    const t = raw.slice(1);
-    if (raw[0] === "+") rows.push({ k: "add", n: n++, t });
-    else if (raw[0] === "-") rows.push({ k: "del", o: o++, t });
-    else if (raw[0] !== "\\") rows.push({ k: "ctx", o: o++, n: n++, t });
+  const long = new Map(h.long);
+  for (const [i, raw] of h.lines.entries()) {
+    const more = long.get(i);
+    const text = { t: raw.slice(1), ...(more ? { more } : {}) };
+    if (raw[0] === "+") rows.push({ k: "add", n: n++, ...text });
+    else if (raw[0] === "-") rows.push({ k: "del", o: o++, ...text });
+    else if (raw[0] !== "\\") rows.push({ k: "ctx", o: o++, n: n++, ...text });
   }
   markChanges(rows);
   return rows;
+}
+
+/** 압축해 만든 파일(번들한 js·css)인지 — 줄이 몇 개 안 되는데 줄마다 아주 길다. 사람이 읽을 것이 아니라 접어 둔다. */
+export function minified(f: DiffFile): boolean {
+  let lines = 0;
+  let chars = 0;
+  for (const h of f.hunks) {
+    lines += h.lines.length;
+    for (const l of h.lines) chars += l.length;
+    for (const [, more] of h.long ?? []) chars += more;
+  }
+  return lines > 0 && chars / lines > 500;
 }
 
 /** 토막마다 그 위에 접힌 줄과, 마지막 토막 아래에 접힌 줄. 없는 자리는 undefined. 통째로 더하거나 뺀 파일에는 접힌 줄이 없다. */
@@ -270,7 +286,7 @@ function block(note: DiffNote): string {
   for (const r of note.rows) {
     // 접힌 줄을 건너 고른 범위다.
     if (prev?.n !== undefined && r.n !== undefined && r.n > prev.n + 1) quoted.push(`${" ".repeat(width)}   ⋮`);
-    quoted.push(`${String(r.n ?? r.o ?? "").padStart(width)} ${SIGN[r.k]} ${r.t}`.trimEnd());
+    quoted.push(`${String(r.n ?? r.o ?? "").padStart(width)} ${SIGN[r.k]} ${r.t}${r.more ? ` … (${r.more} more chars)` : ""}`.trimEnd());
     prev = r;
   }
   const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((x) => x.length)));

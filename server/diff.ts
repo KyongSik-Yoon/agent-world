@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
-import type { Away, DiffFile, DiffHunk, DiffView, Landed, MergeRequest, MrAnswer } from "../shared/diff.ts";
+import { type Away, type DiffFile, type DiffHunk, type DiffView, type Landed, type MergeRequest, type MrAnswer, capLine } from "../shared/diff.ts";
 import { isSensitive } from "./reply-files.ts";
 
 /** git 출력 상한. 넘으면 뒤의 파일은 싣지 않는다. */
@@ -322,6 +322,18 @@ async function landedOf(repo: Repo, base: string, work: Work | undefined): Promi
 // 접두어·문맥 줄 수·이름 바뀜 찾기는 사람마다 설정이 달라 여기서 못 박는다. histogram 은 옮긴 괄호 줄에 덜 휘둘려 읽기 좋다.
 const DIFF = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--inter-hunk-context=4", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty"];
 
+/** 너무 긴 줄을 앞부분만 남긴다. 지문(hash)은 줄이기 전의 것으로 낸 뒤에 부른다 — 뒤쪽만 고쳐도 '봤음'이 풀려야 한다. */
+function shorten(h: DiffHunk): DiffHunk {
+  const long: Array<[number, number]> = [];
+  const lines = h.lines.map((l, i) => {
+    const [text, more] = capLine(l.slice(1));
+    if (!more) return l;
+    long.push([i, more]);
+    return l[0] + text;
+  });
+  return long.length > 0 ? { ...h, lines, long } : h;
+}
+
 /** 견준 결과를 파일로. 비밀이 든 파일은 내용을 뺀다. */
 async function filesOf(root: string, revs: string[]): Promise<{ files: Parsed[]; cut: boolean }> {
   const diff = await git(root, [...DIFF, ...revs, "--"]);
@@ -386,7 +398,7 @@ export async function readDiff(cwd: string): Promise<ReadDiff | undefined> {
   const files: DiffFile[] = parsed
     .slice(0, MAX_FILES)
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .map((f) => ({ ...f, hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
+    .map((f) => ({ ...f, hunks: f.hunks.map(shorten), hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
   const sig = digest("sha1", JSON.stringify([branch, base, landed, away, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
   return { root, view: { sig, branch, base: base.name, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
 }

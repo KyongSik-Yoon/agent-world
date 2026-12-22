@@ -1,9 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import type { DiffFile } from "../shared/diff.ts";
-import { type DiffNote, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
+import { type DiffNote, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
 
 const file = (over: Partial<DiffFile>): DiffFile => ({ path: "a.kt", status: "modified", add: 0, del: 0, hunks: [], hash: "", sha1: "a".repeat(40), sha256: "b".repeat(64), ...over });
 const cut = (t: string, marks: Array<[number, number]> | undefined): string[] => (marks ?? []).map(([a, b]) => t.slice(a, b));
+
+describe("아주 긴 줄", () => {
+  test("뺀 글자 수를 줄에 붙이고, 보낼 때도 잘렸다고 적는다", () => {
+    const rows = hunkRows({ o: 1, n: 1, head: "", lines: [" a", "+bbb"], long: [[1, 5000]] });
+    expect(rows).toEqual([{ k: "ctx", o: 1, n: 1, t: "a" }, { k: "add", n: 2, t: "bbb", more: 5000 }]);
+    expect(composeDiffPrompt("머리말", { base: "main" }, [{ path: "a.js", rows: [rows[1]!], body: "뭐야" }], "")).toContain("2 + bbb … (5000 more chars)");
+  });
+
+  test("줄마다 아주 긴 파일만 압축한 것으로 본다", () => {
+    expect(minified(file({ hunks: [{ o: 1, n: 1, head: "", lines: ["+a", "+b"], long: [[1, 9000]] }] }))).toBe(true);
+    expect(minified(file({ hunks: [{ o: 1, n: 1, head: "", lines: [...Array(60).fill("+짧은 줄"), `+${"글".repeat(1000)}`], long: [[60, 400]] }] }))).toBe(false);
+    expect(minified(file({}))).toBe(false);
+  });
+});
 
 describe("줄 안에서 달라진 글자", () => {
   test("고친 짝에서 다른 낱말만 적는다", () => {

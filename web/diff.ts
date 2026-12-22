@@ -9,11 +9,11 @@
 //
 // 보내도 창은 닫지 않는다. 읽던 자리에서 답을 기다리다가, 답이 오면 그 자리에서 열어 보고(A) 이어서 읽는다. 읽는 동안 코드가
 // 바뀌어도 저절로 바꿔 그리지 않는다 — 읽던 줄이 눈앞에서 움직인다. 바뀌었다고만 알리고, 누르면(R) 새로 그린다.
-import type { DiffFile, DiffView, MrAnswer } from "../shared/diff.ts";
+import { type DiffFile, type DiffView, type MrAnswer, capLine } from "../shared/diff.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { get } from "./api.ts";
-import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, opensInComment, rowSpan } from "./diff-text.ts";
+import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan } from "./diff-text.ts";
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt, tokenizeLine } from "./highlight.ts";
 import { t } from "./i18n.ts";
@@ -104,7 +104,7 @@ export class DiffReader {
   private current: FileUi | undefined;
   /** 키나 목록으로 고른 파일과 그때의 스크롤 자리. 짧은 파일은 끝까지 굴려도 맨 위에 오지 않아, 굴린 자리만으로는 고른 파일을 알 수 없다. */
   private aim: { u: FileUi; top: number } | undefined;
-  private awake: FileUi | undefined;
+  private awake: FileUi[] = [];
   private drawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private cur: Line | undefined;
@@ -407,7 +407,7 @@ export class DiffReader {
       total += size;
       const was = folds.get(f.path);
       u.viewed.checked = seen[f.path] === f.hash;
-      u.folded = was && was.hash === f.hash ? was.folded : u.viewed.checked || size > FOLD_ROWS || total > FOLD_TOTAL || GENERATED.test(f.path);
+      u.folded = was && was.hash === f.hash ? was.folded : u.viewed.checked || size > FOLD_ROWS || total > FOLD_TOTAL || GENERATED.test(f.path) || minified(f);
       return u;
     });
     this.list.replaceChildren(...this.files.map((u) => u.item));
@@ -421,7 +421,7 @@ export class DiffReader {
     }
 
     const at = mark ? this.files.find((u) => u.f.path === mark.path) : undefined;
-    this.awake = undefined;
+    this.awake = [];
     if (at) this.wake(at);
     this.drawSome(at);
     this.renderAbout();
@@ -512,8 +512,9 @@ export class DiffReader {
     whole?.addEventListener("click", () => void this.toggleWhole(u));
     viewed.addEventListener("change", () => this.setViewed(u, viewed.checked));
     item.addEventListener("click", () => {
-      this.toFile(u);
+      // 좁은 화면에서는 코드 칸이 숨어 있다. 숨은 칸은 굴려지지 않으니 먼저 보인다.
       this.show("code");
+      this.toFile(u);
     });
     return u;
   }
@@ -558,6 +559,7 @@ export class DiffReader {
         const ind = indentOf(r.t);
         if (ind) tx.style.setProperty("--in", String(ind));
         paint(tx, r, u.lang, r.k === "del" ? olds : news);
+        if (r.more) tx.append(h("span", { class: "df-more" }, t("… {n}자 더", { n: r.more.toLocaleString() })));
         if (r.k === "ctx") olds.block = news.block;
         const ln = document.createElement("button");
         ln.type = "button";
@@ -618,7 +620,7 @@ export class DiffReader {
     }
     if (this.view !== view || !this.files.includes(u)) return;
     // 읽어 온 뒤로 파일이 바뀌었으면 줄이 어긋난다. 보이는 줄로 맞춰 보고, 다르면 새 판을 읽게 한다.
-    if (u.parts.some((p) => !isGap(p) && p.some((l) => l.r.n !== undefined && src[l.r.n - 1]?.replace(/\r$/, "") !== l.r.t))) {
+    if (u.parts.some((p) => !isGap(p) && p.some((l) => l.r.n !== undefined && capLine(src[l.r.n - 1]?.replace(/\r$/, "") ?? "\0")[0] !== l.r.t))) {
       this.texts.clear();
       this.check();
       return this.showError(t("이 파일이 그새 바뀌었습니다. 새로 보기를 눌러 주세요."));
@@ -633,7 +635,10 @@ export class DiffReader {
       const from = down ? gap.from : Math.max(gap.from, end - step + 1);
       const to = down ? Math.min(end, gap.from + step - 1) : end;
       const lines: Line[] = [];
-      for (let n = from; n <= to; n += 1) lines.push({ r: { k: "ctx", o: n + gap.shift, n, t: (src[n - 1] ?? "").replace(/\r$/, "") }, u, i: 0, el: u.code });
+      for (let n = from; n <= to; n += 1) {
+        const [t, more] = capLine((src[n - 1] ?? "").replace(/\r$/, ""));
+        lines.push({ r: { k: "ctx", o: n + gap.shift, n, t, ...(more ? { more } : {}) }, u, i: 0, el: u.code });
+      }
       const rest: Gap | undefined = down ? (to < end ? { ...gap, from: to + 1 } : undefined) : from > gap.from ? { ...gap, to: from - 1 } : undefined;
       u.parts.splice(at, 1, ...(down ? [...(lines.length ? [lines] : []), ...(rest ? [rest] : [])] : [...(rest ? [rest] : []), ...(lines.length ? [lines] : [])]));
     }
@@ -807,13 +812,22 @@ export class DiffReader {
 
   /**
    * 갈 파일은 화면 밖이라도 진짜 높이로 펴 둔다. 어림한 높이로 자리를 재면, 접힌 긴 줄이 많은 파일의 끝 쪽 줄은 아래에 잘려 닿지 못한다.
-   * 한 번에 하나만 편다 — 앞의 것은 이미 그려져 잰 높이가 남아 있다.
+   * 바로 위의 파일들도 함께 편다 — 브라우저는 화면 가까이 온 것을 뒤늦게 그리는데, 그때 어림보다 커지거나 작아지면 도착한 자리가 밀린다.
+   * 멀어진 것은 다시 놓아준다. 한 번 그린 파일은 잰 높이가 남아 있다.
    */
   private wake(u: FileUi): void {
-    if (this.awake === u) return;
-    if (this.awake) this.awake.code.style.contentVisibility = "";
-    this.awake = u;
-    u.code.style.contentVisibility = "visible";
+    if (this.awake[0] === u) return;
+    const near: FileUi[] = [];
+    const room = this.main.clientHeight * 2;
+    for (let i = u.i, above = 0; i >= 0 && above < room; i -= 1) {
+      const f = this.files[i]!;
+      near.push(f);
+      if (!f.folded && !f.drawn) this.draw(f);
+      f.code.style.contentVisibility = "visible";
+      if (f !== u) above += f.el.offsetHeight;
+    }
+    for (const f of this.awake) if (!near.includes(f)) f.code.style.contentVisibility = "";
+    this.awake = near;
   }
 
   private toFile(u: FileUi): void {
@@ -1400,7 +1414,7 @@ export class DiffReader {
 
 /** 댓글에 적어 둘 줄. 칠할 자리(marks)는 빼고 담는다. */
 function quote(r: Row): Row {
-  return { k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t };
+  return { k: r.k, ...(r.o === undefined ? {} : { o: r.o }), ...(r.n === undefined ? {} : { n: r.n }), t: r.t, ...(r.more ? { more: r.more } : {}) };
 }
 
 /** 두 판의 코드가 줄까지 같은지. 커밋 전 표시도 같아야 한다 — 파일 머리에 그려져 있다. */

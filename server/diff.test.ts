@@ -240,6 +240,20 @@ describe("readDiff", () => {
     });
   });
 
+  test("아주 긴 줄은 앞부분만 싣되, 뒤쪽만 고쳐도 지문이 바뀐다", async () => {
+    const far = join(dir, "long");
+    mkdirSync(far);
+    Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: far });
+    writeFileSync(join(far, "b.js"), `${"x".repeat(300_000)}a\n짧은 줄\n`);
+    const one = (await readDiff(far))!.view.files[0]!;
+    expect(one.hunks[0]!.lines.map((l) => l.length)).toEqual([1001, 5]);
+    expect(one.hunks[0]!.long).toEqual([[0, 299_001]]);
+    writeFileSync(join(far, "b.js"), `${"x".repeat(300_000)}b\n짧은 줄\n`);
+    const two = (await readDiff(far))!.view.files[0]!;
+    expect(two.hunks).toEqual(one.hunks);
+    expect(two.hash).not.toBe(one.hash);
+  });
+
   test("git 저장소가 아니면 없다", async () => {
     expect(await readDiff(dir)).toBeUndefined();
   });

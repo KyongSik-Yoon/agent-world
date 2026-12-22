@@ -635,6 +635,7 @@ export const en: Record<string, string> = {
   "보냈습니다. 에이전트가 읽고 있어요…": "Sent. The agent is reading it…",
   "이미 들어간 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.": "These are comments on changes that have already landed. Just answer the questions; only edit where I ask for a change.",
   "이미 합침": "Merged",
+  "… {n}자 더": "… {n} more chars",
   "이미 올린 변경입니다 — {when}.": "Already pushed — {when}.",
   "이미 합친 변경입니다 — {when}.": "Already merged — {when}.",
   "지금 브랜치({here})에는 바뀐 것이 없어, 마지막으로 커밋한 브랜치를 보여 줍니다({when}).": "Nothing changed on the current branch ({here}), so this shows the last one committed to ({when}).",

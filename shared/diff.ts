@@ -8,6 +8,19 @@ export interface DiffHunk {
   /** git 이 찾은 둘레의 이름(함수·클래스 줄). */
   head: string;
   lines: string[];
+  /** 너무 길어 앞부분만 실은 줄: [lines 의 자리, 뺀 글자 수]. */
+  long?: Array<[number, number]>;
+}
+
+/** 한 줄에서 보이는 글자 수. 압축한 js·css 는 한 줄이 수십만 자라, 그대로 접어 그리면 휴대폰이 몇 초씩 멈춘다. */
+const LINE_CHARS = 1000;
+
+/** 너무 긴 줄의 앞부분과 뺀 글자 수. */
+export function capLine(text: string): [text: string, more: number] {
+  if (text.length <= LINE_CHARS) return [text, 0];
+  // 두 칸짜리 글자(이모지)의 가운데를 자르지 않는다.
+  const end = /[\uD800-\uDBFF]/.test(text[LINE_CHARS - 1]!) ? LINE_CHARS - 1 : LINE_CHARS;
+  return [text.slice(0, end), text.length - end];
 }
 
 export interface DiffFile {

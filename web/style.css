@@ -4029,6 +4029,14 @@ body[data-theme="night"] {
   font: 12.5px var(--font);
 }
 
+/* 너무 길어 뒤를 뺀 줄의 끝. 코드가 아니라 복사에 딸려 오지 않는다. */
+.df-more {
+  margin-left: 6px;
+  color: var(--ink-3);
+  font: 11px var(--font);
+  user-select: none;
+}
+
 .df-row {
   display: flex;
   --tint: transparent;
@@ -4398,9 +4406,13 @@ body[data-theme="night"] {
   }
 
   .df-dlg:not([data-view="files"]) .df-list,
-  .df-dlg:not([data-view="about"]) .df-about,
-  .df-dlg:not([data-view="code"]) .df-main {
+  .df-dlg:not([data-view="about"]) .df-about {
     display: none;
+  }
+
+  /* 코드 칸은 자리를 둔 채 가리기만 한다. 없앴다가(display: none) 다시 놓으면 줄 수천 개의 자리를 그때마다 새로 잡는다. */
+  .df-dlg:not([data-view="code"]) .df-main {
+    visibility: hidden;
   }
 
   .df-code {
