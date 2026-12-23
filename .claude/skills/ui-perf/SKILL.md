@@ -70,7 +70,7 @@ bun run perf --only 끌기,고르기   # 그 시나리오만(기록은 남기지
 - **매 프레임 핫 경로 무할당**: `workSpots(plot)`(`WeakMap`), `actorList`·`hitList`, 배우별 `goalSpot` 을 캐시하고, `labels.ts` 의 `update()` 는 재사용 버퍼와 평탄 좌표 배열로 `Rect` 튜플·정렬 클로저 할당을 없앤다. 걷는 배우가 없을 때는 그림자 지도를 `SHADOW_MS`(65ms) 간격으로만 갱신한다.
 
 - **실패한 요청을 곧바로 다시 그리기로 풀지 않는다**: 그리기가 다시 묻고 그 물음이 또 실패하면, 인터넷이 끊긴 동안 1초에 천 번씩 돌며 CPU 하나를 다 쓴다(응답의 파일 확인이 0.8.14 까지 그랬다). 실패하면 쉬었다 묻고, 가려진 화면에서는 묻지 않는다(`web/filepreview.ts` 의 `keepAsking`). 고리를 피하려고 실패를 답으로 기억해 두지도 않는다 — 긴 응답의 전문이 0.8.15 까지 그래서, 끊긴 채 열면 앱을 새로 열 때까지 뒤가 잘려 있었다. `bun run perf` 는 늘 이어진 채로 재서 이런 고리를 못 본다 — CDP `Network.emulateNetworkConditions` 로 끊고 요청 횟수를 센다.
-- **휴대폰에서 화면을 다 쓰는 대화상자에는 `plan-dlg` 를 단다**: `web/main.ts` 의 `syncDialog` 가 그것을 보고 뒤의 장면을 쉬게 하고, 덮인 터미널 미리보기를 멈춘다(`syncPanelCovered`).
+- **휴대폰에서 화면을 다 쓰는 대화상자에는 `plan-dlg` 를 단다**: `web/main.ts` 의 `syncDialog` 가 그것을 보고 뒤의 장면을 쉬게 하고, 덮인 터미널 미리보기(`syncPanelCovered`)와 상태 창 로고 박자(`setSolo`)를 멈춘다. 모바일 `dialog.dlg::backdrop` 도 유리 흐림(`backdrop-filter`)을 끈다.
 
 ## 비용을 비교할 때의 함정
 

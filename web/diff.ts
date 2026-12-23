@@ -109,6 +109,9 @@ const GAP_STEP = 30;
 const GAP_MAX = 6000;
 /** 창이 열린 동안 코드가 바뀌었는지 다시 묻는 가장 짧은 간격. */
 const CHECK_MS = 3000;
+/** 휴대폰·태블릿은 셀룰러 모뎀과 배터리를 아끼려고 자동 재확인 간격을 넉넉히 둔다(새로고침 단추는 즉시). */
+const CHECK_TOUCH_MS = 10_000;
+const touchDevice = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : undefined;
 /** 사람이 읽으라고 쓴 것이 아닌 파일. */
 const GENERATED = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|gradle\.lockfile|[^/]+\.min\.(?:js|css)|[^/]+\.map)$/;
 
@@ -367,12 +370,13 @@ export class DiffReader {
     if (this.asked && !this.asked.started && (a.status === "working" || a.lastReply !== this.asked.reply)) this.asked.started = true;
     this.updateBar();
     if (a.logUpdatedAt === this.checkedLog || !this.view || this.checkTimer !== undefined) return;
+    const checkMs = touchDevice?.matches ? CHECK_TOUCH_MS : CHECK_MS;
     this.checkTimer = setTimeout(
       () => {
         this.checkTimer = undefined;
         this.check();
       },
-      Math.max(0, this.checkedAt + CHECK_MS - Date.now()),
+      Math.max(0, this.checkedAt + checkMs - Date.now()),
     );
   }
 
@@ -472,7 +476,7 @@ export class DiffReader {
     const dlg = this.dlg;
     const have = (this.next ?? this.view)?.sig;
     const { want } = this;
-    if (!dlg || !have) return;
+    if (!dlg || !have || document.hidden) return;
     this.checkedAt = Date.now();
     this.checkedLog = this.agent?.logUpdatedAt;
     void get<DiffView | { same: true }>(`/api/diff?${this.query(want, { have })}`)

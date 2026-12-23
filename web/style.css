@@ -7003,6 +7003,13 @@ dialog.dlg .warn {
     border-radius: 16px 16px 0 0;
   }
 
+  /* 휴대폰 대화상자는 화면 대부분을 덮는 불투명한 창이다. ::backdrop 의 유리 흐림을 남기면 스크롤·입력 프레임마다
+     GPU 가 창 밑의 화면 전체를 다시 흐려 그린다(#detail·#roster 와 같은 까닭). */
+  dialog.dlg::backdrop {
+    background: rgba(10, 14, 30, 0.56);
+    backdrop-filter: none;
+  }
+
   /* 칸 옆의 체크와 접는 줄은 손가락으로 집을 높이로. */
   .field-row > .check {
     min-height: calc(16px * 1.4 + 18px);

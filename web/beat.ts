@@ -67,6 +67,17 @@ export function rideFrame(fn: () => void): () => void {
 }
 
 const stillness = matchMedia("(prefers-reduced-motion: reduce)");
+const touchDevice = matchMedia("(pointer: coarse)");
+/**
+ * 휴대폰에서 장면이 덮여 멈춘 상태 창(#detail) 위에 로고만 혼자 화면을 깨울 때의 간격(ms).
+ * 3D 장면 프레임에 얹어 가는 데스크톱과 달리, 정적 상태 창에서는 로고 한 칸마다 전체 화면 합성과 고주사율 유지를
+ * 일으키므로 간격을 두 배(480ms, 초당 약 2장)로 늦춰 GPU·배터리 부담을 반으로 줄인다.
+ */
+const SOLO_LOGO_TOUCH_MS = LOGO_STEP_MS * 2;
+
+function soloEvery(tick: Tick): number {
+  return tick === logoTick && touchDevice.matches ? SOLO_LOGO_TOUCH_MS : tick.every;
+}
 
 /** 장면이 덮여 멈췄다(터미널 전체 화면·휴대폰 상태 창·넓힌 상태 창). */
 let covered = false;
@@ -105,8 +116,9 @@ function scheduleSolo(): void {
   const now = performance.now();
   let nextAt = Infinity;
   for (const tick of active) {
-    if (tick.at === 0 || now - tick.at > tick.every * 2) tick.at = now;
-    const due = tick.at + tick.every;
+    const every = soloEvery(tick);
+    if (tick.at === 0 || now - tick.at > every * 2) tick.at = now;
+    const due = tick.at + every;
     if (due < nextAt) nextAt = due;
   }
   if (soloTimer !== undefined && soloDueAt <= nextAt + SOLO_SLOP_MS) return;
@@ -123,7 +135,7 @@ function scheduleSolo(): void {
       if (due.length === 0) return;
       const t = performance.now();
       for (const tick of due) {
-        if (t - tick.at < tick.every - SOLO_SLOP_MS) continue;
+        if (t - tick.at < soloEvery(tick) - SOLO_SLOP_MS) continue;
         tick.at = t;
         tick.run((tick.count += 1));
       }
