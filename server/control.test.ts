@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { controlRoutes, shellQuote, withTwinPrefix } from "./control.ts";
+import { appendRecord } from "./record.ts";
 import type { ShellAgentMark } from "./seen.ts";
 import { sakanaTrustState, World } from "./world.ts";
 
@@ -1271,7 +1272,15 @@ describe("Sakana Code 셸 실행 폴백 및 자동 네이티브 전환", () => {
 });
 
 describe("표(once)를 단 요청", () => {
-  test("같은 표로 다시 오면 일은 한 번만 하고 같은 답을 준다", async () => {
+  test("같은 표로 다시 오면 일은 한 번만 하고 같은 답을 준다. 온 것은 글 없이 결과만 적어 둔다", async () => {
+    const state = await mkdtemp(join(tmpdir(), "agent-world-state-"));
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    cleanups.push(async () => {
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await rm(state, { recursive: true, force: true });
+    });
     const { calls } = await startMockHerdr(() => ({ result: { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "p1" }], agents: [] } } }));
     const keys = makeRoutes()["/api/keys"]!.POST!;
     const send = async (once?: string, paneId = "p1"): Promise<[number, unknown]> => {
@@ -1291,5 +1300,17 @@ describe("표(once)를 단 요청", () => {
     const gone = await send("c", "none");
     expect(gone[0]).toBe(404);
     expect(await send("c", "none")).toEqual(gone);
+    await appendRecord("notice-answer.jsonl", { end: true });
+    const rows = (await readFile(join(state, "agent-world", "notice-answer.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows.map((r) => [r.path, r.status, r.again])).toEqual([
+      ["/api/keys", 200, false],
+      ["/api/keys", 200, true],
+      ["/api/keys", 200, true],
+      ["/api/keys", 200, false],
+      ["/api/keys", 404, false],
+      ["/api/keys", 404, true],
+      [undefined, undefined, undefined],
+    ]);
+    expect(JSON.stringify(rows)).not.toContain('"y"');
   });
 });

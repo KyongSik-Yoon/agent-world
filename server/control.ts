@@ -573,14 +573,27 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       };
       const once = typeof body.once === "string" ? body.once.slice(0, 64) : "";
       const done = (once && onces.get(once)) || work();
+      const came = new Date().toISOString();
+      const again = onces.has(once);
       if (once) {
-        // 여러 번 만에 닿은 답은 적어 둔다 — 휴대폰이 얼마 만에 길을 찾는지는 여기서만 보인다.
-        if (typeof body.tries === "number" && body.tries > 1)
-          void appendRecord("late-answer.jsonl", { at: new Date().toISOString(), tries: body.tries, waitedMs: Number(body.waitedMs) || 0, again: onces.has(once), device: deviceOf(req.headers.get("user-agent") ?? "") });
         onces.set(once, done);
         while (onces.size > MAX_ONCE) onces.delete(onces.keys().next().value!);
       }
       const { body: answer, status } = await done;
+      // 알림에서 한 답은 결과가 알림에만 남는다. 못 갔다는 말을 들었을 때 닿기는 했는지, 몇 번 만이었는지, 왜 거절했는지를 여기서 본다.
+      if (once) {
+        void appendRecord("notice-answer.jsonl", {
+          at: came,
+          path: new URL(req.url).pathname,
+          tries: Number(body.tries) || 1,
+          waitedMs: Number(body.waitedMs) || 0,
+          again,
+          tookMs: Date.now() - Date.parse(came),
+          status,
+          code: (answer as { code?: string }).code,
+          device: deviceOf(req.headers.get("user-agent") ?? ""),
+        });
+      }
       return json(answer, status);
     }),
   });
