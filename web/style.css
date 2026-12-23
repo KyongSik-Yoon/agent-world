@@ -3632,7 +3632,23 @@ body[data-theme="night"] {
   dialog.dlg.plan-dlg.df-dlg {
     width: min(1560px, 96vw);
     height: 92dvh;
+    max-height: 92dvh;
   }
+}
+
+/* 화면에 꽉 차게(F). 한 칸씩 보는 좁은 화면에는 없다. */
+@media (min-width: 901px) {
+  dialog.dlg.plan-dlg.df-dlg.big {
+    width: calc(100vw - 20px);
+    max-width: none;
+    height: calc(100dvh - 20px);
+    max-height: none;
+  }
+}
+
+/* 머리가 좁으면 키 안내부터 줄인다 — 어느 브랜치인지는 잘리지 않는다. */
+.plan-dlg.df-dlg .names .plan-keys {
+  flex: 0 99999 auto;
 }
 
 .plan-dlg .names .sub .df-way b {
@@ -3667,16 +3683,131 @@ body[data-theme="night"] {
   display: none;
 }
 
+/* 끌어서 정한 비율. 물려주지 않는다 — 물려주면 끄는 동안 프레임마다 코드 수천 줄의 스타일을 다시 셈한다. */
+@property --df-files {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --df-about {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --side {
+  syntax: "*";
+  inherits: false;
+}
+
 .df-grid {
   display: grid;
   flex: 1;
-  grid-template: "tabs main" auto "side main" minmax(0, 1fr) / 290px minmax(0, 1fr);
+  /* 끌어서 정한 비율(--df-files·--df-about)이 있으면 그것을, 두 칸 모두 읽을 수 있는 폭 안에서. */
+  --side: var(--df-files, 290px);
+  grid-template: "tabs grip main" auto "side grip main" minmax(0, 1fr) / clamp(220px, var(--side), calc(100% - 360px)) 0 minmax(0, 1fr);
   min-height: 0;
 }
 
 /* 설명은 글이라 파일 목록보다 넓게 편다 — 코드와 나란히 두고 읽는 자리다. */
 .df-dlg[data-side="about"] .df-grid {
-  grid-template-columns: clamp(340px, 34vw, 560px) minmax(0, 1fr);
+  --side: var(--df-about, clamp(340px, 34vw, 560px));
+}
+
+.df-dlg.big[data-side="about"] .df-grid {
+  --side: var(--df-about, clamp(340px, 32vw, 760px));
+}
+
+/* 두 칸 사이의 선 — 끌어서 나누고, 두 번 누르면 처음 비율로. 선은 1px 이라 잡는 자리를 양옆으로 넓힌다(왼쪽은 스크롤 막대를 가리지 않게 조금만). */
+.df-grip {
+  position: relative;
+  z-index: 3;
+  grid-area: grip;
+  touch-action: none;
+}
+
+.df-grip::before,
+.df-grip::after {
+  content: "";
+  position: absolute;
+  inset: 0 -7px 0 -3px;
+  cursor: ew-resize;
+}
+
+.df-grip::after {
+  inset-inline: -2px -1px;
+  background: var(--accent);
+  opacity: 0;
+}
+
+.df-grip.on::after {
+  opacity: 0.7;
+}
+
+/* 접힌 칸의 자리에 남는 띠. */
+.df-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  padding: 14px 0;
+  border: 0;
+  background: var(--soft);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.df-rail[hidden] {
+  display: none;
+}
+
+.df-rail span {
+  writing-mode: vertical-rl;
+}
+
+.df-dlg[data-fold="code"] .df-rail .ico,
+.df-tuck .ico {
+  rotate: 180deg;
+}
+
+.df-tuck {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+@media (min-width: 901px) {
+  .df-dlg[data-fold] .df-grip::before,
+  .df-dlg[data-fold] .df-grip::after {
+    content: none;
+  }
+
+  .df-dlg[data-fold="side"] .df-grid {
+    grid-template-columns: 0 28px minmax(0, 1fr);
+  }
+
+  .df-dlg[data-fold="code"] .df-grid {
+    grid-template-columns: minmax(0, 1fr) 28px 0;
+  }
+
+  .df-dlg[data-fold="side"] .df-grip {
+    border-right: 1px solid var(--line);
+  }
+
+  .df-dlg[data-fold="side"] :is(.df-tabs, .df-list, .df-about),
+  .df-dlg[data-fold="code"] :is(.df-main, .df-tuck) {
+    display: none;
+  }
 }
 
 .df-tabs {
@@ -4346,6 +4477,16 @@ body[data-theme="night"] {
 }
 
 @media (hover: hover) {
+  .df-grip:hover::after {
+    opacity: 0.7;
+  }
+
+  .df-rail:hover,
+  .df-tuck:hover {
+    background: var(--soft-2);
+    color: var(--ink);
+  }
+
   .df-row .ln:hover {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
     color: var(--accent);
@@ -4424,6 +4565,13 @@ body[data-theme="night"] {
   .df-dlg .df-grid,
   .df-dlg[data-side="about"] .df-grid {
     grid-template: "tabs" auto "main" minmax(0, 1fr) / minmax(0, 1fr);
+  }
+
+  /* 한 번에 한 칸만 보이니 나눌 것도 접을 것도 없다. */
+  .df-grip,
+  .df-tuck,
+  .df-dlg > header .btn.df-big {
+    display: none;
   }
 
   .df-tabs {

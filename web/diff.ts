@@ -7,7 +7,8 @@
 // 손놀림은 크게 보기 창(plan.ts)의 줄 보기와 같게 둔다: J/K·화살표로 커서, Shift 로 범위, C·Enter·더블클릭·줄 번호로 댓글, I 로 글 칸,
 // Ctrl+Enter 로 보내기, L 로 보기 바꾸기(여기서는 바뀐 곳만 ↔ 파일 전체). 여기에 변경을 훑는 키만 보탠다: N/P 다음·이전 변경,
 // ←/→ 파일(파일 미리보기와 같다), V 봤음(다음 파일로), S 왼쪽 칸 바꾸기. J/K·C 는 마지막에 만진 칸의 것이다 — 설명을 누르거나 S 로
-// 열면 설명의 문단을, 코드를 누르거나 변경·파일을 건너는 키를 쓰면 코드의 줄을 고른다.
+// 열면 설명의 문단을, 코드를 누르거나 변경·파일을 건너는 키를 쓰면 코드의 줄을 고른다. 넓은 화면에서는 F 로 창을 꽉 차게, B 로 왼쪽
+// 칸을 접고, 가운데 선을 끌어 나눈다(diff-split.ts).
 //
 // 보내도 창은 닫지 않는다. 읽던 자리에서 답을 기다리다가, 답이 오면 그 자리에서 열어 보고(A) 이어서 읽는다. 읽는 동안 코드가
 // 바뀌어도 저절로 바꿔 그리지 않는다 — 읽던 줄이 눈앞에서 움직인다. 바뀌었다고만 알리고, 누르면(R) 새로 그린다.
@@ -16,6 +17,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { get } from "./api.ts";
 import { AboutNotes } from "./diff-about.ts";
+import { DiffSplit } from "./diff-split.ts";
 import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan } from "./diff-text.ts";
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt, tokenizeLine } from "./highlight.ts";
@@ -90,6 +92,7 @@ export class DiffReader {
   private list!: HTMLElement;
   private about!: HTMLElement;
   private desc!: AboutNotes;
+  private split!: DiffSplit;
   /** 마지막에 만진 칸 — J/K·C 는 그 칸의 것이다. */
   private held: "about" | "code" = "code";
   /** 그려 둔 설명의 글 — 같은 글이면 다시 그리지 않는다. */
@@ -161,7 +164,7 @@ export class DiffReader {
     const reload = h("button", { class: "btn icon", type: "button", title: t("변경을 다시 읽습니다 (R)"), "aria-label": t("다시 읽기") }, icon("refresh"));
     this.mrLink = h("a", { class: "btn df-mr", target: "_blank", rel: "noreferrer", hidden: "" });
     this.sub = h("span", {}, t("변경을 읽는 중…"));
-    const keys = h("span", { class: "plan-keys" }, this.canComment ? t("더블클릭 댓글 · J K 이동 · C 댓글 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명 · I 글 칸") : t("J K 이동 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명"));
+    const keys = h("span", { class: "plan-keys" }, this.canComment ? t("더블클릭 댓글 · J K 이동 · C 댓글 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명 · B 접기 · F 크게 · I 글 칸") : t("J K 이동 · N P 변경 · ← → 파일 · L 파일 전체 · V 봤음 · S 파일/설명 · B 접기 · F 크게"));
     const head = h("header", {}, icon("diff"), h("div", { class: "names" }, h("b", {}, t("변경 — {title}", { title: a.title })), h("div", { class: "sub" }, this.sub, keys)), this.mrLink, reload, close);
 
     const tab = (key: "files" | "about" | "code", label: string): HTMLButtonElement => {
@@ -170,7 +173,10 @@ export class DiffReader {
       return b;
     };
     this.tabs = { files: tab("files", t("파일")), about: tab("about", t("설명")), code: tab("code", t("코드")) };
-    const tabs = h("div", { class: "df-tabs", role: "tablist" }, this.tabs.files, this.tabs.about, this.tabs.code);
+    const dlg = h("dialog", { class: "dlg plan-dlg df-dlg", "aria-label": t("변경 읽기") });
+    this.split = new DiffSplit(dlg, { side: () => (dlg.dataset.side === "about" ? "about" : "files"), hold: () => this.markSpot(), done: () => this.afterFold() });
+    reload.before(this.split.bigBtn);
+    const tabs = h("div", { class: "df-tabs", role: "tablist" }, this.tabs.files, this.tabs.about, this.tabs.code, this.split.foldBtn);
     this.list = h("nav", { class: "df-list", "aria-label": t("바뀐 파일") });
     this.about = h("div", { class: "prose df-about" }, h("p", { class: "plan-wait" }, t("MR 설명을 읽는 중…")));
     this.about.tabIndex = -1;
@@ -198,11 +204,13 @@ export class DiffReader {
     this.main = h("div", { class: "df-main", tabindex: "-1" }, h("p", { class: "plan-wait" }, t("변경을 읽는 중…")));
     this.target = h("div", { class: "df-target", hidden: "" });
     this.bar = h("div", { class: "df-bar", role: "status", hidden: "" });
-    const dlg = h("dialog", { class: "dlg plan-dlg df-dlg", "aria-label": t("변경 읽기") }, head, h("div", { class: "df-grid" }, tabs, this.list, this.about, this.main), this.bar);
+    dlg.append(head, h("div", { class: "df-grid" }, tabs, this.list, this.about, this.split.grip, this.main), this.bar);
     dlg.append(this.canComment ? this.footer(a) : h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
     this.dlg = dlg;
+    const tucked = this.split.at;
     this.show(stored(SIDE_KEY) === "about" ? "about" : "files");
     this.show("code");
+    this.split.fold(tucked);
 
     close.addEventListener("click", () => dlg.close());
     reload.addEventListener("click", () => this.reload());
@@ -222,7 +230,7 @@ export class DiffReader {
       if (this.skills?.isOpen) {
         e.preventDefault();
         this.skills.close();
-      } else if (this.desc.picking && !(this.pick && this.main.contains(document.activeElement))) {
+      } else if (this.desc.picking && this.about.clientHeight > 0 && !(this.pick && this.main.contains(document.activeElement))) {
         e.preventDefault();
         this.desc.setPick(undefined);
       } else if (this.pick) {
@@ -795,6 +803,9 @@ export class DiffReader {
     }
     for (const k of ["files", "about", "code"] as const) this.tabs[k].setAttribute("aria-selected", String(k === key || k === dlg.dataset.side));
     this.tabs.code.setAttribute("aria-selected", String(key === "code"));
+    // 보려는 칸이 접혀 있으면 편다.
+    if (this.split.at === (key === "code" ? "code" : "side")) this.split.fold(undefined);
+    this.split.paint();
     this.hold(key === "about" ? "about" : "code");
   }
 
@@ -802,6 +813,31 @@ export class DiffReader {
   private hold(at: "about" | "code"): void {
     this.held = at;
     if (this.dlg) this.dlg.dataset.at = this.reading ? "about" : "code";
+  }
+
+  /** 칸의 폭이 바뀌어도 읽던 줄과 문단이 같은 높이에 있게, 되돌리는 함수를 준다. */
+  private markSpot(): { side: () => void; code: () => void } {
+    const side = this.desc.mark();
+    const shown = this.main.clientHeight > 0;
+    const line = shown ? (this.cur && this.visible(this.cur) ? this.cur : this.firstVisible()) : undefined;
+    const y = line?.el.getBoundingClientRect().top;
+    const { aim } = this;
+    const code = (): void => {
+      if (!line?.el.isConnected || y === undefined || this.main.clientHeight === 0) return;
+      this.main.scrollTop += line.el.getBoundingClientRect().top - y;
+      // 굴린 것이 아니라 자리를 지킨 것이다 — 고른 파일은 그대로 고른 파일이다.
+      if (aim && this.aim) this.aim = { u: aim.u, top: this.main.scrollTop };
+    };
+    return { side, code };
+  }
+
+  /** 키와 초점을 보이는 칸으로 옮긴다 — 접힌 칸이나 누른 단추에 남으면 그 뒤의 키가 엉뚱한 데로 간다. 적던 글 칸은 그대로 둔다. */
+  private afterFold(): void {
+    if (this.split.at === "side") this.hold("code");
+    else if (this.split.at === "code" && this.dlg?.dataset.side === "about") this.hold("about");
+    else this.hold(this.held);
+    const at = document.activeElement;
+    if (!at?.matches("textarea") || at.getClientRects().length === 0) (this.reading ? this.about : this.main).focus({ preventScroll: true });
   }
 
   /** 지금 키를 받는 설명 칸. 설명이 안 보이거나 고를 글이 없으면 키는 코드의 것이다. */
@@ -1097,6 +1133,8 @@ export class DiffReader {
       if (this.about.contains(document.activeElement)) this.main.focus({ preventScroll: true });
     }
     const reading = this.reading;
+    // 코드를 접어 둔 채 코드의 키를 누르면 코드를 편다.
+    if (this.split.at === "code" && !reading && ["KeyJ", "KeyK", "ArrowDown", "ArrowUp", "KeyN", "KeyP", "ArrowRight", "ArrowLeft", "KeyL", "KeyV", "KeyC"].includes(e.code)) this.split.fold(undefined);
     switch (e.code) {
       case "KeyJ":
       case "ArrowDown":
@@ -1150,8 +1188,15 @@ export class DiffReader {
         break;
       }
       case "KeyS":
-        this.show(this.dlg?.dataset.side === "about" ? "files" : "about");
+        // 접어 두었으면 보던 것을 편다.
+        this.show((this.dlg?.dataset.side === "about") === (this.split.at === "side") ? "about" : "files");
         (this.reading ? this.about : this.main).focus({ preventScroll: true });
+        break;
+      case "KeyB":
+        this.split.fold(this.split.at ? undefined : "side");
+        break;
+      case "KeyF":
+        this.split.toggleBig();
         break;
       case "KeyR":
         this.reload();

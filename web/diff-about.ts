@@ -55,6 +55,15 @@ export class AboutNotes {
     return this.can && this.units.length > 0 && this.el.clientHeight > 0;
   }
 
+  /** 위에 걸린 글의 자리를 적어 두고, 폭이 바뀐 뒤 그 글을 같은 높이로 되돌리는 함수를 준다. */
+  mark(): () => void {
+    const el = this.el.clientHeight > 0 ? this.units[firstShown(this.el, this.units)] : undefined;
+    const y = el?.getBoundingClientRect().top;
+    return () => {
+      if (el?.isConnected && y !== undefined && this.el.clientHeight > 0) this.el.scrollTop += el.getBoundingClientRect().top - y;
+    };
+  }
+
   /** 설명을 새로 그린다. 적던 댓글은 같은 글을 찾아 옮기고, 그 글이 사라졌으면 단 댓글로 남긴다. */
   draw(nodes: Array<Node | string>, text = "", mr = ""): void {
     const typed = this.edit?.querySelector("textarea")?.value ?? "";

@@ -24,6 +24,7 @@ const ICONS = {
   house: "M4.5 11.5 12 5l7.5 6.5M6.5 10.2V19h11v-8.8M10 19v-5h4v5",
   close: "M6 6l12 12M18 6 6 18",
   expand: "M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5",
+  shrink: "M20 10h-6V4M4 14h6v6M14 10l6.5-6.5M10 14l-6.5 6.5",
   terminal: "M3.5 5h17v14h-17zM7 9.5l3 2.5-3 2.5M12.5 15h4.5",
   plus: "M12 5v14M5 12h14",
   enter: "M19 5v6a2 2 0 0 1-2 2H6M9.5 8.5 6 13l3.5 4.5",
