@@ -161,7 +161,7 @@ const SCENARIOS: Scenario[] = [
   {
     name: "오프라인·응답",
     what: "인터넷이 끊긴 채 파일 경로가 든 응답을 열어도 요청이 폭주하지 않는다",
-    scene: [0, 65],
+    scene: [26, 34],
     run: async (p) => {
       await p.load();
       await p.cdp.send("Network.enable");
@@ -179,7 +179,8 @@ const SCENARIOS: Scenario[] = [
           `(() => { const r = document.querySelector('#roster button.row[data-status="done"][data-look^="claude"]'); if (!r) return false; r.click(); return true; })()`,
         );
         if (!clicked) throw new Error("완료 상태의 Claude 주민을 찾지 못했다");
-        await Bun.sleep(300);
+        // 카메라 비행(FLIGHT_MAX_MS 5s)과 조작 중 60장 구간(ACTIVE_MS 2.5s)이 끝나 평소 30장으로 가라앉은 뒤 잰다(겹침 0%).
+        await Bun.sleep(5000);
         const opened = await p.cdp.eval<boolean>(
           `!document.getElementById("detail")?.hidden && (document.querySelector("#detail")?.textContent ?? "").includes("web/main.ts")`,
         );
