@@ -21,18 +21,20 @@ const REPLY_FILES_CACHE_MAX = 32;
 const FULL_REPLY_CACHE_MAX = 16;
 /** 에이전트·잘린 응답별 전문 캐시 총 문자 수 상한(2M자 ≈ 4MB UTF-16). */
 const FULL_REPLY_CACHE_CHARS = 2 * 1024 * 1024;
-/** 파일 확인이 실패하면 다시 묻기까지 쉬는 시간(ms). 잇달아 실패하면 늘어나고 끝 값에 머문다. */
-const REPLY_FILES_REST_MS = [3_000, 10_000, 30_000, 60_000];
+/** 못 받았으면 다시 묻기까지 쉬는 시간(ms). 잇달아 실패하면 늘어나고 끝 값에 머문다. */
+const RETRY_REST_MS = [3_000, 10_000, 30_000, 60_000];
 
 const replyFilesCache = new Map<string, ReplyFiles>();
 const replyFilesInFlight = new Map<string, Promise<ReplyFiles | undefined>>();
-/** 창마다 지금 기다리는 확인. */
-const replyFilesWaiting = new WeakMap<object, { key: string }>();
-/** 실패하고 쉬는 확인을 깨우는 함수들. */
-const replyFilesResting = new Set<() => void>();
 const fullReplyCache = new Map<string, string>();
 let fullReplyCacheChars = 0;
 const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
+/** 창마다 지금 기다리는 응답. 큰 창은 파일 목록과 전문을 함께 기다리므로 물음마다 따로 둔다. */
+type Waiting = WeakMap<object, { key: string }>;
+const replyFilesWaiting: Waiting = new WeakMap();
+const fullReplyWaiting: Waiting = new WeakMap();
+/** 못 받고 쉬는 물음을 깨우는 함수들. */
+const resting = new Set<() => void>();
 
 /** 긴 응답 전체를 Map 키로 복사하지 않도록 고정 길이 지문 키를 만든다(O(1)). */
 export function replyCacheKey(agentId: string, reply: string): string {
@@ -65,10 +67,10 @@ export function rememberFullReply(agentId: string, clippedReply: string, fullTex
 export function clearReplyCachesForTest(): void {
   replyFilesCache.clear();
   replyFilesInFlight.clear();
-  replyFilesResting.clear();
   fullReplyCache.clear();
   fullReplyCacheChars = 0;
   fullReplyInFlight.clear();
+  resting.clear();
 }
 
 /** 이미 서버에서 받아 온 마지막 응답 전문 캐시 조회(없으면 undefined). */
@@ -77,7 +79,10 @@ export function getCachedFullReply(agentId: string, clippedReply: string): strin
   return fullReplyCache.get(replyCacheKey(agentId, clippedReply));
 }
 
-/** 잘린 마지막 응답의 전문을 `/api/reply-text`에서 1회만 조회해 캐시한다(동시 요청 중복 제거). */
+/**
+ * 잘린 마지막 응답의 전문을 `/api/reply-text`에서 1회만 조회해 캐시한다(동시 요청 중복 제거). 못 받았으면 undefined —
+ * 잘린 글을 전문으로 기억해 두면 서버가 돌아와도 다시 묻지 않아, 앱을 새로 열 때까지 뒤가 잘려 있다.
+ */
 export function ensureFullReply(agentId: string, clippedReply: string): Promise<string | undefined> {
   if (!agentId || !clippedReply) return Promise.resolve(undefined);
   const key = replyCacheKey(agentId, clippedReply);
@@ -88,13 +93,12 @@ export function ensureFullReply(agentId: string, clippedReply: string): Promise<
   const req = get<{ text?: string; truncated?: boolean }>(`/api/reply-text?agent=${encodeURIComponent(agentId)}`)
     .then((res) => {
       const text = typeof res.text === "string" && res.text.length > 0 ? res.text : clippedReply;
+      // 끊겼다 돌아온 화면은 옛 응답을 들고 있을 수 있다 — 그때 오는 것은 새 응답의 글이다. 곧 올 새 상태에 맡긴다.
+      if (!text.startsWith(clippedReply.replace(/…$/, ""))) return undefined;
       rememberFullReply(agentId, clippedReply, text);
       return text;
     })
-    .catch(() => {
-      rememberFullReply(agentId, clippedReply, clippedReply);
-      return clippedReply;
-    })
+    .catch(() => undefined)
     .finally(() => {
       fullReplyInFlight.delete(key);
     });
@@ -145,41 +149,51 @@ function rest(ms: number): Promise<void> {
       if (document.visibilityState === "hidden") return;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", wake);
-      replyFilesResting.delete(wake);
+      resting.delete(wake);
       resolve();
     };
     const timer = setTimeout(wake, ms);
     document.addEventListener("visibilitychange", wake);
-    replyFilesResting.add(wake);
+    resting.add(wake);
   });
 }
 
-/** 서버와 다시 이어졌다 — 쉬던 확인을 바로 다시 묻는다. */
-export function retryReplyFiles(): void {
-  for (const wake of [...replyFilesResting]) wake();
+/** 서버와 다시 이어졌다 — 쉬던 물음을 바로 다시 묻는다. */
+export function retryReplies(): void {
+  for (const wake of [...resting]) wake();
 }
 
 /**
- * 응답의 파일 목록을 묻고, 받으면 done 을 부른다. 못 받으면 쉬었다 다시 묻고, 그 응답을 더 보지 않으면(still) 그만둔다.
+ * 응답에 딸린 것을 묻고(ask), 받으면 done 을 부른다. 못 받으면 쉬었다 다시 묻고, 그 응답을 더 보지 않으면(still) 그만둔다.
  *
  * 그릴 때마다 불러도 창(who)마다 하나만 돈다. 실패를 곧바로 다시 그리기로 풀면 안 된다 — 그리기가 다시 묻고 그 물음이 또 실패해,
  * 인터넷이 끊긴 동안 CPU 하나를 다 쓰며 1초에 천 번씩 물었다(화면이 가려져도 멈추지 않았다).
  */
-export async function awaitReplyFiles(who: object, agentId: string, reply: string, still: () => boolean, done: () => void): Promise<void> {
+async function keepAsking<T>(waiting: Waiting, ask: (agentId: string, reply: string) => Promise<T | undefined>, who: object, agentId: string, reply: string, still: () => boolean, done: (got: T) => void): Promise<void> {
   if (!agentId || !reply) return;
   const key = replyCacheKey(agentId, reply);
-  if (replyFilesWaiting.get(who)?.key === key) return;
+  if (waiting.get(who)?.key === key) return;
   const mine = { key };
-  replyFilesWaiting.set(who, mine);
-  const wanted = (): boolean => replyFilesWaiting.get(who) === mine && still();
-  let found = await ensureReplyFiles(agentId, reply);
-  for (let i = 0; !found && wanted(); i += 1) {
-    await rest(REPLY_FILES_REST_MS[Math.min(i, REPLY_FILES_REST_MS.length - 1)]!);
-    if (wanted()) found = await ensureReplyFiles(agentId, reply);
+  waiting.set(who, mine);
+  const wanted = (): boolean => waiting.get(who) === mine && still();
+  let got = await ask(agentId, reply);
+  for (let i = 0; got === undefined && wanted(); i += 1) {
+    await rest(RETRY_REST_MS[Math.min(i, RETRY_REST_MS.length - 1)]!);
+    if (wanted()) got = await ask(agentId, reply);
   }
-  const draw = found !== undefined && wanted();
-  if (replyFilesWaiting.get(who) === mine) replyFilesWaiting.delete(who);
-  if (draw) done();
+  const draw = wanted();
+  if (waiting.get(who) === mine) waiting.delete(who);
+  if (draw && got !== undefined) done(got);
+}
+
+/** 응답의 파일 목록을 받을 때까지 묻는다. */
+export function awaitReplyFiles(who: object, agentId: string, reply: string, still: () => boolean, done: () => void): Promise<void> {
+  return keepAsking(replyFilesWaiting, ensureReplyFiles, who, agentId, reply, still, done);
+}
+
+/** 잘린 마지막 응답의 전문을 받을 때까지 묻는다. */
+export function awaitFullReply(who: object, agentId: string, clippedReply: string, still: () => boolean, done: (full: string) => void): Promise<void> {
+  return keepAsking(fullReplyWaiting, ensureFullReply, who, agentId, clippedReply, still, done);
 }
 
 /** 미리 볼 수 있는 파일들. 변경에만 있는 것(지운 파일)은 뺀다. */

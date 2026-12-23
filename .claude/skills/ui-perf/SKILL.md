@@ -69,7 +69,7 @@ bun run perf --only 끌기,고르기   # 그 시나리오만(기록은 남기지
 - **안 보이거나 변하지 않은 DOM 은 건드리지 않는다**: 휴대폰에서 접힌 목록 서랍(`#roster`) 안의 로고 띠는 `transform` 쓰기를 건너뛰고 열릴 때 맞춘다(`web/logos.ts` 의 `setRosterVisible`·`activeStrips`). 스냅샷(SSE 패치)이 와도 문패(`environment.ts` 의 `labelSign`), 로스터 그룹 헤더·칩·행(`hud.ts`), 에이전트 이름표(`actor.ts`)는 값이 바뀐 항목만 쓰고, 이름표 변화가 없으면 `labelsDirty` 를 올리지 않는다.
 - **매 프레임 핫 경로 무할당**: `workSpots(plot)`(`WeakMap`), `actorList`·`hitList`, 배우별 `goalSpot` 을 캐시하고, `labels.ts` 의 `update()` 는 재사용 버퍼와 평탄 좌표 배열로 `Rect` 튜플·정렬 클로저 할당을 없앤다. 걷는 배우가 없을 때는 그림자 지도를 `SHADOW_MS`(65ms) 간격으로만 갱신한다.
 
-- **실패한 요청을 곧바로 다시 그리기로 풀지 않는다**: 그리기가 다시 묻고 그 물음이 또 실패하면, 인터넷이 끊긴 동안 1초에 천 번씩 돌며 CPU 하나를 다 쓴다(응답의 파일 확인이 0.8.14 까지 그랬다). 실패하면 쉬었다 묻고, 가려진 화면에서는 묻지 않는다(`web/filepreview.ts` 의 `awaitReplyFiles`). `bun run perf` 는 늘 이어진 채로 재서 이런 고리를 못 본다 — CDP `Network.emulateNetworkConditions` 로 끊고 요청 횟수를 센다.
+- **실패한 요청을 곧바로 다시 그리기로 풀지 않는다**: 그리기가 다시 묻고 그 물음이 또 실패하면, 인터넷이 끊긴 동안 1초에 천 번씩 돌며 CPU 하나를 다 쓴다(응답의 파일 확인이 0.8.14 까지 그랬다). 실패하면 쉬었다 묻고, 가려진 화면에서는 묻지 않는다(`web/filepreview.ts` 의 `keepAsking`). 고리를 피하려고 실패를 답으로 기억해 두지도 않는다 — 긴 응답의 전문이 0.8.15 까지 그래서, 끊긴 채 열면 앱을 새로 열 때까지 뒤가 잘려 있었다. `bun run perf` 는 늘 이어진 채로 재서 이런 고리를 못 본다 — CDP `Network.emulateNetworkConditions` 로 끊고 요청 횟수를 센다.
 - **휴대폰에서 화면을 다 쓰는 대화상자에는 `plan-dlg` 를 단다**: `web/main.ts` 의 `syncDialog` 가 그것을 보고 뒤의 장면을 쉬게 하고, 덮인 터미널 미리보기를 멈춘다(`syncPanelCovered`).
 
 ## 비용을 비교할 때의 함정

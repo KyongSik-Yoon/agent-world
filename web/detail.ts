@@ -26,7 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -2058,12 +2058,8 @@ export class DetailPanel {
     const made = this.sectionOf[key];
     const truncated = isReply && agent.lastReplyTruncated === true;
     const fullReply = truncated ? getCachedFullReply(agentId, text) : undefined;
-    if (truncated && fullReply === undefined && (isOpen || agent.status !== "working")) {
-      void ensureFullReply(agentId, text).then(() => {
-        const latest = this.latestAgent(agent);
-        if (latest.id === agentId && latest.lastReply === text) this.rerender();
-      });
-    }
+    const still = (): boolean => agent !== undefined && this.selectedId === agentId && this.latestAgent(agent).lastReply === text;
+    if (truncated && fullReply === undefined && (isOpen || agent.status !== "working")) void awaitFullReply(this, agentId, text, still, () => this.rerender());
     const displayText = fullReply ?? text;
     const replyReady = !truncated || fullReply !== undefined;
     let verified: ReplyFiles | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
@@ -2078,7 +2074,7 @@ export class DetailPanel {
           verified = NO_REPLY_FILES;
           noFiles = true;
         } else if (agent.status !== "working") {
-          void awaitReplyFiles(this, agentId, displayText, () => this.selectedId === agentId && this.latestAgent(agent).lastReply === text, () => this.rerender());
+          void awaitReplyFiles(this, agentId, displayText, still, () => this.rerender());
         }
       }
     }

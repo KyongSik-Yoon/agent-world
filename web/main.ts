@@ -17,7 +17,7 @@ import { setRosterVisible } from "./logos.ts";
 import { swipeToClose } from "./sheet.ts";
 import { DiffReader } from "./diff.ts";
 import { PlanReader } from "./plan.ts";
-import { FilePreviewModal, retryReplyFiles } from "./filepreview.ts";
+import { FilePreviewModal, retryReplies } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
 import { ReviewReader } from "./review.ts";
 import { resolveGlobalShortcut } from "./shortcuts.ts";
@@ -816,7 +816,7 @@ function connect(): void {
     }
     current = JSON.parse(e.data as string) as WorldSnapshot;
     show(current);
-    retryReplyFiles();
+    retryReplies();
   };
   events.addEventListener("patch", (e) => {
     if (!current) return;
@@ -838,8 +838,8 @@ function connect(): void {
   };
 }
 
-// 연결이 살아남은 채 인터넷만 돌아오면 전체 상태가 새로 오지 않는다 — 쉬던 확인을 여기서도 깨운다.
-addEventListener("online", retryReplyFiles);
+// 연결이 살아남은 채 인터넷만 돌아오면 전체 상태가 새로 오지 않는다 — 쉬던 물음을 여기서도 깨운다.
+addEventListener("online", retryReplies);
 
 /** 화면이 가려져 연결을 닫아 두었다. */
 let parked = false;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { awaitReplyFiles, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplyFiles } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplies } from "./filepreview.ts";
 
 describe("replyCacheKey", () => {
   it("keeps short replies exact and compresses long replies to a fixed-size fingerprint", () => {
@@ -55,8 +55,10 @@ describe("fullReplyCache bounds", () => {
   });
 });
 
-describe("awaitReplyFiles", () => {
+describe("awaitReplyFiles · awaitFullReply", () => {
   const REPLY = "`web/a.ts` 를 고쳤습니다.";
+  const CLIPPED = "긴 응답의 앞부분…";
+  const FULL = "긴 응답의 앞부분과 뒷부분";
   const world = globalThis as { fetch: typeof fetch; document?: unknown };
   const kept = { fetch: world.fetch, document: world.document };
   const page = {
@@ -72,8 +74,12 @@ describe("awaitReplyFiles", () => {
   let asked = 0;
   let online = false;
   let drawn = 0;
+  /** 서버가 지금 마지막 응답이라고 답하는 글. */
+  let served = FULL;
+  let got: string[] = [];
   /** 화면이 그릴 때마다 하는 것처럼 부른다. */
   const draw = (who: object, reply = REPLY, still = () => true): void => void awaitReplyFiles(who, "a1", reply, still, () => (drawn += 1));
+  const drawLong = (who: object, still = () => true): void => void awaitFullReply(who, "a1", CLIPPED, still, (full) => got.push(full));
   const settle = async (): Promise<void> => {
     for (let i = 0; i < 30; i += 1) await Promise.resolve();
   };
@@ -85,14 +91,14 @@ describe("awaitReplyFiles", () => {
   beforeEach(() => {
     clearReplyCachesForTest();
     jest.useFakeTimers();
-    [asked, online, drawn] = [0, false, 0];
+    [asked, online, drawn, served, got] = [0, false, 0, FULL, []];
     page.watchers.clear();
     page.visibilityState = "visible";
     world.document = page;
-    world.fetch = (async () => {
+    world.fetch = (async (url: string) => {
       asked += 1;
       if (!online) throw new TypeError("Failed to fetch");
-      return { ok: true, json: async () => ({ files: [] }) };
+      return { ok: true, json: async () => (url.startsWith("/api/reply-text") ? { text: served } : { files: [] }) };
     }) as unknown as typeof fetch;
   });
   afterEach(() => {
@@ -133,7 +139,7 @@ describe("awaitReplyFiles", () => {
     draw({});
     await settle();
     online = true;
-    retryReplyFiles();
+    retryReplies();
     await settle();
     expect([asked, drawn]).toEqual([2, 1]);
     await pass(600_000);
@@ -145,7 +151,7 @@ describe("awaitReplyFiles", () => {
     await settle();
     page.turn("hidden");
     await pass(3_600_000);
-    retryReplyFiles();
+    retryReplies();
     await settle();
     expect(asked).toBe(1);
     online = true;
@@ -173,5 +179,45 @@ describe("awaitReplyFiles", () => {
     const before = asked;
     await pass(3000);
     expect(asked - before).toBe(1);
+  });
+
+  it("끊긴 채 연 긴 응답은 잘린 글을 전문으로 기억하지 않고, 다시 이어지면 뒷부분을 받는다", async () => {
+    const who = {};
+    for (let i = 0; i < 50; i += 1) {
+      drawLong(who);
+      await settle();
+    }
+    expect([asked, got, getCachedFullReply("a1", CLIPPED)]).toEqual([1, [], undefined]);
+    await pass(3000);
+    expect(asked).toBe(2);
+    online = true;
+    retryReplies();
+    await settle();
+    expect([asked, got, getCachedFullReply("a1", CLIPPED)]).toEqual([3, [FULL], FULL]);
+    await pass(600_000);
+    expect(asked).toBe(3);
+  });
+
+  it("그 사이 새로 온 응답의 글을 옛 응답의 전문으로 받지 않는다", async () => {
+    let looking = true;
+    [online, served] = [true, "전혀 다른 새 응답"];
+    drawLong({}, () => looking);
+    await settle();
+    expect([asked, got, getCachedFullReply("a1", CLIPPED)]).toEqual([1, [], undefined]);
+    // 새 상태가 와서 화면이 새 응답을 보면 옛 물음은 끝난다.
+    looking = false;
+    await pass(600_000);
+    expect([asked, got]).toEqual([1, []]);
+  });
+
+  it("한 창이 파일 목록과 전문을 함께 기다려도 서로 끊지 않는다", async () => {
+    const who = {};
+    draw(who, CLIPPED);
+    drawLong(who);
+    await settle();
+    online = true;
+    retryReplies();
+    await settle();
+    expect([drawn, got]).toEqual([1, [FULL]]);
   });
 });

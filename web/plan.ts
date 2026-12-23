@@ -22,7 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
-import { awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
@@ -1066,14 +1066,11 @@ export class PlanReader {
   }
 
   private loadFullReply(agentId: string, stamp: string): void {
-    const { dlg } = this;
-    if (!dlg) return;
-    void ensureFullReply(agentId, stamp).then((full) => {
-      if (this.dlg !== dlg || this.kind !== "reply" || this.agentId !== agentId || this.at !== stamp) return;
-      if (full && full !== this.plan?.text) {
-        this.clearReplyTimer();
-        this.commitReply(full, stamp);
-      }
+    // 닫았다 다시 연 창도 이 물음이 채운다(창마다 하나만 돈다) — 그래서 어느 dlg 였는지는 보지 않는다.
+    void awaitFullReply(this, agentId, stamp, () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.at === stamp, (full) => {
+      if (full === this.plan?.text) return;
+      this.clearReplyTimer();
+      this.commitReply(full, stamp);
     });
   }
 
