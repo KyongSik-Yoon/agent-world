@@ -699,6 +699,7 @@ export class PlanReader {
     const { body, plan } = this;
     if (!body || !plan) return;
     const top = body.scrollTop;
+    const typing = this.typing();
     body.classList.toggle("plan-src", this.lines);
     if (this.lines) {
       body.replaceChildren(this.sourceView(plan.text));
@@ -728,13 +729,14 @@ export class PlanReader {
     this.painted = [];
     this.onEls = [];
     this.cmtEls = [];
-    this.decorate();
+    this.decorate(typing);
     this.paintCursor();
     body.scrollTop = keep ? top : 0;
   }
 
   /** 그린 글·줄 보기에 줄 댓글을 증분 반영한다: 기존 `.plan-cmt` 와 `.on` 만 갱신해 본문 DOM 전체 재구축을 피한다. */
-  private decorate(): void {
+  private decorate(typing = this.typing()): void {
+    const edit = this.pick && this.editRow;
     for (const el of this.cmtEls) el.remove();
     this.cmtEls = [];
     this.editRow = undefined;
@@ -761,7 +763,7 @@ export class PlanReader {
       this.cmtEls.push(row);
     };
     d.notes.forEach((c) => put(c.to, this.noteRow(c)));
-    if (pick) put(pick.to, this.pickRow(pick));
+    if (pick) put(pick.to, this.pickRow(pick, edit, typing));
   }
 
   /** 원문 줄 보기: 줄마다 번호 단추와 글. 단 댓글과 강조(.on)는 decorate() 가 증분 반영한다. */
@@ -796,7 +798,22 @@ export class PlanReader {
     });
   }
 
-  private pickRow(pick: { from: number; to: number }): HTMLElement {
+  /** 줄 댓글을 적는 칸에 초점이 있는지. */
+  private typing(): boolean {
+    return this.editRow?.contains(document.activeElement) === true;
+  }
+
+  /**
+   * 고른 줄의 댓글 칸. was 는 다시 그리기 전에 열려 있던 칸이다 — 같은 줄이면 그 칸을 그대로 옮겨 심는다. 응답의 뒷부분이나 파일
+   * 목록은 적는 도중에도 도착하므로, 새로 만들면 적던 글이 사라지고 다른 데 있던 초점과 읽던 자리를 빼앗는다.
+   */
+  private pickRow(pick: { from: number; to: number }, was: HTMLElement | undefined, typing: boolean): HTMLElement {
+    const at = `${pick.from}-${pick.to}`;
+    if (was?.dataset.at === at) {
+      this.editRow = was;
+      if (typing) queueMicrotask(() => was.querySelector("textarea")!.focus({ preventScroll: true }));
+      return was;
+    }
     const row = noteEditor(lineLabel(this.unitEls, this.unitRanges, pick), {
       add: (body) => {
         const notes = this.draft().notes;
@@ -808,6 +825,9 @@ export class PlanReader {
       cancel: () => this.setPick(undefined),
       reveal: () => this.revealEdit(),
     });
+    row.dataset.at = at;
+    // 범위를 넓히느라 새로 만든 칸이면 적던 글을 옮긴다.
+    row.querySelector("textarea")!.value = was?.querySelector("textarea")!.value ?? "";
     this.editRow = row;
     return row;
   }
