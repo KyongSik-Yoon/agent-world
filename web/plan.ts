@@ -22,7 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
-import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
+import { awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
@@ -715,11 +715,7 @@ export class PlanReader {
         if (found === undefined && extractReplyFiles(plan.text).length > 0) {
           const agentId = this.agentId;
           const replyText = plan.text;
-          void ensureReplyFiles(agentId, replyText).then(() => {
-            if (this.dlg && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText) {
-              this.render(true);
-            }
-          });
+          void awaitReplyFiles(this, agentId, replyText, () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText, () => this.render(true));
         }
         body.replaceChildren(prose(plan.text, 0, replyLinks(found)));
       } else {

@@ -21,9 +21,15 @@ const REPLY_FILES_CACHE_MAX = 32;
 const FULL_REPLY_CACHE_MAX = 16;
 /** 에이전트·잘린 응답별 전문 캐시 총 문자 수 상한(2M자 ≈ 4MB UTF-16). */
 const FULL_REPLY_CACHE_CHARS = 2 * 1024 * 1024;
+/** 파일 확인이 실패하면 다시 묻기까지 쉬는 시간(ms). 잇달아 실패하면 늘어나고 끝 값에 머문다. */
+const REPLY_FILES_REST_MS = [3_000, 10_000, 30_000, 60_000];
 
 const replyFilesCache = new Map<string, ReplyFiles>();
-const replyFilesInFlight = new Map<string, Promise<ReplyFiles>>();
+const replyFilesInFlight = new Map<string, Promise<ReplyFiles | undefined>>();
+/** 창마다 지금 기다리는 확인. */
+const replyFilesWaiting = new WeakMap<object, { key: string }>();
+/** 실패하고 쉬는 확인을 깨우는 함수들. */
+const replyFilesResting = new Set<() => void>();
 const fullReplyCache = new Map<string, string>();
 let fullReplyCacheChars = 0;
 const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
@@ -59,6 +65,7 @@ export function rememberFullReply(agentId: string, clippedReply: string, fullTex
 export function clearReplyCachesForTest(): void {
   replyFilesCache.clear();
   replyFilesInFlight.clear();
+  replyFilesResting.clear();
   fullReplyCache.clear();
   fullReplyCacheChars = 0;
   fullReplyInFlight.clear();
@@ -111,9 +118,8 @@ export function getCachedReplyFiles(agentId: string, reply: string): ReplyFiles 
   return replyFilesCache.get(replyCacheKey(agentId, reply));
 }
 
-/** 마지막 응답의 실존·허용 파일 목록을 1회만 조회해 캐시한다(동시 요청 중복 제거). */
-export function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFiles> {
-  if (!agentId || !reply) return Promise.resolve({ files: [] });
+/** 마지막 응답의 실존·허용 파일 목록을 1회만 조회해 캐시한다(동시 요청 중복 제거). 못 물었으면 undefined. */
+function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFiles | undefined> {
   const key = replyCacheKey(agentId, reply);
   const cached = replyFilesCache.get(key);
   if (cached !== undefined) return Promise.resolve(cached);
@@ -124,12 +130,56 @@ export function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyF
       rememberReplyFiles(agentId, reply, found);
       return found;
     })
-    .catch((): ReplyFiles => ({ files: [] }))
+    .catch(() => undefined)
     .finally(() => {
       replyFilesInFlight.delete(key);
     });
   replyFilesInFlight.set(key, req);
   return req;
+}
+
+/** 쉰다. 화면으로 돌아오거나 서버와 다시 이어지면 바로 깨고, 가려져 있는 동안에는 시간이 다 돼도 깨지 않는다. */
+function rest(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const wake = (): void => {
+      if (document.visibilityState === "hidden") return;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wake);
+      replyFilesResting.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    document.addEventListener("visibilitychange", wake);
+    replyFilesResting.add(wake);
+  });
+}
+
+/** 서버와 다시 이어졌다 — 쉬던 확인을 바로 다시 묻는다. */
+export function retryReplyFiles(): void {
+  for (const wake of [...replyFilesResting]) wake();
+}
+
+/**
+ * 응답의 파일 목록을 묻고, 받으면 done 을 부른다. 못 받으면 쉬었다 다시 묻고, 그 응답을 더 보지 않으면(still) 그만둔다.
+ *
+ * 그릴 때마다 불러도 창(who)마다 하나만 돈다. 실패를 곧바로 다시 그리기로 풀면 안 된다 — 그리기가 다시 묻고 그 물음이 또 실패해,
+ * 인터넷이 끊긴 동안 CPU 하나를 다 쓰며 1초에 천 번씩 물었다(화면이 가려져도 멈추지 않았다).
+ */
+export async function awaitReplyFiles(who: object, agentId: string, reply: string, still: () => boolean, done: () => void): Promise<void> {
+  if (!agentId || !reply) return;
+  const key = replyCacheKey(agentId, reply);
+  if (replyFilesWaiting.get(who)?.key === key) return;
+  const mine = { key };
+  replyFilesWaiting.set(who, mine);
+  const wanted = (): boolean => replyFilesWaiting.get(who) === mine && still();
+  let found = await ensureReplyFiles(agentId, reply);
+  for (let i = 0; !found && wanted(); i += 1) {
+    await rest(REPLY_FILES_REST_MS[Math.min(i, REPLY_FILES_REST_MS.length - 1)]!);
+    if (wanted()) found = await ensureReplyFiles(agentId, reply);
+  }
+  const draw = found !== undefined && wanted();
+  if (replyFilesWaiting.get(who) === mine) replyFilesWaiting.delete(who);
+  if (draw) done();
 }
 
 /** 미리 볼 수 있는 파일들. 변경에만 있는 것(지운 파일)은 뺀다. */

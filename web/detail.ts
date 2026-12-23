@@ -26,7 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
+import { awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -2077,10 +2077,7 @@ export class DetailPanel {
           verified = NO_REPLY_FILES;
           noFiles = true;
         } else if (agent.status !== "working") {
-          void ensureReplyFiles(agentId, displayText).then(() => {
-            const latest = this.latestAgent(agent);
-            if (latest.id === agentId && latest.lastReply === text) this.rerender();
-          });
+          void awaitReplyFiles(this, agentId, displayText, () => this.selectedId === agentId && this.latestAgent(agent).lastReply === text, () => this.rerender());
         }
       }
     }
