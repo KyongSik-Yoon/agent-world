@@ -1,4 +1,5 @@
 // 변경 읽기(server/diff.ts → web/diff.ts)가 주고받는 모양.
+import type { Slices } from "./slices.ts";
 
 /** diff 한 토막. lines 는 git 이 준 그대로 첫 글자가 종류다(' ' 그대로, '+' 더함, '-' 뺌, '\' 파일 끝 줄바꿈 없음). */
 export interface DiffHunk {
@@ -61,6 +62,8 @@ export interface DiffView {
   review?: Review;
   /** 파일이 너무 많거나 커서 뒤를 싣지 못했다. */
   cut?: boolean;
+  /** 이 세션이 이 변경을 하는 일 단위로 나눈 덩어리들. */
+  slices?: Slices;
 }
 
 /**

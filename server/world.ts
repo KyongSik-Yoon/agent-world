@@ -26,6 +26,7 @@ import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, typ
 import { type ReadDiff, type Reading, readDiff, readDiffFile, readMr, readReviewMr } from "./diff.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { findMrMark } from "./mr-mark.ts";
+import { findSlices, settleSlices } from "./slices.ts";
 import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyDiff, type ReplyFileContext } from "./reply-files.ts";
 import { findReview, readReview } from "./review.ts";
 import { type AgyPick, applyAgyModel, isAgyDefault } from "./agymodel.ts";
@@ -1608,20 +1609,30 @@ export class World {
    */
   private readonly diffs = new Map<string, { own?: ReplyDiff & { branch?: string }; mr?: ReplyDiff & { branch?: string } }>();
 
-  /** 이 세션이 읽고 있는 MR. 다시 띄운 서버의 꼬리 창에 없으면 로그를 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
+  /** 이 세션이 읽고 있는 MR 과 그것을 나눈 덩어리. 다시 띄운 서버의 꼬리 창에 없으면 로그를 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
   private async readingOf(agentId: string): Promise<Reading | undefined> {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
     if (!entry) return undefined;
     const { tail } = entry;
-    if (!tail.state.mr && tail.start > 0 && entry.mrScan !== tail.loads) {
+    const { state, start } = tail;
+    if (start > 0 && entry.mrScan !== tail.loads) {
       entry.mrScan = tail.loads;
-      const found = await findMrMark(entry.path, tail.start, entry.harness.reader, tail.state.mrSeen).catch(() => undefined);
-      if (found) tail.state[found.glance ? "mrSeen" : "mr"] ??= found;
+      const { reader } = entry.harness;
+      const [mark, slices] = await Promise.all([
+        state.mr ? undefined : findMrMark(entry.path, start, reader, state.mrSeen).catch(() => undefined),
+        state.slices ? undefined : findSlices(entry.path, start, reader).catch(() => undefined),
+      ]);
+      if (mark) state[mark.glance ? "mrSeen" : "mr"] ??= mark;
+      state.slices ??= slices;
     }
-    const { mr, mrSeen, editedAt } = tail.state;
+    if (state.slices) await settleSlices(state.slices, entry.path, start, entry.harness.reader).catch(() => {});
+    const { mr, mrSeen, editedAt, slices } = state;
     const mark = mr ?? mrSeen;
-    return mark && { mark, editedAt };
+    if (!mark) return slices && { slices };
+    // 덩어리로 나눴으면 제목만 본 것이 아니라 읽고 있는 것이다.
+    const { glance, ...sure } = mark;
+    return { mark: glance && slices?.mr !== mark.id ? mark : sure, editedAt, slices };
   }
 
   /** pick: 화면이 고른 변경(diff.ts readDiff). */

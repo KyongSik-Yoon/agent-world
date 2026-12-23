@@ -12,7 +12,9 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { type Away, type DiffFile, type DiffHunk, type DiffView, type Landed, type MergeRequest, type MrAnswer, type Review, capLine } from "../shared/diff.ts";
+import type { Slices } from "../shared/slices.ts";
 import type { MrMark } from "./mr-mark.ts";
+import type { SliceMark } from "./slices.ts";
 import { isSensitive } from "./sensitive.ts";
 
 /** git 출력 상한. 넘으면 뒤의 파일은 싣지 않는다. */
@@ -364,20 +366,20 @@ async function filesOf(root: string, revs: string[]): Promise<{ files: Parsed[];
 /** 읽은 변경. 화면에 보낼 모양(pack)이 되기 전의 것이다. */
 interface Found {
   files: Parsed[];
-  about: Omit<DiffView, "sig" | "files" | "review">;
+  about: Omit<DiffView, "sig" | "files" | "review" | "slices">;
   rev?: string;
 }
 
 /** 읽은 파일들을 화면에 보낼 모양으로: 차례를 맞추고, 지문을 내고, 긴 줄을 줄인다. */
-function pack(root: string, { files: parsed, about, rev }: Found, review?: Review): ReadDiff {
+function pack(root: string, { files: parsed, about, rev }: Found, review?: Review, slices?: Slices): ReadDiff {
   const files: DiffFile[] = parsed
     .slice(0, MAX_FILES)
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     .map((f) => ({ ...f, hunks: f.hunks.map(shorten), hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
   const { branch, base, landed, away } = about;
-  const sig = digest("sha1", JSON.stringify([branch, base, landed, away, review, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
+  const sig = digest("sha1", JSON.stringify([branch, base, landed, away, review, slices, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
   const cut = about.cut || parsed.length >= MAX_FILES;
-  return { root, view: { sig, branch, base, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(review ? { review } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
+  return { root, view: { sig, branch, base, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(review ? { review } : {}), ...(slices ? { slices } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
 }
 
 /** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). */
@@ -426,10 +428,17 @@ async function ownDiff(repo: Repo): Promise<Found> {
   return { files: parsed, about: { branch, base: base.name, landed, away, cut }, rev };
 }
 
-/** 세션의 로그에서 읽은 것: 읽고 있는 MR 과, 그 세션이 마지막으로 파일을 고친 시각. */
+/** 세션의 로그에서 읽은 것: 읽고 있는 MR, 그 세션이 마지막으로 파일을 고친 시각, 변경을 하는 일 단위로 나눈 답. */
 export interface Reading {
-  mark: MrMark;
+  mark?: MrMark;
   editedAt?: string;
+  slices?: SliceMark;
+}
+
+/** 나눈 답이 그 MR(없으면 폴더의 변경)의 것이면 화면에 보낼 모양으로. moved 는 그 시각 뒤로 코드가 바뀌었는지 본다. */
+async function slicesFor(id: number | undefined, slices: SliceMark | undefined, moved: (since: number) => Promise<boolean>): Promise<Slices | undefined> {
+  if (!slices || (slices.mr ?? undefined) !== id) return undefined;
+  return { at: slices.at, items: slices.items, ...((await moved(Date.parse(slices.at) || 0)) ? { moved: true } : {}) };
 }
 
 /**
@@ -443,18 +452,21 @@ export async function readDiff(cwd: string, reading?: Reading, pick?: number, fr
   const repo = await repoAt(cwd);
   if (!repo) return undefined;
   const { root, remote } = repo;
-  const glance = reading?.mark.glance === true && Math.abs(pick ?? 0) !== reading.mark.id;
+  const { mark, editedAt, slices } = reading ?? {};
+  const glance = mark?.glance === true && Math.abs(pick ?? 0) !== mark.id;
   const own = glance ? await ownDiff(repo) : undefined;
-  if (own && own.files.length > 0) return pack(root, own);
-  const seen = reading && (await reviewOf(repo, cwd, reading, pick, fresh));
-  if (!seen?.tip) return pack(root, own ?? (await ownDiff(repo)), glance ? undefined : seen?.review);
+  const ownSlices = (id?: number): Promise<Slices | undefined> => slicesFor(id, slices, (since) => workedSince(repo, since));
+  if (own && own.files.length > 0) return pack(root, own, undefined, await ownSlices());
+  const seen = mark && (await reviewOf(repo, cwd, mark, editedAt, pick, fresh));
+  if (!seen?.tip) return pack(root, own ?? (await ownDiff(repo)), glance ? undefined : seen?.review, (await ownSlices(seen?.here ? mark?.id : undefined)) ?? (await ownSlices()));
   const { asked, tip } = seen;
   const branch = asked && `${asked.source}${asked.fork ? " (fork)" : ""}`;
   const target = asked?.mr.target;
   const sha = asked?.base && (await line(root, ["merge-base", asked.base, tip]));
   const base = sha ? { name: `${remote}/${target}`, sha } : await baseOf({ ...repo, branch, tip }, target);
   const { files, cut } = await filesOf(root, [base.sha, tip]);
-  return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review);
+  const sliced = await slicesFor(mark!.id, slices, async (since) => Number(await line(root, ["show", "-s", "--format=%ct", tip])) * 1000 > since);
+  return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review, sliced);
 }
 
 /**
@@ -687,8 +699,8 @@ async function workedSince(repo: Repo, since: number): Promise<boolean> {
   return times.some((at) => at > since);
 }
 
-/** 세션이 읽고 있는 MR. tip 이 있으면 그 변경을 보일 차례다. 이 저장소의 MR 이 아니거나, 폴더의 브랜치가 곧 그 MR 이면 undefined. */
-async function reviewOf(repo: Repo, cwd: string, { mark, editedAt }: Reading, pick: number | undefined, fresh: boolean): Promise<{ review: Review; asked?: Numbered; tip?: string } | undefined> {
+/** 세션이 읽고 있는 MR. tip 이 있으면 그 변경을 보일 차례다. 폴더의 브랜치가 곧 그 MR 이면 here, 이 저장소의 MR 이 아니면 undefined. */
+async function reviewOf(repo: Repo, cwd: string, mark: MrMark, editedAt: string | undefined, pick: number | undefined, fresh: boolean): Promise<{ review?: Review; asked?: Numbered; tip?: string; here?: true } | undefined> {
   const { root, branch, remote } = repo;
   const url = remote && (await line(root, ["remote", "get-url", remote]));
   if (!url) return undefined;
@@ -707,7 +719,7 @@ async function reviewOf(repo: Repo, cwd: string, { mark, editedAt }: Reading, pi
     // 폴더가 그 MR 의 브랜치에 있으면 올리기 전의 고침까지 보이는 폴더의 변경이 맞다. 다만 MR 이 앞서 있으면 읽은 것은 그 앞선 코드다.
     if (branch === asked.source || up === `${remote}/${asked.source}`) {
       const head = await line(root, ["rev-parse", "HEAD"]);
-      if (!tip || !head || head === tip || !(await isAncestor(root, head, tip))) return undefined;
+      if (!tip || !head || head === tip || !(await isAncestor(root, head, tip))) return { here: true };
     }
   }
   const review: Review = { forge: forgeOf(url), id: mark.id, shown: false };

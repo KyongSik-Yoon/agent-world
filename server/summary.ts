@@ -6,6 +6,7 @@ import { matchesActivityFilter, toolCategory, type ActivityFilter, type Activity
 import type { Activity, ActivityKind, AskQuestion, PendingRequest } from "../shared/types.ts";
 import type { DocMark } from "./doc.ts";
 import { type MrMark, noteMr } from "./mr-mark.ts";
+import { type SliceMark, noteSlices } from "./slices.ts";
 import type { ReviewMark } from "./review.ts";
 import { isLineStart, type LogReader, readLineAt, readRangeFrom } from "./tail.ts";
 
@@ -97,6 +98,8 @@ export interface LogSummary {
   mrSeen?: MrMark;
   mrAsked?: boolean;
   editedAt?: string;
+  /** 이 세션이 MR 을 하는 일 단위로 나눈 마지막 답(server/slices.ts). */
+  slices?: SliceMark;
   /** 이 세션에 desk-look 이 붙었다고 알리는 행을 봤다. */
   deskLook?: boolean;
   /** 로그의 마지막 사건이 컴팩션(대화 요약)이다 — 그 뒤로 지시도 응답도 없었다. */
@@ -245,6 +248,7 @@ export function pushActivity(s: LogSummary, kind: ActivityKind, name: string, te
   }
   if (kind === "tool" && toolCategory(name) === "edit") s.editedAt = at;
   noteMr(s, kind, text, input, at);
+  if (kind === "text") noteSlices(s, text, at);
   // 생각은 내용이 로그에 남지 않아 "지금 생각 중"이라는 현재 상태(말풍선)로만 쓸모가 있다. 다음 활동이 오면
   // 자리를 넘겨, 활동 로그의 칸을 내용 없는 "생각 중…"이 차지하지 않게 한다.
   if (s.recent[s.recent.length - 1]?.kind === "thinking") s.recent.pop();

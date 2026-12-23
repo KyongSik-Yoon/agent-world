@@ -2,12 +2,13 @@
 //
 // 상태 창의 손잡이(detail.ts)와 같은 손놀림이다: 끌면 폭이 바뀌고 두 번 누르면 처음 비율로 돌아간다. 끝까지 끌면 그쪽 칸이 접히고,
 // 접힌 자리에 남는 띠를 누르면 도로 펴진다. 나눈 자리는 px 가 아니라 비율로 적어 둔다 — 창을 크게 하거나 다른 모니터로 옮겨도 그대로다.
-// 파일 목록과 설명은 알맞은 폭이 달라 따로 기억한다. 좁은 화면은 한 번에 한 칸만 보이므로 이 모두가 없다(style.css).
+// 덩어리·파일 목록과 설명은 알맞은 폭이 달라 따로 기억한다. 좁은 화면은 한 번에 한 칸만 보이므로 이 모두가 없다(style.css).
 import { h, icon, store, stored } from "./dom.ts";
 import { t } from "./i18n.ts";
 
-export type Side = "files" | "about";
-/** 접은 칸: 왼쪽(파일·설명)이거나 오른쪽(코드). */
+export type Side = "slices" | "files" | "about";
+const SIDES: readonly Side[] = ["slices", "files", "about"];
+/** 접은 칸: 왼쪽(덩어리·파일·설명)이거나 오른쪽(코드). */
 export type Fold = "side" | "code";
 
 type Back = Record<Fold, () => void>;
@@ -51,7 +52,7 @@ export class DiffSplit {
     this.bind();
     try {
       const saved = JSON.parse(stored(SPLIT_KEY) ?? "{}") as Record<string, unknown> | null;
-      for (const key of ["files", "about"] as const) {
+      for (const key of SIDES) {
         const n = Number(saved?.[key]);
         if (n > 0 && n < 100) this.ratio[key] = n;
       }
@@ -110,7 +111,7 @@ export class DiffSplit {
   paint(): void {
     const { dlg, folded } = this;
     const grid = this.grip.parentElement;
-    for (const key of ["files", "about"] as const) {
+    for (const key of SIDES) {
       const n = this.ratio[key];
       if (n === undefined) grid?.style.removeProperty(`--df-${key}`);
       else grid?.style.setProperty(`--df-${key}`, `${n}%`);
@@ -119,7 +120,7 @@ export class DiffSplit {
     else delete dlg.dataset.fold;
     this.rail.hidden = !folded;
     if (!folded) return;
-    const name = folded === "code" ? t("코드") : this.on.side() === "about" ? t("설명") : t("파일");
+    const name = folded === "code" ? t("코드") : { slices: t("덩어리"), files: t("파일"), about: t("설명") }[this.on.side()];
     this.rail.title = t("{name} 칸을 폅니다", { name });
     this.rail.replaceChildren(icon("chevron"), h("span", {}, name));
   }

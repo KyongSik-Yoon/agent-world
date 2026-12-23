@@ -1,6 +1,7 @@
 // 화면 조각들이 함께 쓰는 작은 DOM 도구.
 import { type CodeBox, type CodeFile, FENCE, codeToCopy, fenceEnd, firstLine, takeCode } from "../shared/code-box.ts";
 import { type ReplyFileRef, parseFileRef } from "../shared/file-ref.ts";
+import { TABLE_RULE, cells } from "../shared/table.ts";
 import type { AgentStatus } from "../shared/types.ts";
 import { codeLang, codeRows } from "./code-rows.ts";
 import { t } from "./i18n.ts";
@@ -178,7 +179,7 @@ function fileButton(ref: ReplyFileRef, files: Files, cls: string, line: number |
 }
 
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
-function inline(target: Node, text: string, files?: Files): void {
+export function inline(target: Node, text: string, files?: Files): void {
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     let token = m[0];
@@ -225,30 +226,6 @@ function inline(target: Node, text: string, files?: Files): void {
   target.appendChild(document.createTextNode(text.slice(last)));
 }
 
-/** 표의 한 줄을 칸으로 나눈다. 코드 안의 `|` 와 `\|` 는 칸을 가르지 않는다. */
-function cells(line: string): string[] {
-  const out: string[] = [];
-  let cell = "";
-  let code = false;
-  const body = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  for (let i = 0; i < body.length; i += 1) {
-    const ch = body[i]!;
-    if (ch === "\\" && body[i + 1] === "|") {
-      cell += "|";
-      i += 1;
-    } else if (ch === "|" && !code) {
-      out.push(cell.trim());
-      cell = "";
-    } else {
-      if (ch === "`") code = !code;
-      cell += ch;
-    }
-  }
-  out.push(cell.trim());
-  return out;
-}
-
-const TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
 const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const DETAILS = /^\s*<details(\s[^<>]*)?>/i;
 const SUMMARY = /^\s*<summary(?:\s[^<>]*)?>([\s\S]*?)<\/summary>/i;

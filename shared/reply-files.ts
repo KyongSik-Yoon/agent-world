@@ -1,6 +1,6 @@
 // 마지막 응답 글에서 파일 경로·로컬 링크를 뽑고 정규화한다 — 서버와 웹이 같은 규칙을 쓴다.
 import { takeCode } from "./code-box.ts";
-import { type ReplyFileKind, type ReplyFileRef, parseFileRef } from "./file-ref.ts";
+import { FILE_TOKEN, type ReplyFileKind, type ReplyFileRef, parseFileRef } from "./file-ref.ts";
 
 export { type ReplyFileKind, type ReplyFileRef, parseFileRef };
 
@@ -50,8 +50,6 @@ export interface ReplyFileTextResponse {
 
 const MAX_FILES = 64;
 
-const TOKEN = /`([^`\n]+)`|(?<![\w\]])\[[^\]\n]+\]\(([^)\s]+)\)/g;
-
 /**
  * 마크다운 본문에서 파일 경로를 추출한다: 인라인 코드, 로컬 링크, 코드 상자가 어느 파일의 것인지 적은 이름(상자 속의 코드는 보지 않는다).
  * 같은 정규화 경로는 처음 등장한 순서대로 한 번만 남긴다.
@@ -70,7 +68,7 @@ export function extractReplyFiles(text: string): ReplyFileRef[] {
       i = code.next;
       continue;
     }
-    for (const m of lines[i]!.matchAll(TOKEN)) add(parseFileRef(m[1] ?? m[2]!));
+    for (const m of lines[i]!.matchAll(FILE_TOKEN)) add(parseFileRef(m[1] ?? m[2]!));
     i += 1;
   }
   return [...out.values()];

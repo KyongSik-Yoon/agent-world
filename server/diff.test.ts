@@ -372,6 +372,42 @@ describe("readDiff", () => {
       expect(await seen(reading(7, { dir: side }))).toMatchObject({ review: review(7) });
     });
 
+    test("하는 일 단위로 나눈 답은 그 변경에만 붙이고, 뒤에 코드가 바뀌었으면 알린다", async () => {
+      const items = [{ what: "잇습니다", refs: [{ path: "link.ts", from: 1 }] }, { what: "시험합니다", refs: [] }];
+      const cut = (mr: number | null, when: number): Reading["slices"] => ({ at: new Date(when).toISOString(), items, mr });
+      const got = async (r: Reading, pick?: number): Promise<object | undefined> => (await readDiff(farm, r, pick))!.view.slices;
+      const later = since + 60_000;
+      const at7 = { at: new Date(later).toISOString(), items };
+      expect(await got({ ...reading(7), slices: cut(7, later) })).toEqual(at7);
+      expect(await got({ ...reading(7), slices: cut(7, since - 86_400_000) })).toMatchObject({ items, moved: true });
+      // 다른 MR 을 나눈 것이거나, 화면에서 폴더의 변경을 골랐으면 그 변경의 것이 아니다.
+      expect(await got({ ...reading(7), slices: cut(6, later) })).toBeUndefined();
+      expect(await got({ ...reading(7), slices: cut(null, later) })).toBeUndefined();
+      expect(await got({ ...reading(7), slices: cut(7, later) }, -7)).toBeUndefined();
+      // 지문에 들어 있어, 창을 연 채 나눠도 화면이 새로 받는다.
+      expect((await readDiff(farm, { ...reading(7), slices: cut(7, later) }))!.view.sig).not.toBe((await readDiff(farm, reading(7)))!.view.sig);
+
+      // MR 없이 폴더의 변경을 나눈 것.
+      writeFileSync(join(farm, "a.ts"), "one\nTWO\n");
+      try {
+        utimesSync(join(farm, "a.ts"), new Date(since), new Date(since));
+        expect(await got({ slices: cut(null, later) })).toEqual(at7);
+        utimesSync(join(farm, "a.ts"), new Date(later + 5000), new Date(later + 5000));
+        expect(await got({ slices: cut(null, later) })).toEqual({ ...at7, moved: true });
+      } finally {
+        at(farm, "checkout", "-q", "--", "a.ts");
+      }
+      // 폴더가 그 MR 의 브랜치에 있으면 폴더의 변경이 곧 그 MR 이다.
+      at(farm, "checkout", "-qb", "feat/link", head);
+      try {
+        const { view } = (await readDiff(farm, { ...reading(7), slices: cut(7, later) }))!;
+        expect([view.review, view.slices]).toEqual([undefined, at7]);
+      } finally {
+        at(farm, "checkout", "-q", "main");
+        at(farm, "branch", "-qD", "feat/link");
+      }
+    });
+
     test("fork 에서 온 MR 은 브랜치 이름이 같아도 폴더의 것이 아니다", async () => {
       answer(12, { source_branch: "main", source_project_id: 2 });
       expect(await seen(reading(12))).toEqual({ branch: "main (fork)", files: ["link.ts"], rev: head, review: review(12) });

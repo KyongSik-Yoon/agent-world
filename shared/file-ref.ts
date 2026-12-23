@@ -38,6 +38,9 @@ const EXTENSIONLESS_NAMES = new Set([
   ".env.example", ".env.sample", ".env.template", ".env.dist",
 ]);
 
+/** 글에서 파일 이름이 들었을 수 있는 자리: 인라인 코드와 마크다운 링크의 대상. */
+export const FILE_TOKEN = /`([^`\n]+)`|(?<![\w\]])\[[^\]\n]+\]\(([^)\s]+)\)/g;
+
 const MAX_TOKEN_LEN = 500;
 /** 주소의 앞머리(`mailto:`, `file:`). 뒤가 숫자면 줄 번호를 붙인 이름이다(`Foo.kt:42`). */
 const SCHEME = /^[a-z][a-z0-9+.-]*:(?!L?\d)/i;
