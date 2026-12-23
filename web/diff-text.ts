@@ -19,6 +19,8 @@ export interface Row {
 /** 줄에 단 말. 줄 번호만 믿지 않고 단 때의 줄들을 함께 든다 — 코드가 바뀐 뒤에도 그 줄을 다시 찾고, 못 찾아도 무엇에 단 말인지 남는다. */
 export interface DiffNote {
   path: string;
+  /** MR 설명에 단 말이면 그 MR(`MR !12`). path 는 비어 있고, rows 는 설명 원문의 줄이다. */
+  mr?: string;
   rows: Row[];
   body: string;
 }
@@ -278,7 +280,7 @@ export function rowSpan(rows: readonly Row[]): string {
 
 const SIGN: Record<RowKind, string> = { ctx: " ", add: "+", del: "-" };
 
-/** 댓글 하나: 경로:줄, 울타리 친 줄들(번호·부호 붙임), 댓글. */
+/** 댓글 하나: 경로:줄, 울타리 친 줄들(번호·부호 붙임), 댓글. MR 설명의 줄에는 부호가 없다. */
 function block(note: DiffNote): string {
   const width = Math.max(...note.rows.map((r) => String(r.n ?? r.o ?? "").length));
   const quoted: string[] = [];
@@ -286,13 +288,13 @@ function block(note: DiffNote): string {
   for (const r of note.rows) {
     // 접힌 줄을 건너 고른 범위다.
     if (prev?.n !== undefined && r.n !== undefined && r.n > prev.n + 1) quoted.push(`${" ".repeat(width)}   ⋮`);
-    quoted.push(`${String(r.n ?? r.o ?? "").padStart(width)} ${SIGN[r.k]} ${r.t}${r.more ? ` … (${r.more} more chars)` : ""}`.trimEnd());
+    quoted.push(`${String(r.n ?? r.o ?? "").padStart(width)} ${note.mr ? "" : `${SIGN[r.k]} `}${r.t}${r.more ? ` … (${r.more} more chars)` : ""}`.trimEnd());
     prev = r;
   }
   const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((x) => x.length)));
   const fence = "`".repeat(Math.max(3, longest + 1));
   const gone = note.rows.every((r) => r.k === "del");
-  return `${note.path}:${rowSpan(note.rows).replace("−", "")}${gone ? " (deleted lines, old numbering)" : ""}\n${fence}\n${quoted.join("\n")}\n${fence}\n${note.body}`;
+  return `${note.mr ? `${note.mr} description` : note.path}:${rowSpan(note.rows).replace("−", "")}${gone ? " (deleted lines, old numbering)" : ""}\n${fence}\n${quoted.join("\n")}\n${fence}\n${note.body}`;
 }
 
 /** 줄 댓글과 덧붙인 말을 에이전트에게 보낼 지시로 엮는다. 덧붙인 말이 `/스킬` 로 시작하면 그것을 맨 앞에 둔다. */
@@ -301,10 +303,15 @@ export function composeDiffPrompt(head: string, about: { branch?: string; base: 
   const of = about.branch ? `branch ${about.branch}` : "HEAD";
   const mr = about.mr ? ` (${about.mr})` : "";
   const subject = about.landed ? `changes already ${about.landed.how === "merge" ? `merged from ${of} into` : "pushed to"} ${about.base}${mr}, git range ${about.landed.from}..${about.landed.to}` : `the diff of ${of} against ${about.base}${mr}`;
+  const said = notes.filter((n) => n.mr);
+  const code = notes.filter((n) => !n.mr);
   // 폴더에 꺼내 둔 코드와 다른 코드에 단 댓글이다. 어느 브랜치인지 못 박지 않으면 지금 브랜치에서 고친다.
-  const elsewhere = about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit these lines on ${of}.` : "";
-  const where = `Comments on ${subject}.${elsewhere} Each quotes the diff lines as I saw them: line number, + added / - deleted, text.`;
-  const context = notes.length ? [head, where, ...notes.map(block)].join("\n\n") : head;
+  const elsewhere = about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit ${code.length ? "these lines" : "the code"} on ${of}.` : "";
+  const parts = [head];
+  // MR 에 달린 댓글로 알고 거기에 답을 남기지 않게, 여기에만 있는 말이라고 못 박는다.
+  if (said.length) parts.push(`Comments on the description of ${[...new Set(said.map((n) => n.mr))].join(", ")} (${of} into ${about.base}).${code.length ? "" : elsewhere} They exist only here, not on the ${said[0]!.mr!.split(" ")[0]}: answer here and post nothing there. Each quotes the Markdown source as I saw it: line number, text.`, ...said.map(block));
+  if (code.length) parts.push(`Comments on ${subject}.${elsewhere} Each quotes the diff lines as I saw them: line number, + added / - deleted, text.`, ...code.map(block));
+  const context = parts.join("\n\n");
   if (!wish) return context;
   return composeWithLeadingSlash(wish, context, "Also:") ?? `${context}\n\n${notes.length ? "Also:\n\n" : ""}${wish}`;
 }

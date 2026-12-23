@@ -1,18 +1,19 @@
-// 줄에 단 댓글과 댓글을 적는 칸 — 크게 보기 창(plan.ts)과 변경 읽기 창(diff.ts)이 같은 것을 쓴다. 다는 손놀림이 창마다 달라지지
-// 않게 한 벌만 둔다(Enter 로 달기, Shift+Enter 줄바꿈, 취소·Esc 로 접기).
+// 줄에 단 댓글과 댓글을 적는 칸, 그린 글(prose)에서 댓글을 달 블록 찾기 — 크게 보기 창(plan.ts)과 변경 읽기 창(diff.ts·diff-about.ts)이
+// 같은 것을 쓴다. 다는 손놀림이 창마다 달라지지 않게 한 벌만 둔다(Enter 로 달기, Shift+Enter 줄바꿈, 취소·Esc 로 접기).
 import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
+import { type Range, unitAt } from "./plan-text.ts";
 
-/** 단 댓글 하나. where 는 줄 범위. */
-export function noteRow(where: string, body: string, onDelete: () => void): HTMLElement {
+/** 단 댓글 하나. where 는 줄 범위 — 줄 번호를 볼 수 없는 자리면 비운다. */
+export function noteRow(where: string | undefined, body: string, onDelete: () => void): HTMLElement {
   const del = h("button", { class: "btn icon", type: "button", title: t("댓글 지우기"), "aria-label": t("댓글 지우기") }, icon("trash"));
   del.addEventListener("click", onDelete);
-  return h("div", { class: "plan-cmt" }, h("span", { class: "where" }, where), h("span", { class: "say" }, body), del);
+  return h("div", { class: "plan-cmt" }, where ? h("span", { class: "where" }, where) : null, h("span", { class: "say" }, body), del);
 }
 
 /** 댓글을 적는 칸. 화면에 놓인 뒤 초점을 잡고, 놓이거나 글이 늘어 높이가 바뀔 때마다 onReveal 을 부른다. */
-export function noteEditor(where: string, on: { add: (body: string) => void; cancel: () => void; reveal: () => void }): HTMLElement {
-  const input = h("textarea", { class: "rv-note", rows: "1", placeholder: t("{lines} 줄에 댓글 — Enter 로 달기", { lines: where }), "aria-label": t("줄 댓글") });
+export function noteEditor(where: string | undefined, on: { add: (body: string) => void; cancel: () => void; reveal: () => void }): HTMLElement {
+  const input = h("textarea", { class: "rv-note", rows: "1", placeholder: where ? t("{lines} 줄에 댓글 — Enter 로 달기", { lines: where }) : t("이 글에 댓글 — Enter 로 달기"), "aria-label": t("줄 댓글") });
   const add = (): void => {
     const body = input.value.trim();
     if (body) on.add(body);
@@ -34,4 +35,58 @@ export function noteEditor(where: string, on: { add: (body: string) => void; can
     on.reveal();
   });
   return h("div", { class: "plan-cmt edit" }, input, ok, cancel);
+}
+
+// ── 그린 글의 블록 ─────────────────────────────────────────────────────
+// prose 에 base 를 주면 문단·항목·표 행·코드마다 원문 줄 범위(data-l·data-e)가 붙는다. 그 블록이 댓글을 다는 단위다.
+
+/** 블록의 원문 줄 범위. */
+export function rangeOf(el: HTMLElement): Range {
+  return { from: Number(el.dataset.l), to: Number(el.dataset.e) };
+}
+
+/** 누른 자리의 블록. 항목 사이의 빈 곳은 어느 항목도 아니다. */
+export function blockAt(over: Element): HTMLElement | null {
+  return over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
+}
+
+/** 칸 안에서 위에 걸린 첫 블록의 차례. 보이는 것이 없으면 0. */
+export function firstShown(pane: HTMLElement, units: readonly HTMLElement[]): number {
+  const box = pane.getBoundingClientRect();
+  const top = box.top + 4;
+  const bottom = box.bottom - 4;
+  let lo = 0;
+  let hi = units.length;
+  let hitTop = Infinity;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const r = units[mid]!.getBoundingClientRect();
+    if (r.bottom > top) {
+      hi = mid;
+      hitTop = r.top;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo < units.length && hitTop < bottom ? lo : 0;
+}
+
+/**
+ * 댓글을 그 줄이 든 블록 밑에 놓는 함수를 만든다. 표의 행 사이에는 끼울 수 없어 표 아래에, 항목은 그 안(딸린 목록 앞)에 둔다.
+ * 같은 자리의 것은 놓은 차례대로 잇는다. keep 은 떼지 않고 둔 적는 칸 — 같은 항목의 댓글은 그 위에 온다.
+ */
+export function notePlacer(units: readonly HTMLElement[], ranges: readonly Range[], keep?: HTMLElement): (line: number, row: HTMLElement) => void {
+  const tail = new Map<Element, ChildNode>();
+  return (line, row) => {
+    const el = units[unitAt(ranges, line)]!;
+    const host = el.tagName === "TR" ? (el.closest(".table") ?? el) : el;
+    const prev = tail.get(host);
+    const sub = el.tagName === "LI" ? el.querySelector(":scope > ul, :scope > ol") : null;
+    if (prev) prev.after(row);
+    else if (keep && keep.parentElement === el) keep.before(row);
+    else if (sub) sub.before(row);
+    else if (el.tagName === "LI") el.append(row);
+    else host.after(row);
+    tail.set(host, row);
+  };
 }

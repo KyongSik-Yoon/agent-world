@@ -101,6 +101,21 @@ describe("댓글", () => {
     const landed = { at: 0, from: "aaaaaaaaa", to: "bbbbbbbbb" };
     expect(composeDiffPrompt("머리말", { branch: "main", base: "origin/main", landed: { how: "push", ...landed } }, [note(2, 2)], "")).toContain("Comments on changes already pushed to origin/main, git range aaaaaaaaa..bbbbbbbbb. Each");
     expect(composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "MR !12", landed: { how: "merge", ...landed } }, [note(2, 2)], "")).toContain("already merged from branch fix/x into origin/main (MR !12), git range");
+    // MR 설명에 단 것은 원문 줄을 부호 없이 인용하고, MR 에 답을 달지 말라고 적는다. 코드에 단 것과 섞이면 따로 묶는다.
+    const said: DiffNote = { path: "", mr: "MR !12", rows: [{ k: "ctx", n: 5, t: "- 첫째" }, { k: "ctx", n: 6, t: "  이어서" }], body: "근거는?" };
+    const mr = { branch: "fix/x", base: "origin/main", mr: "MR !12" };
+    const only = composeDiffPrompt("머리말", mr, [said], "");
+    expect(only).toBe(
+      [
+        "머리말",
+        "Comments on the description of MR !12 (branch fix/x into origin/main). They exist only here, not on the MR: answer here and post nothing there. Each quotes the Markdown source as I saw it: line number, text.",
+        "MR !12 description:5–6\n```\n5 - 첫째\n6   이어서\n```\n근거는?",
+      ].join("\n\n"),
+    );
+    const both = composeDiffPrompt("머리말", mr, [said, note(2, 2)], "");
+    expect(both.startsWith(only)).toBe(true);
+    expect(both.slice(only.length)).toStartWith("\n\nComments on the diff of branch fix/x against origin/main (MR !12). Each quotes the diff lines");
+    expect(composeDiffPrompt("머리말", { ...mr, away: { here: "task", at: 0 } }, [said], "")).toContain("the folder is on branch task, so read and edit the code on branch fix/x. They exist only here");
     expect(composeDiffPrompt("머리말", { base: "main" }, [], "설명해 줘")).toBe("머리말\n\n설명해 줘");
     expect(composeDiffPrompt("머리말", { base: "main" }, [note(2, 2)], "/simplify 해 줘").startsWith("/simplify")).toBe(true);
   });

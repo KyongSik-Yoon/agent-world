@@ -3503,40 +3503,40 @@ dialog.dlg p.plan-note {
   }
 }
 
-/* 키로 옮기는 커서. 그린 글에서는 블록을, 줄 보기에서는 줄을 칠한다. */
-.plan-body [data-l].on {
+/* 키로 옮기는 커서. 그린 글에서는 블록을, 줄 보기에서는 줄을 칠한다. 변경 읽기 창의 MR 설명(.df-about)도 그린 글이다. */
+:is(.plan-body, .df-about) [data-l].on {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
-.plan-body [data-l].cur {
+:is(.plan-body, .df-about) [data-l].cur {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* 딸린 목록은 제 항목들의 것이다 — 윗 항목을 칠할 때 같이 칠하지 않는다. */
-.plan-body li.on > :is(ul, ol),
-.plan-body li.cur > :is(ul, ol) {
+:is(.plan-body, .df-about) li.on > :is(ul, ol),
+:is(.plan-body, .df-about) li.cur > :is(ul, ol) {
   background: var(--panel-solid);
 }
 
-.plan-body tr.cur {
+:is(.plan-body, .df-about) tr.cur {
   box-shadow: none;
 }
 
-.plan-body tr.cur > :first-child {
+:is(.plan-body, .df-about) tr.cur > :first-child {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* 그린 글에서는 칠을 좌우로 10px 내민다 — 세로선이 글자에 닿지 않게. 글 자리는 그대로 두고 칠만 ::before 로 옮긴다.
    표의 줄과 코드 블록은 제 여백이 있어 그대로 둔다(코드 블록은 옆으로 넘치는 칸이라 내밀면 스크롤이 생긴다). */
-.plan-body:not(.plan-src) [data-l]:is(.on, .cur):not(tr, pre, .code) {
+:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code) {
   position: relative;
   isolation: isolate;
   background: none;
   box-shadow: none;
 }
 
-.plan-body:not(.plan-src) [data-l]:is(.on, .cur):not(tr, pre, .code)::before {
+:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code)::before {
   content: "";
   position: absolute;
   inset: 0 -10px;
@@ -3545,17 +3545,17 @@ dialog.dlg p.plan-note {
   pointer-events: none;
 }
 
-.plan-body:not(.plan-src) [data-l].cur:not(tr, pre, .code)::before {
+:is(.plan-body:not(.plan-src), .df-about) [data-l].cur:not(tr, pre, .code)::before {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* 목록 항목은 글머리표까지 덮는다 — 세로선이 글머리표 왼쪽에 선다. */
-.plan-body:not(.plan-src) li[data-l]:is(.on, .cur):not(.task)::before {
+:is(.plan-body:not(.plan-src), .df-about) li[data-l]:is(.on, .cur):not(.task)::before {
   left: calc(-1.35em - 4px);
 }
 
-.plan-body:not(.plan-src) li:is(.on, .cur) > :is(ul, ol) {
+:is(.plan-body:not(.plan-src), .df-about) li:is(.on, .cur) > :is(ul, ol) {
   box-shadow: calc(-1.35em - 5px) 0 0 var(--panel-solid), 10px 0 0 var(--panel-solid);
 }
 
@@ -3564,17 +3564,17 @@ dialog.dlg p.plan-note {
   position: relative;
 }
 
-.plan-body:not(.plan-src) .plan-cmt {
+:is(.plan-body:not(.plan-src), .df-about) .plan-cmt {
   margin: 6px 0 10px;
 }
 
 /* 항목에 단 댓글은 항목 안에 든다(항목 사이에는 끼울 수 없다) — 항목의 칠이 댓글까지 덮지 않게 그 밑을 바탕색으로 가린다.
    칠은 글 끝에서 멈추고, 댓글은 문단에 단 것처럼 칠 밖에 선다. 왼쪽은 글머리표 너머까지 넉넉히, 오른쪽은 칠이 내민 10px 만. */
-.plan-body:not(.plan-src) li > .plan-cmt {
+:is(.plan-body:not(.plan-src), .df-about) li > .plan-cmt {
   position: relative;
 }
 
-.plan-body:not(.plan-src) li > .plan-cmt::before {
+:is(.plan-body:not(.plan-src), .df-about) li > .plan-cmt::before {
   content: "";
   position: absolute;
   inset: -6px -10px -10px -3em;
@@ -3702,6 +3702,10 @@ body[data-theme="night"] {
   font: 600 11px var(--mono);
 }
 
+.df-tab .df-notes {
+  display: inline-block;
+}
+
 .df-tab[aria-selected="true"] {
   background: var(--soft-2);
   color: var(--ink);
@@ -3806,6 +3810,7 @@ body[data-theme="night"] {
 }
 
 .prose.df-about {
+  position: relative;
   padding: 12px 18px 22px;
   border-radius: 0;
   background: none;
@@ -3819,6 +3824,57 @@ body[data-theme="night"] {
   font-size: 1.2em;
   font-weight: 700;
   line-height: 1.4;
+}
+
+.df-about:focus {
+  outline: none;
+}
+
+/* 고른 블록 끝에 뜨는 댓글 단추. 마우스는 더블클릭으로 달므로 손가락 기기에서만 보인다. */
+.df-here.btn {
+  position: absolute;
+  right: 12px;
+  z-index: 1;
+  display: none;
+  background: var(--panel-solid);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+  color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .df-here.btn:not([hidden]) {
+    display: inline-flex;
+  }
+}
+
+.df-about .df-lost:not(:empty) {
+  margin-bottom: 12px;
+  padding: 0 0 8px;
+}
+
+/* 키를 받지 않는 칸의 커서는 흐리게 둔다 — 돌아올 자리는 알되, J/K 가 어느 칸을 움직이는지 헷갈리지 않게. */
+.df-dlg[data-at="about"] .df-row.cur,
+.df-dlg[data-at="about"] .df-row.cur .ln {
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.df-dlg[data-at="about"] .df-row.cur {
+  background: linear-gradient(color-mix(in srgb, var(--accent) 6%, transparent) 0 0), var(--tint);
+}
+
+.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code)::before,
+.df-dlg[data-at="code"] .df-about .cur:is(tr, pre, .code) {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code)::before,
+.df-dlg[data-at="code"] .df-about .cur:is(pre, .code),
+.df-dlg[data-at="code"] .df-about tr.cur > :first-child {
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.df-dlg[data-at="code"] .df-about tr[data-l].cur {
+  box-shadow: none;
 }
 
 .df-about .df-jump {

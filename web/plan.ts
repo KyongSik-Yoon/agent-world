@@ -25,7 +25,7 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { noteEditor, noteRow } from "./line-notes.ts";
+import { blockAt, firstShown, noteEditor, notePlacer, noteRow, rangeOf } from "./line-notes.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -257,7 +257,7 @@ export class PlanReader {
         if (sel && !sel.isCollapsed) return;
         const over = e.target as Element;
         if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
-        const el = this.blockAt(over);
+        const el = blockAt(over);
         if (!el) {
           this.prevMulti = undefined;
           if (this.cur !== undefined) {
@@ -287,7 +287,7 @@ export class PlanReader {
         if (this.lines || this.locked) return;
         const over = e.target as Element;
         if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
-        const el = this.blockAt(over);
+        const el = blockAt(over);
         if (!el) return;
         window.getSelection()?.removeAllRanges();
         const prev = this.prevMulti;
@@ -619,26 +619,7 @@ export class PlanReader {
   }
 
   private firstVisible(): number {
-    const body = this.body;
-    const u = this.unitEls;
-    if (!body || !u.length) return 0;
-    const box = body.getBoundingClientRect();
-    const top = box.top + 4;
-    const bottom = box.bottom - 4;
-    let lo = 0;
-    let hi = u.length;
-    let hitTop = Infinity;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const r = u[mid]!.getBoundingClientRect();
-      if (r.bottom > top) {
-        hi = mid;
-        hitTop = r.top;
-      } else {
-        lo = mid + 1;
-      }
-    }
-    return lo < u.length && hitTop < bottom ? lo : 0;
+    return this.body ? firstShown(this.body, this.unitEls) : 0;
   }
 
   /** 커서를 한 칸 옮긴다. 커서가 없거나 굴려서 화면 밖에 두었으면 지금 보이는 첫 칸에 놓는다. */
@@ -653,10 +634,6 @@ export class PlanReader {
     this.cur = this.unitRanges[i]!.from;
     this.paintCursor();
     u[i]!.scrollIntoView({ block: "nearest" });
-  }
-
-  private blockAt(over: Element): HTMLElement | null {
-    return over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
   }
 
   /** 커서(와 넓힌 범위)를 칠한다 — 다시 그리지 않고 클래스만 옮긴다. */
@@ -750,18 +727,9 @@ export class PlanReader {
         this.onEls.push(el);
       }
     }
-    // 표의 행 사이에는 끼울 수 없어 표 아래에, 항목은 그 안(딸린 목록 앞)에 둔다. 같은 자리의 것은 단 순서대로 잇는다.
-    const tail = new Map<Element, ChildNode>();
+    const place = notePlacer(u, rs);
     const put = (line: number, row: HTMLElement): void => {
-      const el = u[unitAt(rs, line)]!;
-      const host = el.tagName === "TR" ? (el.closest(".table") ?? el) : el;
-      const prev = tail.get(host);
-      const sub = el.tagName === "LI" ? el.querySelector(":scope > ul, :scope > ol") : null;
-      if (prev) prev.after(row);
-      else if (sub) sub.before(row);
-      else if (el.tagName === "LI") el.append(row);
-      else host.after(row);
-      tail.set(host, row);
+      place(line, row);
       this.cmtEls.push(row);
     };
     d.notes.forEach((c) => put(c.to, this.noteRow(c)));
@@ -1135,8 +1103,4 @@ export class PlanReader {
         if (body.querySelector(".plan-wait")) body.replaceChildren(h("p", { class: "plan-wait" }, t("원문을 불러오지 못했습니다."), " ", e.message));
       });
   }
-}
-
-function rangeOf(el: HTMLElement): Range {
-  return { from: Number(el.dataset.l), to: Number(el.dataset.e) };
 }
