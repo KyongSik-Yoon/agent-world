@@ -11,6 +11,7 @@ import { open, readFile, realpath, stat } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 
 import { isRecord, str } from "./summary.ts";
+import { type FileHandle, markedLines } from "./tail.ts";
 
 export const PREVIEW_TOOL = "mcp__desk-look__preview";
 const DESK_LOOK = "desk-look";
@@ -121,72 +122,12 @@ export async function readDoc(path: string): Promise<DocText | undefined> {
   }
 }
 
-const NL = 0x0a;
-const SCAN_CHUNK = 2 * 1024 * 1024;
 /** 꼬리 창 앞을 거슬러 찾을 한도(리뷰 보고와 같다 — server/review.ts). 그보다 오래된 문서는 다시 띄운 서버에서는 놓는다. */
 const MAX_BACK = 8 * 1024 * 1024;
 /** 호출 뒤로 그 결과 행을 찾는 한도. 결과는 대개 바로 다음 줄이다. */
 const MAX_RESULT = 2 * 1024 * 1024;
 /** desk-look 을 알리는 행을 로그 머리에서 찾는 한도. 실제 로그에서는 2.1MB 안에 있었다(이어 받은 세션이 가장 깊다). */
 const MAX_HEAD = 16 * 1024 * 1024;
-
-type Handle = Awaited<ReturnType<typeof open>>;
-
-async function readBytes(file: Handle, start: number, end: number): Promise<Buffer> {
-  const buf = Buffer.allocUnsafe(Math.max(0, end - start));
-  let got = 0;
-  while (got < buf.length) {
-    const { bytesRead } = await file.read(buf, got, buf.length - got, start + got);
-    if (bytesRead === 0) break;
-    got += bytesRead;
-  }
-  return buf.subarray(0, got);
-}
-
-/**
- * [from, to) 에서 marks 가운데 하나를 품은 줄을 차례로 내준다(back 이면 뒤에서부터). pos 는 그 줄이 파일에서 시작하는 자리.
- * 로그를 JSON 으로 풀면 몇 MB 에 수백 ms 가 들어, 바이트에서 글자로 찾고 걸린 줄만 내준다. 범위 끝에 걸쳐 잘린 줄은
- * 내주지 않는다(to 가 줄 끝이면 잘리지 않는다).
- */
-async function* markedLines(file: Handle, from: number, to: number, marks: readonly Buffer[], back: boolean): AsyncGenerator<{ pos: number; line: string }> {
-  /** 덩어리 끝에서 줄이 잘려 다음 덩어리로 넘긴 조각과, 그 조각이 파일에서 시작하는 자리. */
-  let carry: Buffer = Buffer.alloc(0);
-  let edge = back ? to : from;
-  while (back ? edge > from : edge < to) {
-    const start = back ? Math.max(from, edge - SCAN_CHUNK) : edge;
-    const end = back ? edge : Math.min(to, edge + SCAN_CHUNK);
-    const chunk = await readBytes(file, start, end);
-    if (chunk.length < end - start && !back) to = start + chunk.length; // 파일이 그보다 짧다.
-    const buf = back ? (carry.length ? Buffer.concat([chunk, carry]) : chunk) : carry.length ? Buffer.concat([carry, chunk]) : chunk;
-    const base = back ? start : start - carry.length;
-    // 온전한 줄들의 범위: 거슬러 읽을 때는 첫 줄의 머리가, 앞으로 읽을 때는 끝 줄의 꼬리가 다음 덩어리에 있을 수 있다.
-    const last = back ? start === from : end >= to;
-    const lo = back && !last ? buf.indexOf(NL) + 1 : 0;
-    const hi = !back && !last ? buf.lastIndexOf(NL) + 1 : buf.length;
-    if ((back && !last && lo === 0) || (!back && !last && hi === 0)) {
-      // 줄바꿈이 하나도 없다 — 줄 하나가 덩어리보다 길다. 통째로 넘겨 이어 붙인다.
-      carry = buf;
-      edge = back ? start : end;
-      continue;
-    }
-    const starts = new Set<number>();
-    for (const mark of marks) {
-      for (let at = buf.indexOf(mark, lo); at >= 0 && at < hi; ) {
-        const head = buf.lastIndexOf(NL, at) + 1;
-        const tail = buf.indexOf(NL, at);
-        if (head >= lo) starts.add(head);
-        // 같은 줄의 다음 표시는 건너뛴다.
-        at = tail < 0 ? -1 : buf.indexOf(mark, tail + 1);
-      }
-    }
-    for (const head of [...starts].sort((a, b) => (back ? b - a : a - b))) {
-      const tail = buf.indexOf(NL, head);
-      yield { pos: base + head, line: buf.toString("utf8", head, tail < 0 || tail > hi ? hi : tail) };
-    }
-    carry = back ? buf.subarray(0, lo) : buf.subarray(hi);
-    edge = back ? start : end;
-  }
-}
 
 function parse(line: string): Record<string, unknown> | undefined {
   try {
@@ -202,7 +143,7 @@ const BOOKKEEPING = '{"type":"';
 const CALL_MARKS = [Buffer.from('"name":"Write"'), Buffer.from(`"name":"${PREVIEW_TOOL}"`)];
 
 /** 그 호출의 결과 행이 성공으로 왔는가. 아직 오지 않았거나 한도 밖이면 아니다. */
-async function succeeded(file: Handle, after: number, size: number, id: string): Promise<boolean> {
+async function succeeded(file: FileHandle, after: number, size: number, id: string): Promise<boolean> {
   for await (const { line } of markedLines(file, after, Math.min(size, after + MAX_RESULT), [Buffer.from(`"${id}"`)], false)) {
     if (line.startsWith(BOOKKEEPING)) continue;
     const row = parse(line);
@@ -285,7 +226,7 @@ function isSakanaBeforeCall(line: string): boolean {
   return line.length >= 4096 && line.slice(0, 160).includes('"point":"model.before_call"');
 }
 
-async function sakanaSucceeded(file: Handle, after: number, size: number, id: string): Promise<boolean> {
+async function sakanaSucceeded(file: FileHandle, after: number, size: number, id: string): Promise<boolean> {
   for await (const { line } of markedLines(file, after, Math.min(size, after + MAX_RESULT), [Buffer.from(`"${id}"`)], false)) {
     if (isSakanaBeforeCall(line)) continue;
     const row = parse(line);

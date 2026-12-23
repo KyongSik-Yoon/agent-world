@@ -37,6 +37,9 @@ describe("parseFileRef", () => {
       line: 42,
     });
 
+    // 폴더 없이 이름과 줄만 적은 것. 앞머리가 주소처럼 생겼어도 파일이다.
+    expect(parseFileRef("Foo.kt:42")).toMatchObject({ path: "Foo.kt", name: "Foo.kt", line: 42 });
+
     // 범위로 적으면 첫 줄을 가리킨다.
     for (const at of ["server/index.ts:42-58", "server/index.ts:42~58", "server/index.ts:42,58", "server/index.ts:L42"]) expect(parseFileRef(at)).toMatchObject({ path: "server/index.ts", line: 42 });
 
@@ -61,6 +64,9 @@ describe("parseFileRef", () => {
       "agent.cwd",
       "foo.bar",
       "mailto:test@local",
+      "localhost:4780",
+      "127.0.0.1:4780",
+      "example.com:443",
       "file:///tmp/a.png",
       "npm run build",
       "bun test server/reply-files.test.ts shared/reply-files.test.ts web/highlight.test.ts",

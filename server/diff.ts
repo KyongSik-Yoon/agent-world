@@ -4,12 +4,16 @@
 // 읽을 수 있다. 견주는 곳은 MR 의 대상 브랜치(모르면 원격의 기본 브랜치)와 갈라진 자리라 MR 의 Changes 와 같다. MR 의 제목과 설명만
 // glab·gh 로 묻고, 그 답은 느리거나 없을 수 있어 따로 보낸다.
 //
-// 화면은 경로를 정하지 못한다. 폴더는 에이전트의 것이고, 파일 원문은 그 변경에 든 파일만 읽는다(world.ts).
+// 에이전트가 남의 MR 을 리뷰하는 중이면(브랜치를 바꾸지 않고 커밋만 받아 읽는다 — mr-mark.ts) 폴더의 변경이 아니라 그 MR 의 변경을 읽는다.
+// 이때는 갈라진 자리와 끝 커밋을 glab·gh 에 번호로 물어야 하고, 코드는 받아 둔 커밋에서 읽는다. 커밋을 직접 받아 오지는 않는다.
+//
+// 화면은 경로도 MR 번호도 정하지 못한다. 폴더와 번호는 에이전트의 것이고, 파일 원문은 그 변경에 든 파일만 읽는다(world.ts).
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { join, sep } from "node:path";
-import { type Away, type DiffFile, type DiffHunk, type DiffView, type Landed, type MergeRequest, type MrAnswer, capLine } from "../shared/diff.ts";
-import { isSensitive } from "./reply-files.ts";
+import { join, resolve, sep } from "node:path";
+import { type Away, type DiffFile, type DiffHunk, type DiffView, type Landed, type MergeRequest, type MrAnswer, type Review, capLine } from "../shared/diff.ts";
+import type { MrMark } from "./mr-mark.ts";
+import { isSensitive } from "./sensitive.ts";
 
 /** git 출력 상한. 넘으면 뒤의 파일은 싣지 않는다. */
 const MAX_DIFF_BYTES = 6 * 1024 * 1024;
@@ -29,11 +33,16 @@ interface Ran {
 }
 
 async function run(cmd: string[], cwd: string, timeout: number, max = MAX_DIFF_BYTES, env: Record<string, string> = {}): Promise<Ran> {
+  const { ok, bytes, cut } = await runBytes(cmd, cwd, timeout, max, env);
+  return { ok, out: bytes.toString("utf8"), cut };
+}
+
+async function runBytes(cmd: string[], cwd: string, timeout: number, max: number, env: Record<string, string>): Promise<{ ok: boolean; bytes: Buffer; cut: boolean }> {
   let proc: Bun.Subprocess<"ignore", "pipe", "ignore">;
   try {
     proc = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout, env: { ...process.env, ...env } });
   } catch {
-    return { ok: false, out: "", cut: false };
+    return { ok: false, bytes: Buffer.alloc(0), cut: false };
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -48,21 +57,25 @@ async function run(cmd: string[], cwd: string, timeout: number, max = MAX_DIFF_B
     }
   }
   const code = await proc.exited;
-  return { ok: cut || code === 0, out: Buffer.concat(chunks).toString("utf8"), cut };
+  return { ok: cut || code === 0, bytes: Buffer.concat(chunks), cut };
 }
+
+const QUIET = { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
 
 /**
  * 읽기만 하는 git. 색인을 고쳐 쓰지 않고(에이전트의 git 과 잠금을 다투지 않게), 저장소 설정에 적힌 바깥 프로그램
  * (fsmonitor, 외부 diff, textconv)을 띄우지 않는다.
  */
 function git(cwd: string, args: string[]): Promise<Ran> {
-  return run(["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", ...args], cwd, GIT_TIMEOUT_MS, MAX_DIFF_BYTES, { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" });
+  return run(["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", ...args], cwd, GIT_TIMEOUT_MS, MAX_DIFF_BYTES, QUIET);
 }
 
 async function line(cwd: string, args: string[]): Promise<string | undefined> {
   const r = await git(cwd, args);
   return r.ok ? r.out.trim() || undefined : undefined;
 }
+
+const isAncestor = async (root: string, a: string, b: string): Promise<boolean> => (await git(root, ["merge-base", "--is-ancestor", a, b])).ok;
 
 const names = (out: string): string[] => out.split("\0").filter(Boolean);
 const digest = (algo: "sha1" | "sha256", text: string): string => createHash(algo).update(text).digest("hex");
@@ -297,7 +310,6 @@ async function landedOf(repo: Repo, base: string, work: Work | undefined): Promi
   if (!branch || base === "∅" || base === "HEAD") return undefined;
   const remoteBase = remote !== undefined && base.startsWith(`${remote}/`);
   const ref = remoteBase ? `refs/remotes/${base}` : `refs/heads/${base}`;
-  const isAncestor = async (a: string, b: string): Promise<boolean> => (await git(root, ["merge-base", "--is-ancestor", a, b])).ok;
   /** 이 PC 에서 base 로 올린 것 가운데 가장 새것. sha 를 주면 그 커밋으로 끝난 것. */
   const pushed = async (sha?: string): Promise<Range | undefined> => {
     if (!remoteBase) return undefined;
@@ -305,7 +317,7 @@ async function landedOf(repo: Repo, base: string, work: Work | undefined): Promi
     const i = log.findIndex((l) => l.what.includes("by push") && (!sha || l.sha === sha));
     const to = log[i];
     const old = log[i + 1];
-    if (!to || !old || !(await isAncestor(to.sha, tip))) return undefined;
+    if (!to || !old || !(await isAncestor(root, to.sha, tip))) return undefined;
     // 덮어써 올렸으면(force) 앞의 커밋이 줄기에 없다 — 갈라진 자리부터 본다.
     const from = await line(root, ["merge-base", old.sha, to.sha]);
     return from && from !== to.sha ? { from, to: to.sha, landed: { how: "push", at: to.at } } : undefined;
@@ -314,7 +326,7 @@ async function landedOf(repo: Repo, base: string, work: Work | undefined): Promi
   const to = await line(root, ["rev-parse", tip]);
   if (!to) return undefined;
   const merge = (await git(root, ["rev-list", "--merges", "--ancestry-path", "--topo-order", "--reverse", `${to}..${ref}`])).out.split("\n", 1)[0];
-  if (!merge || (await isAncestor(to, `${merge}^1`))) return work?.branch === branch && work.sha === to ? pushed(to) : undefined;
+  if (!merge || (await isAncestor(root, to, `${merge}^1`))) return work?.branch === branch && work.sha === to ? pushed(to) : undefined;
   const [from, at] = await Promise.all([line(root, ["merge-base", `${merge}^1`, to]), line(root, ["show", "-s", "--format=%ct", merge])]);
   return from && from !== to ? { from, to, landed: { how: "merge", at: Number(at) * 1000 } } : undefined;
 }
@@ -349,10 +361,27 @@ async function filesOf(root: string, revs: string[]): Promise<{ files: Parsed[];
   return { files, cut: diff.cut };
 }
 
-/** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). git 저장소가 아니면 undefined. */
-export async function readDiff(cwd: string): Promise<ReadDiff | undefined> {
-  const repo = await repoAt(cwd);
-  if (!repo) return undefined;
+/** 읽은 변경. 화면에 보낼 모양(pack)이 되기 전의 것이다. */
+interface Found {
+  files: Parsed[];
+  about: Omit<DiffView, "sig" | "files" | "review">;
+  rev?: string;
+}
+
+/** 읽은 파일들을 화면에 보낼 모양으로: 차례를 맞추고, 지문을 내고, 긴 줄을 줄인다. */
+function pack(root: string, { files: parsed, about, rev }: Found, review?: Review): ReadDiff {
+  const files: DiffFile[] = parsed
+    .slice(0, MAX_FILES)
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((f) => ({ ...f, hunks: f.hunks.map(shorten), hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
+  const { branch, base, landed, away } = about;
+  const sig = digest("sha1", JSON.stringify([branch, base, landed, away, review, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
+  const cut = about.cut || parsed.length >= MAX_FILES;
+  return { root, view: { sig, branch, base, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(review ? { review } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
+}
+
+/** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). */
+async function ownDiff(repo: Repo): Promise<Found> {
   const { root } = repo;
   let { branch } = repo;
   const base = await baseOf(repo, branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined);
@@ -394,13 +423,38 @@ export async function readDiff(cwd: string): Promise<ReadDiff | undefined> {
       break;
     }
   }
-  if (parsed.length >= MAX_FILES) cut = true;
-  const files: DiffFile[] = parsed
-    .slice(0, MAX_FILES)
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .map((f) => ({ ...f, hunks: f.hunks.map(shorten), hash: digest("sha1", JSON.stringify([f.status, f.old, f.hunks, f.add, f.del])).slice(0, 16), sha1: digest("sha1", f.path), sha256: digest("sha256", f.path) }));
-  const sig = digest("sha1", JSON.stringify([branch, base, landed, away, files.map((f) => [f.path, f.hash, f.dirty])])).slice(0, 20);
-  return { root, view: { sig, branch, base: base.name, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
+  return { files: parsed, about: { branch, base: base.name, landed, away, cut }, rev };
+}
+
+/** 세션의 로그에서 읽은 것: 읽고 있는 MR 과, 그 세션이 마지막으로 파일을 고친 시각. */
+export interface Reading {
+  mark: MrMark;
+  editedAt?: string;
+}
+
+/**
+ * 에이전트의 폴더에서 읽을 변경. git 저장소가 아니면 undefined.
+ *
+ * 세션이 남의 MR 을 읽는 중이면 그 MR 의 것을, 아니면 폴더의 브랜치가 바꾼 것을 읽는다. 제목이나 상태만 본 MR(glance)은 폴더에 볼 것이
+ * 하나도 없을 때만 보인다. pick 은 화면이 고른 것이다: 0 은 폴더의 것, n 은 MR n, -n 은 MR n 말고 폴더의 것. 그 사이 세션이 다른 MR 로
+ * 넘어갔으면 고른 것은 잊는다.
+ */
+export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
+  const repo = await repoAt(cwd);
+  if (!repo) return undefined;
+  const { root, remote } = repo;
+  const glance = reading?.mark.glance === true && Math.abs(pick ?? 0) !== reading.mark.id;
+  const own = glance ? await ownDiff(repo) : undefined;
+  if (own && own.files.length > 0) return pack(root, own);
+  const seen = reading && (await reviewOf(repo, cwd, reading, pick, fresh));
+  if (!seen?.tip) return pack(root, own ?? (await ownDiff(repo)), glance ? undefined : seen?.review);
+  const { asked, tip } = seen;
+  const branch = asked && `${asked.source}${asked.fork ? " (fork)" : ""}`;
+  const target = asked?.mr.target;
+  const sha = asked?.base && (await line(root, ["merge-base", asked.base, tip]));
+  const base = sha ? { name: `${remote}/${target}`, sha } : await baseOf({ ...repo, branch, tip }, target);
+  const { files, cut } = await filesOf(root, [base.sha, tip]);
+  return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review);
 }
 
 /**
@@ -411,7 +465,7 @@ export async function readDiffFile(root: string, path: string, rev?: string): Pr
   if (rev !== undefined) {
     if (isSensitive(join(root, path))) return undefined;
     // git show 는 저장소에 적힌 textconv 를 띄운다 — cat-file 은 담긴 글 그대로 준다.
-    const r = await run(["git", "cat-file", "blob", `${rev}:${path}`], root, GIT_TIMEOUT_MS, MAX_TEXT_BYTES, { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" });
+    const r = await run(["git", "cat-file", "blob", `${rev}:${path}`], root, GIT_TIMEOUT_MS, MAX_TEXT_BYTES, QUIET);
     return r.ok && !r.cut ? r.out.replace(/\r\n/g, "\n") : undefined;
   }
   try {
@@ -423,6 +477,37 @@ export async function readDiffFile(root: string, path: string, rev?: string): Pr
   } catch {
     return undefined;
   }
+}
+
+/** 저장소가 추적하는 파일들의 경로. rev 를 주면 그 커밋의 것. */
+export async function repoFiles(root: string, rev?: string): Promise<string[]> {
+  return names((await git(root, rev ? ["ls-tree", "-r", "-z", "--name-only", rev] : ["ls-files", "-z"])).out);
+}
+
+/** 폴더의 지금 글이 그 커밋의 것과 다른 파일들. */
+export async function driftedFrom(root: string, rev: string, paths: readonly string[]): Promise<Set<string>> {
+  if (paths.length === 0) return new Set();
+  return new Set(names((await git(root, ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-ext-diff", rev, "--", ...new Set(paths)])).out));
+}
+
+/** 그 커밋에 있는 파일들의 크기. 없는 경로는 빠진다. */
+export async function blobSizes(root: string, rev: string, paths: readonly string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (paths.length === 0) return out;
+  // 경로의 * 와 [ 를 무늬로 읽지 않는다.
+  const r = await git(root, ["--literal-pathspecs", "ls-tree", "-r", "-l", "-z", rev, "--", ...new Set(paths)]);
+  for (const row of names(r.out)) {
+    const m = /^\d+ blob \S+\s+(\d+)\t([\s\S]+)$/.exec(row);
+    if (m) out.set(m[2]!, Number(m[1]));
+  }
+  return out;
+}
+
+/** 그 커밋의 파일을 앞에서부터 max 바이트까지. 비밀이 든 파일은 읽지 않는다. */
+export async function readBlob(root: string, rev: string, path: string, max: number): Promise<Uint8Array | undefined> {
+  if (isSensitive(join(root, path))) return undefined;
+  const r = await runBytes(["git", "cat-file", "blob", `${rev}:${path}`], root, GIT_TIMEOUT_MS, max, QUIET);
+  return r.ok ? new Uint8Array(r.bytes.subarray(0, max)) : undefined;
 }
 
 // ── MR·PR ────────────────────────────────────────────────────────────
@@ -444,6 +529,15 @@ export function mrFrom(forge: MergeRequest["forge"], raw: unknown): MergeRequest
   return { forge, id, title: s("title"), url, body: s(lab ? "description" : "body"), target: s(lab ? "target_branch" : "baseRefName"), draft: m[lab ? "draft" : "isDraft"] === true, ...(merged ? { merged } : {}) };
 }
 
+const forgeOf = (url: string): MergeRequest["forge"] => (/(?:^|[/@.])github\.com[:/]/.test(url) ? "github" : "gitlab");
+/** 그 호스트에 묻는 명령. 깔려 있지 않으면 없다. */
+const toolOf = (forge: MergeRequest["forge"]): string | null => Bun.which(forge === "github" ? "gh" : "glab", { PATH: process.env.PATH });
+
+/** glab·gh 로 묻는다. 묻는 창이나 새 판 안내가 답에 섞이지 않게 한다. */
+function askTool(cmd: string[], root: string): Promise<Ran> {
+  return run(cmd, root, FORGE_TIMEOUT_MS, MAX_TEXT_BYTES, { NO_PROMPT: "1", GH_PROMPT_DISABLED: "1", GLAB_CHECK_UPDATE: "false", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" });
+}
+
 async function askForge(repo: Repo): Promise<MrAnswer> {
   const { root, branch, remote } = repo;
   if (!branch || !remote) return { why: "none" };
@@ -452,8 +546,8 @@ async function askForge(repo: Repo): Promise<MrAnswer> {
   const pushed = up?.startsWith(`${remote}/`) ? up.slice(remote.length + 1) : undefined;
   const heads = [...new Set([pushed !== repo.main ? pushed : undefined, branch])].filter((b): b is string => b !== undefined && b !== repo.main);
   if (!url || heads.length === 0) return { why: "none" };
-  const forge = /(?:^|[/@.])github\.com[:/]/.test(url) ? "github" : "gitlab";
-  const bin = Bun.which(forge === "github" ? "gh" : "glab");
+  const forge = forgeOf(url);
+  const bin = toolOf(forge);
   if (!bin) return { why: "tool" };
   const sha = await line(root, ["rev-parse", `refs/heads/${branch}`]);
   // 열린 것이 없으면 합쳐진 것을 찾는다 — 합친 뒤에도 무엇을 왜 바꿨는지 읽는다.
@@ -463,7 +557,7 @@ async function askForge(repo: Repo): Promise<MrAnswer> {
         forge === "github"
           ? [bin, "pr", "list", "--head", head, "--state", merged ? "merged" : "open", "--limit", "1", "--json", "number,title,url,body,baseRefName,isDraft,state,headRefOid"]
           : [bin, "mr", "list", "--source-branch", head, ...(merged ? ["--merged"] : []), "-P", "1", "-F", "json"];
-      const r = await run(cmd, root, FORGE_TIMEOUT_MS, MAX_TEXT_BYTES, { NO_PROMPT: "1", GH_PROMPT_DISABLED: "1", GLAB_CHECK_UPDATE: "false", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" });
+      const r = await askTool(cmd, root);
       if (!r.ok) return { why: "failed" };
       try {
         const raw = JSON.parse(r.out || "[]") as Array<Record<string, unknown>>;
@@ -497,4 +591,139 @@ export async function readMr(cwd: string, fresh = false, branch?: string): Promi
   if (mrs.size > 200) mrs.clear();
   mrs.set(key, { at: Date.now(), answer });
   return answer;
+}
+
+// ── 세션이 읽고 있는 MR ──────────────────────────────────────────────────
+
+/** 번호로 물은 MR: 화면에 보일 것과, 커밋이 어디서 갈라져 어디까지인지. */
+export interface Numbered {
+  mr: MergeRequest;
+  /** 이 변경의 브랜치. */
+  source: string;
+  /** 다른 저장소(fork)에서 온 것 — 브랜치 이름이 같아도 이 폴더의 브랜치가 아니다. */
+  fork: boolean;
+  head: string;
+  /** 견줄 쪽의 커밋. GitLab 은 갈라진 자리, GitHub 은 대상 브랜치의 끝이다. */
+  base?: string;
+}
+
+/** glab api·gh pr view 의 답을 우리 모양으로. */
+export function numberedFrom(forge: MergeRequest["forge"], raw: unknown): Numbered | undefined {
+  const mr = mrFrom(forge, raw);
+  const m = raw as Record<string, unknown>;
+  if (!mr) return undefined;
+  const refs = (forge === "gitlab" ? m.diff_refs : undefined) as Record<string, unknown> | null | undefined;
+  const sha = (v: unknown): string | undefined => (typeof v === "string" && /^[0-9a-f]{40,64}$/.test(v) ? v : undefined);
+  const head = forge === "gitlab" ? (sha(refs?.head_sha) ?? sha(m.sha)) : sha(m.headRefOid);
+  const source = m[forge === "gitlab" ? "source_branch" : "headRefName"];
+  if (!head || typeof source !== "string") return undefined;
+  const base = sha(forge === "gitlab" ? refs?.base_sha : m.baseRefOid);
+  const fork = forge === "gitlab" ? m.source_project_id !== m.target_project_id : m.isCrossRepository === true;
+  return { mr, source, fork, head, ...(base ? { base } : {}) };
+}
+
+interface Known {
+  at: number;
+  got?: Numbered;
+  /** 마지막으로 읽어 준 끝 커밋 — 그 뒤로 MR 에 새 커밋이 올라와도 받아 둔 데까지는 보인다. */
+  tip?: string;
+}
+
+const known = new Map<string, Known>();
+const askingId = new Map<string, Promise<Known>>();
+const idKey = (root: string, id: number): string => `${root}\0#${id}`;
+
+function askNumber(root: string, url: string, id: number): Promise<Known> {
+  const key = idKey(root, id);
+  let p = askingId.get(key);
+  if (!p) {
+    p = (async () => {
+      const forge = forgeOf(url);
+      const bin = toolOf(forge);
+      const cmd = forge === "github" ? ["pr", "view", String(id), "--json", "number,title,url,body,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,state,isCrossRepository"] : ["api", `projects/:id/merge_requests/${id}`];
+      const r = bin ? await askTool([bin, ...cmd], root) : undefined;
+      let got: Numbered | undefined;
+      try {
+        got = r?.ok ? numberedFrom(forge, JSON.parse(r.out)) : undefined;
+      } catch {
+        // 모르는 모양의 답.
+      }
+      const had = known.get(key);
+      // 잠깐 닿지 못한 것이면 알던 것을 버리지 않는다.
+      const now: Known = { at: Date.now(), got: got ?? had?.got, tip: had?.tip };
+      if (known.size > 200) known.clear();
+      known.set(key, now);
+      return now;
+    })().finally(() => askingId.delete(key));
+    askingId.set(key, p);
+  }
+  return p;
+}
+
+/** 그 번호의 MR. 아는 것이 있으면 바로 주고, 묵었으면 뒤에서 다시 묻는다. since 뒤로 물은 적이 없으면(에이전트가 새로 받았다) 기다린다. */
+async function numberOf(root: string, url: string, id: number, since: number, fresh: boolean): Promise<Known> {
+  const had = known.get(idKey(root, id));
+  if (!had || fresh || had.at < since) return askNumber(root, url, id);
+  if (Date.now() - had.at > MR_TTL_MS) void askNumber(root, url, id);
+  return had;
+}
+
+/** 그 MR 의 끝 커밋 가운데 이 PC 에 있는 것: 지금의 끝, 앞서 읽어 준 것, 마지막으로 받은 것(FETCH_HEAD) 순. */
+async function tipHere(root: string, id: number, info: Known): Promise<string | undefined> {
+  const here = async (sha: string | undefined): Promise<boolean> => sha !== undefined && (await git(root, ["cat-file", "-e", `${sha}^{commit}`])).ok;
+  if (await here(info.got?.head)) return info.got!.head;
+  if (await here(info.tip)) return info.tip;
+  const file = await line(root, ["rev-parse", "--git-path", "FETCH_HEAD"]);
+  const text = file ? await readFile(resolve(root, file), "utf8").catch(() => "") : "";
+  const sha = new RegExp(`^([0-9a-f]{40,64})\\t.*'refs/(?:merge-requests|pull)/${id}/head'`, "m").exec(text)?.[1];
+  return (await here(sha)) ? sha : undefined;
+}
+
+/** 그 뒤로 이 폴더에서 커밋했거나, 추적하는 파일을 고쳐 두었는지. */
+async function workedSince(repo: Repo, since: number): Promise<boolean> {
+  if (((await lastWork(repo))?.at ?? 0) > since) return true;
+  const dirty = names((await git(repo.root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"])).out);
+  const times = await Promise.all(dirty.slice(0, MAX_FILES).map((p) => lstat(join(repo.root, p)).then((i) => i.mtimeMs, () => 0)));
+  return times.some((at) => at > since);
+}
+
+/** 세션이 읽고 있는 MR. tip 이 있으면 그 변경을 보일 차례다. 이 저장소의 MR 이 아니거나, 폴더의 브랜치가 곧 그 MR 이면 undefined. */
+async function reviewOf(repo: Repo, cwd: string, { mark, editedAt }: Reading, pick: number | undefined, fresh: boolean): Promise<{ review: Review; asked?: Numbered; tip?: string } | undefined> {
+  const { root, branch, remote } = repo;
+  const url = remote && (await line(root, ["remote", "get-url", remote]));
+  if (!url) return undefined;
+  if (mark.repo && !new RegExp(`[:/]${mark.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\.git)?/?$`, "i").test(url)) return undefined;
+  if (mark.dir && mark.dir !== root && mark.dir !== cwd) {
+    // 워크트리에서 받아도 커밋은 저장소가 함께 쓴다. 다른 저장소에서 받은 번호면 이 저장소의 같은 번호와는 남이다.
+    const [ours, theirs] = await Promise.all([root, mark.dir].map((dir) => line(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+    if (!ours || ours !== theirs) return undefined;
+  }
+  const since = Date.parse(mark.at) || 0;
+  const info = await numberOf(root, url, mark.id, since, fresh);
+  const asked = info.got;
+  const tip = await tipHere(root, mark.id, info);
+  if (asked && branch && !asked.fork) {
+    const up = await line(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+    // 폴더가 그 MR 의 브랜치에 있으면 올리기 전의 고침까지 보이는 폴더의 변경이 맞다. 다만 MR 이 앞서 있으면 읽은 것은 그 앞선 코드다.
+    if (branch === asked.source || up === `${remote}/${asked.source}`) {
+      const head = await line(root, ["rev-parse", "HEAD"]);
+      if (!tip || !head || head === tip || !(await isAncestor(root, head, tip))) return undefined;
+    }
+  }
+  const review: Review = { forge: forgeOf(url), id: mark.id, shown: false };
+  if (!tip) return asked && { review: { ...review, absent: true }, asked };
+  // 리뷰를 마치고 제 일을 시작했으면 그 일을 보인다. 파일을 고친 것이 이 폴더의 것인지는 git 에서 확인한다 — 옆 폴더나 임시 파일일 수 있다.
+  const own = pick === 0 || pick === -mark.id || (pick !== mark.id && editedAt !== undefined && Date.parse(editedAt) > since && (await workedSince(repo, since)));
+  if (own) return { review, asked };
+  info.tip = tip;
+  return { review: { ...review, shown: true, at: tip.slice(0, 9), ...(branch ? { here: branch } : {}), ...(asked && asked.head !== tip ? { behind: true } : {}) }, asked, tip };
+}
+
+/** 세션이 읽고 있는 MR 의 제목과 설명. 변경을 읽을 때 이미 물어 두었다. */
+export async function readReviewMr(cwd: string, id: number, fresh = false): Promise<MrAnswer> {
+  const repo = await repoAt(cwd);
+  const url = repo?.remote && (await line(repo.root, ["remote", "get-url", repo.remote]));
+  if (!url) return { why: "none" };
+  const { got } = await numberOf(repo.root, url, id, 0, fresh);
+  return got ? { mr: got.mr } : { why: toolOf(forgeOf(url)) ? "failed" : "tool" };
 }

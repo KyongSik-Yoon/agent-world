@@ -15,7 +15,7 @@ import {
   type ToolCategory,
 } from "../shared/activity.ts";
 import { isLargeText } from "../shared/paste.ts";
-import { extractReplyFiles, type ReplyFileEntry } from "../shared/reply-files.ts";
+import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
@@ -26,7 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
+import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -204,14 +204,14 @@ interface LogCache {
   clientH: number;
 }
 /** 응답 파일이 없는 경우 매 틱 새 배열을 만들지 않도록 공유하는 빈 목록. */
-const EMPTY_REPLY_FILES: readonly ReplyFileEntry[] = [];
+const NO_REPLY_FILES: ReplyFiles = { files: [] };
 
 interface TextSectionCache {
   agentId: string;
   title: string;
   open: boolean;
   displayText: string;
-  verified: readonly ReplyFileEntry[] | undefined;
+  verified: ReplyFiles | undefined;
   verifiedSig: string;
   noFiles: boolean;
   el: HTMLElement;
@@ -2065,16 +2065,16 @@ export class DetailPanel {
     }
     const displayText = fullReply ?? text;
     const replyReady = !truncated || fullReply !== undefined;
-    let verified: readonly ReplyFileEntry[] | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
+    let verified: ReplyFiles | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
     let noFiles = false;
     if (isReply && verified === undefined && replyReady) {
       if (made && made.agentId === agentId && made.displayText === displayText && made.noFiles) {
-        verified = EMPTY_REPLY_FILES;
+        verified = NO_REPLY_FILES;
         noFiles = true;
       } else {
         const candidates = extractReplyFiles(displayText);
         if (candidates.length === 0) {
-          verified = EMPTY_REPLY_FILES;
+          verified = NO_REPLY_FILES;
           noFiles = true;
         } else if (agent.status !== "working") {
           void ensureReplyFiles(agentId, displayText).then(() => {
@@ -2088,21 +2088,21 @@ export class DetailPanel {
     // 재사용한다 — setBody 가 그 노드를 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
     const sameBase = made !== undefined && made.agentId === agentId && made.title === title && made.open === isOpen && made.displayText === displayText;
     if (sameBase && made.verified === verified) return made.el;
-    const verifiedSig = isReply ? (verified === undefined ? "pending" : verified.map((f) => f.path).join("\u0000")) : "";
+    const verifiedSig = isReply ? (verified === undefined ? "pending" : JSON.stringify([verified.mr, verified.added, verified.files.map((f) => [f.path, f.diff, f.gone])])) : "";
     if (sameBase && made.verifiedSig === verifiedSig) {
       made.verified = verified;
       made.noFiles = noFiles;
       return made.el;
     }
     const long = displayText.length > 420 || displayText.split("\n").length > 8;
-    const allowedLinks = isReply && verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
-    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, allowedLinks ? { fileLinks: allowedLinks } : undefined));
+    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, isReply ? replyLinks(verified) : undefined));
     if (isReply) box.dataset.fileAgent = agentId;
     const head = h("h3", {}, title);
     if (isReply) {
-      if (verified && verified.length > 0) {
+      const n = verified ? viewable(verified).length : 0;
+      if (n > 0) {
         head.append(
-          this.button(t("파일 {n}", { n: verified.length }), () => this.callbacks.act({ type: "reply-files", agent: this.latestAgent(agent) }), {
+          this.button(t("파일 {n}", { n }), () => this.callbacks.act({ type: "reply-files", agent: this.latestAgent(agent) }), {
             cls: "",
             icon: "file",
             title: t("마지막 응답에 언급된 파일 목록을 보고 미리 봅니다"),

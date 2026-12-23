@@ -57,8 +57,29 @@ export interface DiffView {
   files: DiffFile[];
   /** 견줄 것이 남지 않아(이미 올렸거나 합쳤다) 그때 들어간 변경을 대신 실었다. */
   landed?: Landed;
+  /** 이 세션이 코드를 받아 읽고 있는 MR·PR. 폴더의 브랜치가 곧 그 MR 이면 없다. */
+  review?: Review;
   /** 파일이 너무 많거나 커서 뒤를 싣지 못했다. */
   cut?: boolean;
+}
+
+/**
+ * 세션이 코드를 받아 읽고 있는 MR(GitLab)·PR(GitHub). 리뷰하는 에이전트는 브랜치를 바꾸지 않고 커밋만 받아 읽는 일이 많아, 폴더의
+ * 브랜치만 보면 읽고 있는 변경이 보이지 않는다.
+ */
+export interface Review {
+  forge: MergeRequest["forge"];
+  id: number;
+  /** 지금 실은 것이 이 MR 의 변경인지. 아니면 폴더의 변경을 실었고, 화면에서 이리로 바꿀 수 있다. */
+  shown: boolean;
+  /** 읽은 커밋(짧은 해시). */
+  at?: string;
+  /** 폴더가 지금 있는 브랜치. */
+  here?: string;
+  /** 그 뒤로 MR 에 올라온 커밋이 이 PC 에는 아직 없다. */
+  behind?: boolean;
+  /** MR 의 커밋이 이 PC 에 하나도 없어 보일 수 없다. */
+  absent?: boolean;
 }
 
 export interface Away {

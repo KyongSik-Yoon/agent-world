@@ -4,18 +4,28 @@
 // 1. 화면이 임의의 경로를 조합해 읽지 못하도록, 해당 에이전트의 마지막 응답(lastReply)에 실제로 언급된 경로만 허용한다.
 // 2. 심볼릭 링크를 realpath() 로 푼 뒤 에이전트의 작업 폴더(cwd) 또는 그 저장소 루트(repoRoot) 아래인지 확인한다.
 // 3. 프로젝트 안이라도 비밀 파일(.env, 개인키, .git 내부 등)은 차단한다.
+//
+// 에이전트는 경로를 줄여 적는 일이 많다(`Foo.kt:42`, `app/.../Foo.kt`). 폴더에 그대로 없으면 저장소가 추적하는 파일 가운데 그 이름으로
+// 끝나는 하나를 찾는다. 세션이 남의 MR 을 읽는 중이면 폴더에 꺼내 둔 파일이 아니라 그 MR 에 올라온 커밋에서 찾고 읽는다 — 에이전트가
+// 말하는 줄 번호가 그 커밋의 것이다.
 import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import type { DiffFile, MergeRequest } from "../shared/diff.ts";
 import {
   extractReplyFiles,
   parseFileRef,
+  pathIn,
   type ReplyFileEntry,
   type ReplyFileKind,
   type ReplyFileRef,
+  type ReplyFiles,
   type ReplyFileTextResponse,
 } from "../shared/reply-files.ts";
+import { blobSizes, driftedFrom, readBlob, readDiffFile, repoFiles } from "./diff.ts";
+import { addedRows } from "./reply-code.ts";
+import { isSensitive } from "./sensitive.ts";
 
 export const MAX_PREVIEW_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
@@ -26,6 +36,17 @@ export interface ReplyFileContext {
   cwd: string;
   repoRoot?: string;
   lastReply?: string;
+  /** 변경 읽기 창이 이 에이전트에게 보일 변경. git 저장소가 아니면 없다. */
+  diff?: ReplyDiff;
+}
+
+export interface ReplyDiff {
+  root: string;
+  files: readonly DiffFile[];
+  /** 작업 폴더의 것이 아닌 변경이면 그 끝 커밋. */
+  rev?: string;
+  /** 세션이 읽고 있는 MR 의 변경이면 그 MR. */
+  review?: { forge: MergeRequest["forge"]; id: number };
 }
 
 export type ReadReplyFileResult =
@@ -51,21 +72,6 @@ function looksBinary(b: Uint8Array): boolean {
   for (let i = 0; i < len; i += 1) {
     if (b[i] === 0) return true;
   }
-  return false;
-}
-
-const SAFE_ENV_NAMES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist"]);
-
-/** 프로젝트 안이라도 미리보기로 내주면 안 되는 민감 파일인가. */
-export function isSensitive(realPath: string): boolean {
-  const parts = realPath.split(sep);
-  if (parts.includes(".git") || parts.includes(".ssh") || parts.includes(".gnupg")) return true;
-  const name = basename(realPath).toLowerCase();
-  if ((name === ".env" || name.startsWith(".env.")) && !SAFE_ENV_NAMES.has(name)) return true;
-  if (name === ".npmrc" || name === ".netrc" || name === ".pypirc" || name === "credentials.json") return true;
-  if (/^id_(rsa|dsa|ecdsa|ed25519)(\.|$)/.test(name)) return true;
-  if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(name)) return true;
-  if (/^secrets?\.(json|ya?ml|toml|env)$/.test(name)) return true;
   return false;
 }
 
@@ -194,10 +200,13 @@ function orderedRelativeRoots(roots: string[], lastReply: string | undefined): s
 
 interface ResolvedFile {
   ref: ReplyFileRef;
-  realPath: string;
   rel: string;
   size: number;
   mtime: number;
+  /** 앞에서부터 max 바이트까지 읽는다. */
+  read: (max: number) => Promise<Uint8Array>;
+  /** 작업 폴더의 파일이면 링크를 푼 실제 자리. */
+  realPath?: string;
 }
 
 type ResolveOutcome =
@@ -231,6 +240,7 @@ async function resolveCandidate(ref: ReplyFileRef, candidate: string, roots: str
         rel: rel && !rel.startsWith("..") ? rel : ref.path,
         size: info.size,
         mtime: Math.round(info.mtimeMs),
+        read: (max) => readHead(realPath, max),
       },
     };
   } catch {
@@ -264,45 +274,119 @@ async function readHead(path: string, maxBytes: number): Promise<Uint8Array> {
   }
 }
 
-/** 마지막 응답에 언급된 파일 중 실제로 존재하고 접근이 허용된 파일 목록을 돌려준다. */
-export async function listReplyFiles(ctx: ReplyFileContext): Promise<ReplyFileEntry[]> {
-  if (!ctx.lastReply) return [];
-  const refs = extractReplyFiles(ctx.lastReply);
-  if (refs.length === 0) return [];
-  const roots = await allowedRoots(ctx);
-  if (roots.length === 0) return [];
-  const relRoots = orderedRelativeRoots(roots, ctx.lastReply);
+interface Place {
+  file?: ResolvedFile;
+  /** 이 변경에 든 파일이면 그것. */
+  diff?: DiffFile;
+  missing?: boolean;
+}
 
-  const resolved = await Promise.all(refs.map((ref) => resolveAllowed(ref, roots, relRoots)));
-  const out: ReplyFileEntry[] = [];
-  for (const outcome of resolved) {
-    if (outcome.status !== "ok") continue;
-    const item = outcome.file;
-    let kind: ReplyFileKind = item.ref.kind;
-    if (kind === "image") {
-      if (item.size === 0 || item.size > MAX_PREVIEW_IMAGE_BYTES) kind = "binary";
+/** 응답에 적힌 경로마다 읽을 파일과, 이 변경의 어느 파일인지를 찾는다. */
+async function locate(refs: readonly ReplyFileRef[], ctx: ReplyFileContext): Promise<Place[]> {
+  const roots = await allowedRoots(ctx);
+  const relRoots = orderedRelativeRoots(roots, ctx.lastReply);
+  const { diff } = ctx;
+  if (!diff) return Promise.all(refs.map(async (ref) => placeOf(await resolveAllowed(ref, roots, relRoots))));
+  const { root, rev, review } = diff;
+  // 이름이 바뀐 파일은 옛 이름으로 불러도 같은 파일이다.
+  const changed = new Map<string, DiffFile>();
+  for (const f of diff.files) if (f.old) changed.set(f.old, f);
+  for (const f of diff.files) changed.set(f.path, f);
+  const names = [...changed.keys()];
+  const at = review ? rev : undefined;
+  let listed: Promise<string[]> | undefined;
+  const tracked = (): Promise<string[]> => (listed ??= repoFiles(root, at));
+  /** 저장소 기준 경로. 같은 저장소의 어느 워크트리로 적었든 같은 파일이다. */
+  const within = (path: string): string | undefined => {
+    const top = roots.filter((r) => isWithin(path, r) && path !== r).sort((x, y) => y.length - x.length)[0];
+    return top && relative(top, path);
+  };
+
+  if (at === undefined) {
+    const places = await Promise.all(
+      refs.map(async (ref): Promise<Place> => {
+        const got = await resolveAllowed(ref, roots, relRoots);
+        if (got.status === "ok") return { file: got.file, diff: isWithin(got.file.realPath!, root) ? changed.get(relative(root, got.file.realPath!)) : undefined };
+        if (got.status === "denied") return {};
+        const said = expandHome(ref.path);
+        const path = isAbsolute(said) ? within(resolve(said)) : pathIn(said, names, await tracked());
+        const again = path && !isAbsolute(said) ? await resolveCandidate(ref, join(root, path), roots, relRoots[0] ?? root) : got;
+        return { ...placeOf(again), diff: path ? changed.get(path) : undefined };
+      }),
+    );
+    if (rev === undefined) return places;
+    // 이미 올렸거나 다른 브랜치의 변경이면 폴더의 파일은 그 뒤로 달라졌을 수 있다. 글이 다르면 줄 번호가 어느 쪽 것인지 알 수 없어,
+    // 폴더의 파일을 미리 보게 둔다.
+    const moved = await driftedFrom(root, rev, places.flatMap((p) => (p.file && p.diff ? [p.diff.path] : [])));
+    return places.map((p) => (p.file && p.diff && moved.has(p.diff.path) ? { file: p.file } : p));
+  }
+
+  const all = await tracked();
+  const cwd = await realpath(expandHome(ctx.cwd)).catch(() => root);
+  const paths = refs.map((ref) => {
+    const said = expandHome(ref.path);
+    if (isAbsolute(said)) return within(resolve(said));
+    const here = isWithin(cwd, root) ? relative(root, resolve(cwd, said)) : said;
+    return all.includes(here) ? here : pathIn(said, names, all);
+  });
+  const sizes = await blobSizes(root, at, paths.filter((p) => p !== undefined));
+  return Promise.all(
+    refs.map(async (ref, i) => {
+      const path = paths[i];
+      const size = path === undefined ? undefined : sizes.get(path);
+      const own = path === undefined ? undefined : changed.get(path);
+      if (path !== undefined && size !== undefined && !isSensitive(join(root, path))) {
+        return { file: { ref, rel: path, size, mtime: 0, read: async (max: number) => (await readBlob(root, at, path, max)) ?? new Uint8Array(0) }, diff: own };
+      }
+      // MR 에 없는 것은 폴더에서 찾는다 — 에이전트가 따로 적어 둔 문서일 수 있다. MR 이 지운 파일은 폴더에 남아 있어도 지운 것이다.
+      return own ? { diff: own } : placeOf(await resolveAllowed(ref, roots, relRoots));
+    }),
+  );
+}
+
+function placeOf(got: ResolveOutcome): Place {
+  return got.status === "ok" ? { file: got.file } : got.status === "missing" ? { missing: true } : {};
+}
+
+/** 마지막 응답에 언급된 파일 가운데 읽을 수 있거나 이 변경에 든 것과, 옮겨 적은 코드에서 이 변경이 더한 줄. */
+export async function listReplyFiles(ctx: ReplyFileContext): Promise<ReplyFiles> {
+  const reply = ctx.lastReply;
+  const refs = reply ? extractReplyFiles(reply) : [];
+  if (!reply || refs.length === 0) return { files: [] };
+  const places = await locate(refs, ctx);
+  const files: ReplyFileEntry[] = [];
+  for (const [i, { file, diff }] of places.entries()) {
+    const ref = refs[i]!;
+    if (!file && !diff) continue;
+    let kind: ReplyFileKind = ref.kind;
+    if (file && kind === "image") {
+      if (file.size === 0 || file.size > MAX_PREVIEW_IMAGE_BYTES) kind = "binary";
       else {
         try {
-          const head = await readHead(item.realPath, Math.min(item.size, 512));
-          if (!sniffImageMime(head, item.ref.ext)) kind = "binary";
+          if (!sniffImageMime(await file.read(Math.min(file.size, 512)), ref.ext)) kind = "binary";
         } catch {
           continue;
         }
       }
     }
-    out.push({
-      path: item.ref.path,
-      name: item.ref.name,
-      rel: item.rel,
-      ext: item.ref.ext,
+    files.push({
+      path: ref.path,
+      name: ref.name,
+      rel: file?.rel ?? diff!.path,
+      ext: ref.ext,
       kind,
-      size: item.size,
-      mtime: item.mtime,
-      ...(item.ref.line !== undefined ? { line: item.ref.line } : {}),
-      ...(item.ref.anchor ? { anchor: item.ref.anchor } : {}),
+      size: file?.size ?? 0,
+      mtime: file?.mtime ?? 0,
+      ...(ref.line !== undefined ? { line: ref.line } : {}),
+      ...(ref.anchor ? { anchor: ref.anchor } : {}),
+      ...(diff ? { diff: diff.path } : {}),
+      ...(file ? {} : { gone: true }),
     });
   }
-  return out;
+  const { diff } = ctx;
+  const inDiff = new Map(refs.flatMap((ref, i) => (places[i]!.diff ? [[ref.path, places[i]!.diff!] as const] : [])));
+  const added = diff && inDiff.size > 0 ? await addedRows(reply, (path) => inDiff.get(path), (f) => readDiffFile(diff.root, f.path, diff.rev)) : [];
+  return { files, ...(added.length > 0 ? { added } : {}), ...(diff?.review ? { mr: diff.review.id } : {}) };
 }
 
 /** 마지막 응답에 언급된 특정 파일 하나를 읽어 미리보기 응답으로 만든다. */
@@ -315,12 +399,10 @@ export async function readReplyFile(ctx: ReplyFileContext, requestedPath: string
   const mentioned = extractReplyFiles(ctx.lastReply).find((f) => f.path === parsed.path);
   if (!mentioned) return null;
 
-  const roots = await allowedRoots(ctx);
-  const relRoots = orderedRelativeRoots(roots, ctx.lastReply);
-  const outcome = await resolveAllowed(mentioned, roots, relRoots);
-  if (outcome.status === "missing") return { kind: "missing" };
-  if (outcome.status !== "ok") return null;
-  const item = outcome.file;
+  const [place] = await locate([mentioned], ctx);
+  const item = place?.file;
+  if (!item) return place?.missing || place?.diff ? { kind: "missing" } : null;
+  const review = item.realPath === undefined ? ctx.diff?.review : undefined;
 
   const baseMeta = {
     path: item.ref.path,
@@ -331,13 +413,14 @@ export async function readReplyFile(ctx: ReplyFileContext, requestedPath: string
     mtime: item.mtime,
     ...(parsed.line !== undefined ? { line: parsed.line } : mentioned.line !== undefined ? { line: mentioned.line } : {}),
     ...(parsed.anchor ? { anchor: parsed.anchor } : mentioned.anchor ? { anchor: mentioned.anchor } : {}),
+    ...(review ? { of: review.forge === "gitlab" ? `MR !${review.id}` : `PR #${review.id}` } : {}),
   };
 
   if (item.ref.kind === "image") {
     if (item.size === 0 || item.size > MAX_PREVIEW_IMAGE_BYTES) {
       return { kind: "json", body: { ...baseMeta, kind: "binary" } };
     }
-    const bytes = await readHead(item.realPath, item.size);
+    const bytes = await item.read(item.size);
     const contentType = sniffImageMime(bytes, item.ref.ext);
     if (!contentType) {
       return { kind: "json", body: { ...baseMeta, kind: "binary" } };
@@ -350,7 +433,7 @@ export async function readReplyFile(ctx: ReplyFileContext, requestedPath: string
   }
 
   const readLen = Math.min(item.size, MAX_PREVIEW_TEXT_BYTES);
-  const bytes = readLen > 0 ? await readHead(item.realPath, readLen) : new Uint8Array(0);
+  const bytes = readLen > 0 ? await item.read(readLen) : new Uint8Array(0);
   if (looksBinary(bytes)) {
     return { kind: "json", body: { ...baseMeta, kind: "binary" } };
   }

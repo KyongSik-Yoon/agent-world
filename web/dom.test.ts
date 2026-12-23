@@ -100,11 +100,11 @@ describe("prose 코드 블록 렌더링", () => {
     try {
       const { prose } = await import("./dom.ts");
       const md = ["앞", "", "```kotlin", "// src/A.kt — 부르는 쪽", "98  fun a() {", "99      b() // 부른다", "    ...", "120 }", "```"].join("\n");
-      const box = (prose(md, 0, { fileLinks: new Set(["src/A.kt"]) }) as unknown as FakeEl).children[1] as FakeEl;
+      const box = (prose(md, 0, { files: new Map([["src/A.kt", {}]]) }) as unknown as FakeEl).children[1] as FakeEl;
       expect(box.className).toBe("code has-head rows");
       expect(box.dataset.l).toBeUndefined();
       const [name] = box.all("code-file");
-      expect([name!.tagName, name!.textContent, name!.attrs["data-file-path"]]).toEqual(["BUTTON", "src/A.kt", "src/A.kt"]);
+      expect([name!.tagName, name!.textContent, name!.attrs["data-file-path"]]).toEqual(["BUTTON", "src/A.kt", "src/A.kt:98"]);
       expect(box.all("code-say")[0]!.textContent).toBe("— 부르는 쪽");
       expect(box.all("df-row").map((r) => [r.className, r.dataset.l, r.all("ln")[0]!.dataset.n, r.all("tx")[0]!.textContent])).toEqual([
         ["df-row ctx", "5", "98", "fun a() {"],
@@ -115,6 +115,56 @@ describe("prose 코드 블록 렌더링", () => {
       expect(box.vars["--digits"]).toBe("3");
       expect(box.all("hl-kw").map((el) => el.textContent)).toEqual(["fun"]);
       expect(box.all("hl-com").map((el) => el.textContent)).toEqual(["// 부른다"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("바뀐 코드의 이름은 변경 읽기 창의 그 줄로, 문서와 그림은 미리보기로 간다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { prose } = await import("./dom.ts");
+      const files = new Map([
+        ["Harvest.kt", { diff: "src/Harvest.kt", mr: 7 }],
+        ["docs/a.md", { diff: "docs/a.md", mr: 7 }],
+        ["old.md", { diff: "docs/old.md", gone: true }],
+        ["Gate.kt", {}],
+      ]);
+      const md = "`Harvest.kt:12` [수확](Harvest.kt) `docs/a.md` `docs/a.md:7` `old.md` `Gate.kt` `Other.kt`\n\n```kotlin\n// Harvest.kt:3 — 앞\nfun a() {}\n```\n\n```kotlin\n// Gate.kt\n5  b()\n\n// Harvest.kt\n8  c()\n```";
+      const root = prose(md, 0, { files }) as unknown as FakeEl;
+      expect(root.all("file-ref").map((b) => [b.textContent, b.attrs["data-file-path"], b.attrs["data-diff"], b.attrs["data-mr"]])).toEqual([
+        ["Harvest.kt:12", "Harvest.kt:12", "src/Harvest.kt", "7"],
+        ["수확", "Harvest.kt", "src/Harvest.kt", "7"],
+        ["docs/a.md", "docs/a.md", undefined, "7"],
+        ["docs/a.md:7", "docs/a.md:7", "docs/a.md", "7"],
+        ["old.md", "old.md", "docs/old.md", undefined],
+        ["Gate.kt", "Gate.kt", undefined, undefined],
+        // 상자의 머리는 옮겨 적은 첫 줄로 간다. 이름에 줄이 적혀 있으면 그 줄이다.
+        ["Harvest.kt", "Harvest.kt:3", "src/Harvest.kt", "7"],
+        ["Gate.kt", "Gate.kt:5", undefined, undefined],
+        ["Harvest.kt", "Harvest.kt:8", "src/Harvest.kt", "7"],
+      ]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("변경이 더한 줄을 옮겨 적었으면 색과 부호를 입히되, 복사할 글은 그대로 둔다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { codeCopyOf, prose } = await import("./dom.ts");
+      const md = ["앞", "```kotlin", "// A.kt", "1  a()", "2  b()", "```", "<details><summary>더</summary>", "", "> ```kotlin", "> // A.kt", "> 2  b()", "> 3  c()", "> ```", "</details>"].join("\n");
+      const root = prose(md, 0, { added: new Set([5, 12]) }) as unknown as FakeEl;
+      const rows = root.all("df-row");
+      expect(rows.map((r) => [r.className, r.dataset.l, r.all("tx")[0]!.textContent])).toEqual([
+        ["df-row ctx", "4", "a()"],
+        ["df-row add", "5", "b()"],
+        ["df-row ctx", "11", "b()"],
+        ["df-row add", "12", "c()"],
+      ]);
+      expect(root.all("signs").length).toBe(2);
+      expect(codeCopyOf({ closest: () => root.all("code")[0] } as unknown as Element)).toBe("a()\nb()");
+      expect((prose(md, 0) as unknown as FakeEl).all("signs").length).toBe(0);
     } finally {
       restore();
     }

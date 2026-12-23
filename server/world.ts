@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
 import type { DiffView, MrAnswer } from "../shared/diff.ts";
+import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
 import { agy, scanOrchestratorPrefix } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
@@ -22,9 +23,10 @@ import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSn
 import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
-import { readDiff, readDiffFile, readMr } from "./diff.ts";
+import { type ReadDiff, type Reading, readDiff, readDiffFile, readMr, readReviewMr } from "./diff.ts";
 import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
-import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyFileContext } from "./reply-files.ts";
+import { findMrMark } from "./mr-mark.ts";
+import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyDiff, type ReplyFileContext } from "./reply-files.ts";
 import { findReview, readReview } from "./review.ts";
 import { type AgyPick, applyAgyModel, isAgyDefault } from "./agymodel.ts";
 import { AgyModelStore, ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
@@ -195,6 +197,8 @@ interface Tracked {
   /** 꼬리 창 앞의 문서(server/doc.ts)와 desk-look 을 알리는 행을 찾아본 로드. */
   docScan?: number;
   lookScan?: number;
+  /** 꼬리 창 앞에서 이 세션이 받아 읽은 MR(server/mr-mark.ts)을 찾아본 로드. */
+  mrScan?: number;
   /** 꼬리 창 앞의 AGY Orchestrator 호출 수를 찾아본 로드와 그 결과. */
   orchScan?: number;
   orchPrefix?: { planner: number; executor: number; phase: "planner" | "executor" };
@@ -1245,7 +1249,7 @@ export class World {
     for (const a of agents) if (a.name) reserved.add(a.name);
 
     for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
-    for (const id of this.diffFiles.keys()) if (!alive.has(id)) this.diffFiles.delete(id);
+    for (const id of this.diffs.keys()) if (!alive.has(id)) this.diffs.delete(id);
     for (const a of agents) {
       const ws = workspaces.get(a.workspaceId);
       const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
@@ -1598,29 +1602,67 @@ export class World {
     return entry && mark ? readReview(entry.path, mark) : undefined;
   }
 
-  /** 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. */
-  private readonly diffFiles = new Map<string, { root: string; branch?: string; paths: Set<string>; rev?: string }>();
+  /**
+   * 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. 폴더의 변경과 세션이 읽고 있는 MR 의
+   * 변경을 따로 둔다. 두 기기가 서로 다른 것을 보고 있을 수 있다.
+   */
+  private readonly diffs = new Map<string, { own?: ReplyDiff & { branch?: string }; mr?: ReplyDiff & { branch?: string } }>();
 
-  /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것. git 저장소가 아니면 undefined. */
-  async diffView(agentId: string): Promise<DiffView | undefined> {
+  /** 이 세션이 읽고 있는 MR. 다시 띄운 서버의 꼬리 창에 없으면 로그를 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
+  private async readingOf(agentId: string): Promise<Reading | undefined> {
+    const key = this.logOf.get(agentId);
+    const entry = key ? this.tracked.get(key) : undefined;
+    if (!entry) return undefined;
+    const { tail } = entry;
+    if (!tail.state.mr && tail.start > 0 && entry.mrScan !== tail.loads) {
+      entry.mrScan = tail.loads;
+      const found = await findMrMark(entry.path, tail.start, entry.harness.reader, tail.state.mrSeen).catch(() => undefined);
+      if (found) tail.state[found.glance ? "mrSeen" : "mr"] ??= found;
+    }
+    const { mr, mrSeen, editedAt } = tail.state;
+    const mark = mr ?? mrSeen;
+    return mark && { mark, editedAt };
+  }
+
+  /** pick: 화면이 고른 변경(diff.ts readDiff). */
+  private async diffOf(agentId: string, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    const read = cwd ? await readDiff(cwd) : undefined;
+    const read = cwd ? await readDiff(cwd, await this.readingOf(agentId), pick, fresh) : undefined;
     if (!read) return undefined;
-    this.diffFiles.set(agentId, { root: read.root, branch: read.view.branch, rev: read.rev, paths: new Set(read.view.files.map((f) => f.path)) });
-    return read.view;
+    const { root, rev, view } = read;
+    const review = view.review?.shown ? view.review : undefined;
+    // 줄까지 들고 있지는 않는다 — 어느 파일이 들었는지만 있으면 된다.
+    const kept = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
+    this.diffs.set(agentId, { ...this.diffs.get(agentId), [review ? "mr" : "own"]: kept });
+    return read;
+  }
+
+  /** 방금 읽어 준 변경. 서버를 다시 띄운 뒤라 없으면 다시 읽는다. */
+  private async knownDiff(agentId: string, pick: number | undefined) {
+    const slot = pick !== undefined && pick > 0 ? "mr" : "own";
+    const known = this.diffs.get(agentId)?.[slot];
+    // 그 사이 세션이 다른 MR 로 넘어갔으면 앞 MR 의 것이 아니라 지금 것을 다시 읽는다.
+    if (!known || (slot === "mr" && known.review?.id !== pick)) await this.diffOf(agentId, pick ?? 0);
+    return this.diffs.get(agentId)?.[slot];
+  }
+
+  /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것, 또는 그 세션이 읽고 있는 MR 의 변경. git 저장소가 아니면 undefined. */
+  async diffView(agentId: string, pick?: number, fresh = false): Promise<DiffView | undefined> {
+    return (await this.diffOf(agentId, pick, fresh))?.view;
   }
 
   /** 그 변경에 든 파일의 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
-  async diffFile(agentId: string, path: string): Promise<string | undefined> {
-    if (!this.diffFiles.has(agentId)) await this.diffView(agentId);
-    const known = this.diffFiles.get(agentId);
-    return known?.paths.has(path) ? readDiffFile(known.root, path, known.rev) : undefined;
+  async diffFile(agentId: string, path: string, pick?: number): Promise<string | undefined> {
+    const known = await this.knownDiff(agentId, pick);
+    return known?.files.some((f) => f.path === path) ? readDiffFile(known.root, path, known.rev) : undefined;
   }
 
-  /** 방금 읽어 준 변경의 브랜치로 열린 MR·PR 의 제목과 설명. */
-  async diffMr(agentId: string, fresh: boolean): Promise<MrAnswer> {
+  /** 방금 읽어 준 변경의 MR·PR — 그 브랜치로 열린 것이거나, 세션이 읽고 있는 것 — 의 제목과 설명. */
+  async diffMr(agentId: string, fresh: boolean, pick?: number): Promise<MrAnswer> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    return cwd ? readMr(cwd, fresh, this.diffFiles.get(agentId)?.branch) : { why: "none" };
+    const known = await this.knownDiff(agentId, pick);
+    if (!cwd) return { why: "none" };
+    return known?.review ? readReviewMr(cwd, known.review.id, fresh) : readMr(cwd, fresh, known?.branch);
   }
 
   /** 마지막 응답 전문. 스냅샷 상한(8,000자)에서 잘렸을 때만 로그 행을 다시 읽어 복원한다. */
@@ -1652,16 +1694,20 @@ export class World {
     return { cwd, repoRoot: cached?.repoRoot, lastReply };
   }
 
-  /** 마지막 응답에 언급된 파일 중 실존·허용된 파일 목록. */
-  async replyFiles(agentId: string) {
+  /** 마지막 응답에 언급된 파일 가운데 읽을 수 있거나 이 에이전트의 변경에 든 것과, 옮겨 적은 코드에서 그 변경이 더한 줄. */
+  async replyFiles(agentId: string): Promise<ReplyFiles> {
     const ctx = await this.replyFileContext(agentId);
-    return ctx ? listReplyFiles(ctx) : [];
+    if (!ctx?.lastReply || extractReplyFiles(ctx.lastReply).length === 0) return { files: [] };
+    // 변경을 읽지 못해도(깨진 저장소) 파일은 찾는다.
+    const read = await this.diffOf(agentId).catch(() => undefined);
+    const review = read?.view.review?.shown ? read.view.review : undefined;
+    return listReplyFiles({ ...ctx, ...(read ? { diff: { root: read.root, rev: read.rev, files: read.view.files, ...(review ? { review } : {}) } } : {}) });
   }
 
-  /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. */
-  async replyFile(agentId: string, path: string): Promise<ReadReplyFileResult | null> {
+  /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. pick 은 목록을 받을 때 견준 변경이다. */
+  async replyFile(agentId: string, path: string, pick?: number): Promise<ReadReplyFileResult | null> {
     const ctx = await this.replyFileContext(agentId);
-    return ctx ? readReplyFile(ctx, path) : null;
+    return ctx ? readReplyFile({ ...ctx, diff: await this.knownDiff(agentId, pick).catch(() => undefined) }, path) : null;
   }
 
   /**

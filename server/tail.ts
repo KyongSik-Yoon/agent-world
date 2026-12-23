@@ -87,6 +87,53 @@ export async function readLineAt(path: string, pos: number): Promise<string | un
   }
 }
 
+const SCAN_CHUNK = 2 * 1024 * 1024;
+
+/**
+ * [from, to) 에서 marks 가운데 하나를 품은 줄을 차례로 내준다(back 이면 뒤에서부터). pos 는 그 줄이 파일에서 시작하는 자리.
+ * 로그를 JSON 으로 풀면 몇 MB 에 수백 ms 가 들어, 바이트에서 글자로 찾고 걸린 줄만 내준다. 범위 끝에 걸쳐 잘린 줄은
+ * 내주지 않는다(to 가 줄 끝이면 잘리지 않는다).
+ */
+export async function* markedLines(file: FileHandle, from: number, to: number, marks: readonly Buffer[], back: boolean): AsyncGenerator<{ pos: number; line: string }> {
+  /** 덩어리 끝에서 줄이 잘려 다음 덩어리로 넘긴 조각과, 그 조각이 파일에서 시작하는 자리. */
+  let carry: Buffer = Buffer.alloc(0);
+  let edge = back ? to : from;
+  while (back ? edge > from : edge < to) {
+    const start = back ? Math.max(from, edge - SCAN_CHUNK) : edge;
+    const end = back ? edge : Math.min(to, edge + SCAN_CHUNK);
+    const chunk = await readRangeFrom(file, start, end);
+    if (chunk.length < end - start && !back) to = start + chunk.length; // 파일이 그보다 짧다.
+    const buf = back ? (carry.length ? Buffer.concat([chunk, carry]) : chunk) : carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    const base = back ? start : start - carry.length;
+    // 온전한 줄들의 범위: 거슬러 읽을 때는 첫 줄의 머리가, 앞으로 읽을 때는 끝 줄의 꼬리가 다음 덩어리에 있을 수 있다.
+    const last = back ? start === from : end >= to;
+    const lo = back && !last ? buf.indexOf(NEWLINE) + 1 : 0;
+    const hi = !back && !last ? buf.lastIndexOf(NEWLINE) + 1 : buf.length;
+    if ((back && !last && lo === 0) || (!back && !last && hi === 0)) {
+      // 줄바꿈이 하나도 없다 — 줄 하나가 덩어리보다 길다. 통째로 넘겨 이어 붙인다.
+      carry = buf;
+      edge = back ? start : end;
+      continue;
+    }
+    const starts = new Set<number>();
+    for (const mark of marks) {
+      for (let at = buf.indexOf(mark, lo); at >= 0 && at < hi; ) {
+        const head = buf.lastIndexOf(NEWLINE, at) + 1;
+        const tail = buf.indexOf(NEWLINE, at);
+        if (head >= lo) starts.add(head);
+        // 같은 줄의 다음 표시는 건너뛴다.
+        at = tail < 0 ? -1 : buf.indexOf(mark, tail + 1);
+      }
+    }
+    for (const head of [...starts].sort((a, b) => (back ? b - a : a - b))) {
+      const tail = buf.indexOf(NEWLINE, head);
+      yield { pos: base + head, line: buf.toString("utf8", head, tail < 0 || tail > hi ? hi : tail) };
+    }
+    carry = back ? buf.subarray(0, lo) : buf.subarray(hi);
+    edge = back ? start : end;
+  }
+}
+
 export class TailedLog<S> {
   state: S;
   size = 0;

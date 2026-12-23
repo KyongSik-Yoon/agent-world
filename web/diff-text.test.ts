@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DiffFile } from "../shared/diff.ts";
-import { type DiffNote, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
+import { type DiffNote, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
 
 const file = (over: Partial<DiffFile>): DiffFile => ({ path: "a.kt", status: "modified", add: 0, del: 0, hunks: [], hash: "", sha1: "a".repeat(40), sha256: "b".repeat(64), ...over });
 const cut = (t: string, marks: Array<[number, number]> | undefined): string[] => (marks ?? []).map(([a, b]) => t.slice(a, b));
@@ -98,6 +98,11 @@ describe("댓글", () => {
     );
     const away = composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", away: { here: "task", at: 0 } }, [note(2, 2)], "");
     expect(away).toContain("Comments on the diff of branch fix/x against origin/main. This is not what is checked out: the folder is on branch task, so read and edit these lines on branch fix/x. Each");
+    // 리뷰 중인 MR 은 폴더에 꺼내 두지 않은 커밋이다. 어디서 읽을지 적고, 브랜치를 옮기지 말라고 한다.
+    const review = { forge: "gitlab", id: 12, shown: true, at: "270a9a46c", here: "main" } as const;
+    expect(composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "MR !12", review }, [note(2, 2)], "")).toContain(
+      "Comments on the diff of branch fix/x against origin/main (MR !12). This is not what is checked out (the folder is on branch main): read these files from commit 270a9a46c, for example with git show 270a9a46c:<path>, and leave the folder's branch alone. Each",
+    );
     const landed = { at: 0, from: "aaaaaaaaa", to: "bbbbbbbbb" };
     expect(composeDiffPrompt("머리말", { branch: "main", base: "origin/main", landed: { how: "push", ...landed } }, [note(2, 2)], "")).toContain("Comments on changes already pushed to origin/main, git range aaaaaaaaa..bbbbbbbbb. Each");
     expect(composeDiffPrompt("머리말", { branch: "fix/x", base: "origin/main", mr: "MR !12", landed: { how: "merge", ...landed } }, [note(2, 2)], "")).toContain("already merged from branch fix/x into origin/main (MR !12), git range");
@@ -129,5 +134,16 @@ describe("설명 속 코드 링크", () => {
     expect(codeLink("https://g.example/a/b/-/blob/feat/y/x/Pool.kt#L12", files)).toEqual({ file: 0, n: 12 });
     expect(codeLink("https://g.example/a/b/-/issues/3", files)).toBeUndefined();
     expect(codeLink("그냥 글", files)).toBeUndefined();
+  });
+
+  test("이름만 적은 파일은 이 변경에 하나뿐일 때만 잇는다", () => {
+    const changed = [file({ path: "src/farm/Harvest.kt" }), file({ path: "web/index.ts" }), file({ path: "server/index.ts" })];
+    const text = "`Harvest.kt:12` 와 `farm/Harvest.kt`, `src/.../Harvest.kt` 를 고쳤다. `index.ts` 와 `Other.kt` 는 그대로다.\n\n```ts\n// web/index.ts\nrun()\n```";
+    expect([...filesIn(text, changed)].map(([said, at]) => [said, at.diff])).toEqual([
+      ["Harvest.kt", "src/farm/Harvest.kt"],
+      ["farm/Harvest.kt", "src/farm/Harvest.kt"],
+      ["src/.../Harvest.kt", "src/farm/Harvest.kt"],
+      ["web/index.ts", "web/index.ts"],
+    ]);
   });
 });

@@ -1790,6 +1790,7 @@ body[data-theme="night"] .spec-top .orch-badge {
   text-overflow: ellipsis;
 }
 .prose .code-file b { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.prose button.code-file { cursor: pointer; }
 .prose button.code-file b { color: var(--accent); }
 .prose button.code-file:is(:hover, :focus-visible) b { text-decoration: underline; text-underline-offset: 3px; }
 .prose .code-say {
@@ -4240,18 +4241,36 @@ body[data-theme="night"] {
 /* 어느 브랜치의 변경인지. 폴더의 지금 코드가 아닐 때 코드 바로 위에 크게 적는다. */
 .df-target {
   --tone: var(--done);
-  display: flex;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px 10px;
   padding: 11px 16px 12px;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--tone) 10%, transparent);
   color: var(--ink-2);
   font-size: 12.5px;
   line-height: 1.55;
+  word-break: keep-all;
 }
 
 .df-target.away {
   --tone: var(--working);
+}
+
+/* 세션이 읽고 있는 MR. */
+.df-target.review {
+  --tone: var(--accent);
+}
+
+/* 폴더의 변경이 맞고, 읽고 있는 MR 도 있다는 것만 알린다. */
+.df-target.quiet {
+  --tone: var(--ink-3);
+  align-items: center;
+  padding-block: 7px;
+}
+
+.df-target > .btn {
+  align-self: center;
 }
 
 .df-target[hidden] {
@@ -4259,7 +4278,6 @@ body[data-theme="night"] {
 }
 
 .df-target .ico {
-  flex: none;
   width: 18px;
   height: 18px;
   margin-top: 2px;
@@ -4286,6 +4304,10 @@ body[data-theme="night"] {
 .df-target p {
   margin: 1px 0 0;
   overflow-wrap: anywhere;
+}
+
+.df-target.quiet :is(.ico, p) {
+  margin: 0;
 }
 
 .df-title .df-chip {
@@ -4662,6 +4684,16 @@ body[data-theme="night"] {
   .df-dlg .sub .df-sum {
     flex: none;
     margin-left: 0;
+  }
+
+  /* 단추는 글 아래로 내린다. */
+  .df-target {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .df-target > .btn {
+    grid-column: 2;
+    justify-self: start;
   }
 
   .df-target .df-way {
@@ -7212,8 +7244,8 @@ dialog.dlg .warn {
   background: none;
 }
 
-/* 마지막 응답 본문의 클릭 가능한 파일 경로 */
-.prose .file-ref {
+/* 마지막 응답 본문의 클릭 가능한 파일 경로. 코드 상자의 머리는 제 모양(.code-file)이 따로 있다. */
+.prose .file-ref:not(.code-file) {
   display: inline;
   padding: 0;
   border: 0;

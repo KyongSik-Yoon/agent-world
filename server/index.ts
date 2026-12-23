@@ -35,6 +35,8 @@ const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no l
 const NO_REVIEW = L("마지막 턴에 남은 리뷰 보고가 없습니다.", "There is no review report from the last turn.");
 const NO_ARTIFACT = L("읽을 아티팩트가 없습니다.", "There is no artifact to read.");
 const NO_DIFF = L("git 저장소가 아니라 읽을 변경이 없습니다.", "This folder is not a git repository, so there are no changes to read.");
+/** 화면이 고른 변경: 0 은 폴더의 것, n 은 읽고 있는 MR n, -n 은 MR n 말고 폴더의 것(diff.ts readDiff). */
+const pickOf = (params: URLSearchParams): number | undefined => (/^-?\d{1,9}$/.test(params.get("mr") ?? "") ? Number(params.get("mr")) : undefined);
 const NO_DIFF_FILE = L("이 파일의 나머지 줄은 읽을 수 없습니다.", "The rest of this file cannot be read.");
 const NO_DOC = L("읽을 문서가 없습니다.", "There is no document to read.");
 const NO_PLAN = L("승인을 기다리는 플랜이 없습니다.", "There is no plan waiting for approval.");
@@ -807,8 +809,7 @@ const listen = (at: number) =>
     "/api/reply-files": {
       GET: guarded(async (req) => {
         try {
-          const files = await world.replyFiles(new URL(req.url).searchParams.get("agent") ?? "");
-          return json({ files });
+          return json(await world.replyFiles(new URL(req.url).searchParams.get("agent") ?? ""));
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
         }
@@ -818,7 +819,7 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          const result = await world.replyFile(params.get("agent") ?? "", params.get("path") ?? "");
+          const result = await world.replyFile(params.get("agent") ?? "", params.get("path") ?? "", pickOf(params));
           if (!result) return json({ error: say(L("미리 볼 수 있는 파일이 아니거나 찾을 수 없습니다.", "That file cannot be previewed or was not found."), langOf(req)) }, 404);
           if (result.kind === "missing") {
             return json(
@@ -866,7 +867,7 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          const view = await world.diffView(params.get("agent") ?? "");
+          const view = await world.diffView(params.get("agent") ?? "", pickOf(params), params.get("fresh") === "1");
           if (!view) return json({ error: say(NO_DIFF, langOf(req)) }, 404);
           return json(params.get("have") === view.sig ? { same: true } : view);
         } catch (e) {
@@ -878,7 +879,7 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          const text = await world.diffFile(params.get("agent") ?? "", params.get("path") ?? "");
+          const text = await world.diffFile(params.get("agent") ?? "", params.get("path") ?? "", pickOf(params));
           return text === undefined ? json({ error: say(NO_DIFF_FILE, langOf(req)) }, 404) : json({ text });
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
@@ -890,7 +891,7 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          return json(await world.diffMr(params.get("agent") ?? "", params.get("fresh") === "1"));
+          return json(await world.diffMr(params.get("agent") ?? "", params.get("fresh") === "1", pickOf(params)));
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
         }

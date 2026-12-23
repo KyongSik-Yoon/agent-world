@@ -1,6 +1,7 @@
 // 들머리: 서버의 스냅샷 흐름을 받아 장면과 HUD 에 나눠 주고, 둘 사이의 고르기·필터·단축키를 잇는다.
 import "./fonts.ts";
 import "./away.ts";
+import { parseFileRef } from "../shared/file-ref.ts";
 import type { AgentStatus, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
 import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
@@ -140,6 +141,13 @@ diffReader.onSend = async (a, text) => {
   hud.trackSent(a.paneId, text, was);
 };
 diffReader.onReply = (a) => planReader.open(a, "reply");
+planReader.canDiff = (a) => hud.latest !== undefined && inRepo(a, hud.latest);
+planReader.onDiff = (a, file, line) => {
+  if (file) return openFileRef(a, file, line);
+  // 변경을 읽다가 연 답이면 답만 걷는다.
+  if (diffReader.isOpen) planReader.close();
+  else diffReader.open(a);
+};
 
 // 마우스·손가락으로 누른 단추에는 초점을 남기지 않는다. 첫 화면은 단축키로 쓰는 화면이라, 초점이 남으면 다음 키에 그 단추에
 // 초점 테두리가 잔영처럼 뜨고 Enter 가 그 단추를 다시 누른다. Tab 으로 옮긴 초점과 키로 누른 것(detail 0)은 그대로 두고,
@@ -154,18 +162,29 @@ window.addEventListener("click", (e) => {
 const filePreview = new FilePreviewModal();
 filePreview.onClose = () => terminal.focus();
 
-// 응답 글 안 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
+/** 응답 글의 파일 단추(dom.ts)를 연다: 바뀐 코드는 변경 읽기 창의 그 줄로, 그 밖의 것은 미리보기로. line 은 단추에 적힌 줄 대신 갈 줄. */
+function openFileRef(agent: AgentView, btn: HTMLElement, line?: number): void {
+  const { filePath: raw = "", diff: path } = btn.dataset;
+  const mr = btn.dataset.mr === undefined ? undefined : Number(btn.dataset.mr);
+  const preview = (): void => filePreview.openFile(agent, raw, mr);
+  if (path === undefined) return preview();
+  const spot = { path, line: line ?? parseFileRef(raw)?.line, mr, miss: preview };
+  // 변경을 읽다가 연 답이면(A) 답을 걷고 읽던 창에서 그 줄로 간다.
+  if (diffReader.goTo(agent, spot)) planReader.close();
+  else diffReader.open(agent, spot);
+}
+
+// 응답 글 안의 파일 이름과 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
 const codeCopyTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 document.addEventListener("click", (e) => {
   const fileBtn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".file-ref") : null;
   if (fileBtn) {
-    const rawPath = fileBtn.dataset.filePath;
     const agentId = fileBtn.closest<HTMLElement>("[data-file-agent]")?.dataset.fileAgent;
     const agent = agentId ? hud.latest?.agents.find((a) => a.id === agentId) : undefined;
-    if (agent && rawPath) {
+    if (agent && fileBtn.dataset.filePath) {
       e.preventDefault();
       e.stopPropagation();
-      filePreview.openFile(agent, rawPath);
+      openFileRef(agent, fileBtn);
     }
     return;
   }

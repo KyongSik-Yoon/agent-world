@@ -22,7 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
-import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
+import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
@@ -151,9 +151,17 @@ export class PlanReader {
   onLost: ((a: AgentView, message: string, text: string) => void) | undefined;
   /** 아티팩트·문서에 대한 답(승인·고칠 점·코멘트)을 지시로 보낸다. 닿지 않으면 던진다 — 적던 것은 그대로 둔다. */
   onArtifactSend: ((a: AgentView, text: string, reply: PromptReply) => Promise<void>) | undefined;
+  /** 응답을 읽다가 변경 읽기 창으로 간다. file 은 커서가 있는 코드의 이름 단추(dom.ts), line 은 커서가 있는 줄의 번호. */
+  onDiff: ((a: AgentView, file?: HTMLElement, line?: number) => void) | undefined;
+  /** 이 에이전트에게 읽을 변경이 있을 수 있는지(git 저장소에서 일한다). */
+  canDiff: ((a: AgentView) => boolean) | undefined;
 
   get isOpen(): boolean {
     return this.dlg !== undefined;
+  }
+
+  close(): void {
+    this.dlg?.close();
   }
 
   private draftKey(): string {
@@ -242,7 +250,7 @@ export class PlanReader {
                 : "chat"
           : "file";
     // 키 안내는 이름 아래 줄에 둔다 — 바닥 줄에 두면 단추가 둘인 창에서 글 칸이 좁아진다.
-    const keys = mode === "readonly" ? null : h("span", { class: "plan-keys" }, t("더블클릭 댓글 · J K 이동 · C 댓글 · L 줄 보기 · I 글 칸"));
+    const keys = mode === "readonly" ? null : h("span", { class: "plan-keys" }, kind === "reply" && this.canDiff?.(a) ? t("더블클릭 댓글 · J K 이동 · C 댓글 · G 변경 읽기 · L 줄 보기 · I 글 칸") : t("더블클릭 댓글 · J K 이동 · C 댓글 · L 줄 보기 · I 글 칸"));
     const head = h("header", {}, icon(headIcon), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (mode !== "readonly") {
@@ -606,6 +614,10 @@ export class PlanReader {
       case "KeyL":
         this.toggleLines();
         break;
+      case "KeyG":
+        if (this.kind !== "reply" || !this.canDiff?.(a)) return;
+        this.toDiff(a);
+        break;
       case "KeyI":
       case "Slash":
         this.ui.note.focus();
@@ -614,6 +626,17 @@ export class PlanReader {
         return;
     }
     e.preventDefault();
+  }
+
+  /** 커서가 있는 코드를 변경 읽기 창에서 본다. 커서가 코드나 파일 이름에 있지 않으면 어디로 갈지는 정하지 않는다. */
+  private toDiff(a: AgentView): void {
+    const at = this.cur === undefined ? undefined : this.unitEls[this.index(this.cur)];
+    const el = this.visible(at) ? at! : undefined;
+    const row = el?.classList.contains("df-row") ? el : undefined;
+    const names = [...((row?.closest(".code") ?? el)?.querySelectorAll<HTMLElement>(".file-ref") ?? [])];
+    // 코드의 줄이면 그 위에서 가장 가까운 이름이 그 줄의 파일이다.
+    const file = row ? names.findLast((n) => n.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) : names[0];
+    this.onDiff?.(a, file, Number(row?.querySelector<HTMLElement>(".ln")?.dataset.n) || undefined);
   }
 
   private index(line: number): number {
@@ -688,8 +711,8 @@ export class PlanReader {
       const isReply = this.kind === "reply";
       if (isReply) {
         body.dataset.fileAgent = this.agentId;
-        const verified = getCachedReplyFiles(this.agentId, plan.text);
-        if (verified === undefined && extractReplyFiles(plan.text).length > 0) {
+        const found = getCachedReplyFiles(this.agentId, plan.text);
+        if (found === undefined && extractReplyFiles(plan.text).length > 0) {
           const agentId = this.agentId;
           const replyText = plan.text;
           void ensureReplyFiles(agentId, replyText).then(() => {
@@ -698,8 +721,7 @@ export class PlanReader {
             }
           });
         }
-        const allowed = verified && verified.length > 0 ? new Set(verified.map((f) => f.path)) : false;
-        body.replaceChildren(prose(plan.text, 0, allowed ? { fileLinks: allowed } : undefined));
+        body.replaceChildren(prose(plan.text, 0, replyLinks(found)));
       } else {
         delete body.dataset.fileAgent;
         body.replaceChildren(prose(plan.text, 0));

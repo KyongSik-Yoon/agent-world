@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mrFrom, parseDiff, readDiff, readDiffFile } from "./diff.ts";
+import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr } from "./diff.ts";
 
 describe("parseDiff", () => {
   test("토막의 줄 수로 끝을 세어, 본문에 적힌 diff 머리에 속지 않는다", () => {
@@ -33,10 +33,17 @@ describe("parseDiff", () => {
 describe("readDiff", () => {
   let dir = "";
   let root = "";
-  const sh = (...args: string[]): void => {
-    const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: root, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const at = (cwd: string, ...args: string[]): string => {
+    const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
     if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+    return r.stdout.toString().trim();
   };
+  const put = (cwd: string, name: string, text: string): void => {
+    writeFileSync(join(cwd, name), text);
+    at(cwd, "add", ".");
+    at(cwd, "commit", "-qm", name);
+  };
+  const sh = (...args: string[]): string => at(root, ...args);
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "aw-diff-"));
     root = join(dir, "repo");
@@ -88,18 +95,8 @@ describe("readDiff", () => {
   });
 
   describe("이미 들어간 변경", () => {
-    const at = (cwd: string, ...args: string[]): string => {
-      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
-      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
-      return r.stdout.toString().trim();
-    };
     let mine = "";
     let other = "";
-    const put = (cwd: string, name: string, text: string): void => {
-      writeFileSync(join(cwd, name), text);
-      at(cwd, "add", ".");
-      at(cwd, "commit", "-qm", name);
-    };
     const seen = async (): Promise<object> => {
       const v = (await readDiff(mine))!.view;
       return { base: v.base, landed: v.landed?.how, files: v.files.map((f) => f.path) };
@@ -163,16 +160,6 @@ describe("readDiff", () => {
   });
 
   describe("이 폴더에서 하던 다른 브랜치", () => {
-    const at = (cwd: string, ...args: string[]): string => {
-      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
-      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
-      return r.stdout.toString().trim();
-    };
-    const put = (cwd: string, name: string, text: string): void => {
-      writeFileSync(join(cwd, name), text);
-      at(cwd, "add", ".");
-      at(cwd, "commit", "-qm", name);
-    };
     let work = "";
     const seen = async (cwd = work): Promise<object> => {
       const v = (await readDiff(cwd))!.view;
@@ -240,6 +227,157 @@ describe("readDiff", () => {
     });
   });
 
+  describe("세션이 읽고 있는 MR", () => {
+    // 폴더는 main 에 있고, MR 의 커밋은 받아만 두었다(브랜치도 없다). 번호로 묻는 glab 은 forge/<번호>.json 을 내준다.
+    let farm = "";
+    let head = "";
+    let first = "";
+    let since = 0;
+    const NEWER = "f".repeat(40);
+    const path = process.env.PATH;
+    const forge = (name: string): string => join(dir, "forge", name);
+    const answer = (id: number, over: object = {}, tip = head): void =>
+      writeFileSync(forge(`${id}.json`), JSON.stringify({ iid: id, title: `제목 ${id}`, description: "설명", web_url: `https://gitlab.example.com/farm/farm/-/merge_requests/${id}`, state: "opened", source_branch: "feat/link", target_branch: "main", source_project_id: 1, target_project_id: 1, diff_refs: { base_sha: at(farm, "rev-parse", "main~1"), head_sha: tip }, ...over }));
+    const fetched = (...rows: Array<[number, string]>): void => writeFileSync(join(farm, ".git", "FETCH_HEAD"), rows.map(([id, sha]) => `${sha}\tnot-for-merge\t'refs/merge-requests/${id}/head' of https://gitlab.example.com/farm/farm\n`).join(""));
+    const reading = (id: number, over: object = {}, editedAt?: number): Reading => ({ mark: { id, at: new Date(since).toISOString(), dir: farm, ...over }, ...(editedAt ? { editedAt: new Date(editedAt).toISOString() } : {}) });
+    const seen = async (r: Reading, pick?: number, fresh = false): Promise<object> => {
+      const { view, rev } = (await readDiff(farm, r, pick, fresh))!;
+      return { branch: view.branch, files: view.files.map((f) => f.path), rev, review: view.review };
+    };
+    const own = { branch: "main", files: [], rev: undefined };
+    const review = (id: number, over: object = {}): object => ({ forge: "gitlab", id, shown: true, at: head.slice(0, 9), here: "main", ...over });
+
+    beforeAll(() => {
+      farm = join(dir, "farm");
+      for (const d of ["farm", "forge", "bin"]) mkdirSync(join(dir, d));
+      at(farm, "init", "-q", "-b", "main");
+      put(farm, "a.ts", "one\ntwo\n");
+      at(farm, "checkout", "-qb", "feat/link");
+      put(farm, "link.ts", "첫 판\n");
+      first = at(farm, "rev-parse", "HEAD");
+      put(farm, "link.ts", "둘째 판\n");
+      head = at(farm, "rev-parse", "HEAD");
+      at(farm, "checkout", "-q", "main");
+      put(farm, "moved.ts", "main 은 앞서갔다\n");
+      at(farm, "branch", "-qD", "feat/link");
+      at(farm, "remote", "add", "origin", "https://gitlab.example.com/farm/farm.git");
+      at(farm, "update-ref", "refs/remotes/origin/main", "main");
+      at(farm, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+      writeFileSync(join(dir, "bin", "glab"), `#!/bin/sh\necho "$*" >> '${forge("asked")}'\ncase "$*" in\n  "api projects/:id/merge_requests/"*) cat '${join(dir, "forge")}'"/\${2##*/}.json" ;;\n  *) echo '[]' ;;\nesac\n`);
+      chmodSync(join(dir, "bin", "glab"), 0o755);
+      process.env.PATH = `${join(dir, "bin")}:${path}`;
+      since = Date.now();
+      answer(7);
+    });
+    afterAll(() => void (process.env.PATH = path));
+
+    test("폴더의 브랜치가 아니라 그 MR 이 바꾼 것만, 올라온 커밋에서 읽는다", async () => {
+      expect(await seen(reading(7))).toEqual({ branch: "feat/link", files: ["link.ts"], rev: head, review: review(7) });
+      expect((await readDiff(farm, reading(7)))!.view.base).toBe("origin/main");
+      expect(await readDiffFile(farm, "link.ts", head)).toBe("둘째 판\n");
+      expect(await readReviewMr(farm, 7)).toMatchObject({ mr: { forge: "gitlab", id: 7, title: "제목 7", target: "main" } });
+      // 읽고 있는 MR 을 모르면 폴더의 것이다.
+      const { view } = (await readDiff(farm))!;
+      expect([view.branch, view.files.length, view.review]).toEqual(["main", 0, undefined]);
+      // 한 번 물은 것은 다시 묻지 않는다.
+      expect(readFileSync(forge("asked"), "utf8").split("\n").filter((l) => l.startsWith("api"))).toEqual(["api projects/:id/merge_requests/7"]);
+    });
+
+    test("화면에서 고른 것을 따르되, 다른 MR 에 대고 고른 것은 잊는다", async () => {
+      const folder = { ...own, review: { forge: "gitlab", id: 7, shown: false } };
+      expect(await seen(reading(7), 0)).toEqual(folder);
+      expect(await seen(reading(7), -7)).toEqual(folder);
+      for (const pick of [7, 6, -6]) expect(await seen(reading(7), pick)).toMatchObject({ rev: head, review: review(7) });
+    });
+
+    test("리뷰를 마치고 이 폴더에서 제 일을 시작했으면 그 일을 보인다", async () => {
+      // 이 세션이 고친 것이 다른 곳의 파일이면 아직 리뷰 중이다.
+      expect(await seen(reading(7, {}, since + 1000))).toMatchObject({ review: review(7) });
+      writeFileSync(join(farm, "a.ts"), "one\nTWO\n");
+      utimesSync(join(farm, "a.ts"), new Date(since + 2000), new Date(since + 2000));
+      try {
+        const mine = { branch: "main", files: ["a.ts"], rev: undefined, review: { forge: "gitlab", id: 7, shown: false } };
+        expect(await seen(reading(7, {}, since + 1000))).toEqual(mine);
+        expect(await seen(reading(7, {}, since + 1000), 7)).toMatchObject({ files: ["link.ts"], review: review(7) });
+        // 이 세션이 고치지 않았으면(사람이나 다른 세션이 고쳤다) 리뷰 중이다.
+        expect(await seen(reading(7))).toMatchObject({ files: ["link.ts"] });
+        // 고친 뒤에 MR 을 다시 받았으면 다시 리뷰다.
+        expect(await seen(reading(7, {}, since - 1000))).toMatchObject({ files: ["link.ts"] });
+      } finally {
+        at(farm, "checkout", "-q", "a.ts");
+      }
+    });
+
+    test("폴더가 그 MR 의 브랜치에 있으면 폴더의 것을, MR 이 앞서 있으면 MR 의 것을 읽는다", async () => {
+      at(farm, "checkout", "-qb", "feat/link", head);
+      expect(await seen(reading(7))).toEqual({ branch: "feat/link", files: ["link.ts"], rev: undefined, review: undefined });
+      at(farm, "reset", "-q", "--hard", first);
+      expect(await seen(reading(7))).toEqual({ branch: "feat/link", files: ["link.ts"], rev: head, review: review(7, { here: "feat/link" }) });
+      // 이 PC 에서 다른 이름으로 딴 브랜치.
+      at(farm, "update-ref", "refs/remotes/origin/feat/link", head);
+      at(farm, "checkout", "-q", "-b", "mine", "--track", "origin/feat/link");
+      expect(await seen(reading(7))).toMatchObject({ branch: "mine", review: undefined });
+      at(farm, "checkout", "-q", "main");
+      at(farm, "branch", "-qD", "feat/link", "mine");
+      at(farm, "update-ref", "-d", "refs/remotes/origin/feat/link");
+    });
+
+    test("새 커밋이 아직 없으면 받아 둔 데까지, 하나도 없으면 없다고 알린다", async () => {
+      answer(8, {}, NEWER);
+      fetched([5, head], [8, first]);
+      expect(await seen(reading(8))).toEqual({ branch: "feat/link", files: ["link.ts"], rev: first, review: review(8, { at: first.slice(0, 9), behind: true }) });
+      expect(await readDiffFile(farm, "link.ts", first)).toBe("첫 판\n");
+      // 앞서 읽어 준 끝은 다른 것을 받아 FETCH_HEAD 가 바뀐 뒤에도 기억한다.
+      fetched([5, head]);
+      expect(await seen(reading(8), undefined, true)).toMatchObject({ rev: first });
+
+      answer(9, {}, NEWER);
+      expect(await seen(reading(9))).toEqual({ ...own, review: { forge: "gitlab", id: 9, shown: false, absent: true } });
+    });
+
+    test("glab 이 답하지 못해도 받아 둔 커밋으로 읽는다", async () => {
+      fetched([10, head]);
+      expect(await seen(reading(10))).toEqual({ branch: undefined, files: ["link.ts"], rev: head, review: review(10) });
+      expect(await readReviewMr(farm, 10)).toEqual({ why: "failed" });
+      // 물을 수도 없고 받은 것도 없으면 이 저장소의 MR 인지조차 모른다.
+      expect(await seen(reading(11))).toEqual({ ...own, review: undefined });
+    });
+
+    test("제목이나 상태만 본 MR 은 폴더에 볼 것이 없을 때만 보이고, 화면에서 고르면 언제나 보인다", async () => {
+      const glance = { glance: true };
+      expect(await seen(reading(7, glance))).toEqual({ branch: "feat/link", files: ["link.ts"], rev: head, review: review(7) });
+      expect(await seen(reading(7, glance), -7)).toEqual({ ...own, review: { forge: "gitlab", id: 7, shown: false } });
+      writeFileSync(join(farm, "a.ts"), "one\nTWO\n");
+      try {
+        // 리뷰하고 있다고 볼 까닭이 없으니 그 MR 을 말하지도 않는다.
+        expect(await seen(reading(7, glance))).toEqual({ branch: "main", files: ["a.ts"], rev: undefined, review: undefined });
+        expect(await seen(reading(7, glance), 7)).toMatchObject({ files: ["link.ts"], review: review(7) });
+      } finally {
+        at(farm, "checkout", "-q", "--", "a.ts");
+      }
+      // 커밋이 없는 것도 알리지 않는다.
+      answer(21, {}, NEWER);
+      expect(await seen(reading(21, glance))).toEqual({ ...own, review: undefined });
+    });
+
+    test("다른 저장소에서 받은 번호를 이 저장소의 같은 번호로 여기지 않는다", async () => {
+      const none = { ...own, review: undefined };
+      expect(await seen(reading(7, { repo: "farm/barn" }))).toEqual(none);
+      expect(await seen(reading(7, { repo: "farm/farm" }))).toMatchObject({ review: review(7) });
+      expect(await seen(reading(7, { dir: root }))).toEqual(none);
+      expect(await seen(reading(7, { dir: join(dir, "없는 폴더") }))).toEqual(none);
+      // 옆 워크트리에서 받은 커밋은 저장소가 함께 쓴다.
+      const side = join(dir, "farm-side");
+      at(farm, "worktree", "add", "-q", "--detach", side, "main");
+      expect(await seen(reading(7, { dir: side }))).toMatchObject({ review: review(7) });
+    });
+
+    test("fork 에서 온 MR 은 브랜치 이름이 같아도 폴더의 것이 아니다", async () => {
+      answer(12, { source_branch: "main", source_project_id: 2 });
+      expect(await seen(reading(12))).toEqual({ branch: "main (fork)", files: ["link.ts"], rev: head, review: review(12) });
+    });
+  });
+
   test("아주 긴 줄은 앞부분만 싣되, 뒤쪽만 고쳐도 지문이 바뀐다", async () => {
     const far = join(dir, "long");
     mkdirSync(far);
@@ -266,4 +404,15 @@ test("mrFrom 은 glab·gh 의 답을 한 모양으로 읽는다", () => {
   expect(mrFrom("github", [{ number: 3, url: "https://github.com/a/b/pull/3", state: "OPEN" }])?.merged).toBeUndefined();
   expect(mrFrom("gitlab", [])).toBeUndefined();
   expect(mrFrom("gitlab", [{ iid: 1, web_url: "javascript:1" }])).toBeUndefined();
+});
+
+test("numberedFrom 은 번호로 물은 답에서 브랜치와 커밋을 읽는다", () => {
+  const [a, b] = ["a".repeat(40), "b".repeat(40)];
+  const lab = { iid: 7, title: "T", web_url: "https://g/x/-/merge_requests/7", description: "D", target_branch: "main", source_branch: "feat/x", source_project_id: 1, target_project_id: 1, sha: b };
+  expect(numberedFrom("gitlab", { ...lab, diff_refs: { base_sha: a, head_sha: b } })).toMatchObject({ mr: { id: 7 }, source: "feat/x", fork: false, head: b, base: a });
+  // 막 연 MR 은 diff_refs 가 비어 있다.
+  expect(numberedFrom("gitlab", { ...lab, diff_refs: null })).toMatchObject({ head: b });
+  expect(numberedFrom("gitlab", { ...lab, sha: undefined })).toBeUndefined();
+  expect(numberedFrom("github", { number: 3, title: "T", url: "https://github.com/a/b/pull/3", body: "", baseRefName: "main", baseRefOid: a, headRefName: "x", headRefOid: b, isCrossRepository: true })).toMatchObject({ mr: { id: 3 }, source: "x", fork: true, head: b, base: a });
+  expect(numberedFrom("gitlab", { message: "404 Not found" })).toBeUndefined();
 });

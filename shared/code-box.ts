@@ -39,6 +39,12 @@ export interface CodeBox {
   patch: boolean;
 }
 
+/** from 째 줄부터 다음 파일이 시작하기 전까지 처음 나오는 새 번호 — 그 코드를 열 때 갈 줄이다. */
+export function firstLine(rows: readonly CodeRow[], from = 0): number | undefined {
+  for (let i = from; i < rows.length && rows[i]!.k !== "file"; i += 1) if (rows[i]!.n !== undefined) return rows[i]!.n;
+  return undefined;
+}
+
 /** 복사 단추가 줄 글: 떼어 낸 번호와 파일 이름을 뺀 코드. 번호 없이 적은 diff 는 그대로 적용할 수 있게 적힌 대로 준다. */
 export function codeToCopy(box: CodeBox, code: readonly string[]): string {
   if (box.patch && box.nums !== 1) return code.join("\n");

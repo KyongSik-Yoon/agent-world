@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-import { listReplyFiles, readReplyFile } from "./reply-files.ts";
+import type { DiffFile } from "../shared/diff.ts";
+import { parseDiff } from "./diff.ts";
+import { listReplyFiles, readReplyFile, type ReplyDiff } from "./reply-files.ts";
 
 // 최소 1x1 PNG 바이트
 const TINY_PNG = new Uint8Array([
@@ -58,7 +60,7 @@ describe("listReplyFiles & readReplyFile", () => {
     ].join("\n");
     const ctx = { cwd: root, lastReply };
 
-    const files = await listReplyFiles(ctx);
+    const { files } = await listReplyFiles(ctx);
     expect(files.map((f) => f.name)).toEqual(["claude.png", "prototype.html", "SECURITY.md", ".env.example"]);
 
     const img = await readReplyFile(ctx, absImg);
@@ -128,13 +130,13 @@ describe("listReplyFiles & readReplyFile", () => {
       const reply = `\`${mainFile}\` \`${wtAFile}\` \`${wtBFile}\` \`${otherFile}\``;
 
       // 본체 cwd 에서 연결된 워크트리 파일 조회
-      const fromMain = await listReplyFiles({ cwd: mainRepo, lastReply: reply });
+      const { files: fromMain } = await listReplyFiles({ cwd: mainRepo, lastReply: reply });
       expect(fromMain.map((f) => f.name)).toEqual(["README.md", "feature.ts", "sibling.ts"]);
       expect(await readReplyFile({ cwd: mainRepo, lastReply: reply }, wtAFile)).not.toBeNull();
       expect(await readReplyFile({ cwd: mainRepo, lastReply: reply }, otherFile)).toBeNull();
 
       // 워크트리 A cwd 에서 본체 및 형제 워크트리 B 파일 조회
-      const fromWtA = await listReplyFiles({ cwd: wtA, lastReply: reply });
+      const { files: fromWtA } = await listReplyFiles({ cwd: wtA, lastReply: reply });
       expect(fromWtA.map((f) => f.name)).toEqual(["README.md", "feature.ts", "sibling.ts"]);
       const siblingRead = await readReplyFile({ cwd: wtA, lastReply: reply }, wtBFile);
       expect(siblingRead?.kind).toBe("json");
@@ -166,7 +168,7 @@ describe("listReplyFiles & readReplyFile", () => {
 
       // 1) 본문에 opensky-drag 경로가 명시된 경우: opensky 접두사 오탐 없이 opensky-drag 를 우선 해석
       const replyWithHint = `폴더 \`${wtDrag}\`, 파일: \`design/screens/shared.txt\`, \`design/screens/only-in-drag.txt\``;
-      const filesWithHint = await listReplyFiles({ cwd: mainRepo, lastReply: replyWithHint });
+      const { files: filesWithHint } = await listReplyFiles({ cwd: mainRepo, lastReply: replyWithHint });
       expect(filesWithHint.map((f) => f.name)).toEqual(["shared.txt", "only-in-drag.txt"]);
 
       const sharedWithHint = await readReplyFile({ cwd: mainRepo, lastReply: replyWithHint }, "design/screens/shared.txt");
@@ -179,7 +181,7 @@ describe("listReplyFiles & readReplyFile", () => {
 
       // 2) 본문에 워크트리 경로 힌트가 없는 경우: cwd 우선, cwd 에 없으면 동일 저장소 워크트리 폴백
       const replyNoHint = "파일: `design/screens/shared.txt`, `design/screens/only-in-drag.txt`, `design/screens/nowhere.txt`";
-      const filesNoHint = await listReplyFiles({ cwd: mainRepo, lastReply: replyNoHint });
+      const { files: filesNoHint } = await listReplyFiles({ cwd: mainRepo, lastReply: replyNoHint });
       expect(filesNoHint.map((f) => f.name)).toEqual(["shared.txt", "only-in-drag.txt"]);
 
       const sharedNoHint = await readReplyFile({ cwd: mainRepo, lastReply: replyNoHint }, "design/screens/shared.txt");
@@ -193,6 +195,133 @@ describe("listReplyFiles & readReplyFile", () => {
       expect(await readReplyFile({ cwd: mainRepo, lastReply: replyNoHint }, "design/screens/nowhere.txt")).toEqual({ kind: "missing" });
     } finally {
       await rm(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("이 에이전트의 변경과 함께", () => {
+  let repo = "";
+  let side = "";
+  let base = "";
+  let head = "";
+  const git = (...args: string[]): string => {
+    const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: repo, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+    return r.stdout.toString().trim();
+  };
+  const put = async (files: Record<string, string>): Promise<void> => {
+    for (const [path, text] of Object.entries(files)) {
+      await mkdir(dirname(join(repo, path)), { recursive: true });
+      await writeFile(join(repo, path), text);
+    }
+  };
+  const between = (...revs: string[]): DiffFile[] => parseDiff(git("diff", "-M", ...revs)).map((f) => ({ ...f, hash: "", sha1: "", sha256: "" }));
+  /** 응답에 적힌 이름마다: 찾은 파일, 변경에서의 경로, 변경에만 있는지. */
+  const found = async (lastReply: string, diff?: ReplyDiff, cwd = repo): Promise<Record<string, [string, string?, boolean?]>> =>
+    Object.fromEntries((await listReplyFiles({ cwd, lastReply, diff })).files.map((f) => [f.path, [f.rel, f.diff, f.gone]]));
+  const text = async (lastReply: string, path: string, diff?: ReplyDiff): Promise<unknown> => {
+    const got = await readReplyFile({ cwd: repo, lastReply, diff }, path);
+    return got?.kind === "json" ? [got.body.text, got.body.of] : got;
+  };
+
+  // 폴더는 main 에 있고, feat/gate 가 Harvest 를 고치고 Old 를 지우고 New 를 더하고 Walk 를 Path 로 바꿨다.
+  beforeAll(async () => {
+    repo = await mkdtemp(join(tmpdir(), "aw-reply-diff-"));
+    git("init", "-q", "-b", "main");
+    const walk = Array.from({ length: 20 }, (_, i) => `걸음 ${i}`).join("\n");
+    await put({ "src/main/farm/Harvest.kt": "one\ntwo\nthree\n", "src/main/farm/Gate.kt": "gate\n", "src/main/farm/Old.kt": "old\n", "src/main/farm/Walk.kt": walk, "web/index.ts": "web\n", "server/index.ts": "server\n", "docs/plan.md": "# 계획\n" });
+    git("add", ".");
+    git("commit", "-qm", "base");
+    base = git("rev-parse", "HEAD");
+    git("checkout", "-qb", "feat/gate");
+    git("rm", "-q", "src/main/farm/Old.kt");
+    git("mv", "src/main/farm/Walk.kt", "src/main/farm/Path.kt");
+    await put({ "src/main/farm/Harvest.kt": "one\nTWO\nthree\nfour\n", "src/main/farm/New.kt": "new\n", "server/index.ts": "server 2\n", ".env": "SECRET=1\n" });
+    git("add", "-f", ".");
+    git("commit", "-qm", "gate");
+    head = git("rev-parse", "HEAD");
+    git("checkout", "-q", "main");
+    side = join(tmpdir(), `${repo.split("/").at(-1)}-side`);
+    git("worktree", "add", "-q", "--detach", side, "main");
+  });
+  afterAll(async () => {
+    await rm(repo, { recursive: true, force: true });
+    await rm(side, { recursive: true, force: true });
+  });
+
+  test("줄여 적은 이름은 저장소에서 그 이름으로 끝나는 하나를 찾고, 여럿이면 두고 간다", async () => {
+    const diff: ReplyDiff = { root: repo, files: [] };
+    expect(await found("`Harvest.kt:2` `farm/Gate.kt` `src/.../Old.kt` `index.ts:1` `web/index.ts` `Nowhere.kt`", diff)).toEqual({
+      "Harvest.kt": ["src/main/farm/Harvest.kt", undefined, undefined],
+      "farm/Gate.kt": ["src/main/farm/Gate.kt", undefined, undefined],
+      "src/.../Old.kt": ["src/main/farm/Old.kt", undefined, undefined],
+      "web/index.ts": ["web/index.ts", undefined, undefined],
+    });
+    expect(await text("`Harvest.kt:2`", "Harvest.kt", diff)).toEqual(["one\ntwo\nthree\n", undefined]);
+  });
+
+  test("폴더의 변경에 든 파일이면 어느 파일인지 함께 준다", async () => {
+    await put({ "src/main/farm/Harvest.kt": "one\n2\nthree\n" });
+    git("rm", "-q", "--cached", "src/main/farm/Old.kt");
+    await rm(join(repo, "src/main/farm/Old.kt"));
+    try {
+      const diff: ReplyDiff = { root: repo, files: between("HEAD") };
+      const reply = `\`Harvest.kt:2\` \`Old.kt\` \`docs/plan.md\` \`${join(repo, "src/main/farm/Harvest.kt")}\``;
+      expect(await found(reply, diff)).toEqual({
+        "Harvest.kt": ["src/main/farm/Harvest.kt", "src/main/farm/Harvest.kt", undefined],
+        "Old.kt": ["src/main/farm/Old.kt", "src/main/farm/Old.kt", true],
+        "docs/plan.md": ["docs/plan.md", undefined, undefined],
+        [join(repo, "src/main/farm/Harvest.kt")]: ["src/main/farm/Harvest.kt", "src/main/farm/Harvest.kt", undefined],
+      });
+      // 지운 파일은 변경 읽기 창에만 있다.
+      expect(await text(reply, "Old.kt", diff)).toEqual({ kind: "missing" });
+      // 하위 폴더에서 일하는 에이전트가 거기를 기준으로 적었어도 같은 파일이다.
+      expect(await found("`farm/Harvest.kt`", diff, join(repo, "src/main"))).toEqual({ "farm/Harvest.kt": ["farm/Harvest.kt", "src/main/farm/Harvest.kt", undefined] });
+    } finally {
+      git("reset", "-q", "--hard");
+    }
+  });
+
+  test("리뷰 중인 MR 의 파일은 폴더가 아니라 올라온 커밋에서 찾고 읽는다", async () => {
+    const diff: ReplyDiff = { root: repo, files: between(base, head), rev: head, review: { forge: "gitlab", id: 7 } };
+    await put({ "notes.md": "따로 적은 글\n" });
+    try {
+      const reply = ["`Harvest.kt:2` `New.kt` `Old.kt` `Walk.kt` `Path.kt` `Gate.kt` `index.ts:1` `notes.md` `.env`", `\`${join(side, "src/main/farm/New.kt")}\``, "", "```kotlin", "// Harvest.kt", "1  one", "2  TWO", "3  three", "4  four", "```"].join("\n");
+      expect(await found(reply, diff)).toEqual({
+        "Harvest.kt": ["src/main/farm/Harvest.kt", "src/main/farm/Harvest.kt", undefined],
+        "New.kt": ["src/main/farm/New.kt", "src/main/farm/New.kt", undefined],
+        "Old.kt": ["src/main/farm/Old.kt", "src/main/farm/Old.kt", true],
+        // 옛 이름으로 불러도 같은 변경이다. 올라온 커밋에 그 이름의 파일은 없다.
+        "Walk.kt": ["src/main/farm/Path.kt", "src/main/farm/Path.kt", true],
+        "Path.kt": ["src/main/farm/Path.kt", "src/main/farm/Path.kt", undefined],
+        "Gate.kt": ["src/main/farm/Gate.kt", undefined, undefined],
+        // 저장소에는 둘이지만 이 MR 이 고친 것은 하나다.
+        "index.ts": ["server/index.ts", "server/index.ts", undefined],
+        "notes.md": ["notes.md", undefined, undefined],
+        [join(side, "src/main/farm/New.kt")]: ["src/main/farm/New.kt", "src/main/farm/New.kt", undefined],
+      });
+      const { added, mr } = await listReplyFiles({ cwd: repo, lastReply: reply, diff });
+      expect([added, mr]).toEqual([[7, 9], 7]);
+      expect(await text(reply, "Harvest.kt", diff)).toEqual(["one\nTWO\nthree\nfour\n", "MR !7"]);
+      expect(await text(reply, "New.kt", { ...diff, review: { forge: "github", id: 7 } })).toEqual(["new\n", "PR #7"]);
+      expect(await text(reply, "notes.md", diff)).toEqual(["따로 적은 글\n", undefined]);
+      expect(await text(reply, ".env", diff)).toBeNull();
+      expect(await text("`Harvest.kt`", "New.kt", diff)).toBeNull();
+    } finally {
+      await rm(join(repo, "notes.md"));
+    }
+  });
+
+  test("이미 들어간 변경이면, 그 뒤로 글이 달라진 파일은 폴더의 것을 보게 둔다", async () => {
+    git("merge", "-q", "--ff-only", "feat/gate");
+    await put({ "src/main/farm/Harvest.kt": "zero\none\nTWO\nthree\nfour\n" });
+    try {
+      expect(await found("`Harvest.kt:2` `New.kt`", { root: repo, files: between(base, head), rev: head })).toEqual({
+        "Harvest.kt": ["src/main/farm/Harvest.kt", undefined, undefined],
+        "New.kt": ["src/main/farm/New.kt", "src/main/farm/New.kt", undefined],
+      });
+    } finally {
+      git("reset", "-q", "--hard", base);
     }
   });
 });

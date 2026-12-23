@@ -3,10 +3,10 @@
 // 이미지(png·jpg·gif·webp·svg)는 인증 헤더를 실은 fetch → blob URL 로 그려 키가 주소에 남지 않게 하고,
 // 마크다운·CSV/TSV·JSON 은 읽기 좋은 보기와 원문 보기를 오갈 수 있게 하며, 코드 파일은 확장자에 맞춘
 // 경량 신택스 하이라이팅과 스크롤 기반 점진 렌더링으로 큰 파일에서도 부하를 줄인다.
-import { parseFileRef, type ReplyFileEntry, type ReplyFileTextResponse } from "../shared/reply-files.ts";
+import { parseFileRef, type ReplyFileEntry, type ReplyFiles, type ReplyFileTextResponse } from "../shared/reply-files.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get, headers, parseErrorBody } from "./api.ts";
-import { h, icon, prose } from "./dom.ts";
+import { h, icon, prose, type ProseOptions } from "./dom.ts";
 import { fileSize } from "./format.ts";
 import { createHighlightState, fillHighlightedLine, formatJson, langOfExt, parseDelimited, type HighlightLang, type HighlightState } from "./highlight.ts";
 import { t } from "./i18n.ts";
@@ -22,8 +22,8 @@ const FULL_REPLY_CACHE_MAX = 16;
 /** 에이전트·잘린 응답별 전문 캐시 총 문자 수 상한(2M자 ≈ 4MB UTF-16). */
 const FULL_REPLY_CACHE_CHARS = 2 * 1024 * 1024;
 
-const replyFilesCache = new Map<string, ReplyFileEntry[]>();
-const replyFilesInFlight = new Map<string, Promise<ReplyFileEntry[]>>();
+const replyFilesCache = new Map<string, ReplyFiles>();
+const replyFilesInFlight = new Map<string, Promise<ReplyFiles>>();
 const fullReplyCache = new Map<string, string>();
 let fullReplyCacheChars = 0;
 const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
@@ -95,10 +95,10 @@ export function ensureFullReply(agentId: string, clippedReply: string): Promise<
   return req;
 }
 
-function rememberReplyFiles(agentId: string, reply: string, files: ReplyFileEntry[]): void {
+function rememberReplyFiles(agentId: string, reply: string, found: ReplyFiles): void {
   const key = replyCacheKey(agentId, reply);
   replyFilesCache.delete(key);
-  replyFilesCache.set(key, files);
+  replyFilesCache.set(key, found);
   if (replyFilesCache.size > REPLY_FILES_CACHE_MAX) {
     const oldest = replyFilesCache.keys().next().value;
     if (oldest !== undefined) replyFilesCache.delete(oldest);
@@ -106,31 +106,39 @@ function rememberReplyFiles(agentId: string, reply: string, files: ReplyFileEntr
 }
 
 /** 이미 서버 검증을 마친 마지막 응답 파일 목록 캐시 조회(없으면 undefined). */
-export function getCachedReplyFiles(agentId: string, reply: string): ReplyFileEntry[] | undefined {
+export function getCachedReplyFiles(agentId: string, reply: string): ReplyFiles | undefined {
   if (!agentId || !reply) return undefined;
   return replyFilesCache.get(replyCacheKey(agentId, reply));
 }
 
 /** 마지막 응답의 실존·허용 파일 목록을 1회만 조회해 캐시한다(동시 요청 중복 제거). */
-export function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFileEntry[]> {
-  if (!agentId || !reply) return Promise.resolve([]);
+export function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFiles> {
+  if (!agentId || !reply) return Promise.resolve({ files: [] });
   const key = replyCacheKey(agentId, reply);
   const cached = replyFilesCache.get(key);
   if (cached !== undefined) return Promise.resolve(cached);
   const pending = replyFilesInFlight.get(key);
   if (pending) return pending;
-  const req = get<{ files: ReplyFileEntry[] }>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`)
-    .then((res) => {
-      const files = res.files ?? [];
-      rememberReplyFiles(agentId, reply, files);
-      return files;
+  const req = get<ReplyFiles>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`)
+    .then((found) => {
+      rememberReplyFiles(agentId, reply, found);
+      return found;
     })
-    .catch(() => [] as ReplyFileEntry[])
+    .catch((): ReplyFiles => ({ files: [] }))
     .finally(() => {
       replyFilesInFlight.delete(key);
     });
   replyFilesInFlight.set(key, req);
   return req;
+}
+
+/** 미리 볼 수 있는 파일들. 변경에만 있는 것(지운 파일)은 뺀다. */
+export const viewable = (found: ReplyFiles): ReplyFileEntry[] => found.files.filter((f) => !f.gone);
+
+/** 응답 글을 그릴 때 넘길 것: 눌러서 열 파일과 이 변경이 더한 줄. */
+export function replyLinks(found: ReplyFiles | undefined): ProseOptions | undefined {
+  if (!found || found.files.length === 0) return undefined;
+  return { files: new Map(found.files.map((f) => [f.path, { diff: f.diff, gone: f.gone, mr: found.mr }])), ...(found.added ? { added: new Set(found.added) } : {}) };
 }
 
 interface CodeStream {
@@ -157,6 +165,8 @@ export class FilePreviewModal {
   private agentId = "";
   private agentTitle = "";
   private files: ReplyFileEntry[] = [];
+  /** 파일들이 세션이 읽고 있는 MR 의 것이면 그 번호. */
+  private mr: number | undefined;
   private activePath = "";
   private activeText: string | undefined;
   private activeFormatted: string | undefined;
@@ -184,22 +194,21 @@ export class FilePreviewModal {
     this.openShell(agent, "");
     const cached = agent.lastReply ? getCachedReplyFiles(agent.id, agent.lastReply) : undefined;
     if (cached !== undefined) {
-      this.files = cached;
-      this.renderStrip();
-      if (cached.length === 0) this.renderMessage(t("미리 볼 수 있는 파일이 없습니다."));
-      else void this.loadFile(agent.id, cached[0]!.path);
+      this.take(cached);
+      if (this.files.length === 0) this.renderMessage(t("미리 볼 수 있는 파일이 없습니다."));
+      else void this.loadFile(agent.id, this.files[0]!.path);
       return;
     }
     void this.fetchList(agent.id, true, agent.lastReply);
   }
 
-  /** 본문의 파일 경로 클릭: 해당 파일을 즉시 열고, 캐시된 목록이 있으면 바로 탭을 붙인다. */
-  openFile(agent: AgentView, rawPath: string): void {
+  /** 본문의 파일 경로 클릭: 해당 파일을 즉시 열고, 캐시된 목록이 있으면 바로 탭을 붙인다. mr 은 그 파일을 찾은 MR 이다. */
+  openFile(agent: AgentView, rawPath: string, mr?: number): void {
     this.openShell(agent, rawPath);
+    this.mr = mr;
     const cached = agent.lastReply ? getCachedReplyFiles(agent.id, agent.lastReply) : undefined;
     if (cached !== undefined) {
-      this.files = cached;
-      this.renderStrip();
+      this.take(cached);
       void this.loadFile(agent.id, rawPath);
       return;
     }
@@ -211,12 +220,19 @@ export class FilePreviewModal {
     this.dlg?.close();
   }
 
+  private take(found: ReplyFiles): void {
+    this.files = viewable(found);
+    this.mr = found.mr;
+    this.renderStrip();
+  }
+
   private openShell(agent: AgentView, initialPath: string): void {
     this.dlg?.close();
     this.abortLoad();
     this.agentId = agent.id;
     this.agentTitle = agent.title;
     this.files = [];
+    this.mr = undefined;
     this.activePath = initialPath;
     this.activeText = undefined;
     this.activeFormatted = undefined;
@@ -320,11 +336,10 @@ export class FilePreviewModal {
 
   private async fetchList(agentId: string, openFirst: boolean, reply?: string): Promise<void> {
     try {
-      const res = await get<{ files: ReplyFileEntry[] }>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`);
+      const found = await get<ReplyFiles>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`);
       if (!this.dlg || this.agentId !== agentId) return;
-      this.files = res.files ?? [];
-      if (reply) rememberReplyFiles(agentId, reply, this.files);
-      this.renderStrip();
+      if (reply) rememberReplyFiles(agentId, reply, found);
+      this.take(found);
       if (openFirst) {
         if (this.files.length === 0) {
           this.renderMessage(t("미리 볼 수 있는 파일이 없습니다."));
@@ -441,7 +456,7 @@ export class FilePreviewModal {
 
     let res: Response;
     try {
-      res = await fetch(`/api/reply-file?agent=${encodeURIComponent(agentId)}&path=${encodeURIComponent(rawPath)}`, {
+      res = await fetch(`/api/reply-file?agent=${encodeURIComponent(agentId)}&path=${encodeURIComponent(rawPath)}&mr=${this.mr ?? 0}`, {
         headers: headers(),
         signal: controller.signal,
       });
@@ -513,7 +528,7 @@ export class FilePreviewModal {
     if (this.titleEl) this.titleEl.textContent = data.name;
     if (this.subEl) {
       const loc = data.line ? `${data.rel}:${data.line}` : data.anchor ? `${data.rel}${data.anchor}` : data.rel;
-      this.subEl.textContent = `${loc} · ${fileSize(data.size)}`;
+      this.subEl.textContent = [loc, data.of, fileSize(data.size)].filter(Boolean).join(" · ");
     }
     this.syncNavState();
 

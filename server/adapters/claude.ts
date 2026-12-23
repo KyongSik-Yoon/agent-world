@@ -307,6 +307,7 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
   }
   const message = row.message;
   if (!isRecord(message)) return;
+  s.cwd = str(row.cwd) ?? s.cwd;
   // 백그라운드 일의 알림처럼 Claude 가 넣은 사용자 행에는 출처가 붙는다(origin.kind: task-notification·plugin·auto-continuation).
   // 지시로 치는 것은 사람(human)과 다른 세션이 보낸 것(peer)뿐이다.
   const kind = isRecord(row.origin) ? row.origin.kind : undefined;

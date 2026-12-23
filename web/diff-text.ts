@@ -1,5 +1,6 @@
 // 변경 읽기 창(diff.ts)의 계산 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
-import type { Away, DiffFile, DiffHunk, Landed } from "../shared/diff.ts";
+import type { Away, DiffFile, DiffHunk, Landed, Review } from "../shared/diff.ts";
+import { extractReplyFiles, pathIn } from "../shared/reply-files.ts";
 import { composeWithLeadingSlash } from "../shared/slash.ts";
 
 export type RowKind = "ctx" | "add" | "del";
@@ -298,7 +299,7 @@ function block(note: DiffNote): string {
 }
 
 /** 줄 댓글과 덧붙인 말을 에이전트에게 보낼 지시로 엮는다. 덧붙인 말이 `/스킬` 로 시작하면 그것을 맨 앞에 둔다. */
-export function composeDiffPrompt(head: string, about: { branch?: string; base: string; mr?: string; landed?: Landed; away?: Away }, notes: readonly DiffNote[], extra: string): string {
+export function composeDiffPrompt(head: string, about: { branch?: string; base: string; mr?: string; landed?: Landed; away?: Away; review?: Review }, notes: readonly DiffNote[], extra: string): string {
   const wish = extra.trim();
   const of = about.branch ? `branch ${about.branch}` : "HEAD";
   const mr = about.mr ? ` (${about.mr})` : "";
@@ -306,7 +307,8 @@ export function composeDiffPrompt(head: string, about: { branch?: string; base: 
   const said = notes.filter((n) => n.mr);
   const code = notes.filter((n) => !n.mr);
   // 폴더에 꺼내 둔 코드와 다른 코드에 단 댓글이다. 어느 브랜치인지 못 박지 않으면 지금 브랜치에서 고친다.
-  const elsewhere = about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit ${code.length ? "these lines" : "the code"} on ${of}.` : "";
+  const { review: r } = about;
+  const elsewhere = r ? ` This is not what is checked out${r.here ? ` (the folder is on branch ${r.here})` : ""}: read these files from commit ${r.at}, for example with git show ${r.at}:<path>, and leave the folder's branch alone.` : about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit ${code.length ? "these lines" : "the code"} on ${of}.` : "";
   const parts = [head];
   // MR 에 달린 댓글로 알고 거기에 답을 남기지 않게, 여기에만 있는 말이라고 못 박는다.
   if (said.length) parts.push(`Comments on the description of ${[...new Set(said.map((n) => n.mr))].join(", ")} (${of} into ${about.base}).${code.length ? "" : elsewhere} They exist only here, not on the ${said[0]!.mr!.split(" ")[0]}: answer here and post nothing there. Each quotes the Markdown source as I saw it: line number, text.`, ...said.map(block));
@@ -348,4 +350,16 @@ export function codeLink(href: string, files: readonly DiffFile[]): { file: numb
     if (path.endsWith(`/${f.path}`) && (file < 0 || f.path.length > files[file]!.path.length)) file = i;
   });
   return file < 0 ? undefined : { file, n: num(/^L(\d+)/.exec(hash)?.[1]) };
+}
+
+/** 설명에 이름만 적은 파일(`Foo.kt:42`)이 이 변경의 어느 파일인지. 같은 이름이 여럿이면 알 수 없는 것이라 뺀다. */
+export function filesIn(text: string, files: readonly DiffFile[]): Map<string, { diff: string; gone: true }> {
+  const names = files.map((f) => f.path);
+  const out = new Map<string, { diff: string; gone: true }>();
+  for (const { path } of extractReplyFiles(text)) {
+    const at = pathIn(path, names, []);
+    // 여기서 여는 것은 옆 칸의 코드뿐이다(gone: 미리 볼 파일은 없다).
+    if (at) out.set(path, { diff: at, gone: true });
+  }
+  return out;
 }

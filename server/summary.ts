@@ -2,9 +2,10 @@
 import { open } from "node:fs/promises";
 import { basename } from "node:path";
 
-import { matchesActivityFilter, type ActivityFilter, type ActivityPage, type ActivityPageItem } from "../shared/activity.ts";
+import { matchesActivityFilter, toolCategory, type ActivityFilter, type ActivityPage, type ActivityPageItem } from "../shared/activity.ts";
 import type { Activity, ActivityKind, AskQuestion, PendingRequest } from "../shared/types.ts";
 import type { DocMark } from "./doc.ts";
+import { type MrMark, noteMr } from "./mr-mark.ts";
 import type { ReviewMark } from "./review.ts";
 import { isLineStart, type LogReader, readLineAt, readRangeFrom } from "./tail.ts";
 
@@ -88,6 +89,14 @@ export interface LogSummary {
    */
   doc?: DocMark;
   docCalls?: Map<string, DocMark>;
+  /**
+   * 이 세션이 읽은 마지막 MR·PR, 제목이나 상태만 본 마지막 것, 번호 없이 MR 리뷰를 불러 아직 어느 것인지 모르는지(server/mr-mark.ts),
+   * 이 세션이 마지막으로 파일을 고친 시각.
+   */
+  mr?: MrMark;
+  mrSeen?: MrMark;
+  mrAsked?: boolean;
+  editedAt?: string;
   /** 이 세션에 desk-look 이 붙었다고 알리는 행을 봤다. */
   deskLook?: boolean;
   /** 로그의 마지막 사건이 컴팩션(대화 요약)이다 — 그 뒤로 지시도 응답도 없었다. */
@@ -234,6 +243,8 @@ export function pushActivity(s: LogSummary, kind: ActivityKind, name: string, te
     s.capture.text = kind === "tool" ? fullToolInput(input ?? text) : clip(text, MAX_DETAIL_CHARS);
     s.capture.at = at;
   }
+  if (kind === "tool" && toolCategory(name) === "edit") s.editedAt = at;
+  noteMr(s, kind, text, input, at);
   // 생각은 내용이 로그에 남지 않아 "지금 생각 중"이라는 현재 상태(말풍선)로만 쓸모가 있다. 다음 활동이 오면
   // 자리를 넘겨, 활동 로그의 칸을 내용 없는 "생각 중…"이 차지하지 않게 한다.
   if (s.recent[s.recent.length - 1]?.kind === "thinking") s.recent.pop();

@@ -1,6 +1,6 @@
 // 화면 조각들이 함께 쓰는 작은 DOM 도구.
-import { type CodeBox, type CodeFile, FENCE, codeToCopy, fenceEnd, takeCode } from "../shared/code-box.ts";
-import { parseFileRef } from "../shared/file-ref.ts";
+import { type CodeBox, type CodeFile, FENCE, codeToCopy, fenceEnd, firstLine, takeCode } from "../shared/code-box.ts";
+import { type ReplyFileRef, parseFileRef } from "../shared/file-ref.ts";
 import type { AgentStatus } from "../shared/types.ts";
 import { codeLang, codeRows } from "./code-rows.ts";
 import { t } from "./i18n.ts";
@@ -133,16 +133,52 @@ function anchor(target: Node, href: string, label: string): void {
   else inline(a, label);
 }
 
-export type FileLinkFilter = boolean | ReadonlySet<string>;
+/** 글에 적힌 이름으로 열 수 있는 파일. */
+export interface FileLink {
+  /** 변경 읽기 창이 보일 변경에 든 파일이면 거기서의 경로. */
+  diff?: string;
+  /** 변경에만 있고 미리 볼 파일은 없다. */
+  gone?: boolean;
+  /** 그 변경이 세션이 읽고 있는 MR 의 것이면 그 번호. */
+  mr?: number;
+}
 
-function allowsFileLink(fileLinks: FileLinkFilter, path: string): boolean {
-  if (fileLinks === true) return true;
-  if (fileLinks === false) return false;
-  return fileLinks.has(path);
+export interface ProseOptions {
+  /** 눌러서 열 수 있는 파일들(적힌 경로 → 그 파일). 없으면 이름은 글자로만 둔다. */
+  files?: ReadonlyMap<string, FileLink>;
+  /** 옮겨 적은 코드에서 변경이 더한 줄들(글의 줄 번호, 1부터) — 변경 읽기 창처럼 칠한다. */
+  added?: ReadonlySet<number>;
+  /** 이 글의 첫 줄이 통째로 본 글의 몇째 줄인지(0부터). 접는 글이나 인용의 안쪽을 그릴 때 쓴다. */
+  from?: number;
+}
+
+type Files = ProseOptions["files"];
+
+/**
+ * 글에 적힌 파일을 여는 단추. 열 수 없는 파일이면 undefined. 바뀐 코드는 변경 읽기 창의 그 줄로, 그 밖의 것과 문서·그림은 미리보기로
+ * 간다(main.ts). line 은 이름에 줄이 적혀 있지 않을 때 갈 줄이다.
+ */
+function fileButton(ref: ReplyFileRef, files: Files, cls: string, line: number | undefined, ...inner: Child[]): HTMLElement | undefined {
+  const link = files?.get(ref.path);
+  if (!link) return undefined;
+  const at = ref.line ?? (ref.anchor ? undefined : line);
+  const diff = ref.kind === "text" || at !== undefined || link.gone ? link.diff : undefined;
+  return h(
+    "button",
+    {
+      class: cls,
+      type: "button",
+      "data-file-path": at === undefined || ref.line !== undefined ? ref.raw : `${ref.path}:${at}`,
+      title: diff ? t("눌러서 바뀐 코드 보기") : t("눌러서 파일 미리보기"),
+      ...(diff ? { "data-diff": diff } : {}),
+      ...(link.mr === undefined ? {} : { "data-mr": String(link.mr) }),
+    },
+    ...inner,
+  );
 }
 
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
-function inline(target: Node, text: string, fileLinks: FileLinkFilter = false): void {
+function inline(target: Node, text: string, files?: Files): void {
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     let token = m[0];
@@ -150,26 +186,20 @@ function inline(target: Node, text: string, fileLinks: FileLinkFilter = false): 
     last = m.index + token.length;
     if (token.startsWith("`")) {
       const inner = token.slice(1, -1);
-      const ref = fileLinks !== false ? parseFileRef(inner) : null;
-      if (ref && allowsFileLink(fileLinks, ref.path)) {
-        target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, inner)));
-      } else {
-        target.appendChild(h("code", {}, inner));
-      }
-    } else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2), fileLinks);
-    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2), fileLinks);
-    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), fileLinks);
+      const ref = files && parseFileRef(inner);
+      const code = h("code", {}, inner);
+      target.appendChild((ref && fileButton(ref, files, "file-ref", undefined, code)) || code);
+    } else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2), files);
+    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2), files);
+    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), files);
     else if (token.startsWith("[")) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
-      // 로컬 파일 링크는 fileLinks 가 허용한 경로만 미리보기 단추로, 아니면 이름만 코드로 보여 준다.
+      // 로컬 파일 링크는 열 수 있는 파일만 단추로, 아니면 이름만 코드로 보여 준다.
       if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!);
       else {
-        const ref = fileLinks !== false ? parseFileRef(link[2]!) : null;
-        if (ref && allowsFileLink(fileLinks, ref.path)) {
-          target.appendChild(h("button", { class: "file-ref", type: "button", "data-file-path": ref.raw, title: t("눌러서 파일 미리보기") }, h("code", {}, link[1]!)));
-        } else {
-          target.appendChild(h("code", {}, link[1]!));
-        }
+        const ref = files && parseFileRef(link[2]!);
+        const code = h("code", {}, link[1]!);
+        target.appendChild((ref && fileButton(ref, files, "file-ref", undefined, code)) || code);
       }
     } else if (token.startsWith("<")) {
       const tag = /^<([a-z]+)/.exec(token)![1]!;
@@ -182,8 +212,8 @@ function inline(target: Node, text: string, fileLinks: FileLinkFilter = false): 
         const href = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(token.slice(0, open));
         const url = (href?.[1] ?? href?.[2] ?? "").trim();
         if (/^https?:\/\//.test(url)) anchor(target, url, body);
-        else inline(target, body, fileLinks);
-      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body, fileLinks);
+        else inline(target, body, files);
+      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body, files);
     } else {
       // 맨 주소. 문장 끝의 구두점은 주소에 넣지 않는다.
       const tail = /[.,;:!?]+$/.exec(token)?.[0] ?? "";
@@ -223,16 +253,11 @@ const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const DETAILS = /^\s*<details(\s[^<>]*)?>/i;
 const SUMMARY = /^\s*<summary(?:\s[^<>]*)?>([\s\S]*?)<\/summary>/i;
 
-/** 코드 상자가 가리키는 파일의 이름. 서버가 있다고 한 파일이면 눌러서 연다. */
-function fileName(file: CodeFile, fileLinks: FileLinkFilter): HTMLElement {
+/** 코드 상자가 가리키는 파일의 이름. 열 수 있는 파일이면 누르는 단추다 — 이름에 줄이 없으면 옮겨 적은 첫 줄(line)로 간다. */
+function fileName(file: CodeFile, files: Files, line: number | undefined): HTMLElement {
   const cut = file.path.lastIndexOf("/") + 1;
-  const link = allowsFileLink(fileLinks, file.path);
-  return h(
-    link ? "button" : "span",
-    { class: link ? "code-file file-ref" : "code-file", title: link ? t("눌러서 파일 미리보기") : file.path, ...(link ? { type: "button", "data-file-path": file.raw } : {}) },
-    cut > 0 ? h("span", { class: "dir" }, h("bdi", {}, file.path.slice(0, cut))) : null,
-    h("b", {}, file.name),
-  );
+  const inner = [cut > 0 ? h("span", { class: "dir" }, h("bdi", {}, file.path.slice(0, cut))) : null, h("b", {}, file.name)];
+  return fileButton(file, files, "code-file file-ref", line, ...inner) ?? h("span", { class: "code-file", title: file.path }, ...inner);
 }
 
 /** 상자마다 복사할 글. 화면에는 번호를 떼고 줄마다 나눠 그려 두어, 그린 것을 도로 긁어서는 줄바꿈이 살지 않는다. */
@@ -246,15 +271,15 @@ export function codeCopyOf(btn: Element): string | undefined {
  * 코드 상자. 코드로 알아본 것은 변경 읽기 창의 코드처럼 줄마다 그린다(번호 칸, 구문 색, 더함·뺌). 출력이나 나무 그림은 칸을 맞춰
  * 적은 글이라 적힌 그대로 두고 옆으로 민다. 누르는 일(복사, 파일 열기)은 main.ts 가 한 곳에서 받는다.
  */
-function codeBox(box: CodeBox, code: readonly string[], fileLinks: FileLinkFilter): { el: HTMLElement; rows: Array<{ el: HTMLElement; at: number }> } {
+function codeBox(box: CodeBox, code: readonly string[], files: Files): { el: HTMLElement; rows: Array<{ el: HTMLElement; at: number }> } {
   const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사"), "aria-pressed": "false" }, icon("copy"));
   const { file } = box;
   const lang = codeLang(box);
-  const drawn = lang === undefined ? [] : codeRows(box, lang, (f) => fileName(f, fileLinks));
+  const drawn = lang === undefined ? [] : codeRows(box, lang, (f, line) => fileName(f, files, line));
   const plain = drawn.length === 0;
   // 파일 이름을 떼어 냈으면 머리에 적는다. 줄로 그리지 않는 상자의 글은 손대지 않는다 — 머리에 또 적지도 않는다.
   const named = file !== undefined && (file.at === undefined || !plain);
-  const title = named ? [fileName(file, fileLinks), file.rest ? h("span", { class: "code-say" }, file.rest) : null] : [h("span", { class: "code-lang" }, box.tag)];
+  const title = named ? [fileName(file, files, firstLine(box.rows)), file.rest ? h("span", { class: "code-say" }, file.rest) : null] : [h("span", { class: "code-lang" }, box.tag)];
   const head = named || box.tag ? h("div", { class: "code-head" }, ...title, copy) : null;
   const pre = h("pre", {}, h("code", {}, ...(plain ? [code.join("\n")] : drawn.map((d) => d.el))));
   const signed = drawn.some(({ row }) => row.k === "add" || row.k === "del");
@@ -294,15 +319,18 @@ function detailsEnd(lines: readonly string[], from: number): { line: number; at:
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄, 접는 글(`<details>`).
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
-export function prose(text: string, base?: number, options?: { fileLinks?: FileLinkFilter }): DocumentFragment {
-  const fileLinks: FileLinkFilter = options?.fileLinks ?? false;
+export function prose(text: string, base?: number, options?: ProseOptions): DocumentFragment {
+  const { files, added } = options ?? {};
+  const from = options?.from ?? 0;
+  // 접는 글과 인용의 안쪽은 같은 글의 n 째 줄부터다.
+  const inside = (body: string, n: number): DocumentFragment => prose(body, base === undefined ? undefined : base + n, { ...options, from: from + n });
   const frag = document.createDocumentFragment();
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
   // base 를 주면 블록마다 원문 줄 범위(1부터, 끝 포함)를 data-l·data-e 로 적는다 — 읽기 창이 그린 글에서 바로 줄 댓글을 단다.
-  const tag = <T extends HTMLElement>(el: T, from: number, to: number): T => {
+  const tag = <T extends HTMLElement>(el: T, first: number, to: number): T => {
     if (base !== undefined) {
-      el.dataset.l = String(base + from + 1);
+      el.dataset.l = String(base + first + 1);
       el.dataset.e = String(base + Math.min(to, lines.length - 1) + 1);
     }
     return el;
@@ -321,10 +349,14 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
     if (code) {
       const start = i;
       i = code.next;
-      const { el, rows } = codeBox(code.box, code.code, fileLinks);
+      const { el, rows } = codeBox(code.box, code.code, files);
       // 줄마다 그린 상자는 줄 하나가 댓글의 단위다. 울타리 사이의 첫 줄(at 0)은 울타리 다음 줄이다.
       if (rows.length > 0) for (const { el: row, at } of rows) tag(row, start + 1 + at, start + 1 + at);
       else tag(el, start, i - 1);
+      // 색과 부호만 입힌다. 옮겨 적은 글에는 부호가 없으므로 복사한 글에도 넣지 않는다.
+      const now = added ? rows.filter(({ at }) => added.has(from + start + at + 2)) : [];
+      for (const { el: row } of now) row.className = "df-row add";
+      if (now.length > 0) el.className += " signs";
       frag.append(el);
       continue;
     }
@@ -343,10 +375,10 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
         const lead = sum ? sum[0].slice(0, sum[0].search(/\S/)).split("\n").length - 1 : 0;
         const last = start + (sum ? sum[0].split("\n").length - 1 : 0);
         const name = h("span");
-        inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), fileLinks);
+        inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), files);
         const first = /\sopen\b/i.test(open[1] ?? "");
         const el = h("details", (turned.get(src) ?? first) ? { open: "" } : {});
-        el.append(tag(h("summary", {}, icon("chevron"), name), start + lead, last), prose(src.slice(sum?.[0].length ?? 0), base === undefined ? undefined : base + last, options));
+        el.append(tag(h("summary", {}, icon("chevron"), name), start + lead, last), inside(src.slice(sum?.[0].length ?? 0), last));
         el.addEventListener("toggle", () => {
           if (el.open === first) turned.delete(src);
           else turned.set(src, el.open);
@@ -364,7 +396,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
     if (heading) {
       const el = h("div", { class: `h h${Math.min(heading[1]!.length, 3)}` });
-      inline(el, heading[2]!, fileLinks);
+      inline(el, heading[2]!, files);
       frag.append(tag(el, i, i));
       i += 1;
       continue;
@@ -383,7 +415,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
         const tr = h("tr");
         texts.forEach((t, col) => {
           const cell = h(tag, aligns[col] ? { style: `text-align:${aligns[col]}` } : {});
-          inline(cell, t, fileLinks);
+          inline(cell, t, files);
           tr.append(cell);
         });
         return tr;
@@ -409,7 +441,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
           const top = stack[stack.length - 1];
           if (!cur.trim() || !top?.item || !/^\s/.test(cur) || startsBlock(cur, lines[i + 1])) break;
           top.item.append("\n");
-          inline(top.item, cur.trim(), fileLinks);
+          inline(top.item, cur.trim(), files);
           tag(top.item, Number(top.item.dataset.l) - (base ?? 0) - 1, i);
           i += 1;
           continue;
@@ -427,7 +459,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
         const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]!);
         top.item = tag(h("li", task ? { class: "task" } : {}), i, i);
         if (task) top.item.append(h("input", { type: "checkbox", tabindex: "-1", "aria-readonly": "true", ...(task[1] === " " ? {} : { checked: "" }) }));
-        inline(top.item, task ? task[2]! : m[3]!, fileLinks);
+        inline(top.item, task ? task[2]! : m[3]!, files);
         top.list.append(top.item);
         i += 1;
       }
@@ -438,7 +470,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
       const body: string[] = [];
       const start = i;
       while (i < lines.length && /^\s*>/.test(lines[i]!)) body.push(lines[i++]!.replace(/^\s*>\s?/, ""));
-      frag.append(h("blockquote", {}, prose(body.join("\n"), base === undefined ? undefined : base + start, options)));
+      frag.append(h("blockquote", {}, inside(body.join("\n"), start)));
       continue;
     }
 
@@ -447,7 +479,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
     i += 1;
     while (i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!, lines[i + 1])) para.push(lines[i++]!);
     const p = h("p");
-    inline(p, para.join("\n"), fileLinks);
+    inline(p, para.join("\n"), files);
     frag.append(tag(p, start, i - 1));
   }
   return frag;

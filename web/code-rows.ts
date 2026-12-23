@@ -1,7 +1,7 @@
 // 코드의 줄을 그린다 — 변경 읽기 창(diff.ts)과 응답 글의 코드 상자(dom.ts 의 prose)가 같은 줄을 쓴다.
 //
 // 줄 번호는 글로 넣지 않고 data-o·data-n 에만 적는다(CSS 가 그린다). 끌어서 복사할 때 코드만 딸려 오게.
-import type { CodeBox, CodeFile, CodeRow } from "../shared/code-box.ts";
+import { type CodeBox, type CodeFile, type CodeRow, firstLine } from "../shared/code-box.ts";
 import { type Row, indentOf, markChanges, opensInComment } from "./diff-text.ts";
 import { type HighlightLang, type HighlightState, createHighlightState, langOfExt, langOfTag, tokenizeLine } from "./highlight.ts";
 
@@ -85,8 +85,8 @@ export function codeLang(box: CodeBox): HighlightLang | undefined {
 
 const isCode = (r: CodeRow): boolean => r.k === "ctx" || r.k === "add" || r.k === "del";
 
-/** 코드 상자의 줄들. 한 상자에 여러 파일을 이어 적었으면 갈리는 자리에 name 이 준 이름을 놓는다. */
-export function codeRows(box: CodeBox, start: HighlightLang, name: (file: CodeFile) => HTMLElement): Array<{ el: HTMLElement; row: CodeRow }> {
+/** 코드 상자의 줄들. 한 상자에 여러 파일을 이어 적었으면 갈리는 자리에 name 이 준 이름을 놓는다(line 은 그 아래 첫 줄의 번호). */
+export function codeRows(box: CodeBox, start: HighlightLang, name: (file: CodeFile, line: number | undefined) => HTMLElement): Array<{ el: HTMLElement; row: CodeRow }> {
   const { rows } = box;
   markChanges(rows);
   const olds = createHighlightState();
@@ -100,7 +100,7 @@ export function codeRows(box: CodeBox, start: HighlightLang, name: (file: CodeFi
     const prev = rows[i - 1];
     if (row.k === "file") {
       lang = langOfFile(row.file) || start;
-      el.append(name(row.file!));
+      el.append(name(row.file!, firstLine(rows, i + 1)));
     } else if (!isCode(row)) {
       // 토막의 첫머리. 어느 함수인지 적혀 있지 않으면 건너뛰었다는 표시만 하고, 맨 앞이면 그것도 두지 않는다.
       if (row.k === "hunk" && !row.t && !prev) continue;

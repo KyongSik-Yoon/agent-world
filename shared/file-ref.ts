@@ -39,7 +39,8 @@ const EXTENSIONLESS_NAMES = new Set([
 ]);
 
 const MAX_TOKEN_LEN = 500;
-const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+/** 주소의 앞머리(`mailto:`, `file:`). 뒤가 숫자면 줄 번호를 붙인 이름이다(`Foo.kt:42`). */
+const SCHEME = /^[a-z][a-z0-9+.-]*:(?!L?\d)/i;
 const FORBIDDEN_CHARS = /[\0\r\n<>|*?`"'$;&=(){}\[\]]/;
 
 function kindOfExt(ext: string): Exclude<ReplyFileKind, "binary"> | null {
