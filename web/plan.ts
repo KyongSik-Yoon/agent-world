@@ -25,7 +25,7 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, noteEditor, notePlacer, noteRow, rangeOf } from "./line-notes.ts";
+import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, rangeOf, tucked, unfold } from "./line-notes.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -281,6 +281,8 @@ export class PlanReader {
         }
         this.cur = line;
         this.paintCursor();
+        // 누른 제목이 초점을 쥐고 있으면 J/K 로 옮긴 뒤의 Enter 도 그 제목을 여닫는다.
+        if (el.tagName === "SUMMARY") body.focus({ preventScroll: true });
       });
       // 블록을 더블클릭하면 선택된 단어 드래그를 비우고 곧바로 댓글 입력 칸을 연다. 다중 선택 범위 안이면 범위를 유지한다.
       body.addEventListener("dblclick", (e) => {
@@ -554,6 +556,7 @@ export class PlanReader {
     this.ui?.lineBtn.setAttribute("aria-pressed", String(this.lines));
     this.render(false);
     const now = line !== undefined ? this.unitEls[this.index(line)] : undefined;
+    if (now) unfold(now);
     if (body && now) body.scrollTop += now.getBoundingClientRect().top - body.getBoundingClientRect().top - dy;
     body?.focus({ preventScroll: true });
   }
@@ -571,7 +574,7 @@ export class PlanReader {
     }
     // Ctrl+C 같은 조합은 그대로 둔다. 글자는 자판 자리(code)로 받는다 — 한글 상태에서도 같은 키다.
     if (mod || e.altKey || this.locked) return;
-    const button = target.matches("button");
+    const button = target.matches("button, summary");
     switch (e.code) {
       case "KeyJ":
         this.move(1, e.shiftKey);
@@ -585,11 +588,14 @@ export class PlanReader {
         if (!this.lines) return;
         this.move(e.code === "ArrowDown" ? 1 : -1, e.shiftKey);
         break;
-      case "Enter":
-        // 단추 위의 Enter 는 그 단추의 것이다. 커서가 보일 때만 연다.
-        if (button || this.cur === undefined || !this.visible(this.unitEls[this.index(this.cur)])) return;
-        this.openAtCursor();
+      case "Enter": {
+        // 단추 위의 Enter 는 그 단추의 것이다. 커서가 보일 때만 연다. 접는 글의 제목이면 펴거나 접는다.
+        const el = this.cur === undefined ? undefined : this.unitEls[this.index(this.cur)];
+        if (button || !el || !this.visible(el)) return;
+        if (el.tagName === "SUMMARY") el.click();
+        else this.openAtCursor();
         break;
+      }
       case "KeyC":
         this.openAtCursor();
         break;
@@ -612,7 +618,7 @@ export class PlanReader {
 
   private visible(el: HTMLElement | undefined): boolean {
     const body = this.body;
-    if (!el || !body) return false;
+    if (!el || !body || tucked(el)) return false;
     const box = body.getBoundingClientRect();
     const r = el.getBoundingClientRect();
     return r.bottom > box.top + 4 && r.top < box.bottom - 4;
@@ -628,7 +634,7 @@ export class PlanReader {
     if (!u.length) return;
     const at = this.cur !== undefined ? this.index(this.cur) : -1;
     const fresh = at < 0 || !this.visible(u[at]);
-    const i = fresh ? this.firstVisible() : Math.min(u.length - 1, Math.max(0, at + dir));
+    const i = fresh ? this.firstVisible() : nextShown(u, at, dir);
     if (!extend || fresh) this.anchor = undefined;
     else this.anchor ??= this.cur;
     this.cur = this.unitRanges[i]!.from;

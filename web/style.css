@@ -1806,6 +1806,30 @@ body[data-theme="night"] .spec-top .orch-badge {
 
 .prose hr { border: 0; border-top: 1px solid var(--line); }
 
+/* 접는 글(<details>). 좌우 여백은 고른 블록의 칠이 내미는 폭(10px)과 같다 — 칠이 테두리까지 찬다. */
+.prose details {
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  /* 고른 제목의 칠은 둥근 모서리에서, 항목에 단 댓글의 바탕은 테두리 앞에서 멈추게. */
+  overflow: clip;
+}
+.prose summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 0;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.prose summary::-webkit-details-marker { display: none; }
+.prose summary .ico { flex: none; width: 14px; height: 1.65em; color: var(--ink-3); }
+.prose details[open] > summary .ico { rotate: 90deg; }
+.prose details[open] { padding-bottom: 8px; }
+.prose details > :not(summary) { margin: 0 0 0.65em; }
+.prose details > :last-child { margin-bottom: 0; }
+
 /* 표는 패널 폭에 맞춰 칸 안에서 줄을 바꾼다. 칸이 아주 많을 때만 옆으로 민다. */
 .prose .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
 .prose table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.45; }

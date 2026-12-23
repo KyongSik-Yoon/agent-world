@@ -20,6 +20,7 @@ class FakeEl {
     this.children.push(node);
     return node;
   }
+  addEventListener(): void {}
   get textContent(): string {
     return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
   }
@@ -83,5 +84,50 @@ describe("prose 코드 블록 렌더링", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("prose 접는 글(<details>)", () => {
+  /** 태그와 원문 줄 범위만 남긴 모양. */
+  type Shape = Array<string | Shape>;
+  const shape = (el: FakeEl): Shape =>
+    el.children.flatMap((c): Shape => {
+      if (typeof c === "string") return [];
+      if (c.tagName === "#FRAGMENT") return shape(c);
+      const at = c.dataset.l ? `:${c.dataset.l}-${c.dataset.e}` : "";
+      return ["DETAILS", "UL"].includes(c.tagName) ? [[`${c.tagName}${"open" in c.attrs ? " open" : ""}`, ...shape(c)]] : [`${c.tagName}${at} ${c.textContent}`];
+    });
+  const draw = async (...md: string[]): Promise<Shape> => {
+    const restore = installFakeDom();
+    try {
+      const { prose } = await import("./dom.ts");
+      return shape(prose(md.join("\n"), 0) as unknown as FakeEl);
+    } finally {
+      restore();
+    }
+  };
+
+  test("제목과 속의 블록을 그리고 원문 줄 번호를 지킨다", async () => {
+    expect(await draw("앞", "", "<details><summary>재현 <b>조건</b></summary>", "", "- 하나", "- 둘", "", "</details>", "", "## 뒤")).toEqual([
+      "P:1-1 앞",
+      ["DETAILS", "SUMMARY:3-3 재현 조건", ["UL", "LI:5-5 하나", "LI:6-6 둘"]],
+      "DIV:10-10 뒤",
+    ]);
+  });
+
+  test("제목이 다음 줄에 있거나, 한 줄에 다 적었거나, 겹쳐 있어도 읽는다", async () => {
+    expect(await draw("<details open>", "<summary>", "여러 줄", "</summary>", "속", "</details>")).toEqual([["DETAILS open", "SUMMARY:2-4 여러 줄", "P:5-5 속"]]);
+    expect(await draw("<details><summary>가</summary>나</details> 다", "라")).toEqual([["DETAILS", "SUMMARY:1-1 가", "P:1-1 나"], "P:1-2  다\n라"]);
+    expect(await draw("<details><summary>밖</summary>", "<details><summary>안</summary>", "속", "</details>", "</details>", "뒤")).toEqual([
+      ["DETAILS", "SUMMARY:1-1 밖", ["DETAILS", "SUMMARY:2-2 안", "P:3-3 속"]],
+      "P:6-6 뒤",
+    ]);
+  });
+
+  test("코드 속의 태그는 짝으로 세지 않고, 태그를 말하는 문장은 글로 둔다", async () => {
+    expect(await draw("<details><summary>가</summary>", "```", "</details>", "```", "`</details>` 로 닫는다", "</details>")).toEqual([["DETAILS", "SUMMARY:1-1 가", "DIV:2-4 </details>", "P:5-5 </details> 로 닫는다"]]);
+    expect(await draw("<details> 태그를 그린다", "- 항목")).toEqual(["P:1-1 <details> 태그를 그린다", ["UL", "LI:2-2 항목"]]);
+    // 끝이 잘린 글은 끝까지를 속으로 본다.
+    expect(await draw("- 앞", "  <details><summary>가</summary>", "  속")).toEqual([["UL", "LI:1-1 앞"], ["DETAILS", "SUMMARY:2-2 가", "P:3-3   속"]]);
   });
 });

@@ -407,6 +407,7 @@ export const en: Record<string, string> = {
   "복사하지 못했습니다": "Couldn't copy",
   "복사": "Copy",
   "코드 복사": "Copy code",
+  "자세히": "Details",
   "이 코드를 클립보드에 복사합니다": "Copy this code to the clipboard",
   "코드": "Code",
   "이 글을 클립보드에 복사합니다": "Copy this text to the clipboard",

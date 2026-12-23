@@ -50,8 +50,26 @@ export function blockAt(over: Element): HTMLElement | null {
   return over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
 }
 
+/** 접힌 `<details>` 속의 블록인지. 그런 블록은 자리를 재면 엉뚱한 값이 나온다. 제목 줄은 접혀 있어도 보인다. */
+export function tucked(el: HTMLElement): boolean {
+  const from = el.tagName === "SUMMARY" ? el.parentElement?.parentElement : el;
+  return !!from?.closest("details:not([open])");
+}
+
+/** el 이 든 `<details>` 를 모두 편다. */
+export function unfold(el: HTMLElement): void {
+  for (let up = el.closest("details"); up; up = up.parentElement?.closest("details") ?? null) up.open = true;
+}
+
+/** at 에서 dir 쪽으로 보이는 다음 블록의 차례. 접힌 속은 건너뛰고, 더 없으면 제자리다. */
+export function nextShown(units: readonly HTMLElement[], at: number, dir: 1 | -1): number {
+  for (let i = at + dir; units[i]; i += dir) if (!tucked(units[i]!)) return i;
+  return at;
+}
+
 /** 칸 안에서 위에 걸린 첫 블록의 차례. 보이는 것이 없으면 0. */
-export function firstShown(pane: HTMLElement, units: readonly HTMLElement[]): number {
+export function firstShown(pane: HTMLElement, all: readonly HTMLElement[]): number {
+  const units = all.filter((el) => !tucked(el));
   const box = pane.getBoundingClientRect();
   const top = box.top + 4;
   const bottom = box.bottom - 4;
@@ -68,12 +86,12 @@ export function firstShown(pane: HTMLElement, units: readonly HTMLElement[]): nu
       lo = mid + 1;
     }
   }
-  return lo < units.length && hitTop < bottom ? lo : 0;
+  return lo < units.length && hitTop < bottom ? all.indexOf(units[lo]!) : 0;
 }
 
 /**
  * 댓글을 그 줄이 든 블록 밑에 놓는 함수를 만든다. 표의 행 사이에는 끼울 수 없어 표 아래에, 항목은 그 안(딸린 목록 앞)에 둔다.
- * 같은 자리의 것은 놓은 차례대로 잇는다. keep 은 떼지 않고 둔 적는 칸 — 같은 항목의 댓글은 그 위에 온다.
+ * 접힌 글 속이면 그 글을 편다 — 단 댓글이 안 보이면 사라진 줄 안다. 같은 자리의 것은 놓은 차례대로 잇는다. keep 은 떼지 않고 둔 적는 칸 — 같은 항목의 댓글은 그 위에 온다.
  */
 export function notePlacer(units: readonly HTMLElement[], ranges: readonly Range[], keep?: HTMLElement): (line: number, row: HTMLElement) => void {
   const tail = new Map<Element, ChildNode>();
@@ -88,5 +106,6 @@ export function notePlacer(units: readonly HTMLElement[], ranges: readonly Range
     else if (el.tagName === "LI") el.append(row);
     else host.after(row);
     tail.set(host, row);
+    unfold(row);
   };
 }

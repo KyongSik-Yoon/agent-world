@@ -1160,7 +1160,7 @@ export class DiffReader {
         break;
       case "Enter":
         // 단추 위의 Enter 는 그 단추의 것이다. 커서가 보일 때만 연다.
-        if (target.matches("button, a") || !this.canComment) return;
+        if (target.matches("button, a, summary") || !this.canComment) return;
         if (reading) {
           if (!reading.enter()) return;
           break;

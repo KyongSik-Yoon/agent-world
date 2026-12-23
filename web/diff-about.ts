@@ -5,7 +5,7 @@
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
 import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, noteEditor, notePlacer, noteRow, rangeOf } from "./line-notes.ts";
+import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, rangeOf, tucked, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
 
 interface Hooks {
@@ -131,6 +131,8 @@ export class AboutNotes {
       }
       this.cur = rangeOf(block).from;
       this.paint();
+      // 누른 제목이 초점을 쥐고 있으면 J/K 로 옮긴 뒤의 Enter 도 그 제목을 여닫는다.
+      if (block.tagName === "SUMMARY") this.el.focus({ preventScroll: true });
     });
     this.el.addEventListener("dblclick", (e) => {
       const over = e.target as Element;
@@ -146,6 +148,8 @@ export class AboutNotes {
       this.open();
     });
     this.say.addEventListener("click", () => this.open());
+    // 접는 글을 펴고 접으면 그 아래가 밀린다. toggle 은 위로 올라오지 않아 내려갈 때 받는다.
+    this.el.addEventListener("toggle", () => this.placeSay(), true);
   }
 
   private index(line: number): number {
@@ -153,7 +157,7 @@ export class AboutNotes {
   }
 
   private visible(el: HTMLElement | undefined): boolean {
-    if (!el) return false;
+    if (!el || tucked(el)) return false;
     const box = this.el.getBoundingClientRect();
     const r = el.getBoundingClientRect();
     return r.bottom > box.top + 4 && r.top < box.bottom - 4;
@@ -165,7 +169,7 @@ export class AboutNotes {
     if (!u.length) return;
     const at = this.cur === undefined ? -1 : this.index(this.cur);
     const fresh = at < 0 || !this.visible(u[at]);
-    const i = fresh ? firstShown(this.el, u) : Math.min(u.length - 1, Math.max(0, at + dir));
+    const i = fresh ? firstShown(this.el, u) : nextShown(u, at, dir);
     if (!extend || fresh) this.anchor = undefined;
     else this.anchor ??= this.cur;
     this.cur = this.ranges[i]!.from;
@@ -173,10 +177,12 @@ export class AboutNotes {
     this.nearest(u[i]!);
   }
 
-  /** 커서가 보이면 그 자리에 댓글 칸을 연다. 연 것이 없으면 false. */
+  /** 커서가 보이면 그 자리에 댓글 칸을 연다. 접는 글의 제목이면 펴거나 접는다. 한 일이 없으면 false. */
   enter(): boolean {
-    if (this.cur === undefined || !this.visible(this.units[this.index(this.cur)])) return false;
-    this.open();
+    const el = this.cur === undefined ? undefined : this.units[this.index(this.cur)];
+    if (!el || !this.visible(el)) return false;
+    if (el.tagName === "SUMMARY") el.click();
+    else this.open();
     return true;
   }
 
@@ -216,7 +222,7 @@ export class AboutNotes {
 
   private placeSay(): void {
     const end = this.painted.at(-1);
-    this.say.hidden = !end || this.pick !== undefined;
+    this.say.hidden = !end || this.pick !== undefined || tucked(end);
     if (!end || this.say.hidden) return;
     // 항목 안에 든 댓글이나 딸린 목록은 그 항목의 글이 아니다 — 글이 끝나는 곳에 둔다.
     const inner = end.tagName === "LI" ? end.querySelector(":scope > .plan-cmt, :scope > ul, :scope > ol") : null;
@@ -305,6 +311,8 @@ export class AboutNotes {
   /** 단 댓글이 보이게 굴린다. */
   show(note: DiffNote): void {
     const row = this.rowOf.get(note);
-    if (row?.isConnected) this.el.scrollTop += row.getBoundingClientRect().top - (this.el.getBoundingClientRect().top + this.el.clientHeight * 0.4);
+    if (!row?.isConnected) return;
+    unfold(row);
+    this.el.scrollTop += row.getBoundingClientRect().top - (this.el.getBoundingClientRect().top + this.el.clientHeight * 0.4);
   }
 }

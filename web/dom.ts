@@ -219,9 +219,38 @@ function cells(line: string): string[] {
 const TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
 const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
+const fenceEnd = (mark: string): RegExp => new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`);
+const DETAILS = /^\s*<details(\s[^<>]*)?>/i;
+const SUMMARY = /^\s*<summary(?:\s[^<>]*)?>([\s\S]*?)<\/summary>/i;
+
+/** 처음과 다르게 펴거나 접어 둔 `<details>`(원문 → 폄). 글을 다시 그려도 읽던 것이 닫히지 않게 한다. */
+const turned = new Map<string, boolean>();
+
+/** from 줄에서 열린 `<details>` 의 짝을 찾는다. 코드 속의 태그는 세지 않는다. */
+function detailsEnd(lines: readonly string[], from: number): { line: number; at: number; end: number } | undefined {
+  let depth = 0;
+  let fence: RegExp | undefined;
+  for (let n = from; n < lines.length; n += 1) {
+    const line = lines[n]!;
+    if (fence) {
+      if (fence.test(line)) fence = undefined;
+      continue;
+    }
+    const mark = FENCE.exec(line)?.[1];
+    if (mark) {
+      fence = fenceEnd(mark);
+      continue;
+    }
+    for (const m of line.replace(/`[^`]*`/g, (code) => " ".repeat(code.length)).matchAll(/<(\/?)details(?:\s[^<>]*)?>/gi)) {
+      depth += m[1] ? -1 : 1;
+      if (depth === 0) return { line: n, at: m.index, end: m.index + m[0].length };
+    }
+  }
+  return undefined;
+}
 
 /**
- * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄.
+ * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄, 접는 글(`<details>`).
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
 export function prose(text: string, base?: number, options?: { fileLinks?: FileLinkFilter }): DocumentFragment {
@@ -238,7 +267,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
     return el;
   };
   const startsBlock = (line: string, next: string | undefined): boolean =>
-    FENCE.test(line) || /^#{1,6}\s/.test(line) || LIST_ITEM.test(line) || /^\s*>/.test(line) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line) || (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next));
+    FENCE.test(line) || DETAILS.test(line) || /^#{1,6}\s/.test(line) || LIST_ITEM.test(line) || /^\s*>/.test(line) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line) || (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next));
 
   while (i < lines.length) {
     const line = lines[i]!;
@@ -253,7 +282,7 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
       const start = i;
       const mark = fence[1]!;
       const rawLang = (fence[2] ?? "").replace(/[^\w.+#:/-]/g, "").slice(0, 32);
-      const closeRe = new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`);
+      const closeRe = fenceEnd(mark);
       i += 1;
       while (i < lines.length && !closeRe.test(lines[i]!)) body.push(lines[i++]!);
       if (i < lines.length) i += 1;
@@ -265,6 +294,38 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
         : h("div", { class: "code" }, pre, copy);
       frag.append(tag(box, start, i - 1));
       continue;
+    }
+
+    const open = DETAILS.exec(line);
+    if (open) {
+      const start = i;
+      const end = detailsEnd(lines, start);
+      const part = lines.slice(start, end ? end.line + 1 : undefined);
+      if (end) part.push(part.pop()!.slice(0, end.at));
+      part[0] = part[0]!.slice(open[0].length);
+      const src = part.join("\n");
+      const sum = SUMMARY.exec(src);
+      // 닫는 태그도 제목도 없으면 접는 글이 아니라 태그를 말하는 문장이다 — 아래에서 문단으로 그린다.
+      if (end || sum) {
+        const lead = sum ? sum[0].slice(0, sum[0].search(/\S/)).split("\n").length - 1 : 0;
+        const last = start + (sum ? sum[0].split("\n").length - 1 : 0);
+        const name = h("span");
+        inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), fileLinks);
+        const first = /\sopen\b/i.test(open[1] ?? "");
+        const el = h("details", (turned.get(src) ?? first) ? { open: "" } : {});
+        el.append(tag(h("summary", {}, icon("chevron"), name), start + lead, last), prose(src.slice(sum?.[0].length ?? 0), base === undefined ? undefined : base + last, options));
+        el.addEventListener("toggle", () => {
+          if (el.open === first) turned.delete(src);
+          else turned.set(src, el.open);
+        });
+        frag.append(el);
+        // 닫는 태그 뒤에 이어 쓴 글은 다음 문단이다.
+        const rest = end ? lines[end.line]!.slice(end.end) : "";
+        i = end ? end.line : lines.length;
+        if (rest.trim()) lines[i] = rest;
+        else i += 1;
+        continue;
+      }
     }
 
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
