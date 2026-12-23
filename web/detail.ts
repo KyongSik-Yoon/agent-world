@@ -1000,6 +1000,7 @@ export class DetailPanel {
   private onStage = false;
 
   setCovered(covered: boolean): void {
+    if (covered === this.covered) return;
     this.covered = covered;
     if (covered) this.preview.stop();
     else if (this.snapshot) this.render(this.snapshot, this.selectedId, true);

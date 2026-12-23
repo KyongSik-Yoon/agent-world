@@ -81,7 +81,7 @@ terminal.onConvertedFile = (info) => hud.toast(t("긴 글을 파일로 붙였습
 terminal.onGone = (title) => hud.toast(t("터미널을 닫았습니다"), t("{title} — 이 pane 이 herdr 에서 닫혔습니다.", { title }), "var(--idle)");
 terminal.onToggle = (open) => {
   syncCovered();
-  hud.setCovered(open);
+  syncPanelCovered();
   // 덮인 화면의 애니메이션(일하는 로고, 이름표의 깜빡임)을 멈춘다 — 보이지 않는 움직임이 합성을 초당 수십 장 붙든다.
   document.body.toggleAttribute("data-covered", open);
   syncBack();
@@ -1044,7 +1044,17 @@ function syncDialog(): void {
   if (open === dialogOpen) return;
   dialogOpen = open;
   scene.setDialogOpen(open);
+  syncPanelCovered();
 }
+
+/**
+ * 상태 창이 통째로 덮였는지 알린다 — 터미널 전체 화면이나, 휴대폰에서 화면을 다 쓰는 큰 읽기 대화상자가 떠 있을 때다. 덮인 동안
+ * 미리보기는 받지도 그리지도 않는다. 넓은 화면의 대화상자는 가운데만 덮어 옆의 미리보기가 보이므로 세지 않는다.
+ */
+function syncPanelCovered(): void {
+  hud.setCovered(terminal.isOpen || (dialogOpen && phoneLayout.matches));
+}
+phoneLayout.addEventListener("change", syncPanelCovered);
 
 function onDialogChange(): void {
   syncBack();
