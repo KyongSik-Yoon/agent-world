@@ -37,6 +37,9 @@ describe("parseFileRef", () => {
       line: 42,
     });
 
+    // 범위로 적으면 첫 줄을 가리킨다.
+    for (const at of ["server/index.ts:42-58", "server/index.ts:42~58", "server/index.ts:42,58", "server/index.ts:L42"]) expect(parseFileRef(at)).toMatchObject({ path: "server/index.ts", line: 42 });
+
     expect(parseFileRef("~/dev/project/README.md#L15-L20")).toEqual({
       raw: "~/dev/project/README.md#L15-L20",
       path: "~/dev/project/README.md",

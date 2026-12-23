@@ -36,8 +36,25 @@ const LANG_BY_EXT: Record<string, HighlightLang> = {
   graphql: "code", gql: "code",
 };
 
+/** 코드 상자의 언어 표시 가운데 확장자와 다른 이름들. */
+const LANG_BY_TAG: Record<string, HighlightLang> = {
+  typescript: "js", javascript: "js", node: "js", json5: "json",
+  kotlin: "code", python: "code", python3: "code", ruby: "code", rust: "code", golang: "code",
+  csharp: "code", "c#": "code", "c++": "code", objc: "code", "objective-c": "code",
+  haskell: "code", elixir: "code", erlang: "code", clojure: "code", ocaml: "code", perl: "code",
+  protobuf: "code", terraform: "code", docker: "code", make: "code", nginx: "code", pseudocode: "code",
+  shell: "shell", powershell: "shell", ps1: "shell", bat: "shell", cmd: "shell",
+  properties: "yaml", dotenv: "yaml",
+  postgres: "sql", postgresql: "sql", mysql: "sql", sqlite: "sql",
+};
+
 export function langOfExt(ext: string): HighlightLang {
   return LANG_BY_EXT[ext.toLowerCase()] ?? "";
+}
+
+/** 코드 상자의 언어 표시(```kotlin)를 언어로. 출력이나 그림을 담는 이름(text, console)이면 빈 글. */
+export function langOfTag(tag: string): HighlightLang {
+  return LANG_BY_TAG[tag.toLowerCase()] ?? langOfExt(tag);
 }
 
 export function createHighlightState(): HighlightState {
@@ -55,10 +72,11 @@ const JS_KW = new Set([
 
 const CODE_KW = new Set([
   ...JS_KW,
-  "and", "auto", "bool", "chan", "char", "def", "defer", "elif", "end", "extern", "fn", "func",
-  "go", "goto", "impl", "int", "lambda", "local", "loop", "match", "mod", "mut", "nil", "none",
-  "not", "or", "pass", "pub", "raise", "ref", "select", "self", "struct", "then", "trait",
-  "union", "unsafe", "use", "using", "val", "where", "with",
+  "abstract", "and", "auto", "bool", "chan", "char", "companion", "def", "defer", "elif", "end",
+  "extern", "final", "fn", "fun", "func", "go", "goto", "impl", "inline", "int", "internal",
+  "lambda", "lateinit", "local", "loop", "match", "mod", "mut", "nil", "none", "not", "object",
+  "or", "pass", "pub", "raise", "ref", "sealed", "select", "self", "struct", "suspend", "then",
+  "throws", "trait", "union", "unsafe", "use", "using", "val", "when", "where", "with",
 ]);
 
 const SQL_KW = new Set([

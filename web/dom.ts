@@ -1,6 +1,8 @@
 // 화면 조각들이 함께 쓰는 작은 DOM 도구.
-import { parseFileRef } from "../shared/reply-files.ts";
+import { type CodeBox, type CodeFile, FENCE, codeToCopy, fenceEnd, takeCode } from "../shared/code-box.ts";
+import { parseFileRef } from "../shared/file-ref.ts";
 import type { AgentStatus } from "../shared/types.ts";
+import { codeLang, codeRows } from "./code-rows.ts";
 import { t } from "./i18n.ts";
 
 export type Child = Node | string | null | undefined | false;
@@ -218,10 +220,49 @@ function cells(line: string): string[] {
 
 const TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
 const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
-const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
-const fenceEnd = (mark: string): RegExp => new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`);
 const DETAILS = /^\s*<details(\s[^<>]*)?>/i;
 const SUMMARY = /^\s*<summary(?:\s[^<>]*)?>([\s\S]*?)<\/summary>/i;
+
+/** 코드 상자가 가리키는 파일의 이름. 서버가 있다고 한 파일이면 눌러서 연다. */
+function fileName(file: CodeFile, fileLinks: FileLinkFilter): HTMLElement {
+  const cut = file.path.lastIndexOf("/") + 1;
+  const link = allowsFileLink(fileLinks, file.path);
+  return h(
+    link ? "button" : "span",
+    { class: link ? "code-file file-ref" : "code-file", title: link ? t("눌러서 파일 미리보기") : file.path, ...(link ? { type: "button", "data-file-path": file.raw } : {}) },
+    cut > 0 ? h("span", { class: "dir" }, h("bdi", {}, file.path.slice(0, cut))) : null,
+    h("b", {}, file.name),
+  );
+}
+
+/** 상자마다 복사할 글. 화면에는 번호를 떼고 줄마다 나눠 그려 두어, 그린 것을 도로 긁어서는 줄바꿈이 살지 않는다. */
+const copies = new WeakMap<Element, string>();
+export function codeCopyOf(btn: Element): string | undefined {
+  const box = btn.closest(".code");
+  return box ? copies.get(box) : undefined;
+}
+
+/**
+ * 코드 상자. 코드로 알아본 것은 변경 읽기 창의 코드처럼 줄마다 그린다(번호 칸, 구문 색, 더함·뺌). 출력이나 나무 그림은 칸을 맞춰
+ * 적은 글이라 적힌 그대로 두고 옆으로 민다. 누르는 일(복사, 파일 열기)은 main.ts 가 한 곳에서 받는다.
+ */
+function codeBox(box: CodeBox, code: readonly string[], fileLinks: FileLinkFilter): { el: HTMLElement; rows: Array<{ el: HTMLElement; at: number }> } {
+  const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사"), "aria-pressed": "false" }, icon("copy"));
+  const { file } = box;
+  const lang = codeLang(box);
+  const drawn = lang === undefined ? [] : codeRows(box, lang, (f) => fileName(f, fileLinks));
+  const plain = drawn.length === 0;
+  // 파일 이름을 떼어 냈으면 머리에 적는다. 줄로 그리지 않는 상자의 글은 손대지 않는다 — 머리에 또 적지도 않는다.
+  const named = file !== undefined && (file.at === undefined || !plain);
+  const title = named ? [fileName(file, fileLinks), file.rest ? h("span", { class: "code-say" }, file.rest) : null] : [h("span", { class: "code-lang" }, box.tag)];
+  const head = named || box.tag ? h("div", { class: "code-head" }, ...title, copy) : null;
+  const pre = h("pre", {}, h("code", {}, ...(plain ? [code.join("\n")] : drawn.map((d) => d.el))));
+  const signed = drawn.some(({ row }) => row.k === "add" || row.k === "del");
+  const el = h("div", { class: ["code", head && "has-head", !plain && "rows", signed && "signs"].filter(Boolean).join(" ") }, head, pre, head ? null : copy);
+  if (!plain && box.nums) el.style.setProperty("--digits", String(Math.max(...box.rows.map((r) => String(Math.max(r.o ?? 0, r.n ?? 0)).length))));
+  copies.set(el, plain ? code.join("\n") : codeToCopy(box, code));
+  return { el, rows: drawn.filter(({ row }) => row.k !== "hunk" && row.k !== "file").map(({ el: at, row }) => ({ el: at, at: row.at })) };
+}
 
 /** 처음과 다르게 펴거나 접어 둔 `<details>`(원문 → 폄). 글을 다시 그려도 읽던 것이 닫히지 않게 한다. */
 const turned = new Map<string, boolean>();
@@ -236,7 +277,7 @@ function detailsEnd(lines: readonly string[], from: number): { line: number; at:
       if (fence.test(line)) fence = undefined;
       continue;
     }
-    const mark = FENCE.exec(line)?.[1];
+    const mark = FENCE.exec(line)?.[2];
     if (mark) {
       fence = fenceEnd(mark);
       continue;
@@ -276,23 +317,15 @@ export function prose(text: string, base?: number, options?: { fileLinks?: FileL
       continue;
     }
 
-    const fence = FENCE.exec(line);
-    if (fence) {
-      const body: string[] = [];
+    const code = takeCode(lines, i);
+    if (code) {
       const start = i;
-      const mark = fence[1]!;
-      const rawLang = (fence[2] ?? "").replace(/[^\w.+#:/-]/g, "").slice(0, 32);
-      const closeRe = fenceEnd(mark);
-      i += 1;
-      while (i < lines.length && !closeRe.test(lines[i]!)) body.push(lines[i++]!);
-      if (i < lines.length) i += 1;
-      // 복사 단추는 누르는 일을 main.ts 가 한 곳에서 받는다. 언어 태그가 있으면 상단 헤더에 배치한다.
-      const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사"), "aria-pressed": "false" }, icon("copy"));
-      const pre = h("pre", {}, h("code", {}, body.join("\n")));
-      const box = rawLang
-        ? h("div", { class: "code has-lang" }, h("div", { class: "code-head" }, h("span", { class: "code-lang" }, rawLang), copy), pre)
-        : h("div", { class: "code" }, pre, copy);
-      frag.append(tag(box, start, i - 1));
+      i = code.next;
+      const { el, rows } = codeBox(code.box, code.code, fileLinks);
+      // 줄마다 그린 상자는 줄 하나가 댓글의 단위다. 울타리 사이의 첫 줄(at 0)은 울타리 다음 줄이다.
+      if (rows.length > 0) for (const { el: row, at } of rows) tag(row, start + 1 + at, start + 1 + at);
+      else tag(el, start, i - 1);
+      frag.append(el);
       continue;
     }
 

@@ -1739,7 +1739,7 @@ body[data-theme="night"] .spec-top .orch-badge {
 .prose pre::-webkit-scrollbar-track { background: transparent; }
 .prose pre code { padding: 0; border: 0; border-radius: 0; background: none; font-size: 12px; line-height: 1.5; white-space: pre; overflow-wrap: normal; }
 
-/* 코드 블록. 언어 태그가 없으면 오른쪽 복사 단추 칸을, 있으면 상단 헤더(.code-head)에 언어와 복사 단추를 둔다. */
+/* 코드 상자. 언어나 파일 이름이 있으면 머리(.code-head)에 적고 복사 단추를 그 옆에, 없으면 글 오른쪽에 둔다. */
 .prose .code {
   display: flex;
   align-items: flex-start;
@@ -1748,7 +1748,7 @@ body[data-theme="night"] .spec-top .orch-badge {
   background: var(--code-bg);
   overflow: hidden;
 }
-.prose .code.has-lang {
+.prose .code.has-head {
   flex-direction: column;
   align-items: stretch;
 }
@@ -1768,7 +1768,67 @@ body[data-theme="night"] .spec-top .orch-badge {
   letter-spacing: 0.02em;
   user-select: none;
 }
+/* 어느 파일의 코드인지. 변경 읽기 창의 파일 머리처럼 폴더는 흐리게, 길면 폴더 쪽부터 줄인다. */
+.prose .code-file {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 12px/1.6 var(--mono);
+  text-align: left;
+  white-space: nowrap;
+}
+.prose .code-file .dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  direction: rtl;
+  text-overflow: ellipsis;
+}
+.prose .code-file b { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.prose button.code-file b { color: var(--accent); }
+.prose button.code-file:is(:hover, :focus-visible) b { text-decoration: underline; text-underline-offset: 3px; }
+.prose .code-say {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .prose .code pre { flex: 1; min-width: 0; margin: 0; border-radius: 0; background: none; }
+/* 글 속의 글자(inline)로 두면 줄 높이가 둘레 글의 것이 되어, 줄로 그린 상자보다 성글어진다. */
+.prose .code code { display: block; line-height: 1.6; }
+
+/* 코드로 알아본 상자는 변경 읽기 창의 코드와 같은 줄(.df-row)로 그린다. 긴 줄은 접고, 접힌 줄은 그 줄의 들여쓰기보다 두 칸 더 들인다. */
+.prose .code.rows {
+  --deep: 24;
+  --pad: 11px;
+  --signs: 0;
+}
+.prose .code.rows pre { padding: 6px 0; }
+.prose .code.rows code { font-variant-ligatures: none; }
+.prose .code.rows .tx {
+  --hang: min(var(--in, 0), var(--deep));
+  padding: 0 12px 0 calc((var(--hang) + 2 + var(--signs)) * 1ch + var(--pad));
+  text-indent: calc((var(--hang) + 2) * -1ch);
+}
+/* 번호 칸은 하나(뺀 줄은 옛 번호)고, 폭은 가장 긴 번호에 맞춘다. */
+.prose .code.rows .ln { width: calc(var(--digits, 3) * 1ch + 20px); font-size: 11px; line-height: inherit; }
+.prose .code.rows .ln::before { content: none; }
+.prose .code.rows .ln::after { content: attr(data-n); }
+.prose .code.rows:has(.ln) { --pad: 6px; }
+.prose .code.signs { --signs: 2.2; --pad: 2px; }
+/* 옮겨 적다 건너뛴 자리와 토막의 첫머리, 다른 파일이 시작하는 자리. */
+.prose .code .df-row:is(.gap, .hunk) { background: var(--soft); color: var(--ink-3); }
+.prose .code .df-row.file { padding: 4px 11px; background: var(--code-head); }
+.prose .code .df-row.file:not(:first-child) { margin-top: 6px; border-top: 1px solid var(--code-border); }
+.prose .code.rows .plan-cmt { margin: 4px 10px 8px; }
 .prose .code-copy {
   flex: none;
   display: grid;
@@ -1794,7 +1854,7 @@ body[data-theme="night"] .spec-top .orch-badge {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
 }
-.prose .code.has-lang .code-copy { width: 28px; height: 24px; margin: 0; border-radius: 5px; }
+.prose .code.has-head .code-copy { width: 28px; height: 24px; margin: 0; border-radius: 5px; }
 .prose .code-copy[data-copied="1"] { color: var(--done); }
 .prose .code-copy .ico { width: 14px; height: 14px; }
 
@@ -1829,6 +1889,17 @@ body[data-theme="night"] .spec-top .orch-badge {
 .prose details[open] { padding-bottom: 8px; }
 .prose details > :not(summary) { margin: 0 0 0.65em; }
 .prose details > :last-child { margin-bottom: 0; }
+
+/* 좁은 자리(상태 창, 휴대폰)에서는 낱말 가운데서라도 끊어 줄을 채우고, 깊은 줄은 접힌 줄을 여덟 칸까지만 들인다. 줄 끝 주석을 맞추는
+   빈칸은 한 칸으로 줄인다. */
+@container detail (max-width: 560px) {
+  .prose .code.rows { --deep: 8; word-break: break-all; }
+  .prose .code.rows .hl-pad { white-space: normal; }
+}
+@media (max-width: 900px) {
+  .prose .code.rows { --deep: 8; word-break: break-all; }
+  .prose .code.rows .hl-pad { white-space: normal; }
+}
 
 /* 표는 패널 폭에 맞춰 칸 안에서 줄을 바꾼다. 칸이 아주 많을 때만 옆으로 민다. */
 .prose .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
@@ -3543,6 +3614,15 @@ dialog.dlg p.plan-note {
   background: var(--panel-solid);
 }
 
+/* 코드의 줄은 더함·뺌의 색 위에 얹는다. */
+:is(.plan-body, .df-about) .df-row[data-l].on {
+  background: linear-gradient(color-mix(in srgb, var(--accent) 9%, transparent) 0 0), var(--tint);
+}
+
+:is(.plan-body, .df-about) .df-row[data-l].cur {
+  background: linear-gradient(color-mix(in srgb, var(--accent) 15%, transparent) 0 0), var(--tint);
+}
+
 :is(.plan-body, .df-about) tr.cur {
   box-shadow: none;
 }
@@ -3553,14 +3633,14 @@ dialog.dlg p.plan-note {
 
 /* 그린 글에서는 칠을 좌우로 10px 내민다 — 세로선이 글자에 닿지 않게. 글 자리는 그대로 두고 칠만 ::before 로 옮긴다.
    표의 줄과 코드 블록은 제 여백이 있어 그대로 둔다(코드 블록은 옆으로 넘치는 칸이라 내밀면 스크롤이 생긴다). */
-:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code) {
+:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code, .df-row) {
   position: relative;
   isolation: isolate;
   background: none;
   box-shadow: none;
 }
 
-:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code)::before {
+:is(.plan-body:not(.plan-src), .df-about) [data-l]:is(.on, .cur):not(tr, pre, .code, .df-row)::before {
   content: "";
   position: absolute;
   inset: 0 -10px;
@@ -3569,7 +3649,7 @@ dialog.dlg p.plan-note {
   pointer-events: none;
 }
 
-:is(.plan-body:not(.plan-src), .df-about) [data-l].cur:not(tr, pre, .code)::before {
+:is(.plan-body:not(.plan-src), .df-about) [data-l].cur:not(tr, pre, .code, .df-row)::before {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
 }
@@ -4008,21 +4088,24 @@ body[data-theme="night"] {
 }
 
 /* 키를 받지 않는 칸의 커서는 흐리게 둔다 — 돌아올 자리는 알되, J/K 가 어느 칸을 움직이는지 헷갈리지 않게. */
-.df-dlg[data-at="about"] .df-row.cur,
-.df-dlg[data-at="about"] .df-row.cur .ln {
+.df-dlg[data-at="about"] .df-main .df-row.cur,
+.df-dlg[data-at="about"] .df-main .df-row.cur .ln,
+.df-dlg[data-at="code"] .df-about .df-row[data-l].cur,
+.df-dlg[data-at="code"] .df-about .df-row[data-l].cur .ln {
   box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
-.df-dlg[data-at="about"] .df-row.cur {
+.df-dlg[data-at="about"] .df-main .df-row.cur,
+.df-dlg[data-at="code"] .df-about .df-row[data-l].cur {
   background: linear-gradient(color-mix(in srgb, var(--accent) 6%, transparent) 0 0), var(--tint);
 }
 
-.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code)::before,
+.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code, .df-row)::before,
 .df-dlg[data-at="code"] .df-about .cur:is(tr, pre, .code) {
   background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
-.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code)::before,
+.df-dlg[data-at="code"] .df-about [data-l].cur:not(tr, pre, .code, .df-row)::before,
 .df-dlg[data-at="code"] .df-about .cur:is(pre, .code),
 .df-dlg[data-at="code"] .df-about tr.cur > :first-child {
   box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 35%, transparent);
@@ -4281,8 +4364,13 @@ body[data-theme="night"] {
   color: var(--ink-3);
   font: inherit;
   font-size: 11.5px;
-  cursor: pointer;
   user-select: none;
+}
+
+/* 댓글을 달 수 있는 자리에서만 번호가 눌린다. */
+.df-main .df-row .ln,
+.notes .df-row .ln[data-n] {
+  cursor: pointer;
 }
 
 .df-row .ln::before,
@@ -4511,7 +4599,8 @@ body[data-theme="night"] {
     color: var(--ink);
   }
 
-  .df-row .ln:hover {
+  .df-main .df-row .ln:hover,
+  .notes .df-row .ln[data-n]:hover {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
     color: var(--accent);
   }

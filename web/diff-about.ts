@@ -5,7 +5,7 @@
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
 import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, rangeOf, tucked, unfold } from "./line-notes.ts";
+import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
 
 interface Hooks {
@@ -43,7 +43,9 @@ export class AboutNotes {
     /** 댓글을 달 수 있는지. 읽기만 하는 창이면 고르지도 않는다. */
     private readonly can: boolean,
   ) {
-    if (can) this.bind();
+    if (!can) return;
+    el.classList.add("notes");
+    this.bind();
   }
 
   get picking(): boolean {
@@ -114,6 +116,8 @@ export class AboutNotes {
       this.on.touch();
       const sel = window.getSelection();
       if ((sel && !sel.isCollapsed && !e.shiftKey) || over.closest(OWN)) return;
+      const num = numberPick(over, this.pick);
+      if (num) return this.setPick(num.pick);
       const block = blockAt(over);
       if (!block) {
         kept = undefined;
@@ -136,7 +140,7 @@ export class AboutNotes {
     });
     this.el.addEventListener("dblclick", (e) => {
       const over = e.target as Element;
-      const block = over.closest(OWN) ? null : blockAt(over);
+      const block = over.closest(OWN) || over.closest(".code .ln[data-n]") ? null : blockAt(over);
       if (!block) return;
       window.getSelection()?.removeAllRanges();
       if (kept && performance.now() - kept.at < 600) ({ anchor: this.anchor, cur: this.cur } = kept);

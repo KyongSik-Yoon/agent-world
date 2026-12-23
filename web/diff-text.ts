@@ -124,7 +124,7 @@ function alike(a: readonly string[], b: readonly string[]): number {
 }
 
 /** 이어진 뺀 줄들과 더한 줄들 가운데 고친 짝을 차례를 지키며 고른다(닮은 정도의 합이 가장 큰 짝맞춤). */
-function pairs(dels: readonly Row[], adds: readonly Row[]): Array<[Row, Row]> {
+function pairs<T extends { t: string }>(dels: readonly T[], adds: readonly T[]): Array<[T, T]> {
   const a = dels.map((r) => solid(wordsOf(r.t)));
   const b = adds.map((r) => solid(wordsOf(r.t)));
   const n = a.length;
@@ -142,7 +142,7 @@ function pairs(dels: readonly Row[], adds: readonly Row[]): Array<[Row, Row]> {
       best[i * w + j] = Math.max(take, best[(i + 1) * w + j]!, best[i * w + j + 1]!);
     }
   }
-  const out: Array<[Row, Row]> = [];
+  const out: Array<[T, T]> = [];
   for (let i = 0, j = 0; i < n && j < m; ) {
     const s = sim[i * m + j]!;
     if (s >= ALIKE && best[i * w + j] === s + best[(i + 1) * w + j + 1]!) out.push([dels[i++]!, adds[j++]!]);
@@ -206,7 +206,7 @@ function push(to: Array<[number, number]>, text: string, from: number, end: numb
 }
 
 /** 이어진 뺀 줄·더한 줄 덩어리마다 고친 짝을 찾아 달라진 글자를 적는다. */
-export function markChanges(rows: Row[]): void {
+export function markChanges(rows: ReadonlyArray<{ k: string; t: string; marks?: Row["marks"] }>): void {
   for (let i = 0; i < rows.length; ) {
     if (rows[i]!.k !== "del") {
       i += 1;
@@ -228,7 +228,7 @@ export function markChanges(rows: Row[]): void {
 }
 
 /** 여러 줄 주석의 한가운데서 시작한 토막인지 — 여는 표시 없이 닫는 표시가 먼저 나오면 그렇다. */
-export function opensInComment(rows: readonly Row[]): boolean {
+export function opensInComment(rows: ReadonlyArray<{ t: string }>): boolean {
   for (const r of rows) {
     const close = r.t.indexOf("*/");
     const open = r.t.indexOf("/*");

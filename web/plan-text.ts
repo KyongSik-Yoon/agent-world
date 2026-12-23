@@ -1,4 +1,5 @@
 // 읽기 창(plan.ts)의 글 조립 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
+import { codeSpot } from "../shared/code-box.ts";
 import { composeWithLeadingSlash } from "../shared/slash.ts";
 
 export type Range = { from: number; to: number };
@@ -10,7 +11,7 @@ export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply" | "acti
   if (notes.length === 0) return wish;
   const src = lines(text);
   const noFile = kind === "reply" || kind === "activity";
-  const blocks = notes.map((c) => noteBlock(noFile ? "" : name, c, src.slice(c.from - 1, c.to)));
+  const blocks = notes.map((c) => noteBlock(noFile ? "" : name, c, src.slice(c.from - 1, c.to), codeSpot(text, c)));
   const header =
     kind === "reply"
       ? "Comments on lines of your last reply (each quoting the lines as they were):"
@@ -50,14 +51,14 @@ export function lines(text: string): string[] {
   return text.replace(/\r\n?/g, "\n").split("\n");
 }
 
-/** 줄 댓글 하나: 파일:줄(또는 L줄), 울타리 친 원문(줄 번호 붙임), 댓글. */
-export function noteBlock(name: string, c: Note, quote: string[]): string {
+/** 줄 댓글 하나: 파일:줄(또는 L줄), 울타리 친 원문(줄 번호 붙임), 댓글. spot 은 옮겨 적은 코드의 줄이면 그 코드가 있는 자리다. */
+export function noteBlock(name: string, c: Note, quote: string[], spot?: string): string {
   const width = String(c.to).length;
   const quoted = quote.map((line, i) => `${String(c.from + i).padStart(width)} ${line}`);
   // 원문에 ``` 가 있어도 닫히지 않게 그보다 긴 울타리를 쓴다.
   const longest = Math.max(0, ...quoted.flatMap((l) => (l.match(/`+/g) ?? []).map((r) => r.length)));
   const fence = "`".repeat(Math.max(3, longest + 1));
-  const loc = name ? `${name}:${span(c)}` : `L${span(c)}`;
+  const loc = `${name ? `${name}:${span(c)}` : `L${span(c)}`}${spot ? ` (${spot})` : ""}`;
   return `${loc}\n${fence}\n${quoted.join("\n")}\n${fence}\n${c.body}`;
 }
 

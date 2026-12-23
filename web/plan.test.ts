@@ -20,6 +20,13 @@ describe("마지막 응답 줄 댓글 조합", () => {
     expect(out).toEndWith("Also:\n\n나머지는 그대로 진행");
   });
 
+  test("옮겨 적은 코드의 줄이면 그 코드가 어느 파일의 몇째 줄인지 덧붙인다", () => {
+    const text = ["따라가면:", "```kotlin", "// src/A.kt", "655  check.links(field)", "656  report()", "```"].join("\n");
+    const out = composeNotes("reply", "", text, [{ from: 4, to: 5, body: "왜 여기서?" }, { from: 1, to: 1, body: "좋다" }], "");
+    expect(out).toContain("L4–5 (src/A.kt:655–656)\n```\n4 655  check.links(field)\n5 656  report()\n```\n왜 여기서?");
+    expect(out).toContain("L1\n```\n1 따라가면:");
+  });
+
   test("문서·플랜은 기존처럼 파일명:줄 형식을 유지한다", () => {
     expect(noteBlock("CURRENT.md", { from: 2, to: 4, body: "확인" }, ["a", "b", "c"])).toStartWith("CURRENT.md:2–4\n```");
     const out = composeNotes("plan", "plan.md", reply, [{ from: 1, to: 2, body: "수정" }], "");

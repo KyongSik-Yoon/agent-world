@@ -2,7 +2,7 @@
 // 같은 것을 쓴다. 다는 손놀림이 창마다 달라지지 않게 한 벌만 둔다(Enter 로 달기, Shift+Enter 줄바꿈, 취소·Esc 로 접기).
 import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { type Range, unitAt } from "./plan-text.ts";
+import { type Range, span, unitAt } from "./plan-text.ts";
 
 /** 단 댓글 하나. where 는 줄 범위 — 줄 번호를 볼 수 없는 자리면 비운다. */
 export function noteRow(where: string | undefined, body: string, onDelete: () => void): HTMLElement {
@@ -48,6 +48,28 @@ export function rangeOf(el: HTMLElement): Range {
 /** 누른 자리의 블록. 항목 사이의 빈 곳은 어느 항목도 아니다. */
 export function blockAt(over: Element): HTMLElement | null {
   return over.matches("ul, ol") ? null : over.closest<HTMLElement>("[data-l]");
+}
+
+/**
+ * 코드 상자의 줄 번호를 눌렀으면 이제 고를 범위. 그 상자에서 고르던 것이 있으면 거기까지 넓히고, 하나만 고른 줄을 다시 누르면 놓는다
+ * (pick 이 비어 온다). 줄 번호를 누른 것이 아니면 undefined.
+ */
+export function numberPick(over: Element, pick: Range | undefined): { pick?: Range } | undefined {
+  const row = over.closest(".code .ln[data-n]")?.parentElement;
+  if (!row?.dataset.l) return undefined;
+  const at = rangeOf(row);
+  if (pick?.from === at.from && pick.to === at.to) return {};
+  const rows = row.closest(".code")!.querySelectorAll<HTMLElement>(".df-row[data-l]");
+  const same = pick && pick.from >= rangeOf(rows[0]!).from && pick.to <= rangeOf(rows[rows.length - 1]!).to;
+  return { pick: same ? { from: Math.min(pick.from, at.from), to: Math.max(pick.to, at.to) } : at };
+}
+
+/** 고른 줄을 부르는 번호: 줄 곁에 번호가 보이면 그 번호(코드 상자에서는 그 파일의 줄 번호), 아니면 글의 줄 번호. */
+export function lineLabel(units: readonly HTMLElement[], ranges: readonly Range[], r: Range): string {
+  const own = units.filter((_, i) => ranges[i]!.from <= r.to && ranges[i]!.to >= r.from);
+  const seen = own.flatMap((el) => el.querySelector<HTMLElement>(":scope > .ln")?.dataset.n ?? []);
+  if (seen.length === 0 || own.some((el) => el.parentElement !== own[0]!.parentElement)) return span(r);
+  return seen[0] === seen.at(-1) ? seen[0]! : `${seen[0]}–${seen.at(-1)}`;
 }
 
 /** 접힌 `<details>` 속의 블록인지. 그런 블록은 자리를 재면 엉뚱한 값이 나온다. 제목 줄은 접혀 있어도 보인다. */

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createHighlightState, formatJson, langOfExt, parseDelimited, tokenizeLine } from "./highlight.ts";
+import { createHighlightState, formatJson, langOfExt, langOfTag, parseDelimited, tokenizeLine } from "./highlight.ts";
 
 describe("web/highlight", () => {
   test("확장자를 언어 그룹으로 매핑한다", () => {
@@ -11,6 +11,17 @@ describe("web/highlight", () => {
     expect(langOfExt("sql")).toBe("sql");
     expect(langOfExt("diff")).toBe("diff");
     expect(langOfExt("unknown")).toBe("");
+  });
+
+  test("코드 상자의 언어 표시를 언어 그룹으로 매핑한다", () => {
+    expect(["kotlin", "Python", "rust", "c++", "go"].map(langOfTag)).toEqual(["code", "code", "code", "code", "code"]);
+    expect(["typescript", "tsx", "postgresql", "properties", "bash"].map(langOfTag)).toEqual(["js", "js", "sql", "yaml", "shell"]);
+    expect(["text", "console", "output", ""].map(langOfTag)).toEqual(["", "", "", ""]);
+  });
+
+  test("코틀린의 키워드를 토큰화한다", () => {
+    const words = tokenizeLine("override suspend fun run(a: Int) = when (a) {", "code", createHighlightState()).filter(([kind]) => kind === "kw");
+    expect(words.map(([, text]) => text)).toEqual(["override", "suspend", "fun", "when"]);
   });
 
   test("TS/JS 키워드·문자열·숫자·여러 줄 주석을 토큰화한다", () => {

@@ -16,11 +16,12 @@ import { type DiffFile, type DiffView, type MergeRequest, type MrAnswer, capLine
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { get } from "./api.ts";
+import { codeText, openState } from "./code-rows.ts";
 import { AboutNotes } from "./diff-about.ts";
 import { DiffSplit } from "./diff-split.ts";
-import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan } from "./diff-text.ts";
+import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, gapsOf, hunkRows, locate, minified, rowSpan } from "./diff-text.ts";
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
-import { type HighlightLang, createHighlightState, langOfExt, tokenizeLine } from "./highlight.ts";
+import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
 import { noteEditor, noteRow } from "./line-notes.ts";
 import { moment } from "./format.ts";
@@ -592,17 +593,16 @@ export class DiffReader {
         joined = false;
         continue;
       }
-      if (!joined) olds.block = news.block = (u.lang === "js" || u.lang === "code" || u.lang === "css") && opensInComment(part.map((l) => l.r)) ? "/*" : "";
+      if (!joined) {
+        openState(news, u.lang, part.map((l) => l.r));
+        olds.block = news.block;
+      }
       joined = true;
       for (const l of part) {
         const { r } = l;
         l.i = u.lines.length;
         u.lines.push(l);
-        const tx = document.createElement("span");
-        tx.className = "tx";
-        const ind = indentOf(r.t);
-        if (ind) tx.style.setProperty("--in", String(ind));
-        paint(tx, r, u.lang, r.k === "del" ? olds : news);
+        const tx = codeText(r, u.lang, r.k === "del" ? olds : news);
         if (r.more) tx.append(h("span", { class: "df-more" }, t("… {n}자 더", { n: r.more.toLocaleString() })));
         if (r.k === "ctx") olds.block = news.block;
         const ln = document.createElement("button");
@@ -1565,47 +1565,4 @@ function sameFiles(a: DiffView, b: DiffView): boolean {
 
 function counts(add: number, del: number): HTMLElement[] {
   return [...(add ? [h("span", { class: "add" }, `+${add}`)] : []), ...(del ? [h("span", { class: "del" }, `−${del}`)] : [])];
-}
-
-/** 한 줄을 색칠해 채운다. 달라진 글자(marks)는 .wd 로 감싼다. */
-function paint(to: HTMLElement, r: Row, lang: HighlightLang, state: ReturnType<typeof createHighlightState>): void {
-  if (!r.t) {
-    to.append(" ");
-    return;
-  }
-  const marks = r.marks ?? [];
-  let at = 0;
-  let m = 0;
-  let word: HTMLElement | undefined;
-  const put = (text: string, kind: string, hit: boolean): void => {
-    // 이어진 글자는 색이 갈려도 한 덩어리로 감싼다 — 낱말마다 모서리가 둥글면 얼룩진다.
-    if (!hit) word = undefined;
-    else if (!word) {
-      word = document.createElement("span");
-      word.className = "wd";
-      to.append(word);
-    }
-    const into = word ?? to;
-    if (!kind) {
-      into.append(text);
-      return;
-    }
-    const s = document.createElement("span");
-    s.className = `hl-${kind}`;
-    s.textContent = text;
-    into.append(s);
-  };
-  for (const [kind, text] of tokenizeLine(r.t, lang, state)) {
-    let from = 0;
-    while (from < text.length) {
-      while (m < marks.length && marks[m]![1] <= at + from) m += 1;
-      const mark = marks[m];
-      const pos = at + from;
-      const hit = mark !== undefined && pos >= mark[0];
-      const stop = Math.min(text.length, (mark ? (hit ? mark[1] : mark[0]) : Infinity) - at);
-      put(text.slice(from, stop), kind, hit);
-      from = stop;
-    }
-    at += text.length;
-  }
 }

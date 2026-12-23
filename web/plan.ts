@@ -25,8 +25,8 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { ensureFullReply, ensureReplyFiles, getCachedFullReply, getCachedReplyFiles } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, rangeOf, tucked, unfold } from "./line-notes.ts";
-import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, span, unitAt } from "./plan-text.ts";
+import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
+import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
 interface Plan {
@@ -246,6 +246,7 @@ export class PlanReader {
     const head = h("header", {}, icon(headIcon), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
     if (mode !== "readonly") {
+      body.classList.add("notes");
       const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다 (L)") }, icon("chat"), h("span", {}, t("줄 댓글")));
       lineBtn.addEventListener("click", () => this.toggleLines());
       head.append(lineBtn);
@@ -257,6 +258,9 @@ export class PlanReader {
         if (sel && !sel.isCollapsed) return;
         const over = e.target as Element;
         if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
+        // 코드의 줄 번호는 줄 보기의 번호처럼 바로 댓글을 연다.
+        const num = numberPick(over, this.pick);
+        if (num) return this.setPick(num.pick);
         const el = blockAt(over);
         if (!el) {
           this.prevMulti = undefined;
@@ -288,7 +292,7 @@ export class PlanReader {
       body.addEventListener("dblclick", (e) => {
         if (this.lines || this.locked) return;
         const over = e.target as Element;
-        if (over.closest("a, button, input, textarea, select, .plan-cmt")) return;
+        if (over.closest("a, button, input, textarea, select, .plan-cmt, .code .ln[data-n]")) return;
         const el = blockAt(over);
         if (!el) return;
         window.getSelection()?.removeAllRanges();
@@ -765,7 +769,7 @@ export class PlanReader {
   }
 
   private noteRow(c: LineNote): HTMLElement {
-    return noteRow(span(c), c.body, () => {
+    return noteRow(lineLabel(this.unitEls, this.unitRanges, c), c.body, () => {
       const notes = this.draft().notes;
       const idx = notes.indexOf(c);
       if (idx >= 0) notes.splice(idx, 1);
@@ -775,7 +779,7 @@ export class PlanReader {
   }
 
   private pickRow(pick: { from: number; to: number }): HTMLElement {
-    const row = noteEditor(span(pick), {
+    const row = noteEditor(lineLabel(this.unitEls, this.unitRanges, pick), {
       add: (body) => {
         const notes = this.draft().notes;
         notes.push({ ...pick, body });

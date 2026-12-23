@@ -5,7 +5,7 @@ import type { AgentStatus, AgentView, SnapshotPatch, WorldSnapshot } from "../sh
 import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
 import { type Action, workspaceKey } from "./detail.ts";
-import { STATUS_VAR, h, icon, store, stored } from "./dom.ts";
+import { STATUS_VAR, codeCopyOf, h, icon, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, needsAttention } from "./format.ts";
 import { Hud } from "./hud.ts";
 import { lang, localizeStatic, t, setLang } from "./i18n.ts";
@@ -170,7 +170,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   const btn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".code-copy") : null;
-  const code = btn?.closest(".code")?.querySelector("pre > code")?.textContent;
+  const code = btn ? codeCopyOf(btn) : undefined;
   if (!btn || code == null) return;
   navigator.clipboard.writeText(code).then(
     () => {

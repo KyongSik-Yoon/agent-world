@@ -7,6 +7,8 @@ class FakeEl {
   attrs: Record<string, string> = {};
   dataset: Record<string, string> = {};
   children: Array<FakeEl | string> = [];
+  vars: Record<string, string> = {};
+  style = { setProperty: (k: string, v: string): void => void (this.vars[k] = v) };
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
   }
@@ -23,6 +25,14 @@ class FakeEl {
   addEventListener(): void {}
   get textContent(): string {
     return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+  }
+  set textContent(text: string) {
+    this.children = [text];
+  }
+  /** 이 이름의 클래스가 붙은 것을 모두 찾는다. */
+  all(cls: string): FakeEl[] {
+    const subs = this.children.filter((c) => typeof c !== "string");
+    return [...(this.className.split(" ").includes(cls) ? [this as FakeEl] : []), ...subs.flatMap((c) => c.all(cls))];
   }
 }
 
@@ -41,7 +51,7 @@ function installFakeDom(): () => void {
 }
 
 describe("prose 코드 블록 렌더링", () => {
-  test("언어 태그가 있으면 .code.has-lang 헤더를 만들고 닫힘 울타리를 정확히 판별한다", async () => {
+  test("언어 태그가 있으면 머리를 만들고 닫힘 울타리를 정확히 판별한다", async () => {
     const restore = installFakeDom();
     try {
       const { prose } = await import("./dom.ts");
@@ -55,14 +65,13 @@ describe("prose 코드 블록 렌더링", () => {
       const frag = prose(md) as unknown as FakeEl;
       expect(frag.children.length).toBe(1);
       const box = frag.children[0] as FakeEl;
-      expect(box.className).toBe("code has-lang");
+      expect(box.className).toBe("code has-head rows");
       const head = box.children[0] as FakeEl;
       expect(head.className).toBe("code-head");
       const lang = head.children[0] as FakeEl;
       expect(lang.className).toBe("code-lang");
       expect(lang.textContent).toBe("markdown");
-      const pre = box.children[1] as FakeEl;
-      expect(pre.textContent).toBe("```ts\nconst a = 1;\n```");
+      expect(box.all("tx").map((el) => el.textContent)).toEqual(["```ts", "const a = 1;", "```"]);
     } finally {
       restore();
     }
@@ -79,8 +88,54 @@ describe("prose 코드 블록 렌더링", () => {
 
       const frag2 = prose("```ts{1,2}\nconst x = 2;\n```") as unknown as FakeEl;
       const box2 = frag2.children[0] as FakeEl;
-      expect(box2.className).toBe("code has-lang");
-      expect(((box2.children[0] as FakeEl).children[0] as FakeEl).textContent).toBe("ts12");
+      expect(box2.className).toBe("code has-head rows");
+      expect(((box2.children[0] as FakeEl).children[0] as FakeEl).textContent).toBe("ts");
+    } finally {
+      restore();
+    }
+  });
+
+  test("옮겨 적은 코드는 변경 읽기 창처럼 줄마다 그리고, 줄마다 댓글을 달 자리를 준다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { prose } = await import("./dom.ts");
+      const md = ["앞", "", "```kotlin", "// src/A.kt — 부르는 쪽", "98  fun a() {", "99      b() // 부른다", "    ...", "120 }", "```"].join("\n");
+      const box = (prose(md, 0, { fileLinks: new Set(["src/A.kt"]) }) as unknown as FakeEl).children[1] as FakeEl;
+      expect(box.className).toBe("code has-head rows");
+      expect(box.dataset.l).toBeUndefined();
+      const [name] = box.all("code-file");
+      expect([name!.tagName, name!.textContent, name!.attrs["data-file-path"]]).toEqual(["BUTTON", "src/A.kt", "src/A.kt"]);
+      expect(box.all("code-say")[0]!.textContent).toBe("— 부르는 쪽");
+      expect(box.all("df-row").map((r) => [r.className, r.dataset.l, r.all("ln")[0]!.dataset.n, r.all("tx")[0]!.textContent])).toEqual([
+        ["df-row ctx", "5", "98", "fun a() {"],
+        ["df-row ctx", "6", "99", "    b() // 부른다"],
+        ["df-row gap", "7", undefined, "..."],
+        ["df-row ctx", "8", "120", "}"],
+      ]);
+      expect(box.vars["--digits"]).toBe("3");
+      expect(box.all("hl-kw").map((el) => el.textContent)).toEqual(["fun"]);
+      expect(box.all("hl-com").map((el) => el.textContent)).toEqual(["// 부른다"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("diff 는 더한 줄과 뺀 줄을 가르고 달라진 글자를 짚는다. 나무 그림과 출력은 적힌 그대로 둔다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { prose } = await import("./dom.ts");
+      const draw = (...md: string[]): FakeEl => (prose(md.join("\n"), 0) as unknown as FakeEl).children[0] as FakeEl;
+      const diff = draw("```diff", "--- a/v.yaml", "+++ b/v.yaml", "@@ -1,2 +1,2 @@", " gate:", "-  wait: 5s", "+  wait: 30s", "```");
+      expect(diff.className).toBe("code has-head rows signs");
+      expect(diff.all("code-file")[0]!.tagName).toBe("SPAN");
+      expect(diff.all("df-row").map((r) => [r.className, r.dataset.l, r.all("ln")[0]!.dataset.n])).toEqual([["df-row ctx", "5", "1"], ["df-row del", "6", "2"], ["df-row add", "7", "2"]]);
+      expect(diff.all("wd").map((el) => el.textContent)).toEqual(["5s", "30s"]);
+
+      const tree = draw("```", "src", "  └── a.ts", "```");
+      expect([tree.className, tree.dataset.l, tree.dataset.e]).toEqual(["code", "1", "4"]);
+      expect((tree.children[0] as FakeEl).textContent).toBe("src\n  └── a.ts");
+      const out = draw("```text", "  12 src/a.ts", "```");
+      expect([out.className, out.all("df-row").length]).toEqual(["code has-head", 0]);
     } finally {
       restore();
     }
