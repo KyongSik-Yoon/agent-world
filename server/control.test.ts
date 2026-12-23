@@ -1269,3 +1269,27 @@ describe("Sakana Code 셸 실행 폴백 및 자동 네이티브 전환", () => {
     expect(manualBody.error).toContain("agent name agy-2 is already used");
   });
 });
+
+describe("표(once)를 단 요청", () => {
+  test("같은 표로 다시 오면 일은 한 번만 하고 같은 답을 준다", async () => {
+    const { calls } = await startMockHerdr(() => ({ result: { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "p1" }], agents: [] } } }));
+    const keys = makeRoutes()["/api/keys"]!.POST!;
+    const send = async (once?: string, paneId = "p1"): Promise<[number, unknown]> => {
+      const res = await keys(new Request("http://localhost/api/keys", { method: "POST", body: JSON.stringify({ paneId, text: "y", ...(once ? { once } : {}) }) }));
+      return [res.status, await res.json()];
+    };
+    const typed = (): number => calls.filter((c) => c.method === "pane.send_input").length;
+    // 앞의 것이 끝나기 전에 다시 와도 하나다.
+    expect(await Promise.all([send("a"), send("a")])).toEqual([[200, { ok: true }], [200, { ok: true }]]);
+    expect(await send("a")).toEqual([200, { ok: true }]);
+    expect(typed()).toBe(1);
+    await send("b");
+    await send();
+    await send();
+    expect(typed()).toBe(4);
+    // 거절도 같은 답으로 돌려준다.
+    const gone = await send("c", "none");
+    expect(gone[0]).toBe(404);
+    expect(await send("c", "none")).toEqual(gone);
+  });
+});

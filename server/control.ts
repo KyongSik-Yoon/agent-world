@@ -46,6 +46,7 @@ import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
 import type { World } from "./world.ts";
+import { appendRecord, deviceOf } from "./record.ts";
 import { termAsked } from "./slowterm.ts";
 
 // herdr 는 화면을 밀어 주지 않아(읽기 요청에만 답한다) 주기적으로 읽어야 한다. 늘 빠르게 읽으면 herdr 에 짐이 되고
@@ -69,6 +70,8 @@ const ENCODER = new TextEncoder();
 const KEEPALIVE = ENCODER.encode(": keepalive\n\n");
 /** 완료 알림 답장 기록의 상한 — 오래된 pane 기록이 끝없이 쌓이지 않게. */
 const MAX_REPLIED = 500;
+/** 답을 기억해 두는 요청의 수. 다시 오는 것은 몇 분 안이다. */
+const MAX_ONCE = 100;
 /** 화면을 읽고 있는 pane 은 이 시간 안에 herdr 가 "있다"고 답한 것이다 — 키 입력마다 다시 묻지 않는다. */
 const WATCH_FRESH_MS = 1500;
 /** 키 입력이 이어지는 동안에는 월드 스냅샷을 다시 만들지 않고, 멎은 뒤에 한 번 만든다. */
@@ -517,6 +520,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   };
   /** pane 마다 마지막으로 답장에 쓴 알림의 표 — 같은 알림의 답이 두 번 들어가지 않게. */
   const replied = new Map<string, string>();
+  /** 표(once)를 달고 온 요청의 답. 알림의 답장은 답을 못 받으면 같은 표로 다시 온다 — 일은 한 번만 하고 같은 답을 준다. */
+  const onces = new Map<string, Promise<{ body: unknown; status: number }>>();
   /** 지금 질문 답을 보내고 있는 pane 들 — 같은 pane 에 키 시퀀스나 파이프 쓰기가 겹치지 않게. */
   const answering = new Set<string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
@@ -553,17 +558,30 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       } catch {
         return json({ error: say(NOT_JSON, lang) }, 400);
       }
-      try {
-        const result = await run(body);
-        after();
-        return json({ ok: true, ...(typeof result === "object" && result !== null ? result : {}) });
-      } catch (e) {
-        if (e instanceof Reject || e instanceof ModelError) return json({ error: say(e.text, lang), code: e.code }, e.status);
-        if (e instanceof HerdrError) return json({ error: say(e.text, lang), code: e.code }, 502);
-        // 예상하지 못한 실패도 화면이 읽을 수 있는 모양으로 돌려준다.
-        console.error(say(L("조작 요청 실패:", "Control request failed:")), e);
-        return json({ error: say(L(`서버 안에서 실패했습니다: ${(e as Error).message}`, `The server failed: ${(e as Error).message}`), lang) }, 500);
+      const work = async (): Promise<{ body: unknown; status: number }> => {
+        try {
+          const result = await run(body);
+          after();
+          return { body: { ok: true, ...(typeof result === "object" && result !== null ? result : {}) }, status: 200 };
+        } catch (e) {
+          if (e instanceof Reject || e instanceof ModelError) return { body: { error: say(e.text, lang), code: e.code }, status: e.status };
+          if (e instanceof HerdrError) return { body: { error: say(e.text, lang), code: e.code }, status: 502 };
+          // 예상하지 못한 실패도 화면이 읽을 수 있는 모양으로 돌려준다.
+          console.error(say(L("조작 요청 실패:", "Control request failed:")), e);
+          return { body: { error: say(L(`서버 안에서 실패했습니다: ${(e as Error).message}`, `The server failed: ${(e as Error).message}`), lang) }, status: 500 };
+        }
+      };
+      const once = typeof body.once === "string" ? body.once.slice(0, 64) : "";
+      const done = (once && onces.get(once)) || work();
+      if (once) {
+        // 여러 번 만에 닿은 답은 적어 둔다 — 휴대폰이 얼마 만에 길을 찾는지는 여기서만 보인다.
+        if (typeof body.tries === "number" && body.tries > 1)
+          void appendRecord("late-answer.jsonl", { at: new Date().toISOString(), tries: body.tries, waitedMs: Number(body.waitedMs) || 0, again: onces.has(once), device: deviceOf(req.headers.get("user-agent") ?? "") });
+        onces.set(once, done);
+        while (onces.size > MAX_ONCE) onces.delete(onces.keys().next().value!);
       }
+      const { body: answer, status } = await done;
+      return json(answer, status);
     }),
   });
 

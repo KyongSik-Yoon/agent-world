@@ -1,4 +1,4 @@
-// 상태 폴더에 한 줄씩 쌓는 기록(away.jsonl, slow-term.jsonl).
+// 상태 폴더에 한 줄씩 쌓는 기록(away.jsonl, slow-term.jsonl, late-answer.jsonl).
 import { appendFile, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 

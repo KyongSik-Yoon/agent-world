@@ -258,7 +258,8 @@ function replyPart(ticket: string, lang: Lang): Record<string, string> {
     unsure: pick("보냈는지 확인하지 못했습니다", "Could not confirm it was sent"),
     empty: pick("글이 비어 있습니다.", "The reply was empty."),
     open: pick("Agent World 를 한 번 열어 주세요.", "Open Agent World once, then try again."),
-    unreachable: pick("서버의 답을 받지 못했습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "No answer from the server. Check the terminal before sending it again."),
+    unreachable: pick("PC 의 답을 받지 못했습니다. 다시 보내도 두 번 들어가지 않습니다.", "No answer from your PC. Sending it again will not deliver it twice."),
+    again: pick("다시 보내기", "Send again"),
   };
 }
 
