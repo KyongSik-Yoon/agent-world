@@ -540,7 +540,7 @@ export class Pusher {
           urgency: "high",
           authorization: `vapid t=${tokenFor(new URL(target.endpoint).origin, keys)}, k=${keys.publicKey}`,
         },
-        body: new Uint8Array(seal(target, Buffer.from(JSON.stringify(payload)))),
+        body: new Uint8Array(seal(target, Buffer.from(JSON.stringify({ ...(payload as object), at: Date.now() })))),
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       });
       // 브라우저가 구독을 버렸다(알림을 껐거나 앱을 지웠다) — 더 보내지 않는다.

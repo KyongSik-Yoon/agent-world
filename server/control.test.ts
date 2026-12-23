@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { controlRoutes, shellQuote, withTwinPrefix } from "./control.ts";
 import { appendRecord } from "./record.ts";
 import type { ShellAgentMark } from "./seen.ts";
@@ -51,7 +52,10 @@ async function startMockHerdr(
   return { calls, socketPath };
 }
 
-function makeRoutes(worldOverrides: Partial<World> = {}, extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void } = {}) {
+function makeRoutes(
+  worldOverrides: Partial<World> = {},
+  extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void; agents?: Array<Partial<AgentView>>; stillDone?: boolean } = {},
+) {
   const world = {
     hasPane: async () => true,
     has: async () => true,
@@ -78,8 +82,8 @@ function makeRoutes(worldOverrides: Partial<World> = {}, extra: { registerScreen
     guarded: (h) => h,
     json: (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }),
     refresh: () => {},
-    fresh: async () => undefined,
-    stillDone: () => true,
+    fresh: async () => (extra.agents ? ({ agents: extra.agents } as WorldSnapshot) : undefined),
+    stillDone: () => extra.stillDone ?? true,
     registerScreenReader: extra.registerScreenReader,
   });
 }
@@ -1312,5 +1316,33 @@ describe("표(once)를 단 요청", () => {
       [undefined, undefined, undefined],
     ]);
     expect(JSON.stringify(rows)).not.toContain('"y"');
+  });
+});
+
+describe("완료 알림의 답장", () => {
+  test("새 일을 하는 중인 것과 지난 알림에 답한 것을 갈라 거절하고, 얼마나 지난 알림이었는지 적어 둔다", async () => {
+    const state = await mkdtemp(join(tmpdir(), "agent-world-state-"));
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    cleanups.push(async () => {
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await rm(state, { recursive: true, force: true });
+    });
+    const reply = async (status: AgentView["status"]): Promise<[number, unknown]> => {
+      const routes = makeRoutes({}, { agents: [{ paneId: "p1", vendor: "claude", status }], stillDone: false });
+      const body = { paneId: "p1", ticket: "run.1.mark", text: "네", once: `once-${status}`, sentAt: Date.now() - 120_000, lateMs: 90_000 };
+      const res = await routes["/api/reply"]!.POST!(new Request("http://localhost/api/reply", { method: "POST", body: JSON.stringify(body) }));
+      return [res.status, ((await res.json()) as { code?: string }).code];
+    };
+    expect(await reply("working")).toEqual([409, "busy"]);
+    expect(await reply("blocked")).toEqual([409, "busy"]);
+    expect(await reply("done")).toEqual([409, "stale"]);
+    expect(await reply("idle")).toEqual([409, "stale"]);
+    await appendRecord("notice-answer.jsonl", { end: true });
+    const rows = (await readFile(join(state, "agent-world", "notice-answer.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows.slice(0, 4).map((r) => [r.code, r.lateMs])).toEqual([["busy", 90_000], ["busy", 90_000], ["stale", 90_000], ["stale", 90_000]]);
+    expect(rows[0]!.ageMs).toBeGreaterThanOrEqual(120_000);
+    expect(rows[0]!.ageMs).toBeLessThan(130_000);
   });
 });

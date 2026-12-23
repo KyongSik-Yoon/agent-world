@@ -581,6 +581,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
       const { body: answer, status } = await done;
       // 알림에서 한 답은 결과가 알림에만 남는다. 못 갔다는 말을 들었을 때 닿기는 했는지, 몇 번 만이었는지, 왜 거절했는지를 여기서 본다.
+      // ageMs 는 답한 알림을 보낸 지 얼마나 됐는지, lateMs 는 그 알림이 기기에 닿기까지 걸린 시간이다.
       if (once) {
         void appendRecord("notice-answer.jsonl", {
           at: came,
@@ -591,6 +592,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           tookMs: Date.now() - Date.parse(came),
           status,
           code: (answer as { code?: string }).code,
+          ageMs: typeof body.sentAt === "number" ? Date.parse(came) - body.sentAt : undefined,
+          lateMs: typeof body.lateMs === "number" ? body.lateMs : undefined,
           device: deviceOf(req.headers.get("user-agent") ?? ""),
         });
       }
@@ -1041,8 +1044,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (!snapshot) throw new Reject(L("에이전트의 상태를 읽지 못해 보내지 않았습니다.", "Could not read the agent's status, so this was not sent."), 502);
       const agent = snapshot.agents.find((a) => a.paneId === paneId);
       if (!agent) throw new Reject(NO_PANE, 404);
+      if (agent.status !== "done" && agent.status !== "idle")
+        throw new Reject(L("그사이 새 일을 시작했거나 확인을 기다리고 있어 보내지 않았습니다.", "It has started something new or is waiting for you, so this was not sent."), 409, "busy");
+      // 푸시는 몇 분씩 늦기도 해서, 기기에 남아 있던 지난 알림에 답하기 쉽다. 쉬고 있는데 거절당한 까닭을 알 수 있게 따로 말한다.
       if (!ticket || replied.get(paneId) === ticket || !stillDone(agent, ticket))
-        throw new Reject(L("그사이 새 일을 시작했거나 확인을 기다리고 있어 보내지 않았습니다.", "It has started something new or is waiting for you, so this was not sent."), 409, "stale");
+        throw new Reject(L("이 알림 뒤에 다른 지시가 있어서 보내지 않았습니다. 가장 새 알림이나 Agent World 에서 답해 주세요.", "Something else was asked after this notification, so this was not sent. Reply from the latest notification or in Agent World."), 409, "stale");
       replied.delete(paneId);
       replied.set(paneId, ticket);
       while (replied.size > MAX_REPLIED) replied.delete(replied.keys().next().value!);

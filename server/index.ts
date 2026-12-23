@@ -28,6 +28,7 @@ import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
 import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
 import { parseStreamMode, type StreamMode, WatchStreamTracker } from "./watch-stream.ts";
+import { workerSource } from "./worker.ts";
 import { World, sameAgentView } from "./world.ts";
 
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
@@ -597,7 +598,7 @@ async function appFiles(): Promise<Record<string, { GET: (req: Request) => Respo
   const types: Record<string, string> = { "icon-192.png": "image/png", "icon-512.png": "image/png", "badge.png": "image/png", "sw.js": "text/javascript; charset=utf-8" };
   const routes: Record<string, { GET: (req: Request) => Response }> = {};
   for (const [name, type] of Object.entries(types)) {
-    const body = new Uint8Array(await Bun.file(join(dir, name)).arrayBuffer());
+    const body = name === "sw.js" ? new TextEncoder().encode(await workerSource(dir)) : new Uint8Array(await Bun.file(join(dir, name)).arrayBuffer());
     const headers = { "content-type": type, "x-content-type-options": "nosniff", "cache-control": name === "sw.js" ? "no-cache" : "public, max-age=3600", etag: `"${Bun.hash(body).toString(16)}"` };
     routes[`/${name}`] = { GET: (req) => (req.headers.get("if-none-match") === headers.etag ? new Response(null, { status: 304, headers }) : new Response(body, { headers })) };
   }

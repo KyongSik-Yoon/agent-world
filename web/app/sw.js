@@ -26,6 +26,11 @@ const ua = self.navigator.userAgent;
 const canReply = /Android/.test(ua) && /Chrome\//.test(ua) && !/SamsungBrowser/.test(ua);
 const handheld = /Android|iPhone|iPad/.test(ua);
 
+// 알림의 그림. 서버가 이 파일을 내줄 때 두 주소를 그림 자체로 바꿔 넣는다(server/worker.ts) — 크롬은 그림을 다 받은 뒤에야
+// 알림을 띄우므로, 주소로 두면 PC 에 닿지 못하는 휴대폰에서 알림도 답도 90초씩 멈춘다. badge 는 휴대폰 상태 표시줄에 뜨는
+// 작은 그림이다. 없으면 브라우저가 종 모양을 쓴다.
+const LOOK = { icon: "/icon-192.png", badge: "/badge.png" };
+
 // 답을 다시 보내기까지 기다리는 시간(초). 잠든 휴대폰은 Tailscale 길을 다시 찾는 데 한참 걸려, 워치에서 한 답의 첫 요청이
 // PC 에 닿지 못하곤 한다. 브라우저가 알림 처리에 주는 5분 안에 끝나야 한다.
 const WAITS = [0, 3, 7, 15, 30];
@@ -53,7 +58,7 @@ async function deliver(path, body, headers, late) {
 // 알림에서 한 답(다음 지시, 플랜 승인·고칠 점, 질문의 답)을 서버로 보낸다. text 는 결과 알림에 남길 글이다. 결과는 같은 알림을
 // 갈아 끼워 알리고, 끝내 닿지 못했으면 같은 표로 다시 보낼 단추를 단다.
 async function answerFrom(id, r, path, extra, text, done, title, once = crypto.randomUUID()) {
-  const show = (title, body, more = {}) => self.registration.showNotification(title, { body, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, ...more, data: { id, ...more.data } });
+  const show = (title, body, more = {}) => self.registration.showNotification(title, { body, ...LOOK, tag: id, silent: true, ...more, data: { id, ...more.data } });
   const key = await accessKey();
   if (!key) return show(r.failed, `${r.open}\n${text}`);
   // 기다리는 사이에 서비스 워커가 꺼지면 이 알림이 그대로 남는다 — 늦어지면 여기에도 단추를 달아 둔다.
@@ -72,26 +77,28 @@ async function answerFrom(id, r, path, extra, text, done, title, once = crypto.r
 }
 
 function showNext(id, title, next) {
-  return self.registration.showNotification(title, { body: next.body, icon: "/icon-192.png", badge: "/badge.png", tag: id, renotify: true, actions: actionsOf({ id, ask: next.ask }), data: { id, ask: next.ask } });
+  return self.registration.showNotification(title, { body: next.body, ...LOOK, tag: id, renotify: true, actions: actionsOf({ id, ask: next.ask }), data: { id, ask: next.ask } });
 }
 
 /** 알림의 단추 하나를 처리한다. 그 단추가 아니면 undefined. */
 function answered(e) {
-  const { id = "", reply, plan, ask, again } = e.notification.data || {};
+  const { id = "", reply, plan, ask, again, sentAt, lateMs } = e.notification.data || {};
+  // 언제 보낸 알림에 답했고 그 알림이 얼마나 늦게 닿았는지. 서버가 기록에만 쓴다(notice-answer.jsonl).
+  const notice = { sentAt, lateMs };
   if (e.action === "again" && again) return answerFrom(...again);
   const text = (e.reply || "").trim();
   // 워치는 글 칸을 먼저 보이고 승인 단추를 맨 아래에 둔다. 글 전체가 이 말일 때만 승인이다 — 다른 말이 붙으면 고칠 점이다.
   const saysApprove = e.action === "revise" && /^(승인|approve)[.!。]?$/i.test(text);
-  if (plan && (e.action === "approve" || saysApprove)) return answerFrom(id, plan, "/api/plan/approve", { card: plan.card, mtime: plan.mtime }, plan.approve, plan.approved);
+  if (plan && (e.action === "approve" || saysApprove)) return answerFrom(id, plan, "/api/plan/approve", { card: plan.card, mtime: plan.mtime, ...notice }, plan.approve, plan.approved);
   const r = e.action === "revise" ? plan : e.action === "reply" ? reply : e.action === "ask" ? ask : undefined;
   if (!r) return undefined;
   // 앞 질문들의 답은 이 알림에만 있다 — 빈 답에는 같은 것을 다시 묻는다.
   if (!text && r === ask) return showNext(id, e.notification.title, { body: `${r.empty}\n${e.notification.body}`, ask });
-  if (!text) return self.registration.showNotification(r.failed, { body: r.empty, icon: "/icon-192.png", badge: "/badge.png", tag: id, silent: true, data: { id } });
-  if (r === ask) return answerFrom(id, r, "/api/ask", { card: r.card, replies: [...r.answers, text], where: r.where, lang: r.lang }, text, r.sent, e.notification.title);
+  if (!text) return self.registration.showNotification(r.failed, { body: r.empty, ...LOOK, tag: id, silent: true, data: { id } });
+  if (r === ask) return answerFrom(id, r, "/api/ask", { card: r.card, replies: [...r.answers, text], where: r.where, lang: r.lang, ...notice }, text, r.sent, e.notification.title);
   return plan
-    ? answerFrom(id, r, "/api/plan/revise", { card: plan.card, text }, text, r.sent)
-    : answerFrom(id, r, "/api/reply", { ticket: r.ticket, text }, text, r.sent);
+    ? answerFrom(id, r, "/api/plan/revise", { card: plan.card, text, ...notice }, text, r.sent)
+    : answerFrom(id, r, "/api/reply", { ticket: r.ticket, text, ...notice }, text, r.sent);
 }
 
 /** 알림에 달 단추. 크롬은 둘까지 받는다. */
@@ -103,6 +110,7 @@ function actionsOf(d) {
 }
 
 self.addEventListener("push", (e) => {
+  const got = Date.now();
   let d = {};
   try {
     d = e.data.json();
@@ -120,15 +128,15 @@ self.addEventListener("push", (e) => {
         if (windows.some((w) => w.focused && w.visibilityState === "visible")) return;
       }
       await self.registration.showNotification(d.title || "Agent World", {
+        ...LOOK,
         // 긴 응답은 펼쳐 읽을 수 있는 휴대폰(과 워치)에만 다 띄운다.
         body: (handheld ? d.body : d.brief || d.body) || "",
-        icon: "/icon-192.png",
-        // 휴대폰 상태 표시줄에 뜨는 작은 그림. 없으면 브라우저가 종 모양을 쓴다.
-        badge: "/badge.png",
+        // 푸시가 늦게 닿아도 알림에는 서버가 보낸 때가 적힌다 — 지난 알림에 답하지 않게.
+        timestamp: d.at || got,
         // 같은 에이전트의 알림은 한 장으로 갈아 끼우되, 바뀔 때마다 다시 울린다.
         ...(id ? { tag: id, renotify: true } : {}),
         actions: actionsOf(d),
-        data: { id, reply: d.reply, plan: d.plan, ask: d.ask },
+        data: { id, reply: d.reply, plan: d.plan, ask: d.ask, sentAt: d.at, lateMs: d.at && got - d.at },
       });
     })(),
   );

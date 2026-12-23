@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 // 서비스 워커(web/app/sw.js)의 알림 답장: 길이 막혔을 때 같은 표로 다시 보내는지를 본다.
-type Note = { title: string; body: string; actions?: Array<{ action: string; title: string }>; data: Record<string, unknown> };
+type Note = { title: string; body: string; timestamp?: number; actions?: Array<{ action: string; title: string }>; data: Record<string, unknown> };
 type Sent = { path: string; body: Record<string, unknown> };
 
 const REPLY = { ticket: "t1", lang: "ko", sending: "보내는 중", sent: "보냈습니다", failed: "못 보냈습니다", unsure: "확인하지 못했습니다", unreachable: "답이 없습니다.", again: "다시 보내기", open: "열어 주세요." };
@@ -16,7 +16,10 @@ function boot(answers: Array<Error | Response>) {
   const self = {
     addEventListener: (type: string, fn: (e: unknown) => void) => void (listeners[type] = fn),
     navigator: { userAgent: "Mozilla/5.0 (Linux; Android 16) Chrome/149.0 Mobile" },
-    registration: { showNotification: async (title: string, o: Omit<Note, "title">) => void shown.push({ title, ...o }) },
+    registration: {
+      showNotification: async (title: string, o: Omit<Note, "title">) => void shown.push({ title, ...o }),
+      pushManager: { getSubscription: async () => null },
+    },
   };
   const fetch = async (path: string, o: { body: string }): Promise<Response> => {
     sent.push({ path, body: JSON.parse(o.body) });
@@ -43,11 +46,31 @@ function boot(answers: Array<Error | Response>) {
     listeners.notificationclick!({ action, reply, notification: { data, title: "주민", body: "", close: () => {} }, waitUntil: (p: Promise<unknown>) => void (done = p) });
     await done;
   };
-  return { shown, sent, waits, click };
+  const push = async (payload: unknown): Promise<void> => {
+    let done: Promise<unknown> | undefined;
+    listeners.push!({ data: { json: () => payload }, waitUntil: (p: Promise<unknown>) => void (done = p) });
+    await done;
+  };
+  return { shown, sent, waits, click, push };
 }
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
 const down = new TypeError("Failed to fetch");
+
+describe("늦게 닿은 푸시", () => {
+  test("알림에는 보낸 때를 적고, 답할 때 언제 보낸 알림이고 얼마나 늦었는지를 함께 보낸다", async () => {
+    const sw = boot([json({ ok: true })]);
+    const at = Date.now() - 300_000;
+    await sw.push({ id: "p1", title: "완료 · 주민", body: "다 했습니다", reply: REPLY, at });
+    const note = sw.shown[0]!;
+    expect([note.title, note.timestamp, note.actions?.map((a) => a.action)]).toEqual(["완료 · 주민", at, ["reply"]]);
+    await sw.click("reply", structuredClone(note.data), "응");
+    const { sentAt, lateMs } = sw.sent[0]!.body;
+    expect(sentAt).toBe(at);
+    expect(lateMs).toBeGreaterThanOrEqual(300_000);
+    expect(lateMs).toBeLessThan(310_000);
+  });
+});
 
 describe("알림의 답장을 다시 보내기", () => {
   test("닿지 못하면 같은 표로 다시 보내고, 닿으면 멈춘다", async () => {
