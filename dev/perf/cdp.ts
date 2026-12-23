@@ -36,6 +36,10 @@ export class CDP {
     this.handlers.set(method, handler);
   }
 
+  off(method: string): void {
+    this.handlers.delete(method);
+  }
+
   async eval<T = any>(expression: string): Promise<T> {
     const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error(`페이지에서 실패: ${JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails)}`);

@@ -52,11 +52,13 @@ interface Scenario {
   what: string;
   /** 장면 장 수가 들어야 할 범위(/초). */
   scene: [number, number];
+  /** 지정하면 기본 공식(장면×1.1+1) 대신 이 상한(/초)으로 화면 출력을 검사한다(휴대폰 상태 창·큰 읽기 창 등). */
+  maxOut?: number;
   run(page: Page): Promise<Sample>;
 }
 
 /** 출력이 장면보다 많으면 장면 밖에서 화면을 내보낸 것이다. 반올림·경계의 한 장은 봐준다. */
-const outOk = (s: Sample): boolean => s.out <= s.scene * 1.1 + 1;
+const outOk = (s: Sample, maxOut?: number): boolean => (maxOut !== undefined ? s.out <= maxOut : s.out <= s.scene * 1.1 + 1);
 
 const SCENARIOS: Scenario[] = [
   {
@@ -156,6 +158,101 @@ const SCENARIOS: Scenario[] = [
       return p.measure(6, (until) => p.drag(until));
     },
   },
+  {
+    name: "오프라인·응답",
+    what: "인터넷이 끊긴 채 파일 경로가 든 응답을 열어도 요청이 폭주하지 않는다",
+    scene: [0, 65],
+    run: async (p) => {
+      await p.load();
+      await p.cdp.send("Network.enable");
+      let replyFileReqs = 0;
+      let apiReqs = 0;
+      p.cdp.on("Network.requestWillBeSent", (ev) => {
+        const url = String(ev?.request?.url ?? "");
+        if (url.includes("/api/reply-files")) replyFileReqs++;
+        if (url.includes("/api/")) apiReqs++;
+      });
+      await p.cdp.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+      try {
+        // perf_log 가 깔린 완료(done) Claude 주민의 응답에는 파일 경로(`web/main.ts`)가 들어 있어 열자마자 /api/reply-files 를 묻는다.
+        const clicked = await p.cdp.eval<boolean>(
+          `(() => { const r = document.querySelector('#roster button.row[data-status="done"][data-look^="claude"]'); if (!r) return false; r.click(); return true; })()`,
+        );
+        if (!clicked) throw new Error("완료 상태의 Claude 주민을 찾지 못했다");
+        await Bun.sleep(300);
+        const opened = await p.cdp.eval<boolean>(
+          `!document.getElementById("detail")?.hidden && (document.querySelector("#detail")?.textContent ?? "").includes("web/main.ts")`,
+        );
+        if (!opened) throw new Error("오프라인 테스트용 응답(`web/main.ts`)이 상태 창에 열리지 않았다");
+        const s = await p.measure(5);
+        if (replyFileReqs < 1) throw new Error(`오프라인 응답 파일 확인 경로가 실행되지 않았다(/api/reply-files ${replyFileReqs}회)`);
+        if (replyFileReqs > 4 || apiReqs > 12) {
+          throw new Error(`오프라인 상태에서 요청이 폭주했다(/api/reply-files ${replyFileReqs}회, 전체 /api/ ${apiReqs}회)`);
+        }
+        return s;
+      } finally {
+        await p.cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }).catch(() => {});
+        p.cdp.off("Network.requestWillBeSent");
+        await p.cdp.send("Network.disable").catch(() => {});
+      }
+    },
+  },
+  {
+    name: "휴대폰·상태 창",
+    what: "390×844 터치 — 작업 중 주민의 정적 상태 창(3D 정지, 로고 박자 480ms)",
+    scene: [0, 0.2],
+    maxOut: 2.8,
+    run: async (p) => {
+      await p.setMobile(true);
+      await p.load();
+      await p.cdp.eval(`document.getElementById("chips")?.click()`);
+      await Bun.sleep(400);
+      await p.cdp.eval(`document.querySelector('#roster button.row[data-status="working"]')?.click()`);
+      await Bun.sleep(1200);
+      // 터미널 미리보기가 열려 있으면 접어 순수 상태 창(3D 덮임 + 로고 solo 박자)만 잰다.
+      await p.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="true"]'); if (b) b.click(); })()`);
+      await Bun.sleep(600);
+      const ok = await p.cdp.eval<boolean>(`!document.getElementById("detail")?.hidden && !!document.querySelector("#detail .logo-strip")`);
+      if (!ok) throw new Error("휴대폰 작업 중 상태 창 또는 로고 띠가 열리지 않았다");
+      return p.measure(6);
+    },
+  },
+  {
+    name: "휴대폰·큰 읽기 창",
+    what: "390×844 터치 — 상태 창 위에 plan-dlg 가 덮이면 미리보기·로고 박자·배경 블러가 모두 멈춘다",
+    scene: [0, 0.2],
+    maxOut: 0.6,
+    run: async (p) => {
+      await p.cdp.send("Network.enable");
+      let termLines = 0;
+      p.cdp.on("Network.eventSourceMessageReceived", (ev) => {
+        if (ev?.eventName === "lines" || ev?.eventName === "screen") termLines++;
+      });
+      try {
+        // 터미널 미리보기를 펴 둔 상태에서 큰 읽기 창을 열어, 덮인 미리보기가 실제로 멈추는지 함께 검증한다.
+        await p.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="false"]'); if (b) b.click(); })()`);
+        await Bun.sleep(800);
+        const clicked = await p.cdp.eval<boolean>(
+          `(() => { const b = [...document.querySelectorAll('#detail button')].find((x) => /크게 보기/.test(x.textContent || x.title || '')); if (!b) return false; b.click(); return true; })()`,
+        );
+        if (!clicked) throw new Error("상태 창에서 응답 '크게 보기' 단추를 찾지 못했다");
+        await Bun.sleep(900);
+        const state = await p.cdp.eval<{ open: boolean; blur: string }>(
+          `(() => { const d = document.querySelector('dialog.plan-dlg[open]'); return { open: !!d, blur: d ? getComputedStyle(d, '::backdrop').backdropFilter : '' }; })()`,
+        );
+        if (!state.open) throw new Error("큰 읽기 창(plan-dlg)이 열리지 않았다");
+        if (state.blur !== "none") throw new Error(`모바일 대화상자 배경 블러가 켜져 있다(backdrop-filter: ${state.blur})`);
+        termLines = 0;
+        const s = await p.measure(6);
+        if (termLines > 0) throw new Error(`큰 읽기 창에 덮인 터미널 미리보기가 멈추지 않았다(SSE 이벤트 ${termLines}건)`);
+        return s;
+      } finally {
+        p.cdp.off("Network.eventSourceMessageReceived");
+        await p.cdp.send("Network.disable").catch(() => {});
+        await p.setMobile(false);
+      }
+    },
+  },
 ];
 
 // ── 페이지 조작과 측정 ─────────────────────────────────────────────
@@ -181,6 +278,16 @@ class Page {
     private readonly url: string,
     private readonly profile: string,
   ) {}
+
+  async setMobile(on: boolean): Promise<void> {
+    if (on) {
+      await this.cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+      await this.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    } else {
+      await this.cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      await this.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+    }
+  }
 
   async load(query = ""): Promise<void> {
     const [base, hash] = this.url.split("#");
@@ -275,6 +382,8 @@ class Page {
     const c1 = cpu(this.profile);
     await this.cdp.send("Tracing.end");
     await done;
+    this.cdp.off("Tracing.dataCollected");
+    this.cdp.off("Tracing.tracingComplete");
     const renders = Math.max(1, r1 - r0);
     const names = new Map<string, string>();
     for (const e of events) if (e.name === "thread_name") names.set(`${e.pid}:${e.tid}`, e.args.name);
@@ -303,16 +412,17 @@ class Page {
       out: swaps / dt,
       mainMs: ((m1.TaskDuration - m0.TaskDuration) * 1000) / renders,
       styleEls: styleEls / renders,
-      renderer: ((c1.renderer - c0.renderer) / dt) * 100,
-      gpu: ((c1.gpu - c0.gpu) / dt) * 100,
+      renderer: (cpuDelta(c0.renderer, c1.renderer) / dt) * 100,
+      gpu: (cpuDelta(c0.gpu, c1.gpu) / dt) * 100,
       overlap: counted ? (overlapped / counted) * 100 : 0,
     };
   }
 }
 
-/** 이 프로필로 뜬 크롬 프로세스들의 CPU 초(렌더러 합, GPU 프로세스). 측정 사이에 뜨고 진 프로세스는 차이에서 빠진다. */
-function cpu(profile: string): { renderer: number; gpu: number } {
-  const out = { renderer: 0, gpu: 0 };
+/** 이 프로필로 뜬 크롬 프로세스들의 PID별 CPU 초(렌더러, GPU 프로세스). 시작과 끝에 다 있던 PID 만 더해 음수를 막는다. */
+function cpu(profile: string): { renderer: Map<string, number>; gpu: Map<string, number> } {
+  const renderer = new Map<string, number>();
+  const gpu = new Map<string, number>();
   for (const d of readdirSync("/proc")) {
     if (!/^\d+$/.test(d)) continue;
     let cmd = "";
@@ -327,11 +437,20 @@ function cpu(profile: string): { renderer: number; gpu: number } {
     try {
       const f = readFileSync(`/proc/${d}/stat`, "utf8").split(") ")[1]!.split(" ");
       const s = (Number(f[11]) + Number(f[12])) / 100;
-      if (type === "renderer") out.renderer += s;
-      else out.gpu += s;
+      if (type === "renderer") renderer.set(d, s);
+      else gpu.set(d, s);
     } catch {}
   }
-  return out;
+  return { renderer, gpu };
+}
+
+function cpuDelta(before: Map<string, number>, after: Map<string, number>): number {
+  let sum = 0;
+  for (const [pid, v1] of after) {
+    const v0 = before.get(pid);
+    if (v0 !== undefined) sum += Math.max(0, v1 - v0);
+  }
+  return sum;
 }
 
 // ── 띄우고 거두기 ─────────────────────────────────────────────────
@@ -409,7 +528,7 @@ function writeClaudeLogs(configDir: string): void {
     const rows: object[] = [];
     if (codeMode) rows.push({ type: "repl-mode", replMode: true, sessionId: id });
     rows.push({ parentUuid: null, isSidechain: false, type: "user", message: { role: "user", content: prompt }, uuid: `${id}-u`, timestamp: at, cwd: a.cwd, sessionId: id, promptId: `${id}-p` });
-    rows.push({ parentUuid: `${id}-u`, isSidechain: false, type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: "파일을 읽고 고치는 중입니다." }], usage: { input_tokens: 1200, cache_read_input_tokens: 30000, output_tokens: 40 } }, uuid: `${id}-a`, timestamp: at, cwd: a.cwd, sessionId: id });
+    rows.push({ parentUuid: `${id}-u`, isSidechain: false, type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: "`web/main.ts` 파일을 읽고 고치는 중입니다." }], usage: { input_tokens: 1200, cache_read_input_tokens: 30000, output_tokens: 40 } }, uuid: `${id}-a`, timestamp: at, cwd: a.cwd, sessionId: id });
     writeFileSync(join(dir, `${id}.jsonl`), `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`);
   }
 }
@@ -490,6 +609,7 @@ type Results = Map<string, Map<string, Array<Sample | Error>>>; // build → sce
 
 async function runBuild(cdp: CDP, build: Build, results: Results, scenarios: Scenario[]): Promise<void> {
   const page = new Page(cdp, build.url, join(tmp, "chrome"));
+  await page.setMobile(false);
   await page.load();
   const byName = results.get(build.label) ?? new Map();
   results.set(build.label, byName);
@@ -509,7 +629,13 @@ const verdict = (s: Scenario, x: Sample | Error): string | null => {
   if (x instanceof Error) return x.message;
   const problems: string[] = [];
   if (x.scene < s.scene[0] || x.scene > s.scene[1]) problems.push(`장면 ${x.scene.toFixed(1)}/s 가 ${s.scene[0]}~${s.scene[1]} 밖`);
-  if (!outOk(x)) problems.push(`화면 출력 ${x.out.toFixed(1)}/s 가 장면 ${x.scene.toFixed(1)}/s 보다 많다 — 장면 프레임 밖에서 화면이 나간다`);
+  if (!outOk(x, s.maxOut)) {
+    problems.push(
+      s.maxOut !== undefined
+        ? `화면 출력 ${x.out.toFixed(1)}/s 가 상한 ${s.maxOut}/s 을 넘었다 — 가려진 박자·애니메이션이 돌고 있다`
+        : `화면 출력 ${x.out.toFixed(1)}/s 가 장면 ${x.scene.toFixed(1)}/s 보다 많다 — 장면 프레임 밖에서 화면이 나간다`,
+    );
+  }
   return problems.length ? problems.join(", ") : null;
 };
 
@@ -557,8 +683,13 @@ async function main(): Promise<number> {
     const retry = scenarios.filter((s) => verdict(s, mine.get(s.name)![0]!) !== null);
     if (retry.length) {
       console.log(`다시 재 본다: ${retry.map((s) => s.name).join(", ")}`);
-      // 곁눈질은 앞의 고르기가 있어야 의미가 있다 — 고르기부터 같이 잰다.
-      const again = scenarios.filter((s) => retry.includes(s) || (s.name === "고르기" && retry.some((x) => x.name === "곁눈질")));
+      // 곁눈질은 고르기 뒤, 휴대폰·큰 읽기 창은 휴대폰·상태 창 뒤에서 이어진다.
+      const again = scenarios.filter(
+        (s) =>
+          retry.includes(s) ||
+          (s.name === "고르기" && retry.some((x) => x.name === "곁눈질")) ||
+          (s.name === "휴대폰·상태 창" && retry.some((x) => x.name === "휴대폰·큰 읽기 창")),
+      );
       await runBuild(cdp, builds.find((b) => b.label === "이번")!, results, again);
     }
   }

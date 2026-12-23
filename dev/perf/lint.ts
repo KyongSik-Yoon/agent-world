@@ -15,12 +15,12 @@ const OVERLAY = /\.(labels|label-slot|tag|plot-sign|bubble|plate|sign-name)(?![\
 /** 제 requestAnimationFrame 을 돌려도 되는 곳 — 장면의 박자 자체(전체 보기는 walk.ts 가 그 박자다). 나머지는 beat.ts 의 rideFrame 에 얹는다. */
 const RAF_OK = new Set(["web/world/scene.ts", "web/beat.ts", "web/all/walk.ts"]);
 
-interface Problem {
+export interface Problem {
   file: string;
   line: number;
   message: string;
 }
-const problems: Problem[] = [];
+let problems: Problem[] = [];
 
 function files(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -49,13 +49,15 @@ function report(file: string, line: number, ok: Set<number>, message: string): v
   if (!ok.has(line)) problems.push({ file, line, message });
 }
 
-/** CSS 를 규칙 단위로 훑어, 선언마다 그것이 걸린 선택자와 함께 본다. */
+/** CSS 를 규칙 단위로 훑어, 선언마다 그것이 걸린 선택자·미디어 조건과 함께 본다. */
 function lintCss(file: string, text: string): void {
   const lines = text.split("\n");
   const ok = allowed(lines);
   // 주석을 같은 길이의 공백으로 지워 줄 번호를 지킨다.
   const css = text.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
   const stack: string[] = [];
+  const dialogBackdropBlurs: number[] = [];
+  let mobileDialogBackdropCleared = false;
   let buf = "";
   let line = 1;
   let start = 1;
@@ -67,7 +69,13 @@ function lintCss(file: string, text: string): void {
       start = line;
     } else if (ch === "}" || ch === ";") {
       const decl = buf.trim();
-      if (decl) checkDecl(file, start, decl, stack.filter((s) => !s.startsWith("@")).at(-1) ?? "", ok);
+      if (decl) {
+        const selector = stack.filter((s) => !s.startsWith("@")).at(-1) ?? "";
+        const media = stack.filter((s) => s.startsWith("@media")).join(" && ");
+        const res = checkDecl(file, start, decl, selector, media, ok);
+        if (res === "dialog-backdrop-blur") dialogBackdropBlurs.push(start);
+        else if (res === "mobile-dialog-backdrop-clear") mobileDialogBackdropCleared = true;
+      }
       if (ch === "}") stack.pop();
       buf = "";
       start = line;
@@ -76,21 +84,53 @@ function lintCss(file: string, text: string): void {
       buf += ch;
     }
   }
+  if (dialogBackdropBlurs.length > 0 && !mobileDialogBackdropCleared) {
+    report(
+      file,
+      dialogBackdropBlurs[0]!,
+      new Set(),
+      "dialog::backdrop 에 backdrop-filter 가 켜져 있지만 모바일(@media max-width)에서 backdrop-filter: none 으로 끄지 않았다 — 휴대폰 스크롤 시 전체 화면 GPU 블러가 매 프레임 돈다",
+    );
+  }
 }
 
-function checkDecl(file: string, line: number, decl: string, selector: string, ok: Set<number>): void {
+function checkDecl(
+  file: string,
+  line: number,
+  decl: string,
+  selector: string,
+  media: string,
+  ok: Set<number>,
+): "dialog-backdrop-blur" | "mobile-dialog-backdrop-clear" | undefined {
   const m = /^([\w-]+)\s*:\s*([\s\S]*)$/.exec(decl);
   if (!m) return;
   const [, prop, value] = m as unknown as [string, string, string];
   const off = /^none\b/.test(value.trim());
+  const mobile = /max-width\s*:\s*\d+px/.test(media);
   if (/^animation(-iteration-count)?$/.test(prop) && /\binfinite\b/.test(value)) {
     report(file, line, ok, `끝없이 도는 CSS 애니메이션(${prop}: …infinite) — 화면 박자마다 화면을 내보낸다. 박자 있는 움직임은 beat.ts 로 장면 프레임에 얹는다`);
   }
   if (/^(transition|transition-property|animation|animation-name)$/.test(prop) && !off && OVERLAY.test(selector)) {
     report(file, line, ok, `이름표 층(${selector.replace(/\s+/g, " ").slice(0, 60)})의 ${prop} — 장면이 쉬는 박자에도 화면이 나간다. 움직임은 labels.ts 가 장면 프레임에서 넘긴다`);
   }
-  if (prop === "backdrop-filter" && !off) {
-    report(file, line, ok, "backdrop-filter — 밑의 장면이 매 장 바뀌어 장마다 다시 흐린다. 꼭 필요하면 perf-ok 로 이유를 남긴다");
+  if (prop === "backdrop-filter") {
+    if (!off) {
+      if (mobile) {
+        report(file, line, ok, "모바일 미디어 쿼리 안의 backdrop-filter — 휴대폰 GPU 부담이 커서 쓰지 않는다");
+      } else {
+        report(file, line, ok, "backdrop-filter — 밑의 장면이 매 장 바뀌어 장마다 다시 흐린다. 꼭 필요하면 perf-ok 로 이유를 남긴다");
+      }
+      if (/dialog\b[^,]*::backdrop/.test(selector) && !mobile) return "dialog-backdrop-blur";
+    } else if (mobile && /dialog(?:\.dlg)?::backdrop/.test(selector)) {
+      return "mobile-dialog-backdrop-clear";
+    }
+  }
+  // 휴대폰에서 화면 대부분을 덮는 큰 대화상자는 plan-dlg 또는 rv-dlg 를 달아야 syncDialog 가 뒤의 장면·미리보기·로고 박자를 멈춘다.
+  if (prop === "height" && /\bdialog\b/.test(selector) && !/\.(plan-dlg|rv-dlg)\b/.test(selector)) {
+    const vh = /^(\d+(?:\.\d+)?)\s*d?vh\b/.exec(value.trim());
+    if (vh && Number(vh[1]) >= 70) {
+      report(file, line, ok, `큰 대화상자(${selector.replace(/\s+/g, " ").slice(0, 60)})에 plan-dlg/rv-dlg 클래스가 없다 — 휴대폰에서 뒤의 장면·터미널 미리보기·로고 박자가 멈추지 않는다`);
+    }
   }
 }
 
@@ -116,16 +156,42 @@ function lintTs(file: string, text: string): void {
   });
 }
 
-for (const path of files(WEB)) {
-  const file = relative(ROOT, path);
-  const text = readFileSync(path, "utf8");
-  if (path.endsWith(".css")) lintCss(file, text);
-  else lintTs(file, text);
+/** CSS 문자열을 검사해 문제 목록을 돌려준다(테스트·CLI 공용). */
+export function lintCssText(file: string, text: string): Problem[] {
+  const prev = problems;
+  problems = [];
+  try {
+    lintCss(file, text);
+    return problems;
+  } finally {
+    problems = prev;
+  }
 }
 
-if (problems.length) {
-  for (const p of problems) console.log(`${p.file}:${p.line}: ${p.message}`);
-  console.log(`\n✗ 화면 성능 린트 ${problems.length}건. 고치거나, 의도한 것이면 그 줄(또는 윗줄)에 perf-ok: <이유> 를 단다.`);
-  process.exit(1);
+/** TS/HTML 문자열을 검사해 문제 목록을 돌려준다(테스트·CLI 공용). */
+export function lintTsText(file: string, text: string): Problem[] {
+  const prev = problems;
+  problems = [];
+  try {
+    lintTs(file, text);
+    return problems;
+  } finally {
+    problems = prev;
+  }
 }
-console.log("✓ 화면 성능 린트 통과");
+
+if (import.meta.main) {
+  for (const path of files(WEB)) {
+    const file = relative(ROOT, path);
+    const text = readFileSync(path, "utf8");
+    if (path.endsWith(".css")) lintCss(file, text);
+    else lintTs(file, text);
+  }
+
+  if (problems.length) {
+    for (const p of problems) console.log(`${p.file}:${p.line}: ${p.message}`);
+    console.log(`\n✗ 화면 성능 린트 ${problems.length}건. 고치거나, 의도한 것이면 그 줄(또는 윗줄)에 perf-ok: <이유> 를 단다.`);
+    process.exit(1);
+  }
+  console.log("✓ 화면 성능 린트 통과");
+}
