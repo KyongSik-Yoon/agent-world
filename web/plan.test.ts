@@ -138,3 +138,197 @@ describe("마지막 응답 경량 지문", () => {
     expect(replyFingerprint(grown)).not.toBe(fp1);
   });
 });
+
+describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 절감", () => {
+  class MiniEl {
+    tagName: string;
+    className = "";
+    attrs: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    children: Array<MiniEl | string> = [];
+    style: { maxHeight?: string; setProperty: (k: string, v: string) => void } = {
+      setProperty() {},
+    };
+    scrollTop = 0;
+    clientHeight = 400;
+    disabled = false;
+    hidden = false;
+    value = "";
+    isConnected = true;
+    replaceCount = 0;
+    listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    classList = {
+      add: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.add(c);
+        this.className = [...set].join(" ");
+      },
+      remove: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.delete(c);
+        this.className = [...set].join(" ");
+      },
+      toggle: (c: string, force?: boolean) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        const has = set.has(c);
+        const on = force ?? !has;
+        if (on) set.add(c);
+        else set.delete(c);
+        this.className = [...set].join(" ");
+        return on;
+      },
+      contains: (c: string) => this.className.split(" ").includes(c),
+    };
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    setAttribute(k: string, v: string): void {
+      this.attrs[k] = v;
+    }
+    append(...nodes: Array<MiniEl | string>): void {
+      for (const n of nodes) this.children.push(n);
+    }
+    appendChild<T extends MiniEl | string>(node: T): T {
+      this.children.push(node);
+      return node;
+    }
+    replaceChildren(...nodes: Array<MiniEl | string>): void {
+      this.replaceCount += 1;
+      this.children = [...nodes];
+    }
+    addEventListener(type: string, fn: (e?: unknown) => void): void {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    remove(): void {
+      this.isConnected = false;
+    }
+    focus(): void {}
+    showModal(): void {}
+    close(): void {
+      for (const fn of this.listeners.close ?? []) fn();
+    }
+    contains(): boolean {
+      return false;
+    }
+    querySelectorAll(): MiniEl[] {
+      return [];
+    }
+    querySelector(): MiniEl | null {
+      return null;
+    }
+    get textContent(): string {
+      return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+    }
+    set textContent(text: string) {
+      this.children = [text];
+    }
+  }
+
+  function installEnv(fetchMock: (url: string) => Promise<Response>): () => void {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      fetch: g.fetch,
+      ResizeObserver: g.ResizeObserver,
+      window: g.window,
+      location: g.location,
+      visualViewport: g.visualViewport,
+      hasVv: "visualViewport" in g,
+    };
+    const body = new MiniEl("body");
+    g.document = {
+      documentElement: { lang: "ko" },
+      visibilityState: "visible",
+      activeElement: null,
+      body,
+      createElement: (tag: string) => new MiniEl(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl("#fragment"),
+      createTextNode: (text: string) => text,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    g.window = { getSelection: () => null, addEventListener: () => {} };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.visualViewport = undefined;
+    g.ResizeObserver = class {
+      observe(): void {}
+      disconnect(): void {}
+    };
+    g.fetch = (input: unknown) => fetchMock(String(input));
+    return () => {
+      g.document = prev.document;
+      g.fetch = prev.fetch;
+      g.ResizeObserver = prev.ResizeObserver;
+      g.window = prev.window;
+      g.location = prev.location;
+      if (prev.hasVv) g.visualViewport = prev.visualViewport;
+      else delete g.visualViewport;
+    };
+  }
+
+  const makeAgent = (over: Record<string, unknown>) =>
+    ({
+      id: "agent-1",
+      title: "테스트",
+      vendor: "claude",
+      status: "working",
+      cwd: "/tmp",
+      lastReply: "",
+      ...over,
+    }) as unknown as import("../shared/types.ts").AgentView;
+
+  test("working 스트리밍 중에는 /api/reply-files 를 반복 호출하지 않고 완료 전환 시 1회 검증하며, 빈 결과는 재렌더를 생략한다", async () => {
+    const calls: string[] = [];
+    let filesPayload: { files: Array<{ path: string; name: string; rel: string; ext: string; kind: "text"; size: number; mtime: number }> } = { files: [] };
+    const restore = installEnv(async (url) => {
+      calls.push(url);
+      return new Response(JSON.stringify(filesPayload), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    try {
+      const { clearReplyCachesForTest } = await import("./filepreview.ts");
+      const { PlanReader } = await import("./plan.ts");
+      clearReplyCachesForTest();
+
+      const reader = new PlanReader();
+      // 1) 처음 열었을 때(파일 참조 없음) → /api/reply-files 미호출
+      reader.open(makeAgent({ status: "working", lastReply: "분석 시작" }), "reply");
+      await Promise.resolve();
+      expect(calls.length).toBe(0);
+
+      const dlg = ((globalThis.document as unknown as { body: MiniEl }).body.children[0]) as MiniEl;
+      const bodyEl = dlg.children[1] as MiniEl;
+      const beforeReplace = bodyEl.replaceCount;
+
+      // 2) working 스트리밍 중 파일 참조가 추가돼도 즉시/스로틀 갱신에서 /api/reply-files 를 호출하지 않는다.
+      //    replyRenderedAt 을 -1000 으로 돌려 스로틀 없이 즉시 commitReply 경로를 탄다.
+      (reader as unknown as { replyRenderedAt: number }).replyRenderedAt = -1000;
+      reader.sync([makeAgent({ status: "working", lastReply: "분석 시작\n`src/missing.ts` 확인 중" })]);
+      await Promise.resolve();
+      expect(calls.length).toBe(0);
+      expect(bodyEl.replaceCount).toBe(beforeReplace + 1);
+
+      // 3) 완료(status: "done")로 전환되면 /api/reply-files 를 1회 검증한다.
+      //    응답이 빈 files: [] 이면 불필요한 render(true) 를 생략한다.
+      const countBeforeDone = bodyEl.replaceCount;
+      reader.sync([makeAgent({ status: "done", lastReply: "분석 시작\n`src/missing.ts` 확인 중" })]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls.length).toBe(1);
+      expect(calls[0]).toContain("/api/reply-files?agent=agent-1");
+      expect(bodyEl.replaceCount).toBe(countBeforeDone);
+
+      // 4) 실제 파일이 발견된 응답에서는 1회 재렌더해 링크를 반영한다.
+      filesPayload = { files: [{ path: "src/app.ts", name: "app.ts", rel: "src/app.ts", ext: "ts", kind: "text", size: 10, mtime: 1 }] };
+      const countBeforeFound = bodyEl.replaceCount;
+      reader.sync([makeAgent({ status: "done", lastReply: "완료: `src/app.ts` 수정" })]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls.length).toBe(2);
+      // 새 응답 렌더(1) + 파일 검증 완료 후 링크 반영 재렌더(1) = +2
+      expect(bodyEl.replaceCount).toBe(countBeforeFound + 2);
+
+      reader.close();
+    } finally {
+      restore();
+    }
+  });
+});

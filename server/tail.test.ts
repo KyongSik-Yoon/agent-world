@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, utimes, writeFile, appendFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, utimes, writeFile, appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,7 +8,7 @@ import { claude } from "./adapters/claude.ts";
 import { planBody, Pusher } from "./push.ts";
 import { findReview, REVIEW_TOOL } from "./review.ts";
 import { clip, oneLine } from "./summary.ts";
-import { TailedLog, type LogReader } from "./tail.ts";
+import { markedLines, TailedLog, type LogReader } from "./tail.ts";
 import { termTheme } from "./termtheme.ts";
 import { type WorldSnapshot } from "../shared/types.ts";
 
@@ -237,6 +237,56 @@ describe("findReview 청크 스캔", () => {
     expect(mark!.at).toBe(callAt);
     expect(mark!.pos).toBe(0);
     expect(mark!.sent).toBe(true);
+  });
+
+  test("markedLines 는 2MB 청크를 여러 번 넘는 단일 대형 줄을 정·역방향 모두 정확히 복원하고 16MB 초과 줄은 안전하게 건너뛴다", async () => {
+    const dir = await makeTempDir("agent-world-marked-big-");
+    const file = join(dir, "marked.jsonl");
+
+    const lineA = `{"id":"A","mark":"HIT_A"}`;
+    // 4.5MB 단일 줄: SCAN_CHUNK(2MB) 를 3번에 걸쳐 건너간다.
+    const lineBig = `{"id":"BIG","pad":"${"x".repeat(4_500_000)}","mark":"HIT_BIG"}`;
+    const lineB = `{"id":"B","mark":"HIT_B"}`;
+    // 17MB 단일 줄: MAX_MARKED_CARRY(16MB) 상한을 넘어 안전하게 건너뛰고 뒤 줄을 정상 스캔한다.
+    const lineHuge = `{"id":"HUGE","pad":"${"y".repeat(17 * 1024 * 1024)}","mark":"HIT_HUGE"}`;
+    const lineC = `{"id":"C","mark":"HIT_C"}`;
+
+    const content = `${lineA}\n${lineBig}\n${lineB}\n${lineHuge}\n${lineC}\n`;
+    await writeFile(file, content, "utf8");
+    const total = Buffer.byteLength(content, "utf8");
+    const posA = 0;
+    const posBig = Buffer.byteLength(lineA, "utf8") + 1;
+    const posB = posBig + Buffer.byteLength(lineBig, "utf8") + 1;
+    const posHuge = posB + Buffer.byteLength(lineB, "utf8") + 1;
+    const posC = posHuge + Buffer.byteLength(lineHuge, "utf8") + 1;
+
+    const marks = [Buffer.from("HIT_")];
+    const fh = await open(file, "r");
+    try {
+      const fwd: Array<{ pos: number; id: string }> = [];
+      for await (const item of markedLines(fh, 0, total, marks, false)) {
+        fwd.push({ pos: item.pos, id: (JSON.parse(item.line) as { id: string }).id });
+      }
+      expect(fwd).toEqual([
+        { pos: posA, id: "A" },
+        { pos: posBig, id: "BIG" },
+        { pos: posB, id: "B" },
+        { pos: posC, id: "C" },
+      ]);
+
+      const bwd: Array<{ pos: number; id: string }> = [];
+      for await (const item of markedLines(fh, 0, total, marks, true)) {
+        bwd.push({ pos: item.pos, id: (JSON.parse(item.line) as { id: string }).id });
+      }
+      expect(bwd).toEqual([
+        { pos: posC, id: "C" },
+        { pos: posB, id: "B" },
+        { pos: posBig, id: "BIG" },
+        { pos: posA, id: "A" },
+      ]);
+    } finally {
+      await fh.close();
+    }
   });
 });
 

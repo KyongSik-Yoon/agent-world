@@ -36,7 +36,7 @@ export interface Gap {
   head: string;
 }
 
-export function hunkRows(h: DiffHunk): Row[] {
+export function hunkRows(h: DiffHunk, opts?: { mark?: boolean }): Row[] {
   let { o, n } = h;
   const rows: Row[] = [];
   const long = new Map(h.long);
@@ -47,7 +47,7 @@ export function hunkRows(h: DiffHunk): Row[] {
     else if (raw[0] === "-") rows.push({ k: "del", o: o++, ...text });
     else if (raw[0] !== "\\") rows.push({ k: "ctx", o: o++, n: n++, ...text });
   }
-  markChanges(rows);
+  if (opts?.mark !== false) markChanges(rows);
   return rows;
 }
 
@@ -99,45 +99,65 @@ const HANGUL_OR_SPACE = /[가-힣\s]/;
 const ALIKE = 0.5;
 
 const wordsOf = (t: string): string[] => t.match(WORD) ?? [];
-const solid = (words: readonly string[]): string[] => words.filter((w) => w.trim());
-const len = (words: readonly string[]): number => words.reduce((s, w) => s + w.length, 0);
+
+interface WordBag {
+  freq: Map<string, number>;
+  entries: Array<[string, number]>;
+  chars: number;
+  words: number;
+}
+
+/** 줄의 공백 제외 낱말 빈도·글자 수·개수를 한 번만 센다 — 이중 루프에서 매번 Map 을 만들지 않게. */
+function bagOf(t: string): WordBag {
+  const freq = new Map<string, number>();
+  let chars = 0;
+  let words = 0;
+  for (const w of wordsOf(t)) {
+    if (!w.trim()) continue;
+    freq.set(w, (freq.get(w) ?? 0) + 1);
+    chars += w.length;
+    words += 1;
+  }
+  return { freq, entries: [...freq.entries()], chars, words };
+}
 
 /**
  * 두 줄이 닮은 정도(0–1): 함께 든 낱말의 글자 수와 개수를 반씩 본다. 글자만 세면 긴 이름 하나를 바꾼 짧은 줄이 남남이 되고, 개수만
  * 세면 괄호·쉼표만 같은 줄이 짝이 된다. 빈칸은 치지 않는다 — 들여쓰기만 바뀐 줄은 같은 줄이다.
  */
-function alike(a: readonly string[], b: readonly string[]): number {
-  const total = len(a) + len(b);
+function alike(a: WordBag, b: WordBag): number {
+  const total = a.chars + b.chars;
   if (total === 0) return 0;
-  const left = new Map<string, number>();
-  for (const w of a) left.set(w, (left.get(w) ?? 0) + 1);
+  const [small, big] = a.entries.length <= b.entries.length ? [a.entries, b.freq] : [b.entries, a.freq];
   let common = 0;
   let count = 0;
-  for (const w of b) {
-    const n = left.get(w) ?? 0;
-    if (n > 0) {
-      left.set(w, n - 1);
-      common += w.length;
-      count += 1;
+  for (let i = 0; i < small.length; i += 1) {
+    const [w, na] = small[i]!;
+    const nb = big.get(w);
+    if (nb !== undefined) {
+      const k = na < nb ? na : nb;
+      common += w.length * k;
+      count += k;
     }
   }
-  return common / total + count / (a.length + b.length);
+  return common / total + count / (a.words + b.words);
 }
 
 /** 이어진 뺀 줄들과 더한 줄들 가운데 고친 짝을 차례를 지키며 고른다(닮은 정도의 합이 가장 큰 짝맞춤). */
 function pairs<T extends { t: string }>(dels: readonly T[], adds: readonly T[]): Array<[T, T]> {
-  const a = dels.map((r) => solid(wordsOf(r.t)));
-  const b = adds.map((r) => solid(wordsOf(r.t)));
-  const n = a.length;
-  const m = b.length;
+  const n = dels.length;
+  const m = adds.length;
   // 큰 덩어리를 통째로 갈아 쓴 것은 짝을 찾지 않는다 — 줄 수의 곱만큼 견주게 된다.
   if (n * m > 2500) return [];
+  const a = dels.map((r) => bagOf(r.t));
+  const b = adds.map((r) => bagOf(r.t));
   const w = m + 1;
   const best = new Float64Array((n + 1) * w);
   const sim = new Float64Array(n * m);
   for (let i = n - 1; i >= 0; i -= 1) {
+    const ai = a[i]!;
     for (let j = m - 1; j >= 0; j -= 1) {
-      const s = alike(a[i]!, b[j]!);
+      const s = alike(ai, b[j]!);
       sim[i * m + j] = s;
       const take = s >= ALIKE ? s + best[(i + 1) * w + j + 1]! : 0;
       best[i * w + j] = Math.max(take, best[(i + 1) * w + j]!, best[i * w + j + 1]!);
@@ -256,13 +276,27 @@ const same = (a: Row, b: Row): boolean => a.k === b.k && a.t === b.t;
 const near = (a: Row, b: Row): number => (a.n !== undefined && b.n !== undefined ? Math.abs(a.n - b.n) : a.o !== undefined && b.o !== undefined ? Math.abs(a.o - b.o) : 1e9);
 
 /** 댓글이 달린 줄들이 지금 어디 있는지([처음, 끝] 차례). 같은 글이 여럿이면 단 때의 줄 번호에서 가장 가까운 것. 없으면 undefined. */
-export function locate(note: DiffNote, rows: readonly Row[]): [number, number] | undefined {
+export function locate(note: DiffNote, rows: readonly Row[]): [number, number] | undefined;
+export function locate<T>(note: DiffNote, items: readonly T[], rowOf: (item: T) => Row): [number, number] | undefined;
+export function locate<T>(note: DiffNote, items: readonly T[], rowOf?: (item: T) => Row): [number, number] | undefined {
   const want = note.rows;
+  if (want.length === 0) return undefined;
+  const first = want[0]!;
   let best: [number, number] | undefined;
   let gap = Infinity;
-  for (let i = 0; i + want.length <= rows.length; i += 1) {
-    if (!same(rows[i]!, want[0]!) || !want.every((r, k) => same(rows[i + k]!, r))) continue;
-    const d = near(rows[i]!, want[0]!);
+  for (let i = 0; i + want.length <= items.length; i += 1) {
+    const head = rowOf ? rowOf(items[i]!) : (items[i] as unknown as Row);
+    if (!same(head, first)) continue;
+    let ok = true;
+    for (let k = 1; k < want.length; k += 1) {
+      const cur = rowOf ? rowOf(items[i + k]!) : (items[i + k] as unknown as Row);
+      if (!same(cur, want[k]!)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    const d = near(head, first);
     if (d < gap) {
       gap = d;
       best = [i, i + want.length - 1];

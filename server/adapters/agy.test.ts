@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agy, agyReader, readConversationOrchestrator, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
+import { agy, agyReader, readConversationOrchestrator, readConversationParent, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
+import { findArtifacts, resetArtifactCacheForTest } from "../artifact.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -500,5 +501,85 @@ describe("agy orchestrator call counts", () => {
     const executor = pre.executor + (pre.phase === "executor" ? before : 0) + (tail.state.orchExecutorCalls ?? 0);
     expect(planner).toBe(3);
     expect(executor).toBe(2);
+  });
+});
+
+describe("AGY 부모 DB 캐시 · 아티팩트 메타 캐시 · contextWindow 재조회 완화", () => {
+  test("readConversationParent 는 DB 미존재 부정 캐시와 mtime:size 스탬프 캐시로 불필요한 SQLite 오픈을 막는다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-parent-cache-"));
+    dirs.push(dir);
+    const convDir = join(dir, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      const missingId = "99999999-1111-2222-3333-444444444444";
+      const sid = "88888888-1111-2222-3333-444444444444";
+      const parentId = "77777777-1111-2222-3333-444444444444";
+
+      let openCount = 0;
+      const countingOpen = (p: string) => {
+        openCount += 1;
+        return new Database(p, { readonly: true });
+      };
+
+      const t0 = 2_000_000;
+      expect(readConversationParent(missingId, t0, countingOpen)).toBeUndefined();
+      expect(readConversationParent(missingId, t0 + 1_000, countingOpen)).toBeUndefined();
+      expect(openCount).toBe(0);
+
+      const enc = new TextEncoder();
+      const parentBytes = enc.encode(parentId);
+      const payload = new Uint8Array([0x32, parentBytes.length, ...parentBytes]);
+      const dbPath = join(convDir, `${sid}.db`);
+      const db = new Database(dbPath);
+      db.exec("create table parent_references (idx integer primary key, data blob)");
+      db.query("insert into parent_references values (?, ?)").run(0, payload);
+      db.close();
+
+      expect(readConversationParent(sid, t0, countingOpen)).toBe(parentId);
+      expect(openCount).toBe(1);
+      // 파일이 바뀌지 않았으면 재조회해도 SQLite 를 다시 열지 않는다.
+      expect(readConversationParent(sid, t0 + 10_000, countingOpen)).toBe(parentId);
+      expect(openCount).toBe(1);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("findArtifacts 는 디렉터리·메타 파일이 바뀌지 않으면 캐시된 결과를 반환하고 메타 수정·추가 시 즉시 반영한다", async () => {
+    resetArtifactCacheForTest();
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-artifact-cache-"));
+    dirs.push(dir);
+
+    expect(await findArtifacts(dir)).toEqual({});
+    expect(await findArtifacts(dir)).toEqual({});
+
+    await writeFile(join(dir, "plan.md"), "# Plan v1\n", "utf8");
+    await writeFile(
+      join(dir, "plan.md.metadata.json"),
+      JSON.stringify({ userFacing: true, requestFeedback: true, updatedAt: "2026-12-20T01:00:00Z" }),
+      "utf8",
+    );
+    const first = await findArtifacts(dir);
+    expect(first.latest?.path).toBe(join(dir, "plan.md"));
+    expect(first.ask?.ask).toBe(true);
+
+    // 변경 없는 반복 호출에서도 동일 결과 반환
+    const second = await findArtifacts(dir);
+    expect(second).toEqual(first);
+
+    // 메타 파일 갱신(보고서 추가) 시 즉시 반영
+    await Bun.sleep(15);
+    await writeFile(join(dir, "report.md"), "# Report\n", "utf8");
+    await writeFile(
+      join(dir, "report.md.metadata.json"),
+      JSON.stringify({ userFacing: true, requestFeedback: false, updatedAt: "2026-12-20T02:00:00Z" }),
+      "utf8",
+    );
+    const third = await findArtifacts(dir);
+    expect(third.latest?.path).toBe(join(dir, "report.md"));
+    expect(third.ask?.path).toBe(join(dir, "plan.md"));
   });
 });

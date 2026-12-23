@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 
 import type { DiffFile } from "../shared/diff.ts";
 import { parseDiff } from "./diff.ts";
-import { listReplyFiles, readReplyFile, type ReplyDiff } from "./reply-files.ts";
+import { listReplyFiles, readReplyFile, resetReplyFilesCacheForTest, type ReplyDiff } from "./reply-files.ts";
 
 // 최소 1x1 PNG 바이트
 const TINY_PNG = new Uint8Array([
@@ -323,5 +323,24 @@ describe("이 에이전트의 변경과 함께", () => {
     } finally {
       git("reset", "-q", "--hard", base);
     }
+  });
+
+  test("동일 저장소(cwd·repoRoot) 허용 루트·repoFiles 3초 캐시가 연속 조회와 동시 조회에서 일관된 결과를 반환한다", async () => {
+    resetReplyFilesCacheForTest();
+    const diff: ReplyDiff = { root: repo, files: between(base, head), rev: head, review: { forge: "gitlab", id: 7 } };
+    const reply = "`src/main/farm/Harvest.kt:2` `src/main/farm/Gate.kt` `New.kt`";
+    const [a, b] = await Promise.all([
+      listReplyFiles({ cwd: side, repoRoot: repo, lastReply: reply, diff }),
+      listReplyFiles({ cwd: side, repoRoot: repo, lastReply: reply, diff }),
+    ]);
+    expect(a.files.map((f) => [f.path, f.rel])).toEqual([
+      ["src/main/farm/Harvest.kt", "src/main/farm/Harvest.kt"],
+      ["src/main/farm/Gate.kt", "src/main/farm/Gate.kt"],
+      ["New.kt", "src/main/farm/New.kt"],
+    ]);
+    expect(b).toEqual(a);
+    const read = await readReplyFile({ cwd: side, repoRoot: repo, lastReply: reply, diff }, "src/main/farm/Harvest.kt");
+    expect(read?.kind).toBe("json");
+    if (read?.kind === "json") expect(read.body.text).toBe("one\nTWO\nthree\nfour\n");
   });
 });

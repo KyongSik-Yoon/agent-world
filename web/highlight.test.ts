@@ -75,4 +75,184 @@ describe("web/highlight", () => {
       ["Lee", "ok"],
     ]);
   });
+
+  test("JSON 음수·지수·키/값 구분·주석·경계값에서 원문과 토큰이 정확하다", () => {
+    const check = (line: string, lang: Parameters<typeof tokenizeLine>[1], state = createHighlightState()) => {
+      const toks = tokenizeLine(line, lang, state);
+      expect(toks.map(([, s]) => s).join("")).toBe(line);
+      for (let i = 1; i < toks.length; i += 1) expect(toks[i]![0]).not.toBe(toks[i - 1]![0]);
+      return toks;
+    };
+
+    const j1 = check('  "neg": -3.14e+2, "s": "a\\"b", "n": null, "f": false // end', "json");
+    expect(j1).toEqual([
+      ["", "  "],
+      ["attr", '"neg"'],
+      ["", ": "],
+      ["num", "-3.14e+2"],
+      ["", ", "],
+      ["attr", '"s"'],
+      ["", ": "],
+      ["str", '"a\\"b"'],
+      ["", ", "],
+      ["attr", '"n"'],
+      ["", ": "],
+      ["kw", "null"],
+      ["", ", "],
+      ["attr", '"f"'],
+      ["", ": "],
+      ["kw", "false"],
+      ["", " "],
+      ["com", "// end"],
+    ]);
+
+    // 단어 중간의 true/숫자는 리터럴/숫자로 오인하지 않는다.
+    const j2 = check('xtrue x123 "k"  : [0, -1]', "json");
+    expect(j2).toEqual([
+      ["", "xtrue x123 "],
+      ["attr", '"k"'],
+      ["", "  : ["],
+      ["num", "0"],
+      ["", ", "],
+      ["num", "-1"],
+      ["", "]"],
+    ]);
+  });
+
+  test("YAML 섹션·키/값·불리언·숫자·문자열·주석을 정확히 토큰화한다", () => {
+    const check = (line: string) => {
+      const toks = tokenizeLine(line, "yaml", createHighlightState());
+      expect(toks.map(([, s]) => s).join("")).toBe(line);
+      for (let i = 1; i < toks.length; i += 1) expect(toks[i]![0]).not.toBe(toks[i - 1]![0]);
+      return toks;
+    };
+
+    expect(check("  # full comment")).toEqual([["com", "  # full comment"]]);
+    expect(check("[server] # section")).toEqual([["tag", "[server] "], ["com", "# section"]]);
+    expect(check('  - flag: [Yes, false, null, -42.5, "ok"] # note')).toEqual([
+      ["", "  - "],
+      ["attr", "flag"],
+      ["", ": ["],
+      ["kw", "Yes"],
+      ["", ", "],
+      ["kw", "false"],
+      ["", ", "],
+      ["kw", "null"],
+      ["", ", "],
+      ["num", "-42.5"],
+      ["", ", "],
+      ["str", '"ok"'],
+      ["", "] "],
+      ["com", "# note"],
+    ]);
+    // 단어 접두어(true_flag, a12)나 공백 없는 #은 오인하지 않는다.
+    expect(check("key = true_flag foo#bar 10")).toEqual([
+      ["attr", "key"],
+      ["", " = true_flag foo#bar "],
+      ["num", "10"],
+    ]);
+  });
+
+  test("CSS atLineStart 속성·변수·함수·단위·색상·블록 주석 경계를 정확히 처리한다", () => {
+    const check = (line: string, state = createHighlightState()) => {
+      const toks = tokenizeLine(line, "css", state);
+      expect(toks.map(([, s]) => s).join("")).toBe(line);
+      for (let i = 1; i < toks.length; i += 1) expect(toks[i]![0]).not.toBe(toks[i - 1]![0]);
+      return toks;
+    };
+
+    expect(check("  --gap: calc(100% - 1.5rem); /* c */")).toEqual([
+      ["", "  "],
+      ["attr", "--gap"],
+      ["", ": "],
+      ["fn", "calc"],
+      ["", "("],
+      ["num", "100%"],
+      ["", " - "],
+      ["num", "1.5rem"],
+      ["", "); "],
+      ["com", "/* c */"],
+    ]);
+    expect(check("@media (min-width: 720px) { .a:hover { color: #ff00aa; } }")).toEqual([
+      ["kw", "@media"],
+      ["", " (min-width: "],
+      ["num", "720px"],
+      ["", ") { .a:hover { color: "],
+      ["num", "#ff00aa"],
+      ["", "; } }"],
+    ]);
+    // 블록 주석으로 시작한 줄은 atLineStart 가 false 이므로 뒤따르는 a: 를 속성으로 보지 않는다.
+    const st = createHighlightState();
+    st.block = "/*";
+    expect(check("end */ color: red;", st)).toEqual([
+      ["com", "end */"],
+      ["", " color: red;"],
+    ]);
+  });
+
+  test("TS·Shell·HTML·Diff·Markdown 및 긴 줄 경계값을 정확히 처리한다", () => {
+    const check = (line: string, lang: Parameters<typeof tokenizeLine>[1], state = createHighlightState()) => {
+      const toks = tokenizeLine(line, lang, state);
+      expect(toks.map(([, s]) => s).join("")).toBe(line);
+      for (let i = 1; i < toks.length; i += 1) expect(toks[i]![0]).not.toBe(toks[i - 1]![0]);
+      return toks;
+    };
+
+    expect(check('@sealed const n = 0xff_10 + fn(MyType, $Foo, "a\\nb") // c', "js")).toEqual([
+      ["attr", "@sealed"],
+      ["", " "],
+      ["kw", "const"],
+      ["", " n = "],
+      ["num", "0xff_10"],
+      ["", " + "],
+      ["fn", "fn"],
+      ["", "("],
+      ["type", "MyType"],
+      ["", ", $Foo, "],
+      ["str", '"a\\nb"'],
+      ["", ") "],
+      ["com", "// c"],
+    ]);
+    expect(check('export PATH="${HOME}/bin:$1" # ok', "shell")).toEqual([
+      ["kw", "export"],
+      ["", " PATH="],
+      ["str", '"${HOME}/bin:$1"'],
+      ["", " "],
+      ["com", "# ok"],
+    ]);
+    expect(check("echo ${USER} $HOME $?", "shell")).toEqual([
+      ["", "echo "],
+      ["attr", "${USER}"],
+      ["", " "],
+      ["attr", "$HOME"],
+      ["", " "],
+      ["attr", "$?"],
+    ]);
+    expect(check("<!-- c --> <a href='x' data-k=1>hi</a>", "html")).toEqual([
+      ["com", "<!-- c -->"],
+      ["", " "],
+      ["tag", "<a"],
+      ["", " "],
+      ["attr", "href"],
+      ["", "="],
+      ["str", "'x'"],
+      ["", " "],
+      ["attr", "data-k"],
+      ["", "="],
+      ["str", "1"],
+      ["tag", ">"],
+      ["", "hi"],
+      ["tag", "</a>"],
+    ]);
+    expect(check("see `code` and **bold** and [doc](a.md)", "md")).toEqual([
+      ["", "see "],
+      ["str", "`code`"],
+      ["", " and "],
+      ["kw", "**bold**"],
+      ["", " and "],
+      ["attr", "[doc](a.md)"],
+    ]);
+    const longLine = `const x = "${"a".repeat(2100)}";`;
+    expect(tokenizeLine(longLine, "js", createHighlightState())).toEqual([["", longLine]]);
+  });
 });

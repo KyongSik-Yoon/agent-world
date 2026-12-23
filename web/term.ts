@@ -972,22 +972,38 @@ function inputTypedSig(lines: readonly string[], box: InputBox, firstScan: Scann
   return parts.join("\n");
 }
 
+interface PreScannedInput {
+  firstScan: ScannedInputLine;
+  lastScan: ScannedInputLine;
+  sig: string;
+  hasStops: boolean;
+}
+
 /**
  * 입력창의 글 끝(또는 끝에서 back 글자 왼쪽)에 폭 0 커서 표식(CARET_MARK)을 넣는다.
  * 에이전트(Claude·agy·Codex)는 터미널의 커서를 그대로 써서 화면 글에 커서가 없고 herdr 도 커서 자리를 주지 않으므로,
  * 기본은 글 끝에 세우고 웹에서 보낸 좌우 방향키·Home·End·스페이스 입력을 따라 위치를 옮긴다.
  */
-function applyInputCaret(lines: readonly string[], back: number, hidden: boolean, prefound?: InputBox | null, trail = 0): CaretResult {
+function applyInputCaret(
+  lines: readonly string[],
+  back: number,
+  hidden: boolean,
+  prefound?: InputBox | null,
+  trail = 0,
+  prescanned?: PreScannedInput,
+): CaretResult {
   const box = prefound === undefined ? inputBox(lines) : prefound;
   if (!box) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
   const multiLine = box.last > box.head;
-  const firstScan = scanInputLine(lines[box.head]!, true, 0, back > 0 && !hidden);
+  const needStops = back > 0 && !hidden;
+  const canReuse = prescanned !== undefined && (!needStops || prescanned.hasStops);
+  const firstScan = canReuse ? prescanned.firstScan : scanInputLine(lines[box.head]!, true, 0, needStops);
   if (firstScan.gapEnd < 0) return { lines, found: false, hasText: false, maxBack: 0, clampedBack: 0, multiLine: false, sig: "" };
   const indentCols = firstScan.promptCols;
-  const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, indentCols, back > 0 && !hidden) : firstScan;
+  const lastScan = canReuse ? prescanned.lastScan : multiLine ? scanInputLine(lines[box.last]!, false, indentCols, needStops) : firstScan;
   const trailSpaces = Math.max(0, Math.floor(trail));
   const hasText = multiLine || lastScan.lastEnd > lastScan.gapEnd || trailSpaces > 0;
-  const sig = inputTypedSig(lines, box, firstScan, lastScan);
+  const sig = prescanned ? prescanned.sig : inputTypedSig(lines, box, firstScan, lastScan);
   if (hidden) return { lines, found: true, hasText, maxBack: 0, clampedBack: back, multiLine, sig };
 
   let maxBack = 0;
@@ -1253,7 +1269,8 @@ export class InputCaret {
       return lines;
     }
     const multiLine = box.last > box.head;
-    const firstScan = scanInputLine(lines[box.head]!, true, 0, false);
+    const collectStops = this.back > 0 && !this.hidden;
+    const firstScan = scanInputLine(lines[box.head]!, true, 0, collectStops);
     if (firstScan.gapEnd < 0) {
       this.back = 0;
       this.hidden = false;
@@ -1263,7 +1280,7 @@ export class InputCaret {
       this.state = { found: false, hasText: false, maxBack: 0, multiLine: false, sig: "" };
       return lines;
     }
-    const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, firstScan.promptCols, false) : firstScan;
+    const lastScan = multiLine ? scanInputLine(lines[box.last]!, false, firstScan.promptCols, collectStops) : firstScan;
     const sig = inputTypedSig(lines, box, firstScan, lastScan);
     const expired = now - this.localEditAt > LOCAL_EDIT_WINDOW_MS;
     if (expired) {
@@ -1332,7 +1349,12 @@ export class InputCaret {
         this.trail = Math.min(this.trail, this.back);
       }
     }
-    const res = applyInputCaret(lines, this.back, this.hidden, box, this.trail);
+    const res = applyInputCaret(lines, this.back, this.hidden, box, this.trail, {
+      firstScan,
+      lastScan,
+      sig,
+      hasStops: collectStops,
+    });
     if (!res.found || !res.hasText) {
       this.back = 0;
       this.hidden = false;
@@ -1879,30 +1901,86 @@ function startsWithReset(s: string): boolean {
   return false;
 }
 
-interface SplitRegion {
+export interface SplitRegion {
   col: number;
   start: number;
   end: number;
   pairs: Array<[string, string]>;
 }
 
+function hasDividerChar(line: string): boolean {
+  return line.includes("│") || line.includes("┃") || line.includes("║");
+}
+
 /**
  * 칸 지킴 화면에서 세로로 나뉜 구간(desk-look·플랜 옆 창)을 찾는다.
  * 직전 프레임의 분할 칸(hintCol)이 유지되면 전체 구분선 탐색을 건너뛰고 한 번의 스캔으로 가른다.
+ * `caches` 가 주어지면 `paneLines` 행 캐시를 공유하고, 변경된 줄에 구분선·이음매 변화가 없을 때 직전 판정(`null` 포함)을 재사용한다.
  */
-function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion | null {
+export function findSplitRegion(lines: readonly string[], hintCol: number, caches?: StackPaneCaches): SplitRegion | null {
   const minRows = Math.max(SPLIT_MIN_ROWS, Math.ceil(lines.length * SPLIT_SHARE));
+  const memo = caches?.splitMemo;
+  if (memo && memo.hintCol === hintCol && memo.lines.length === lines.length) {
+    let reusable = true;
+    const prevRes = memo.result;
+    for (let i = 0; i < lines.length; i += 1) {
+      const cur = lines[i]!;
+      const prev = memo.lines[i]!;
+      if (cur === prev) continue;
+      if (prevRes) {
+        // 분할 구간 안의 줄이 바뀌면 pairs 를 갱신해야 한다.
+        if (i >= prevRes.start && i < prevRes.end) {
+          reusable = false;
+          break;
+        }
+        if (memo.hasDiv[i] || hasDividerChar(cur)) {
+          reusable = false;
+          break;
+        }
+        if ((i === prevRes.start - 1 || i === prevRes.end) && TABLE_JOINT.test(charAt(plain(cur), prevRes.col))) {
+          reusable = false;
+          break;
+        }
+      } else {
+        if (memo.hasDiv[i] || hasDividerChar(cur) || memo.hasJoint[i]) {
+          reusable = false;
+          break;
+        }
+        if (memo.withBar >= minRows && cur.length * 2 > memo.maxCols && displayCols(plain(cur)) > memo.maxCols) {
+          reusable = false;
+          break;
+        }
+      }
+    }
+    if (reusable) {
+      memo.lines = lines.slice();
+      return prevRes;
+    }
+  }
+
   let withBar = 0;
+  const hasDiv = caches ? new Uint8Array(lines.length) : undefined;
+  const hasJoint = caches ? new Uint8Array(lines.length) : undefined;
   for (let i = 0; i < lines.length; i += 1) {
     const l = lines[i]!;
-    if (l.includes("│") || l.includes("┃") || l.includes("║")) withBar += 1;
+    if (hasDividerChar(l)) {
+      withBar += 1;
+      if (hasDiv) hasDiv[i] = 1;
+    }
+    if (hasJoint && TABLE_JOINT.test(l)) hasJoint[i] = 1;
   }
-  if (withBar < minRows) return null;
+  const saveMemo = (result: SplitRegion | null, maxCols: number): SplitRegion | null => {
+    if (caches && hasDiv && hasJoint) {
+      caches.splitMemo = { hintCol, lines: lines.slice(), hasDiv, hasJoint, withBar, maxCols, result };
+    }
+    return result;
+  };
+  if (withBar < minRows) return saveMemo(null, 0);
 
-  const isJoint = (idx: number, col: number): boolean => {
+  const isJoint = (idx: number, col: number, plainTextLine?: string): boolean => {
     const line = lines[idx];
     if (!line) return false;
-    return TABLE_JOINT.test(charAt(plain(line), col));
+    return TABLE_JOINT.test(charAt(plainTextLine ?? plain(line), col));
   };
 
   if (hintCol >= SPLIT_MIN_SIDE) {
@@ -1912,7 +1990,7 @@ function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion
     const all: Array<[string, string] | undefined> = new Array(lines.length);
     for (let i = 0; i < lines.length; i += 1) {
       const l = lines[i]!;
-      const has = l.includes("│") || l.includes("┃") || l.includes("║");
+      const has = hasDiv ? hasDiv[i] === 1 : hasDividerChar(l);
       if (has) {
         const pair = splitAtCol(l, hintCol);
         if (startsWithDivider(pair[1])) {
@@ -1930,17 +2008,32 @@ function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion
     if (bestEnd - bestStart >= minRows && !isJoint(bestStart - 1, hintCol) && !isJoint(bestEnd, hintCol)) {
       const pairs: Array<[string, string]> = [];
       for (let i = bestStart; i < bestEnd; i += 1) pairs.push(all[i]!);
-      return { col: hintCol, start: bestStart, end: bestEnd, pairs };
+      return saveMemo({ col: hintCol, start: bestStart, end: bestEnd, pairs }, 0);
     }
   }
 
-  const texts = lines.map(plain);
-  const infos = texts.map(dividerCols);
+  const prevPaneLines = caches?.paneLines;
+  const seen = caches ? new Map<string, PaneLine>() : undefined;
+  const infos = new Array<PaneLine>(lines.length);
   let width = 0;
-  for (const [, c] of infos) if (c > width) width = c;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    let info = seen?.get(line) ?? prevPaneLines?.get(line);
+    if (!info) {
+      const text = plain(line);
+      const [at, cols] = dividerCols(text);
+      info = { text, at, cols };
+    }
+    seen?.set(line, info);
+    infos[i] = info;
+    if (info.cols > width) width = info.cols;
+  }
+  if (caches && seen) caches.paneLines = seen;
+
   const runs = new Map<number, number>();
   let best = { col: -1, start: 0, end: 0 };
-  infos.forEach(([at], i) => {
+  for (let i = 0; i < infos.length; i += 1) {
+    const at = infos[i]!.at;
     const here = new Set<number>();
     for (const c of at) if (c >= SPLIT_MIN_SIDE && c < width - SPLIT_MIN_SIDE) here.add(c);
     for (const c of [...runs.keys()]) if (!here.has(c)) runs.delete(c);
@@ -1949,10 +2042,10 @@ function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion
       runs.set(c, start);
       if (i + 1 - start > best.end - best.start) best = { col: c, start, end: i + 1 };
     }
-  });
+  }
   const { col, start, end } = best;
-  if (col < 0 || end - start < minRows) return null;
-  if (isJoint(start - 1, col) || isJoint(end, col)) return null;
+  if (col < 0 || end - start < minRows) return saveMemo(null, width);
+  if (isJoint(start - 1, col, infos[start - 1]?.text) || isJoint(end, col, infos[end]?.text)) return saveMemo(null, width);
   const pairs: Array<[string, string]> = [];
   let boxed = 0;
   for (let i = start; i < end; i += 1) {
@@ -1960,8 +2053,8 @@ function findSplitRegion(lines: readonly string[], hintCol: number): SplitRegion
     pairs.push(pair);
     if (BOXED_OPEN.test(plain(pair[0]))) boxed += 1;
   }
-  if (boxed * 2 > end - start) return null;
-  return { col, start, end, pairs };
+  if (boxed * 2 > end - start) return saveMemo(null, width);
+  return saveMemo({ col, start, end, pairs }, width);
 }
 
 /** 줄을 앞 n 칸과 나머지로 가른다. 색상 코드는 칸을 따라간다. */
@@ -2120,14 +2213,65 @@ interface PaneLine {
   cut?: PaneCut;
 }
 
-/** stackPanes / stackBgSidebar 가 TermScreen 인스턴스별로 유지하는 줄 분석 캐시. */
+interface SplitMemo {
+  hintCol: number;
+  lines: readonly string[];
+  hasDiv: Uint8Array;
+  hasJoint: Uint8Array;
+  withBar: number;
+  maxCols: number;
+  result: SplitRegion | null;
+}
+
+/** stackPanes / stackBgSidebar / findSplitRegion 이 TermScreen 인스턴스별로 유지하는 줄 분석 캐시. */
 export interface StackPaneCaches {
   paneLines: Map<string, PaneLine>;
   bgPaneLines: Map<string, BgPaneLine>;
+  splitMemo?: SplitMemo;
 }
 
 export function createStackPaneCaches(): StackPaneCaches {
   return { paneLines: new Map(), bgPaneLines: new Map() };
+}
+
+/** tail 오프스크린 상단 줄(0..offset-1) 파싱 캐시 항목. */
+interface OffscreenRow {
+  raw: string;
+  reflow: boolean;
+  startKey: string;
+  key: string;
+  line: string;
+  text: string;
+  end: Style;
+}
+
+/** 패치된 한 줄이 줄바꿈·높이 변화를 일으킬 수 없는지 보수적으로 판정한다. */
+export function sameLineMetrics(
+  prevText: string,
+  nextText: string,
+  prevCls: string,
+  nextCls: string,
+  prevCols: number,
+  nextCols: number,
+  maxLineCols: number,
+): boolean {
+  if (prevCls !== nextCls) return false;
+  if (prevText === nextText) return true;
+  if (prevCols !== nextCols) return false;
+  if (/\b(?:rule|bar)\b/.test(nextCls)) return true;
+  if (maxLineCols > 0 && nextCols <= maxLineCols) return true;
+  if (prevText.length !== nextText.length) return false;
+  for (let i = 0; i < prevText.length; i += 1) {
+    const a = prevText.charCodeAt(i);
+    const b = nextText.charCodeAt(i);
+    if (a === b) continue;
+    if ((a >= 0xd800 && a <= 0xdfff) || (b >= 0xd800 && b <= 0xdfff)) return false;
+    const aSpace = a === 32 || a === 9 || a === 0xa0;
+    const bSpace = b === 32 || b === 9 || b === 0xa0;
+    if (aSpace !== bSpace) return false;
+    if (charCols(prevText[i]!, 0) !== charCols(nextText[i]!, 0)) return false;
+  }
+  return true;
 }
 
 function cutPane(line: string, info: PaneLine, col: number, width: number): PaneCut {
@@ -3201,6 +3345,8 @@ export class TermScreen {
   private boxForms = new Map<string, BoxForm>();
   /** stackPanes / stackBgSidebar 의 인스턴스별 줄 분석 캐시. */
   private readonly stackCaches: StackPaneCaches = createStackPaneCaches();
+  /** tail 오프스크린 상단 줄(0..offset-1) 파싱 캐시. */
+  private offscreenRows: OffscreenRow[] = [];
   /** 전체 화면이 정해 준 글자 크기(px)와 칸을 기기 픽셀에 맞출지. 없으면 스타일시트의 크기를 쓴다. */
   private font: { px: number; snap: boolean; min: number } | undefined;
   /** cellFit 이 맞춘 1칸 폭(px)과 현재 줄 높이 배수 — 휠 좌표·줄 수 계산에서 getComputedStyle 호출을 피한다. */
@@ -3659,6 +3805,8 @@ export class TermScreen {
     this.boxForms.clear();
     this.stackCaches.paneLines.clear();
     this.stackCaches.bgPaneLines.clear();
+    this.stackCaches.splitMemo = undefined;
+    this.offscreenRows = [];
     this.band = undefined;
     this.gridded = false;
     this.footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
@@ -3681,6 +3829,8 @@ export class TermScreen {
     this.boxForms.clear();
     this.stackCaches.paneLines.clear();
     this.stackCaches.bgPaneLines.clear();
+    this.stackCaches.splitMemo = undefined;
+    this.offscreenRows = [];
     this.band = undefined;
     this.gridded = false;
     this.el.textContent = message;
@@ -3872,7 +4022,7 @@ export class TermScreen {
     // 합쳐진 1줄을 통째로 키로 삼으면 한쪽만 굴려도 모든 줄의 키가 달라져 85줄(2,400+ span)을 매 프레임 갈아엎는다.
     // 입력 자리 표시는 지금 화면에만 넣는다. 분할 화면은 나눈 뒤 왼쪽 창에만, 접는 화면은 나뉜 창을 쌓은 뒤에 넣는다.
     const live = this.back === 0;
-    const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint) : null;
+    const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint, this.stackCaches) : null;
     if (split) {
       const pool = buildPool();
       this.flowOrigins = undefined;
@@ -4005,6 +4155,8 @@ export class TermScreen {
     const pool = buildPool();
     const used = new Set<Row>();
     let patched = false;
+    let patchHeightChanged = false;
+    const maxLineCols = this.innerWidth > 0 && this.cellPx > 0 ? Math.floor((this.innerWidth - 4) / this.cellPx) - 1 : 0;
     let style: Style = {};
     const trackFlow = reflow && live && (!tail || this.mapTail);
     let origins: FlowOrigin[] | undefined;
@@ -4032,14 +4184,36 @@ export class TermScreen {
       if (origins) origins = origins.slice(offset, end);
       whole = new Array<{ key: string; text: string; line: string }>(end);
       wholeTexts = new Array<string>(end);
+      const prevOff = this.offscreenRows;
+      const nextOff = new Array<OffscreenRow>(offset);
       for (let i = 0; i < offset; i += 1) {
         const full = decorated[i]!;
-        const line = reflow ? trimTrailing(full) : full;
-        const text = plainText(line);
-        whole[i] = { key: styleKey(style) + line, text, line };
-        wholeTexts[i] = text;
-        if (full.includes("\x1b")) style = tailStyle(style, full);
+        const sKey = styleKey(style);
+        const cand = prevOff[i];
+        const nextCand = prevOff[i + 1];
+        const hit =
+          cand && cand.raw === full && cand.reflow === reflow && cand.startKey === sKey
+            ? cand
+            : nextCand && nextCand.raw === full && nextCand.reflow === reflow && nextCand.startKey === sKey
+              ? nextCand
+              : undefined;
+        if (hit) {
+          nextOff[i] = hit;
+          whole[i] = hit;
+          wholeTexts[i] = hit.text;
+          style = hit.end;
+        } else {
+          const line = reflow ? trimTrailing(full) : full;
+          const text = plainText(line);
+          const endStyle = full.includes("\x1b") ? tailStyle(style, full) : style;
+          const entry: OffscreenRow = { raw: full, reflow, startKey: sKey, key: sKey + line, line, text, end: endStyle };
+          nextOff[i] = entry;
+          whole[i] = entry;
+          wholeTexts[i] = text;
+          style = endStyle;
+        }
       }
+      this.offscreenRows = nextOff;
       rows = new Array<Row>(end - offset);
       for (let i = offset; i < end; i += 1) {
         const full = decorated[i]!;
@@ -4063,7 +4237,14 @@ export class TermScreen {
         let row: Row;
         if (!p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
           used.add(prev);
+          const prevText = prev.text;
+          const prevCls = prev.node.className;
+          const prevCols = prev.cols ?? displayCols(prevText);
           row = patchLine(prev, p.line, p.start, reflow);
+          const nextCols = (row.cols = displayCols(row.text));
+          if (!patchHeightChanged && !sameLineMetrics(prevText, row.text, prevCls, row.node.className, prevCols, nextCols, maxLineCols)) {
+            patchHeightChanged = true;
+          }
           patched = true;
         } else {
           row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow, live);
@@ -4074,6 +4255,7 @@ export class TermScreen {
       }
       this.rows = rows.slice();
     } else {
+      if (this.offscreenRows.length > 0) this.offscreenRows = [];
       rows = new Array<Row>(decorated.length);
       for (let i = 0; i < decorated.length; i += 1) {
         const full = decorated[i]!;
@@ -4095,7 +4277,14 @@ export class TermScreen {
         let row: Row;
         if (live && !p.cardBg && prev && prev.runs !== undefined && prev.node.parentNode === this.el && !used.has(prev)) {
           used.add(prev);
+          const prevText = prev.text;
+          const prevCls = prev.node.className;
+          const prevCols = prev.cols ?? displayCols(prevText);
           row = patchLine(prev, p.line, p.start, reflow);
+          const nextCols = (row.cols = displayCols(row.text));
+          if (!patchHeightChanged && !sameLineMetrics(prevText, row.text, prevCls, row.node.className, prevCols, nextCols, maxLineCols)) {
+            patchHeightChanged = true;
+          }
           patched = true;
         } else {
           row = p.cardBg ? renderCardLine(p.line, p.start, p.cardBg) : renderLine(p.line, p.start, reflow, live);
@@ -4269,9 +4458,22 @@ export class TermScreen {
         const cols = fitCols[i]!;
         const fit = cols > 0;
         const shot = shotFit.get(i);
-        row.node.classList.toggle("fit", fit && !grid[i]);
-        row.node.classList.toggle("grid", fit && grid[i]!);
-        row.node.classList.toggle("pic", shot !== undefined);
+        const wantFit = fit && !grid[i];
+        const wantGrid = fit && grid[i]!;
+        const wantPic = shot !== undefined;
+        const cl = row.node.classList;
+        if (cl.contains("fit") !== wantFit) {
+          cl.toggle("fit", wantFit);
+          patchHeightChanged = true;
+        }
+        if (cl.contains("grid") !== wantGrid) {
+          cl.toggle("grid", wantGrid);
+          patchHeightChanged = true;
+        }
+        if (cl.contains("pic") !== wantPic) {
+          cl.toggle("pic", wantPic);
+          patchHeightChanged = true;
+        }
         const cell = shot ?? (fit && grid[i] ? gridFit(cols) : undefined);
         const style = row.node.style;
         if (cell) {
@@ -4283,24 +4485,34 @@ export class TermScreen {
             style.fontSize = size;
             style.setProperty("--cell", width);
             style.letterSpacing = `${cell.spacing}px`;
+            patchHeightChanged = true;
           }
         } else if (style.fontSize) {
           style.removeProperty("font-size");
           style.removeProperty("--cell");
           style.removeProperty("letter-spacing");
+          patchHeightChanged = true;
         }
         if (fit) {
           const next = String(cols);
-          if (style.getPropertyValue("--fit-cols") !== next) style.setProperty("--fit-cols", next);
+          if (style.getPropertyValue("--fit-cols") !== next) {
+            style.setProperty("--fit-cols", next);
+            patchHeightChanged = true;
+          }
         } else if (style.getPropertyValue("--fit-cols")) {
           style.removeProperty("--fit-cols");
+          patchHeightChanged = true;
         }
         const pCols = panelCols[i]!;
         if (pCols > 0) {
           const next = String(pCols);
-          if (style.getPropertyValue("--panel-cols") !== next) style.setProperty("--panel-cols", next);
+          if (style.getPropertyValue("--panel-cols") !== next) {
+            style.setProperty("--panel-cols", next);
+            patchHeightChanged = true;
+          }
         } else if (style.getPropertyValue("--panel-cols")) {
           style.removeProperty("--panel-cols");
+          patchHeightChanged = true;
         }
       });
       this.gridded = gridded;
@@ -4311,12 +4523,13 @@ export class TermScreen {
       if (origins) origins = origins.filter((_, i) => !drop.has(i));
     }
     this.flowOrigins = origins;
-    const stick = this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
+    const stick = tail || this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
     // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
     const changed = syncChildren(this.el, rows.map((r) => r.node));
     this.images.sync(this.paneId, whole.map((w) => w.line), rows, () => this.redraw());
-    // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없거나 이미 맨 아래면 scrollTop 쓰기를 생략한다.
-    if ((changed || patched) && (tail || this.back === 0 ? this.pinned : stick)) {
+    // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없거나 줄 높이가 바뀔 리 없는
+    // 제자리 패치(같은 칸 수 스피너 문자 치환 등)면 동기 scrollHeight 강제 리플로우를 생략한다.
+    if ((changed || (patched && patchHeightChanged)) && (tail || this.back === 0 ? this.pinned : stick)) {
       if (this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop > 1) this.el.scrollTop = this.el.scrollHeight;
     }
     return changed || patched;

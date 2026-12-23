@@ -25,6 +25,7 @@ import {
   herdrSplit,
   herdrStartAgent,
   herdrTerm,
+  herdrTermRaw,
   type HerdrPane,
   type HerdrSnapshot,
   type Kind,
@@ -41,6 +42,7 @@ import { claudeComposer, composerDraft, squash } from "./composer.ts";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
 import { agySwitchDone } from "./agymodel.ts";
 import { ModelError, agyPresetLabel, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
+import { clearSkippedCells } from "./termgap.ts";
 import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
@@ -59,8 +61,8 @@ const TERM_LIVE_FOR_MS = 2000;
 /** 휴대폰에서 전체 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
     화면을 여는 내내 초당 10번 넘게 받고 그리느라 무선과 GPU 가 쉬지 못한다. 친 글자는 TERM_ECHO_MS 가 따로 챙긴다. */
 const TERM_CALM_LIVE_MS = 250;
-/** 입력·휠 직후의 간격과 그 시간 — 60Hz(16.67ms) 화면 갱신을 에일리어싱 없이 포착하도록 나이퀴스트 주기(8ms)로 읽는다(미변경 시 SSE 전송 없음). */
-const TERM_ECHO_MS = 8;
+/** 입력·휠 직후의 간격과 그 시간 — 60Hz(16ms)로 첫 화면 변화를 포착하고 변화가 잡히면 즉시 TERM_LIVE_MS 로 감속한다. */
+const TERM_ECHO_MS = 16;
 const TERM_ECHO_FOR_MS = 600;
 const TERM_BACK_POLL_MS = 1500;
 const TERM_BACK_ECHO_MS = 150;
@@ -68,6 +70,10 @@ const TERM_BACK_ECHO_MS = 150;
 const TERM_KEEPALIVE_MS = 12_000;
 const ENCODER = new TextEncoder();
 const KEEPALIVE = ENCODER.encode(": keepalive\n\n");
+function sseFrame(event: string, data: unknown): Uint8Array {
+  return ENCODER.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+const RESUMED_FRAME = sseFrame("resumed", {});
 /** 완료 알림 답장 기록의 상한 — 오래된 pane 기록이 끝없이 쌓이지 않게. */
 const MAX_REPLIED = 500;
 /** 답을 기억해 두는 요청의 수. 다시 오는 것은 몇 분 안이다. */
@@ -264,8 +270,9 @@ interface TermClient {
   stalled: boolean;
   closed: boolean;
   send(event: string, data: unknown): boolean;
+  sendRaw(bytes: Uint8Array, now?: number): boolean;
   keepalive(now: number): boolean;
-  gone(error: string): void;
+  gone(error: string, bytes?: Uint8Array): void;
 }
 
 /**
@@ -276,6 +283,7 @@ interface TermClient {
 class TermPoller implements Watcher {
   readonly clients = new Set<TermClient>();
   okAt = 0;
+  private lastUncleanedRaw: string | undefined;
   lastRaw: string | undefined;
   lastScreen: string[] | undefined;
   private lastPlain: string | undefined;
@@ -340,7 +348,7 @@ class TermPoller implements Watcher {
   }
 
   /**
-   * 화면이 곧 바뀔 것이다(마우스 올리기) — 바뀌는 동안의 간격(TERM_LIVE_MS)으로 당긴다. poke 의 25ms 는 친 글자를 곧바로
+   * 화면이 곧 바뀔 것이다(마우스 올리기) — 바뀌는 동안의 간격(TERM_LIVE_MS)으로 당긴다. poke 의 16ms 는 친 글자를 곧바로
    * 보이게 하려는 것이라, 포인터가 움직이는 내내 그 간격으로 읽으면 herdr 를 쉬지 않고 두드린다.
    */
   wake(): void {
@@ -381,10 +389,10 @@ class TermPoller implements Watcher {
     }
   }
 
-  private deliverCustom(client: TermClient, rawText: string, screen: string[], now: number): void {
+  private deliverCustom(client: TermClient, screenBytes: () => Uint8Array, screen: string[], now: number): void {
     const prev = client.last;
     if (!prev) {
-      if (client.send("screen", { text: rawText })) client.last = screen;
+      if (client.sendRaw(screenBytes(), now)) client.last = screen;
       return;
     }
     const diff: Array<[number, string]> = [];
@@ -392,13 +400,30 @@ class TermPoller implements Watcher {
       for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) diff.push([i, screen[i]!]);
     }
     if (prev.length !== screen.length || diff.length > screen.length / 2) {
-      if (!client.send("screen", { text: rawText })) return;
+      if (!client.sendRaw(screenBytes(), now)) return;
     } else if (diff.length > 0) {
-      if (!client.send("lines", { set: diff })) return;
+      if (!client.sendRaw(sseFrame("lines", { set: diff }), now)) return;
     } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
       if (!client.keepalive(now)) return;
     }
     client.last = screen;
+  }
+
+  private deliverUnchanged(rawText: string, screen: string[], now: number): void {
+    let encodedScreen: Uint8Array | undefined;
+    const getScreenBytes = (): Uint8Array => (encodedScreen ??= sseFrame("screen", { text: rawText }));
+    for (const client of [...this.clients]) {
+      if (client.closed) continue;
+      if (client.stalled) {
+        client.stalled = false;
+        if (!client.sendRaw(RESUMED_FRAME, now)) continue;
+      }
+      if (client.last === screen) {
+        if (now - client.sentAt > TERM_KEEPALIVE_MS) client.keepalive(now);
+      } else {
+        this.deliverCustom(client, getScreenBytes, screen, now);
+      }
+    }
   }
 
   private async loop(): Promise<void> {
@@ -408,68 +433,74 @@ class TermPoller implements Watcher {
     this.reading = true;
     this.lastStartAt = Date.now();
     try {
-      const rawText = this.back > 0 ? await herdrTerm(this.paneId, "recent", this.back) : await herdrTerm(this.paneId, "visible");
+      const uncleaned = this.back > 0 ? await herdrTermRaw(this.paneId, "recent", this.back) : await herdrTermRaw(this.paneId, "visible");
       if (this.clients.size === 0) return;
       const now = Date.now();
       this.okAt = now;
       this.stalledError = undefined;
 
-      if (this.lastRaw !== undefined && rawText === this.lastRaw && this.lastScreen !== undefined) {
-        for (const client of [...this.clients]) {
-          if (client.closed) continue;
-          if (client.stalled) {
-            client.stalled = false;
-            if (!client.send("resumed", {})) continue;
-          }
-          if (client.last === this.lastScreen) {
-            if (now - client.sentAt > TERM_KEEPALIVE_MS) client.keepalive(now);
-          } else {
-            this.deliverCustom(client, rawText, this.lastScreen, now);
-          }
-        }
+      // 가공 전 herdr 원문이 직전과 같으면 clearSkippedCells·split·diff 를 통째로 생략한다.
+      if (this.lastUncleanedRaw !== undefined && uncleaned === this.lastUncleanedRaw && this.lastRaw !== undefined && this.lastScreen !== undefined) {
+        this.deliverUnchanged(this.lastRaw, this.lastScreen, now);
       } else {
-        const screen = rawText.split(/\r?\n/);
-        const prev = this.lastScreen;
-        // 달라진 줄만 보낸다. 줄 수가 바뀌었거나 절반 넘게 달라졌으면 원문 통째로 보내는 편이 싸다.
-        const sharedDiff: Array<[number, string]> = [];
-        if (prev?.length === screen.length) {
-          for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) sharedDiff.push([i, screen[i]!]);
-        }
-        const changed = !prev || prev.length !== screen.length || sharedDiff.length > 0;
-        if (changed) this.changedAt = now;
-        const sendFullShared = !prev || prev.length !== screen.length || sharedDiff.length > screen.length / 2;
+        const rawText = clearSkippedCells(uncleaned);
+        this.lastUncleanedRaw = uncleaned;
+        if (this.lastRaw !== undefined && rawText === this.lastRaw && this.lastScreen !== undefined) {
+          this.deliverUnchanged(rawText, this.lastScreen, now);
+        } else {
+          const screen = rawText.split(/\r?\n/);
+          const prev = this.lastScreen;
+          // 달라진 줄만 보낸다. 줄 수가 바뀌었거나 절반 넘게 달라졌으면 원문 통째로 보내는 편이 싸다.
+          const sharedDiff: Array<[number, string]> = [];
+          if (prev?.length === screen.length) {
+            for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) sharedDiff.push([i, screen[i]!]);
+          }
+          const changed = !prev || prev.length !== screen.length || sharedDiff.length > 0;
+          if (changed) {
+            this.changedAt = now;
+            // 입력(poke) 뒤 첫 화면 변화가 포착되면 남은 TERM_ECHO_FOR_MS 동안 16ms 스핀을 지속하지 않고 TERM_LIVE_MS 로 감속한다.
+            if (prev && this.pokedAt > 0 && this.pokedAt <= this.lastStartAt) this.pokedAt = 0;
+          }
+          const sendFullShared = !prev || prev.length !== screen.length || sharedDiff.length > screen.length / 2;
 
-        for (const client of [...this.clients]) {
-          if (client.closed) continue;
-          if (client.stalled) {
-            client.stalled = false;
-            if (!client.send("resumed", {})) continue;
-          }
-          if (client.last === undefined) {
-            if (!client.send("screen", { text: rawText })) continue;
-            client.last = screen;
-          } else if (client.last === prev) {
-            if (sendFullShared) {
-              if (!client.send("screen", { text: rawText })) continue;
-            } else if (sharedDiff.length > 0) {
-              if (!client.send("lines", { set: sharedDiff })) continue;
-            } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
-              if (!client.keepalive(now)) continue;
+          let encodedScreen: Uint8Array | undefined;
+          let encodedLines: Uint8Array | undefined;
+          const getScreenBytes = (): Uint8Array => (encodedScreen ??= sseFrame("screen", { text: rawText }));
+          const getLinesBytes = (): Uint8Array => (encodedLines ??= sseFrame("lines", { set: sharedDiff }));
+
+          for (const client of [...this.clients]) {
+            if (client.closed) continue;
+            if (client.stalled) {
+              client.stalled = false;
+              if (!client.sendRaw(RESUMED_FRAME, now)) continue;
             }
-            client.last = screen;
-          } else {
-            this.deliverCustom(client, rawText, screen, now);
+            if (client.last === undefined) {
+              if (!client.sendRaw(getScreenBytes(), now)) continue;
+              client.last = screen;
+            } else if (client.last === prev) {
+              if (sendFullShared) {
+                if (!client.sendRaw(getScreenBytes(), now)) continue;
+              } else if (sharedDiff.length > 0) {
+                if (!client.sendRaw(getLinesBytes(), now)) continue;
+              } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+                if (!client.keepalive(now)) continue;
+              }
+              client.last = screen;
+            } else {
+              this.deliverCustom(client, getScreenBytes, screen, now);
+            }
           }
+          this.lastRaw = rawText;
+          this.lastScreen = screen;
+          this.lastPlain = undefined;
         }
-        this.lastRaw = rawText;
-        this.lastScreen = screen;
-        this.lastPlain = undefined;
       }
     } catch (e) {
       if (this.clients.size === 0) return;
       // pane 이 닫혔으면 모든 구독을 끝내고 폴러를 정리한다. 그 밖의 실패는 잠깐 쉬었다 다시 읽는다.
       if (e instanceof HerdrError && e.code === "pane_not_found") {
-        for (const client of [...this.clients]) client.gone(e.message);
+        const goneBytes = sseFrame("gone", { error: e.message });
+        for (const client of [...this.clients]) client.gone(e.message, goneBytes);
         this.dispose();
         return;
       }
@@ -477,11 +508,13 @@ class TermPoller implements Watcher {
       const errMsg = (e as Error).message;
       this.stalledError = errMsg;
       const now = Date.now();
+      let stalledBytes: Uint8Array | undefined;
       for (const client of [...this.clients]) {
         if (client.closed) continue;
         if (!client.stalled) {
           client.stalled = true;
-          client.send("stalled", { error: errMsg });
+          stalledBytes ??= sseFrame("stalled", { error: errMsg });
+          client.sendRaw(stalledBytes, now);
         } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
           client.keepalive(now);
         }
@@ -837,16 +870,19 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
               stalled: false,
               closed: false,
               send(event: string, data: unknown): boolean {
-                this.sentAt = Date.now();
+                return this.sendRaw(sseFrame(event, data));
+              },
+              sendRaw(bytes: Uint8Array, now = Date.now()): boolean {
+                this.sentAt = now;
                 if (asked) asked.sentAt ??= this.sentAt;
-                return enqueue(ENCODER.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+                return enqueue(bytes);
               },
               keepalive(now: number): boolean {
                 this.sentAt = now;
                 return enqueue(KEEPALIVE);
               },
-              gone(error: string): void {
-                this.send("gone", { error });
+              gone(error: string, bytes?: Uint8Array): void {
+                this.sendRaw(bytes ?? sseFrame("gone", { error }));
                 stop();
                 try {
                   controller.close();

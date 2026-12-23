@@ -10,7 +10,7 @@ import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import index from "../web/index.html";
 import allIndex from "../web/all.html";
 import { FILTER_KINDS, TOOL_CATEGORIES, type ActivityFilter, type ToolCategory } from "../shared/activity.ts";
-import type { ActivityKind, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import type { ActivityKind, WorldSnapshot } from "../shared/types.ts";
 import { recoverAgySettings } from "./agymodel.ts";
 import { controlRoutes } from "./control.ts";
 import { fontRoutes } from "./fonts.ts";
@@ -27,9 +27,9 @@ import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
 import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
-import { parseStreamMode, type StreamMode, WatchStreamTracker } from "./watch-stream.ts";
+import { FullStreamTracker, parseStreamMode, type StreamMode, WatchStreamTracker } from "./watch-stream.ts";
 import { workerSource } from "./worker.ts";
-import { World, sameAgentView } from "./world.ts";
+import { World } from "./world.ts";
 
 const NO_PANE = L("그 pane 은 지금 herdr 에 없습니다.", "That pane no longer exists in herdr.");
 const NO_REVIEW = L("마지막 턴에 남은 리뷰 보고가 없습니다.", "There is no review report from the last turn.");
@@ -108,30 +108,12 @@ interface ClientState {
 const clients = new Map<Client, ClientState>();
 let latest: WorldSnapshot | undefined;
 let ticking = false;
-/** 마지막으로 내보낸 상태: 에이전트별 직전 뷰·직렬화와, 에이전트를 뺀 나머지의 직렬화. */
-let sentAgents = new Map<string, { view: AgentView; body: string }>();
-let sentOrder = "";
-let sentRest = "";
+/** `mode=full` SSE 구독자용 증분 상태 추적기. */
+const fullTracker = new FullStreamTracker();
 /** `mode=watch` 경량 스트림 구독자용 증분 상태 추적기. */
 const watchTracker = new WatchStreamTracker();
 /** 중계(전체 보기)에 최소 한 번 스냅샷을 넘겼는지. */
 let relayPrimed = false;
-
-/** TailedLog 가 `recent` 배열과 활동 `error` 필드를 제자리에서 갱신하므로 캐시 보관 시 얕게 복제해 분리한다. */
-function cloneAgentForCache(agent: AgentView): AgentView {
-  return {
-    ...agent,
-    recent: agent.recent.map((a) => ({ ...a })),
-    activity: agent.activity ? { ...agent.activity } : undefined,
-    queued: agent.queued ? [...agent.queued] : undefined,
-  };
-}
-
-function clearSent(): void {
-  sentAgents.clear();
-  sentOrder = "";
-  sentRest = "";
-}
 
 function removeClient(client: Client): void {
   if (!clients.delete(client)) return;
@@ -141,7 +123,7 @@ function removeClient(client: Client): void {
     if (state.mode === "watch") hasWatch = true;
     else hasFull = true;
   }
-  if (!hasFull) clearSent();
+  if (!hasFull) fullTracker.clear();
   if (!hasWatch) watchTracker.clear();
 }
 
@@ -180,10 +162,12 @@ function publish(snapshot: WorldSnapshot): boolean {
   let hasPrimedFull = false;
   let hasWatch = false;
   let hasPrimedWatch = false;
+  let hasUnprimedWatch = false;
   for (const state of clients.values()) {
     if (state.mode === "watch") {
       hasWatch = true;
       if (state.primed) hasPrimedWatch = true;
+      else hasUnprimedWatch = true;
     } else {
       hasFull = true;
       if (state.primed) hasPrimedFull = true;
@@ -194,38 +178,15 @@ function publish(snapshot: WorldSnapshot): boolean {
   let fullBytes: Uint8Array | undefined;
   let fullPatchBytes: Uint8Array | undefined;
   if (hasFull) {
-    const { agents, at, ...rest } = snapshot;
-    const now = new Map<string, { view: AgentView; body: string }>();
-    const changed: WorldSnapshot["agents"] = [];
-    for (const agent of agents) {
-      const prev = sentAgents.get(agent.id);
-      if (prev && sameAgentView(prev.view, agent)) {
-        now.set(agent.id, prev);
-        continue;
-      }
-      // 로그 파일의 수정 시각은 화면이 쓰지 않는다. 그것만 바뀐 것은 변화로 치지 않는다.
-      const body = JSON.stringify({ ...agent, logUpdatedAt: undefined });
-      now.set(agent.id, { view: cloneAgentForCache(agent), body });
-      if (hasPrimedFull && prev?.body !== body) changed.push(agent);
-    }
-    const order = agents.map((a) => a.id).join("\n");
-    const restBody = JSON.stringify(rest);
-    const restChanged = hasPrimedFull ? restBody !== sentRest : true;
-    fullDirty = !hasPrimedFull || changed.length > 0 || order !== sentOrder || restChanged;
-    sentAgents = now;
-    sentOrder = order;
-    sentRest = restBody;
-
+    const diff = fullTracker.diff(snapshot, hasPrimedFull);
+    fullDirty = diff.dirty;
     for (const [client, state] of clients) {
       if (state.mode !== "full") continue;
       if (!state.primed) {
         send(client, (fullBytes ??= frame(snapshot)));
         if (clients.has(client)) state.primed = true;
-      } else if (fullDirty) {
-        if (!fullPatchBytes) {
-          const body: SnapshotPatch = { at, order: agents.map((a) => a.id), agents: changed, ...(restChanged ? rest : {}) };
-          fullPatchBytes = encoder.encode(`event: patch\ndata: ${JSON.stringify(body)}\n\n`);
-        }
+      } else if (diff.dirty && diff.patch) {
+        fullPatchBytes ??= encoder.encode(`event: patch\ndata: ${JSON.stringify(diff.patch)}\n\n`);
         send(client, fullPatchBytes);
       }
     }
@@ -233,14 +194,14 @@ function publish(snapshot: WorldSnapshot): boolean {
 
   let watchDirty = false;
   if (hasWatch) {
-    const diff = watchTracker.diff(snapshot, hasPrimedWatch);
+    const diff = watchTracker.diff(snapshot, hasPrimedWatch, hasUnprimedWatch);
     watchDirty = diff.dirty;
     let watchSnapshotBytes: Uint8Array | undefined;
     let watchPatchBytes: Uint8Array | undefined;
     for (const [client, state] of clients) {
       if (state.mode !== "watch") continue;
       if (!state.primed) {
-        send(client, (watchSnapshotBytes ??= frame(diff.snapshot)));
+        send(client, (watchSnapshotBytes ??= frame(diff.snapshot!)));
         if (clients.has(client)) state.primed = true;
       } else if (diff.dirty) {
         watchPatchBytes ??= encoder.encode(`event: patch\ndata: ${JSON.stringify(diff.patch)}\n\n`);
@@ -670,7 +631,7 @@ const listen = (at: number) =>
             const now = Date.now();
             // 묵은 스냅샷을 먼저 보내면 화면이 옛 상태를 기준 삼아, 곧이어 오는 새 스냅샷의 차이를
             // 전부 "방금 바뀐 것"으로 알린다. 신선할 때만 건네고, 아니면 바로 새로 만들어 전체를 보낸다.
-            const hasBaseline = mode === "watch" ? watchTracker.hasBaseline : sentOrder !== "" || sentAgents.size > 0;
+            const hasBaseline = mode === "watch" ? watchTracker.hasBaseline : fullTracker.hasBaseline;
             const fresh = latest !== undefined && now - latest.at < FRESH_MS && (mode === "watch" || hasBaseline);
             clients.set(controller, { primed: fresh, mode, keepaliveMs, lastSentAt: now });
             if (wasEmpty) world.wakeUsage();
@@ -678,7 +639,7 @@ const listen = (at: number) =>
               const payload = mode === "watch" ? watchTracker.snapshot(latest!) : latest!;
               send(controller, frame(payload), now);
             }
-            void tick(true);
+            if (!fresh || wasEmpty) void tick(true);
           },
           cancel() {
             if (self) removeClient(self);

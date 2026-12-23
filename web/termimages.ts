@@ -314,23 +314,74 @@ export class TermInlineImages {
   private activeEls = new Set<HTMLElement>();
   /** 그림을 얹은 첫 줄들. 그림은 아랫줄들 위로 흘러넘치므로 이 줄을 앞에 세운다(.shot-row). */
   private activeRows = new Set<HTMLElement>();
+  /** 직전 sync 가 모두 해결되어 DOM 에 반영된 상태 시그니처(스피너 틱마다 전체 줄 ANSI 스트립·querySelector 반복 방지). */
+  private lastSync:
+    | {
+        paneId: string;
+        scanSig: string;
+        rowIndices: number[];
+        rowNodes: HTMLElement[];
+        rowLines: string[];
+      }
+    | undefined;
 
   /** 화면 갱신 뒤 Kitty 자리표시자 블록에 실제 이미지를 합성한다. 이미지가 없으면 즉시 반환한다. */
   sync(paneId: string, scanLines: readonly string[], renderedRows: readonly RenderRowLike[], onReady: () => void): void {
     if (!paneId) {
+      this.lastSync = undefined;
       if (this.activeEls.size > 0) this.clearOverlays();
       return;
     }
     let hasImage = false;
+    let prevWasImage = false;
+    let scanSig = `${paneId}\0${scanLines.length}`;
     for (let i = 0; i < scanLines.length; i += 1) {
-      if (scanLines[i]!.includes(IMAGE_CELL)) {
+      const raw = scanLines[i]!;
+      const isImg = raw.includes(IMAGE_CELL);
+      if (isImg) {
         hasImage = true;
-        break;
+        scanSig += `\nI:${i}:${raw}`;
+      } else if (prevWasImage || raw.includes("[Image #")) {
+        scanSig += `\nL:${i}:${raw}`;
       }
+      prevWasImage = isImg;
     }
     if (!hasImage) {
+      this.lastSync = undefined;
       if (this.activeEls.size > 0) this.clearOverlays();
       return;
+    }
+
+    const rowIndices: number[] = [];
+    const rowNodes: HTMLElement[] = [];
+    const rowLines: string[] = [];
+    for (let i = 0; i < renderedRows.length; i += 1) {
+      const row = renderedRows[i]!;
+      if (!row.line.includes(IMAGE_CELL)) continue;
+      rowIndices.push(i);
+      rowNodes.push(row.node);
+      rowLines.push(row.line);
+    }
+
+    const prevSync = this.lastSync;
+    if (
+      prevSync &&
+      prevSync.paneId === paneId &&
+      prevSync.scanSig === scanSig &&
+      prevSync.rowNodes.length === rowNodes.length
+    ) {
+      let sameRows = true;
+      for (let i = 0; i < rowNodes.length; i += 1) {
+        if (
+          prevSync.rowIndices[i] !== rowIndices[i] ||
+          prevSync.rowNodes[i] !== rowNodes[i] ||
+          prevSync.rowLines[i] !== rowLines[i]
+        ) {
+          sameRows = false;
+          break;
+        }
+      }
+      if (sameRows) return;
     }
 
     bindKittyImageLabels(paneId, scanLines, this.imageIds, this.imageTotalRows, this.wholeShots);
@@ -347,13 +398,13 @@ export class TermInlineImages {
     }
     const blocks: Block[] = [];
     let current: Block | null = null;
+    let prevRowIdx = -2;
 
-    for (let i = 0; i < renderedRows.length; i += 1) {
+    for (let k = 0; k < rowIndices.length; k += 1) {
+      const i = rowIndices[k]!;
       const row = renderedRows[i]!;
-      if (!row.line.includes(IMAGE_CELL)) {
-        current = null;
-        continue;
-      }
+      if (i !== prevRowIdx + 1) current = null;
+      prevRowIdx = i;
       const span = row.node.querySelector<HTMLElement>(".img");
       const imgId = span?.dataset.imgId ?? "";
       const cols = Number(span?.dataset.imgCols);
@@ -379,12 +430,23 @@ export class TermInlineImages {
 
     const nextEls = new Set<HTMLElement>();
     const nextRows = new Set<HTMLElement>();
+    let allResolved = true;
+    const ready = (): void => {
+      this.lastSync = undefined;
+      onReady();
+    };
     for (const block of blocks) {
       const key = `${paneId}\0${block.imgId}`;
       const num = this.imageIds.get(key);
-      if (num === undefined) continue;
-      const shot = termImageCache.get(paneId, num, onReady);
-      if (!shot) continue;
+      if (num === undefined) {
+        allResolved = false;
+        continue;
+      }
+      const shot = termImageCache.get(paneId, num, ready);
+      if (!shot) {
+        allResolved = false;
+        continue;
+      }
       const { url } = shot;
 
       const visRows = block.els.length;
@@ -446,10 +508,12 @@ export class TermInlineImages {
     this.activeEls = nextEls;
     for (const prev of this.activeRows) if (!nextRows.has(prev)) prev.classList.remove("shot-row");
     this.activeRows = nextRows;
+    this.lastSync = allResolved ? { paneId, scanSig, rowIndices, rowNodes, rowLines } : undefined;
   }
 
   /** 활성 오버레이 DOM 만 걷어 낸다(pane 전환·초기화 시). */
   clearOverlays(): void {
+    this.lastSync = undefined;
     for (const el of this.activeEls) this.stripOverlay(el);
     this.activeEls.clear();
     for (const row of this.activeRows) row.classList.remove("shot-row");

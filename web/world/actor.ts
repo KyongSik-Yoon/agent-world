@@ -151,6 +151,7 @@ export class Actor {
   private bubbleFull = false;
   private inTransit = false;
   private isMoving = false;
+  private isShadowActive = false;
   /** 직전 프레임의 목표 자리 캐시 — 배치·상태·순번이 같으면 매 프레임 문자열·Vector3 를 새로 잡지 않는다. */
   private goalLayout: Layout | undefined;
   private goalWorkspaceId = "";
@@ -264,6 +265,7 @@ export class Actor {
 
   /** 새 스냅샷의 값을 반영한다. 이름표의 모습·크기·차례가 달라졌으면 true. */
   apply(view: AgentView): boolean {
+    if (this.applied && this.view === view) return false;
     const statusChanged = !this.applied || view.status !== this.view.status;
     this.view = view;
     let labelChanged = statusChanged;
@@ -458,6 +460,7 @@ export class Actor {
     this.heading = turnToward(this.heading, face, 1 - Math.exp(-dt * 9));
     this.rig.group.rotation.y = this.heading;
     this.rig.animate(pose, t);
+    this.isShadowActive = (pose !== "sleep" && pose !== "idle") || this.followers.length > 0;
 
     const resting = status === "idle" || status === "unknown";
     const dimTarget = this.muted ? 0.95 : resting && !this.hovered && !this.selected ? 0.75 : 0;
@@ -516,6 +519,11 @@ export class Actor {
   /** 지금 걸어가는 중인지(자리에 닿으면 false). */
   get moving(): boolean {
     return this.isMoving;
+  }
+
+  /** 걷기·작업·알림·환호·서브에이전트 회전 등 그림자가 뚜렷하게 움직이는 자세인지. */
+  get shadowActive(): boolean {
+    return this.isShadowActive;
   }
 
   /** 다른 배우와 겹치지 않게 살짝 밀려난다(씬이 쌍마다 부른다). */

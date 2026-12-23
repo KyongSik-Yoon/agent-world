@@ -19,6 +19,8 @@ interface SessionIndex {
   ino: number;
   scannedBytes: number;
   entries: Map<number, ImageEntry>;
+  /** 동일 로그 파일에 대한 동시 증분 스캔을 하나로 병합하는 in-flight Promise. */
+  scanning?: Promise<void>;
 }
 
 const MAX_SESSIONS = 64;
@@ -82,7 +84,8 @@ async function scanAppended(path: string, from: number, size: number, entries: M
   const fh = await open(path, "r");
   try {
     let pos = from;
-    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    const carryParts: Buffer[] = [];
+    let carryLen = 0;
     let lineStart = from;
     const buf = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(4096, size - from)));
 
@@ -113,13 +116,24 @@ async function scanAppended(path: string, from: number, size: number, entries: M
         const nl = chunk.indexOf(0x0a, cursor);
         if (nl < 0) {
           const tail = chunk.subarray(cursor);
-          carry = carry.length > 0 ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+          if (tail.length > 0) {
+            // buf 는 다음 read 에서 재사용되므로 복사해 보관하되, O(N²) concat 없이 배열에 누적한다.
+            carryParts.push(Buffer.from(tail));
+            carryLen += tail.length;
+          }
           break;
         }
         const piece = chunk.subarray(cursor, nl);
-        const lineBuf = carry.length > 0 ? Buffer.concat([carry, piece]) : piece;
+        let lineBuf: Buffer;
+        if (carryLen > 0) {
+          if (piece.length > 0) carryParts.push(piece);
+          lineBuf = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts, carryLen + piece.length);
+          carryParts.length = 0;
+          carryLen = 0;
+        } else {
+          lineBuf = piece;
+        }
         if (lineBuf.length > 0) indexLine(lineBuf, lineStart);
-        carry = Buffer.alloc(0);
         lineStart = pos + nl + 1;
         cursor = nl + 1;
       }
@@ -127,8 +141,9 @@ async function scanAppended(path: string, from: number, size: number, entries: M
     }
 
     // 마지막 줄에 개행이 없는 채로 끝난 경우 — 불완전한 쓰기일 수 있으므로 다음 스캔은 lineStart 부터 다시 본다.
-    if (carry.length > 0) {
-      indexLine(carry, lineStart);
+    if (carryLen > 0) {
+      const tailBuf = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts, carryLen);
+      indexLine(tailBuf, lineStart);
       return lineStart;
     }
     return pos;
@@ -155,7 +170,31 @@ export async function readTermImage(logPath: string, n: number): Promise<TermIma
   touchSession(logPath, cached);
 
   if (!cached.entries.has(n) && info.size > cached.scannedBytes) {
-    cached.scannedBytes = await scanAppended(logPath, cached.scannedBytes, info.size, cached.entries);
+    const runScan = async (targetSize: number): Promise<void> => {
+      if (!cached!.scanning) {
+        const target = cached!;
+        const p = (async () => {
+          const latest = await stat(logPath).catch(() => undefined);
+          const scanEnd = latest && latest.isFile() && latest.ino === target.ino ? Math.max(targetSize, latest.size) : targetSize;
+          if (scanEnd > target.scannedBytes) {
+            target.scannedBytes = await scanAppended(logPath, target.scannedBytes, scanEnd, target.entries);
+          }
+        })().finally(() => {
+          if (target.scanning === p) target.scanning = undefined;
+        });
+        target.scanning = p;
+      }
+      await cached!.scanning;
+    };
+
+    await runScan(info.size);
+    // 병합 대기 중 로그에 새 행이 덧붙었는데 찾는 번호가 아직 없다면 새 끝까지 1회 추가 증분 스캔한다.
+    if (!cached.entries.has(n)) {
+      const after = await stat(logPath).catch(() => undefined);
+      if (after && after.isFile() && after.ino === cached.ino && after.size > cached.scannedBytes) {
+        await runScan(after.size);
+      }
+    }
   }
   const hit = cached.entries.get(n);
   if (!hit) return null;

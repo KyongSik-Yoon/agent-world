@@ -89,4 +89,29 @@ describe("readTermImage", () => {
     expect(img14?.mediaType).toBe("image/jpeg");
     expect(Buffer.from(img14!.bytes)).toEqual(JPG_STUB);
   });
+
+  test("1MB 청크 경계를 넘는 단일 대용량 줄과 동시 요청(in-flight 병합)에서도 모든 이미지를 정확히 추출한다", async () => {
+    dir = await mkdtemp(join(tmpdir(), "aw-termimage-big-"));
+    const log = join(dir, "big-session.jsonl");
+    // 1.3MB 패딩이 섞인 단일 JSONL 행으로 CHUNK_BYTES(1MB) 경계를 넘긴다.
+    const bigRow = JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: `${"p".repeat(1_300_000)} [Image #1] [Image #2]` },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1.toString("base64") } },
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPG_STUB.toString("base64") } },
+        ],
+      },
+    });
+    await writeFile(log, `${bigRow}\n`);
+
+    const [img1, img2, missing] = await Promise.all([readTermImage(log, 1), readTermImage(log, 2), readTermImage(log, 3)]);
+    expect(img1?.mediaType).toBe("image/png");
+    expect(Buffer.from(img1!.bytes)).toEqual(PNG_1X1);
+    expect(img2?.mediaType).toBe("image/jpeg");
+    expect(Buffer.from(img2!.bytes)).toEqual(JPG_STUB);
+    expect(missing).toBeNull();
+  });
 });

@@ -214,6 +214,7 @@ interface TextSectionCache {
   verified: ReplyFiles | undefined;
   verifiedSig: string;
   noFiles: boolean;
+  hasCandidates?: boolean;
   el: HTMLElement;
 }
 /** 글 칸이 자라는 끝(style.css 의 .compose textarea max-height 와 같다). */
@@ -289,6 +290,8 @@ export class DetailPanel {
   private askFormed: { key: string; el: HTMLElement } | undefined;
   /** 지어 둔 터미널 화면 칸(screenSection). */
   private screened: { sig: string; el: HTMLElement } | undefined;
+  /** 접혀 있을 때의 터미널 화면 단추 섹션(매초 DOM·SVG 재생성 방지). */
+  private screenCollapsed: HTMLElement | undefined;
   /** 터미널 전체 화면에 덮여 있다 — 같은 화면을 두 번 읽지 않도록 미리보기를 쉰다. */
   private covered = false;
   private snapshot: WorldSnapshot | undefined;
@@ -2064,13 +2067,22 @@ export class DetailPanel {
     const replyReady = !truncated || fullReply !== undefined;
     let verified: ReplyFiles | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
     let noFiles = false;
+    let hasCandidates: boolean | undefined;
     if (isReply && verified === undefined && replyReady) {
-      if (made && made.agentId === agentId && made.displayText === displayText && made.noFiles) {
+      const sameReply = made !== undefined && made.agentId === agentId && made.displayText === displayText;
+      if (sameReply && (made.noFiles || made.hasCandidates === false)) {
         verified = NO_REPLY_FILES;
         noFiles = true;
+        hasCandidates = false;
+      } else if (sameReply && made.hasCandidates === true) {
+        hasCandidates = true;
+        if (agent.status !== "working") {
+          void awaitReplyFiles(this, agentId, displayText, still, () => this.rerender());
+        }
       } else {
         const candidates = extractReplyFiles(displayText);
-        if (candidates.length === 0) {
+        hasCandidates = candidates.length > 0;
+        if (!hasCandidates) {
           verified = NO_REPLY_FILES;
           noFiles = true;
         } else if (agent.status !== "working") {
@@ -2086,6 +2098,7 @@ export class DetailPanel {
     if (sameBase && made.verifiedSig === verifiedSig) {
       made.verified = verified;
       made.noFiles = noFiles;
+      if (hasCandidates !== undefined) made.hasCandidates = hasCandidates;
       return made.el;
     }
     const long = displayText.length > 420 || displayText.split("\n").length > 8;
@@ -2133,7 +2146,7 @@ export class DetailPanel {
       );
     }
     const el = h("section", {}, head, box);
-    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, noFiles, el };
+    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, noFiles, hasCandidates, el };
     return el;
   }
 
@@ -3001,12 +3014,15 @@ export class DetailPanel {
   private screenSection(paneId: string): HTMLElement {
     // 접혀 있을 때는 줄 하나가 통째로 펼치는 단추다 — 머리글 끝의 작은 글자를 노리지 않아도 된다.
     if (!this.open.screen) {
-      const row = h("button", { class: "disclose", type: "button" }, icon("terminal"), h("span", { class: "label" }, t("터미널 화면")), h("span", { class: "more" }, t("보기")), icon("chevron"));
-      row.addEventListener("click", () => {
-        this.open.screen = true;
-        this.rerender();
-      });
-      return h("section", {}, row);
+      if (!this.screenCollapsed) {
+        const row = h("button", { class: "disclose", type: "button" }, icon("terminal"), h("span", { class: "label" }, t("터미널 화면")), h("span", { class: "more" }, t("보기")), icon("chevron"));
+        row.addEventListener("click", () => {
+          this.open.screen = true;
+          this.rerender();
+        });
+        this.screenCollapsed = h("section", {}, row);
+      }
+      return this.screenCollapsed;
     }
     // 스냅샷마다 새로 지으면 미리보기가 떼였다 붙는다(askCard 와 같은 까닭) — 같은 pane 을 같은 모양으로 보이는 동안에는 그대로 둔다.
     const sig = `${paneId}\n${Boolean(this.stage && this.stageRoom && this.stageOff)}`;

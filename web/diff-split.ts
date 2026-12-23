@@ -38,6 +38,8 @@ export class DiffSplit {
   private ratio: Partial<Record<Side, number>> = {};
   private folded: Fold | undefined;
   private big = false;
+  /** 마지막으로 그린 띠의 상태 키(`folded:side`) — 같으면 DOM 을 다시 만들지 않는다. */
+  private railKey = "";
   /** 접은 칸을 접기 전의 자리로 되돌리는 함수. 숨은 칸은 자리를 잴 수 없어 펼 때까지 들고 있는다. */
   private tucked: (() => void) | undefined;
 
@@ -120,7 +122,11 @@ export class DiffSplit {
     else delete dlg.dataset.fold;
     this.rail.hidden = !folded;
     if (!folded) return;
-    const name = folded === "code" ? t("코드") : { slices: t("덩어리"), files: t("파일"), about: t("설명") }[this.on.side()];
+    const side = this.on.side();
+    const railKey = `${folded}:${side}`;
+    if (this.railKey === railKey) return;
+    this.railKey = railKey;
+    const name = folded === "code" ? t("코드") : { slices: t("덩어리"), files: t("파일"), about: t("설명") }[side];
     this.rail.title = t("{name} 칸을 폅니다", { name });
     this.rail.replaceChildren(icon("chevron"), h("span", {}, name));
   }

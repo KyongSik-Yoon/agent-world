@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { IMAGE_CELL, bindKittyImageLabels, kittyColorFromRule, kittyRowIndex, parseKittyLine, shotRowsKey } from "./termimages.ts";
+import { IMAGE_CELL, TermInlineImages, bindKittyImageLabels, kittyColorFromRule, kittyRowIndex, parseKittyLine, shotRowsKey } from "./termimages.ts";
 
 describe("termimages", () => {
   test("Kitty 행 결합 문자를 0-based 행 번호로 복원한다", () => {
@@ -124,5 +124,146 @@ describe("termimages", () => {
     split.clear();
     bindKittyImageLabels("p", [...box(4, 2, true).slice(0, -1), "             │ ╰──╯ diff"], ids, totals, split);
     expect(split.size).toBe(0);
+  });
+
+  test("TermInlineImages.sync 는 이미지 로드 완료 후 동일 시그니처·행 노드에서 조기 종료하고 변경·초기화 시 재동기화한다", async () => {
+    const origFetch = globalThis.fetch;
+    const origImage = globalThis.Image;
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    const origCreateElement = document.createElement;
+    try {
+      let urlSeq = 0;
+      globalThis.fetch = (async () => new Response(new Blob([new Uint8Array([137, 80, 78, 71])]), { status: 200 })) as unknown as typeof fetch;
+      URL.createObjectURL = () => `blob:test-shot-${++urlSeq}`;
+      URL.revokeObjectURL = () => {};
+      const enhance = (el: HTMLElement): HTMLElement => {
+        const rec = el as unknown as {
+          dataset?: Record<string, string>;
+          style: Record<string, unknown>;
+          querySelector?: (sel: string) => HTMLElement | null;
+          childNodes: HTMLElement[];
+        };
+        if (!rec.dataset) rec.dataset = {};
+        if (typeof rec.style.setProperty !== "function") {
+          rec.style.setProperty = (k: string, v: string) => {
+            rec.style[k] = v;
+          };
+        }
+        if (typeof rec.querySelector !== "function") {
+          rec.querySelector = (sel: string): HTMLElement | null => {
+            const dot = sel.indexOf(".");
+            const tag = dot > 0 ? sel.slice(0, dot).toUpperCase() : "";
+            const cls = dot >= 0 ? sel.slice(dot + 1) : "";
+            const visit = (node: HTMLElement): HTMLElement | null => {
+              const children = (node as unknown as { childNodes?: HTMLElement[] }).childNodes ?? [];
+              for (const child of children) {
+                if (child.nodeType !== 1) continue;
+                const tagOk = !tag || child.tagName === tag;
+                const clsOk = !cls || child.classList.contains(cls);
+                if (tagOk && clsOk) return child;
+                const deep = visit(child);
+                if (deep) return deep;
+              }
+              return null;
+            };
+            return visit(el);
+          };
+        }
+        return el;
+      };
+      document.createElement = ((tag: string) => enhance(origCreateElement.call(document, tag))) as typeof document.createElement;
+      class FakeImage {
+        naturalWidth = 320;
+        naturalHeight = 180;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_v: string) {
+          queueMicrotask(() => this.onload?.());
+        }
+      }
+      globalThis.Image = FakeImage as unknown as typeof Image;
+
+      const makeRow = (line: string, imgId?: string, imgRow?: number, imgCols?: number) => {
+        const node = document.createElement("div");
+        node.className = "tl";
+        if (imgId) {
+          const span = document.createElement("span");
+          span.className = "img";
+          span.dataset.imgId = imgId;
+          span.dataset.imgRow = String(imgRow ?? 0);
+          span.dataset.imgCols = String(imgCols ?? 2);
+          node.append(span);
+        }
+        return { line, node };
+      };
+
+      const imgLine0 = `  │\x1b[38;2;31;41;59m${IMAGE_CELL}\u0305\u0305${IMAGE_CELL}\u0305\u030D\x1b[0m│`;
+      const imgLine1 = `  │\x1b[38;2;31;41;59m${IMAGE_CELL}\u030D\u0305${IMAGE_CELL}\u030D\u030D\x1b[0m│`;
+      const rLabel = makeRow("  ⎿ [Image #7]");
+      const rTop = makeRow("  ╭──╮");
+      const rImg0 = makeRow(imgLine0, "rgb(31,41,59)", 0, 2);
+      const rImg1 = makeRow(imgLine1, "rgb(31,41,59)", 1, 2);
+      const rBot = makeRow("  ╰──╯");
+      const rSpin = makeRow("⠋ 1s");
+
+      let qsCount = 0;
+      const origQs = rImg0.node.querySelector.bind(rImg0.node);
+      rImg0.node.querySelector = ((sel: string) => {
+        qsCount += 1;
+        return origQs(sel);
+      }) as typeof rImg0.node.querySelector;
+
+      const rows = [rLabel, rTop, rImg0, rImg1, rBot, rSpin];
+      const scanLines = rows.map((r) => r.line);
+      const mgr = new TermInlineImages();
+
+      let readyResolve!: () => void;
+      const readyPromise = new Promise<void>((resolve) => {
+        readyResolve = resolve;
+      });
+      let readyCount = 0;
+      const onReady = () => {
+        readyCount += 1;
+        readyResolve();
+      };
+
+      // 1회차: 이미지 비동기 로드 시작 → 아직 미해결이므로 캐시하지 않는다.
+      mgr.sync("pane-early-exit", scanLines, rows, onReady);
+      expect(qsCount).toBe(1);
+      await readyPromise;
+      expect(readyCount).toBe(1);
+
+      // 2회차: 로드 완료 후 실제 오버레이(.term-shot-clip)를 DOM 에 장착하고 시그니처를 캐시한다.
+      mgr.sync("pane-early-exit", scanLines, rows, onReady);
+      expect(qsCount).toBe(2);
+      expect(rImg0.node.querySelector(".term-shot-clip")).not.toBeNull();
+      qsCount = 2; // 위 검증 호출분 제외
+
+      // 3회차: 아래 스피너 줄만 바뀐 틱 → 이미지·라벨 시그니처와 행 노드가 동일하므로 즉시 조기 종료(querySelector 0회).
+      const tickLines = [...scanLines.slice(0, -1), "⠙ 2s"];
+      const tickRows = [...rows.slice(0, -1), makeRow("⠙ 2s")];
+      mgr.sync("pane-early-exit", tickLines, tickRows, onReady);
+      expect(qsCount).toBe(2);
+
+      // 4회차: clearOverlays() 뒤 다시 sync 하면 캐시가 무효화되어 오버레이를 다시 붙인다.
+      mgr.clearOverlays();
+      expect(rImg0.node.classList.contains("shot-row")).toBe(false);
+      mgr.sync("pane-early-exit", tickLines, tickRows, onReady);
+      expect(qsCount).toBe(3);
+      expect(rImg0.node.classList.contains("shot-row")).toBe(true);
+
+      // 5회차: 이미지 줄이 한 칸 스크롤되면 시그니처가 달라져 다시 동기화한다.
+      const scrolledLines = ["", ...tickLines];
+      const scrolledRows = [makeRow(""), ...tickRows];
+      mgr.sync("pane-early-exit", scrolledLines, scrolledRows, onReady);
+      expect(qsCount).toBe(4);
+    } finally {
+      document.createElement = origCreateElement;
+      globalThis.fetch = origFetch;
+      globalThis.Image = origImage;
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+    }
   });
 });

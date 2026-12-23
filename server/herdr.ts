@@ -338,10 +338,15 @@ export async function herdrPaneArgs(paneId: string, name: string): Promise<strin
 
 export type TermSource = "visible" | "recent";
 
+/** 가공 전 ANSI 화면 원문. 터미널 폴러가 직전 원문과 비교해 미변경 시 정규식·분할·diff 를 통째로 생략할 때 쓴다. */
+export async function herdrTermRaw(paneId: string, source: TermSource, lines?: number): Promise<string> {
+  const result = await herdrRpc<{ read: { text: string } }>("pane.read", { pane_id: paneId, source, format: "ansi", ...(lines ? { lines } : {}) }, 5000);
+  return result.read.text;
+}
+
 /** 색상(SGR) 이 살아 있는 화면. `recent` 는 스크롤백까지 읽되 사용자의 스크롤 위치는 건드리지 않는다. */
 export async function herdrTerm(paneId: string, source: TermSource, lines?: number): Promise<string> {
-  const result = await herdrRpc<{ read: { text: string } }>("pane.read", { pane_id: paneId, source, format: "ansi", ...(lines ? { lines } : {}) }, 5000);
-  return clearSkippedCells(result.read.text);
+  return clearSkippedCells(await herdrTermRaw(paneId, source, lines));
 }
 
 /** 지시를 입력창에 넣고 제출한다. 질문에 막힌 에이전트면 herdr 가 `agent_blocked` 로 거절한다. */

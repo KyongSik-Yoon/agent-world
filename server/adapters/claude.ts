@@ -33,7 +33,7 @@ import type { Harness, LogFile, Typed } from "./types.ts";
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_LIVE_MS = 20_000;
-const SUBAGENT_MISS_MS = 2_000;
+const SUBAGENT_MISS_MS = 5_000;
 const SUBAGENT_CACHE_MAX = 300;
 const PATH_CACHE_MAX = 500;
 const WINDOW_CACHE_MAX = 500;

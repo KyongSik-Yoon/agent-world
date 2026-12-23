@@ -94,14 +94,63 @@ const SHELL_KW = new Set([
   "local", "readonly", "return", "select", "set", "shift", "then", "trap", "unset", "until", "while",
 ]);
 
-function pushToken(out: Token[], kind: TokenKind, text: string): void {
+type MutableToken = [TokenKind, string];
+
+// 모듈 상단 사전 컴파일 sticky(/y) 정규식 — 매 문자마다 line.slice(i) 를 만들지 않는다.
+const RE_SHELL_VAR = /\$(?:\{[^}\n]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9?*@#$-])/y;
+const RE_DECORATOR = /@[A-Za-z_][A-Za-z0-9_]*/y;
+const RE_CODE_NUM = /(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
+const RE_JSON_NUM = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const RE_JSON_LIT = /(?:true|false|null)\b/y;
+const RE_CSS_AT = /@[a-zA-Z-]+/y;
+const RE_CSS_HEX = /#[0-9a-fA-F]{3,8}\b/y;
+const RE_CSS_PROP = /(--?[a-zA-Z0-9-]+|[a-zA-Z][a-zA-Z0-9-]*)(\s*:)/y;
+const RE_CSS_NUM = /\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|ch|ex|%|s|ms|deg|fr)?\b%?/y;
+const RE_HTML_TAG = /^(<\/?[a-zA-Z!][a-zA-Z0-9:._-]*)([\s\S]*?)(\/?>?)$/;
+const RE_HTML_ATTR = /(\s*)([a-zA-Z:@._-][a-zA-Z0-9:@._-]*)(?:(\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+))?/y;
+const RE_YAML_SECTION = /^\[[^\]]+\]\s*(?:#.*)?$/;
+const RE_YAML_KV = /^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')(\s*[:=])(.*)$/;
+const RE_YAML_LIT = /(?:true|false|null|yes|no)\b/iy;
+const RE_YAML_NUM = /-?\d+(?:\.\d+)?\b/y;
+const RE_MD_HEAD = /^\s*#{1,6}\s/;
+const RE_MD_FENCE = /^\s*(`{3,}|~{3,})/;
+const RE_MD_QUOTE = /^\s*>/;
+const RE_MD_INLINE = /`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\)/g;
+
+const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+const isUpper = (c: number): boolean => c >= 65 && c <= 90;
+const isAlpha = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isIdentStart = (c: number): boolean => isAlpha(c) || c === 95 || c === 36; // A-Za-z_$
+const isIdentPart = (c: number): boolean => isIdentStart(c) || isDigit(c); // A-Za-z0-9_$
+const isWordChar = (c: number): boolean => isAlpha(c) || isDigit(c) || c === 95; // A-Za-z0-9_
+const isCssIdentStart = (c: number): boolean => isAlpha(c) || c === 95 || c === 45; // a-zA-Z_-
+const isCssIdentPart = (c: number): boolean => isCssIdentStart(c) || isDigit(c); // a-zA-Z0-9_-
+const isAsciiSpace = (c: number): boolean => c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+const isSpaceAt = (s: string, idx: number): boolean => {
+  const c = s.charCodeAt(idx);
+  return c <= 127 ? isAsciiSpace(c) : /\s/.test(s[idx]!);
+};
+const isJsonNumPrev = (s: string, idx: number): boolean => {
+  const c = s.charCodeAt(idx);
+  return c === 44 || c === 58 || c === 91 || c === 123 || isSpaceAt(s, idx); // , : [ { \s
+};
+const isYamlPrev = (s: string, idx: number): boolean => {
+  const c = s.charCodeAt(idx);
+  return c === 44 || c === 91 || isSpaceAt(s, idx); // , [ \s
+};
+
+function pushToken(out: MutableToken[], kind: TokenKind, text: string): void {
   if (!text) return;
   const prev = out[out.length - 1];
-  if (prev && prev[0] === kind) out[out.length - 1] = [kind, prev[1] + text];
+  if (prev && prev[0] === kind) prev[1] += text;
   else out.push([kind, text]);
 }
 
-function scanCommentBlock(line: string, start: number, closeMark: string, state: HighlightState, out: Token[]): number {
+function flushPlain(out: MutableToken[], src: string, start: number, end: number): void {
+  if (start >= 0 && end > start) pushToken(out, "", src.slice(start, end));
+}
+
+function scanCommentBlock(line: string, start: number, closeMark: string, state: HighlightState, out: MutableToken[]): number {
   const end = line.indexOf(closeMark, start);
   if (end < 0) {
     pushToken(out, "com", line.slice(start));
@@ -113,37 +162,46 @@ function scanCommentBlock(line: string, start: number, closeMark: string, state:
 }
 
 function tokenizeCode(line: string, lang: "js" | "code" | "sql" | "shell", state: HighlightState): Token[] {
-  const out: Token[] = [];
+  const out: MutableToken[] = [];
+  const len = line.length;
   let i = 0;
   if (state.block === "/*") i = scanCommentBlock(line, 0, "*/", state, out);
   const kwSet = lang === "js" ? JS_KW : lang === "sql" ? SQL_KW : lang === "shell" ? SHELL_KW : CODE_KW;
   const hasHashComment = lang === "code" || lang === "shell";
   const hasDashComment = lang === "sql";
+  let plainStart = -1;
 
-  while (i < line.length) {
-    const ch = line[i]!;
-    const next = line[i + 1] ?? "";
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    const nextCode = i + 1 < len ? line.charCodeAt(i + 1) : -1;
 
-    // 한 줄 주석
-    if ((ch === "/" && next === "/" && lang !== "sql" && lang !== "shell") || (hasHashComment && ch === "#") || (hasDashComment && ch === "-" && next === "-")) {
+    // 한 줄 주석 (//, #, --)
+    if ((code === 47 && nextCode === 47 && lang !== "sql" && lang !== "shell") || (hasHashComment && code === 35) || (hasDashComment && code === 45 && nextCode === 45)) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
       pushToken(out, "com", line.slice(i));
       break;
     }
-    // 여러 줄 주석 시작
-    if (ch === "/" && next === "*" && lang !== "shell") {
+    // 여러 줄 주석 시작 (/*)
+    if (code === 47 && nextCode === 42 && lang !== "shell") {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
       state.block = "/*";
       i = scanCommentBlock(line, i, "*/", state, out);
       continue;
     }
-    // 문자열 리터럴
-    if (ch === '"' || ch === "'" || (ch === "`" && (lang === "js" || lang === "shell"))) {
+    // 문자열 리터럴 (", ', `)
+    if (code === 34 || code === 39 || (code === 96 && (lang === "js" || lang === "shell"))) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
       let j = i + 1;
-      while (j < line.length) {
-        if (line[j] === "\\") {
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 92) {
           j += 2;
           continue;
         }
-        if (line[j] === ch) {
+        if (jc === code) {
           j += 1;
           break;
         }
@@ -154,118 +212,172 @@ function tokenizeCode(line: string, lang: "js" | "code" | "sql" | "shell", state
       continue;
     }
     // 셸 변수 ($VAR, ${VAR})
-    if (lang === "shell" && ch === "$") {
-      const m = /^\$(?:\{[^}\n]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9?*@#$-])/.exec(line.slice(i));
+    if (lang === "shell" && code === 36) {
+      RE_SHELL_VAR.lastIndex = i;
+      const m = RE_SHELL_VAR.exec(line);
       if (m) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
         pushToken(out, "attr", m[0]);
         i += m[0].length;
         continue;
       }
     }
     // 데코레이터 / 애노테이션 (@foo)
-    if ((lang === "js" || lang === "code") && ch === "@") {
-      const m = /^@[A-Za-z_][A-Za-z0-9_]*/.exec(line.slice(i));
+    if ((lang === "js" || lang === "code") && code === 64) {
+      RE_DECORATOR.lastIndex = i;
+      const m = RE_DECORATOR.exec(line);
       if (m) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
         pushToken(out, "attr", m[0]);
         i += m[0].length;
         continue;
       }
     }
     // 숫자
-    if ((ch >= "0" && ch <= "9") && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]!))) {
-      const m = /^(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/.exec(line.slice(i));
+    if (isDigit(code) && (i === 0 || !isIdentPart(line.charCodeAt(i - 1)))) {
+      RE_CODE_NUM.lastIndex = i;
+      const m = RE_CODE_NUM.exec(line);
       if (m) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
         pushToken(out, "num", m[0]);
         i += m[0].length;
         continue;
       }
     }
     // 식별자 / 키워드 / 타입 / 함수
-    if (/[A-Za-z_$]/.test(ch)) {
-      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(line.slice(i))!;
-      const word = m[0];
+    if (isIdentStart(code)) {
+      let j = i + 1;
+      while (j < len && isIdentPart(line.charCodeAt(j))) j += 1;
+      const word = line.slice(i, j);
       const lookup = lang === "sql" ? word.toLowerCase() : word;
-      if (kwSet.has(lookup)) {
-        pushToken(out, "kw", word);
-      } else if ((lang === "js" || lang === "code") && /^[A-Z][A-Za-z0-9_]*$/.test(word)) {
-        pushToken(out, "type", word);
-      } else if (line[i + word.length] === "(") {
-        pushToken(out, "fn", word);
-      } else {
-        pushToken(out, "", word);
+      let kind: TokenKind = "";
+      if (kwSet.has(lookup)) kind = "kw";
+      else if ((lang === "js" || lang === "code") && isUpper(code) && !word.includes("$")) kind = "type";
+      else if (j < len && line.charCodeAt(j) === 40) kind = "fn";
+      if (kind) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, kind, word);
+      } else if (plainStart < 0) {
+        plainStart = i;
       }
-      i += word.length;
+      i = j;
       continue;
     }
-    pushToken(out, "", ch);
+    if (plainStart < 0) plainStart = i;
     i += 1;
   }
+  flushPlain(out, line, plainStart, len);
   return out;
 }
 
 function tokenizeJson(line: string, state: HighlightState): Token[] {
-  const out: Token[] = [];
+  const out: MutableToken[] = [];
+  const len = line.length;
   let i = 0;
   if (state.block === "/*") i = scanCommentBlock(line, 0, "*/", state, out);
-  while (i < line.length) {
-    const ch = line[i]!;
-    if (ch === "/" && line[i + 1] === "/") {
-      pushToken(out, "com", line.slice(i));
-      break;
+  let plainStart = -1;
+
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    if (code === 47 && i + 1 < len) {
+      const nextCode = line.charCodeAt(i + 1);
+      if (nextCode === 47) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "com", line.slice(i));
+        break;
+      }
+      if (nextCode === 42) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        state.block = "/*";
+        i = scanCommentBlock(line, i, "*/", state, out);
+        continue;
+      }
     }
-    if (ch === "/" && line[i + 1] === "*") {
-      state.block = "/*";
-      i = scanCommentBlock(line, i, "*/", state, out);
-      continue;
-    }
-    if (ch === '"') {
+    if (code === 34) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
       let j = i + 1;
-      while (j < line.length) {
-        if (line[j] === "\\") j += 2;
-        else if (line[j] === '"') {
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 92) j += 2;
+        else if (jc === 34) {
           j += 1;
           break;
         } else j += 1;
       }
-      const rest = line.slice(j).trimStart();
-      pushToken(out, rest.startsWith(":") ? "attr" : "str", line.slice(i, j));
+      let k = j;
+      while (k < len && isSpaceAt(line, k)) k += 1;
+      pushToken(out, k < len && line.charCodeAt(k) === 58 ? "attr" : "str", line.slice(i, j));
       i = j;
       continue;
     }
-    const num = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(line.slice(i));
-    if (num && (i === 0 || /[\s,:\[{]/.test(line[i - 1]!))) {
-      pushToken(out, "num", num[0]);
-      i += num[0].length;
-      continue;
+    // 숫자 (- 또는 0-9 첫 글자 가드)
+    if ((code === 45 || isDigit(code)) && (i === 0 || isJsonNumPrev(line, i - 1))) {
+      RE_JSON_NUM.lastIndex = i;
+      const num = RE_JSON_NUM.exec(line);
+      if (num) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "num", num[0]);
+        i += num[0].length;
+        continue;
+      }
     }
-    const lit = /^(?:true|false|null)\b/.exec(line.slice(i));
-    if (lit && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]!))) {
-      pushToken(out, "kw", lit[0]);
-      i += lit[0].length;
-      continue;
+    // 불리언·null 리터럴 (t, f, n 첫 글자 가드)
+    if ((code === 116 || code === 102 || code === 110) && (i === 0 || !isWordChar(line.charCodeAt(i - 1)))) {
+      RE_JSON_LIT.lastIndex = i;
+      const lit = RE_JSON_LIT.exec(line);
+      if (lit) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "kw", lit[0]);
+        i += lit[0].length;
+        continue;
+      }
     }
-    pushToken(out, "", ch);
+    if (plainStart < 0) plainStart = i;
     i += 1;
   }
+  flushPlain(out, line, plainStart, len);
   return out;
 }
 
 function tokenizeCss(line: string, state: HighlightState): Token[] {
-  const out: Token[] = [];
+  const out: MutableToken[] = [];
+  const len = line.length;
   let i = 0;
-  if (state.block === "/*") i = scanCommentBlock(line, 0, "*/", state, out);
-  while (i < line.length) {
-    const ch = line[i]!;
-    if (ch === "/" && line[i + 1] === "*") {
+  let atLineStart = true;
+  if (state.block === "/*") {
+    i = scanCommentBlock(line, 0, "*/", state, out);
+    if (i > 0) atLineStart = false;
+  }
+  let plainStart = -1;
+
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    if (code === 47 && i + 1 < len && line.charCodeAt(i + 1) === 42) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
+      atLineStart = false;
       state.block = "/*";
       i = scanCommentBlock(line, i, "*/", state, out);
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (code === 34 || code === 39) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
+      atLineStart = false;
       let j = i + 1;
-      while (j < line.length) {
-        if (line[j] === "\\") j += 2;
-        else if (line[j] === ch) {
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (jc === 92) j += 2;
+        else if (jc === code) {
           j += 1;
           break;
         } else j += 1;
@@ -274,26 +386,38 @@ function tokenizeCss(line: string, state: HighlightState): Token[] {
       i = j;
       continue;
     }
-    if (ch === "@") {
-      const m = /^@[a-zA-Z-]+/.exec(line.slice(i));
+    if (code === 64) {
+      RE_CSS_AT.lastIndex = i;
+      const m = RE_CSS_AT.exec(line);
       if (m) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        atLineStart = false;
         pushToken(out, "kw", m[0]);
         i += m[0].length;
         continue;
       }
     }
-    if (ch === "#") {
-      const hex = /^#[0-9a-fA-F]{3,8}\b/.exec(line.slice(i));
+    if (code === 35) {
+      RE_CSS_HEX.lastIndex = i;
+      const hex = RE_CSS_HEX.exec(line);
       if (hex) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        atLineStart = false;
         pushToken(out, "num", hex[0]);
         i += hex[0].length;
         continue;
       }
     }
     // CSS 속성 이름 (`color:`, `--accent:`)
-    if ((i === 0 || /^\s+$/.test(line.slice(0, i))) && /[a-zA-Z-]/.test(ch)) {
-      const prop = /^(--?[a-zA-Z0-9-]+|[a-zA-Z][a-zA-Z0-9-]*)(\s*:)/.exec(line.slice(i));
+    if (atLineStart && (isAlpha(code) || code === 45)) {
+      RE_CSS_PROP.lastIndex = i;
+      const prop = RE_CSS_PROP.exec(line);
       if (prop) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        atLineStart = false;
         pushToken(out, "attr", prop[1]!);
         pushToken(out, "", prop[2]!);
         i += prop[0].length;
@@ -301,68 +425,91 @@ function tokenizeCss(line: string, state: HighlightState): Token[] {
       }
     }
     // 숫자 + 단위 (`12px`, `1.5rem`, `50%`)
-    if ((ch >= "0" && ch <= "9") && (i === 0 || !/[A-Za-z0-9_-]/.test(line[i - 1]!))) {
-      const num = /^\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|ch|ex|%|s|ms|deg|fr)?\b%?/.exec(line.slice(i));
+    if (isDigit(code) && (i === 0 || !isCssIdentPart(line.charCodeAt(i - 1)))) {
+      RE_CSS_NUM.lastIndex = i;
+      const num = RE_CSS_NUM.exec(line);
       if (num) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        atLineStart = false;
         pushToken(out, "num", num[0]);
         i += num[0].length;
         continue;
       }
     }
-    if (/[a-zA-Z_-]/.test(ch)) {
-      const m = /^[a-zA-Z_-][a-zA-Z0-9_-]*/.exec(line.slice(i))!;
-      const word = m[0];
-      if (line[i + word.length] === "(") pushToken(out, "fn", word);
-      else if (word === "!important") pushToken(out, "kw", word);
-      else pushToken(out, "", word);
-      i += word.length;
+    if (isCssIdentStart(code)) {
+      atLineStart = false;
+      let j = i + 1;
+      while (j < len && isCssIdentPart(line.charCodeAt(j))) j += 1;
+      const word = line.slice(i, j);
+      if (j < len && line.charCodeAt(j) === 40) {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "fn", word);
+      } else if (word === "!important") {
+        flushPlain(out, line, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "kw", word);
+      } else if (plainStart < 0) {
+        plainStart = i;
+      }
+      i = j;
       continue;
     }
-    pushToken(out, "", ch);
+    if (atLineStart && !isSpaceAt(line, i)) atLineStart = false;
+    if (plainStart < 0) plainStart = i;
     i += 1;
   }
+  flushPlain(out, line, plainStart, len);
   return out;
 }
 
 function tokenizeHtml(line: string, state: HighlightState): Token[] {
-  const out: Token[] = [];
+  const out: MutableToken[] = [];
+  const len = line.length;
   let i = 0;
   if (state.block === "<!--") i = scanCommentBlock(line, 0, "-->", state, out);
-  while (i < line.length) {
+  while (i < len) {
     if (line.startsWith("<!--", i)) {
       state.block = "<!--";
       i = scanCommentBlock(line, i, "-->", state, out);
       continue;
     }
-    if (line[i] === "<") {
+    if (line.charCodeAt(i) === 60) {
       const close = line.indexOf(">", i + 1);
-      const tagEnd = close < 0 ? line.length : close + 1;
+      const tagEnd = close < 0 ? len : close + 1;
       const chunk = line.slice(i, tagEnd);
-      const m = /^(<\/?[a-zA-Z!][a-zA-Z0-9:._-]*)([\s\S]*?)(\/?>?)$/.exec(chunk);
+      const m = RE_HTML_TAG.exec(chunk);
       if (m) {
         pushToken(out, "tag", m[1]!);
         const attrs = m[2]!;
+        const alen = attrs.length;
         let k = 0;
-        while (k < attrs.length) {
-          const a = /^(\s*)([a-zA-Z:@._-][a-zA-Z0-9:@._-]*)(?:(\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+))?/.exec(attrs.slice(k));
+        let attrPlainStart = -1;
+        while (k < alen) {
+          RE_HTML_ATTR.lastIndex = k;
+          const a = RE_HTML_ATTR.exec(attrs);
           if (a) {
-            pushToken(out, "", a[1]!);
+            flushPlain(out, attrs, attrPlainStart, k);
+            attrPlainStart = -1;
+            if (a[1]) pushToken(out, "", a[1]);
             pushToken(out, "attr", a[2]!);
             if (a[3]) pushToken(out, "", a[3]);
             if (a[4]) pushToken(out, "str", a[4]);
             k += a[0].length;
           } else {
-            pushToken(out, "", attrs[k]!);
+            if (attrPlainStart < 0) attrPlainStart = k;
             k += 1;
           }
         }
+        flushPlain(out, attrs, attrPlainStart, alen);
         pushToken(out, "tag", m[3]!);
         i = tagEnd;
         continue;
       }
     }
     const nextLt = line.indexOf("<", i + 1);
-    const end = nextLt < 0 ? line.length : nextLt;
+    const end = nextLt < 0 ? len : nextLt;
     pushToken(out, "", line.slice(i, end));
     i = end;
   }
@@ -370,52 +517,72 @@ function tokenizeHtml(line: string, state: HighlightState): Token[] {
 }
 
 function tokenizeYaml(line: string): Token[] {
-  const out: Token[] = [];
+  const out: MutableToken[] = [];
   const trimmed = line.trimStart();
   if (trimmed.startsWith("#")) return [["com", line]];
-  if (/^\[[^\]]+\]\s*(?:#.*)?$/.test(trimmed)) {
+  if (RE_YAML_SECTION.test(trimmed)) {
     const hash = line.indexOf("#");
     if (hash >= 0) return [["tag", line.slice(0, hash)], ["com", line.slice(hash)]];
     return [["tag", line]];
   }
   // `key: value` 또는 `key = value`
-  const kv = /^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')(\s*[:=])(.*)$/.exec(line);
+  const kv = RE_YAML_KV.exec(line);
   if (!kv) return [["", line]];
   pushToken(out, "", kv[1]!);
   pushToken(out, "attr", kv[2]!);
   pushToken(out, "", kv[3]!);
   const rest = kv[4]!;
+  const rlen = rest.length;
   // 값 안의 문자열·숫자·불리언·주석
   let i = 0;
-  while (i < rest.length) {
-    const ch = rest[i]!;
-    if (ch === "#" && (i === 0 || /\s/.test(rest[i - 1]!))) {
+  let plainStart = -1;
+  while (i < rlen) {
+    const code = rest.charCodeAt(i);
+    if (code === 35 && (i === 0 || isSpaceAt(rest, i - 1))) {
+      flushPlain(out, rest, plainStart, i);
+      plainStart = -1;
       pushToken(out, "com", rest.slice(i));
       break;
     }
-    if (ch === '"' || ch === "'") {
+    if (code === 34 || code === 39) {
+      flushPlain(out, rest, plainStart, i);
+      plainStart = -1;
       let j = i + 1;
-      while (j < rest.length && rest[j] !== ch) j += rest[j] === "\\" ? 2 : 1;
-      if (j < rest.length) j += 1;
+      while (j < rlen && rest.charCodeAt(j) !== code) j += rest.charCodeAt(j) === 92 ? 2 : 1;
+      if (j < rlen) j += 1;
       pushToken(out, "str", rest.slice(i, j));
       i = j;
       continue;
     }
-    const lit = /^(?:true|false|null|yes|no)\b/i.exec(rest.slice(i));
-    if (lit && (i === 0 || /[\s,\[]/.test(rest[i - 1]!))) {
-      pushToken(out, "kw", lit[0]);
-      i += lit[0].length;
-      continue;
+    // 불리언·null (t/f/n/y 대소문자 첫 글자 가드)
+    const lower = code | 32;
+    if ((lower === 116 || lower === 102 || lower === 110 || lower === 121) && (i === 0 || isYamlPrev(rest, i - 1))) {
+      RE_YAML_LIT.lastIndex = i;
+      const lit = RE_YAML_LIT.exec(rest);
+      if (lit) {
+        flushPlain(out, rest, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "kw", lit[0]);
+        i += lit[0].length;
+        continue;
+      }
     }
-    const num = /^-?\d+(?:\.\d+)?\b/.exec(rest.slice(i));
-    if (num && (i === 0 || /[\s,\[]/.test(rest[i - 1]!))) {
-      pushToken(out, "num", num[0]);
-      i += num[0].length;
-      continue;
+    // 숫자 (- 또는 0-9 첫 글자 가드)
+    if ((code === 45 || isDigit(code)) && (i === 0 || isYamlPrev(rest, i - 1))) {
+      RE_YAML_NUM.lastIndex = i;
+      const num = RE_YAML_NUM.exec(rest);
+      if (num) {
+        flushPlain(out, rest, plainStart, i);
+        plainStart = -1;
+        pushToken(out, "num", num[0]);
+        i += num[0].length;
+        continue;
+      }
     }
-    pushToken(out, "", ch);
+    if (plainStart < 0) plainStart = i;
     i += 1;
   }
+  flushPlain(out, rest, plainStart, rlen);
   return out;
 }
 
@@ -428,12 +595,12 @@ function tokenizeDiff(line: string): Token[] {
 }
 
 function tokenizeMd(line: string): Token[] {
-  if (/^\s*#{1,6}\s/.test(line)) return [["tag", line]];
-  if (/^\s*(`{3,}|~{3,})/.test(line)) return [["kw", line]];
-  if (/^\s*>/.test(line)) return [["com", line]];
-  const out: Token[] = [];
+  if (RE_MD_HEAD.test(line)) return [["tag", line]];
+  if (RE_MD_FENCE.test(line)) return [["kw", line]];
+  if (RE_MD_QUOTE.test(line)) return [["com", line]];
+  const out: MutableToken[] = [];
   let last = 0;
-  for (const m of line.matchAll(/`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\)/g)) {
+  for (const m of line.matchAll(RE_MD_INLINE)) {
     pushToken(out, "", line.slice(last, m.index));
     const tok = m[0];
     pushToken(out, tok.startsWith("`") ? "str" : tok.startsWith("**") ? "kw" : "attr", tok);

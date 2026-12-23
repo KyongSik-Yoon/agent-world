@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, shotRanges, stackPanes, undropCol } from "./term.ts";
+import { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, findSplitRegion, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, sameLineMetrics, shotRanges, stackPanes, undropCol } from "./term.ts";
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -978,6 +978,105 @@ describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
     const imgRow = renderPanel(mapped.lines[1]!, {});
     expect(imgRow.node.className).toBe("tl panel");
     expect([...imgRow.node.children].map((c) => c.className)).toEqual(["hang", "flowed", "edge"]);
+  });
+
+  test("InputCaret.decorate 사전 스캔 재사용이 한 줄·여러 줄·좌우 이동·끝 공백·숨김에서 markInput 과 동치다", () => {
+    const rule = "─".repeat(60);
+    const caret = new InputCaret();
+    let now = 2000;
+    const single = [rule, "❯\u00a0hello world", rule];
+    expect(caret.decorate(single, undefined, now)).toEqual(markInput(single, 0, 0));
+
+    // ← 3번 이동: stops 수집이 필요한 경로에서도 사전 스캔을 재사용하며 markInput(single, 3) 과 일치한다.
+    caret.apply({ kind: "left" }, now);
+    caret.apply({ kind: "left" }, now);
+    caret.apply({ kind: "left" }, now);
+    expect(caret.decorate(single, undefined, now)).toEqual(markInput(single, 3, 0));
+
+    // 끝으로 이동 후 스페이스 2칸 + ← 1칸.
+    caret.apply({ kind: "end" }, now);
+    caret.apply({ kind: "space", count: 2 }, now);
+    caret.apply({ kind: "left" }, now);
+    expect(caret.decorate(single, undefined, now)).toEqual(markInput(single, 1, 2));
+
+    // 여러 줄 입력에서 ← 이동과 vertical(숨김) 전환.
+    const multi = [rule, "❯\u00a0first line", "  second", rule];
+    now += 2000; // 외부 변경 취급으로 오프셋 초기화
+    expect(caret.decorate(multi, undefined, now)).toEqual(markInput(multi, 0, 0));
+    for (let i = 0; i < 8; i += 1) caret.apply({ kind: "left" }, now);
+    expect(caret.decorate(multi, undefined, now)).toEqual(markInput(multi, 8, 0));
+    caret.apply({ kind: "vertical" }, now);
+    expect(caret.decorate(multi, undefined, now)).toEqual(multi);
+  });
+
+  test("findSplitRegion 캐시(paneLines 공유·splitMemo)는 비캐시 판정과 동치이며 무관한 줄 변경 시 결과를 재사용한다", () => {
+    const caches = createStackPaneCaches();
+
+    // 1) 분할이 아닌 표(세로선 │ 가 minRows 이상이지만 ┬ 이음매로 분할 제외).
+    const tableBase = [
+      `╭${"─".repeat(25)}┬${"─".repeat(25)}╮`,
+      ...Array.from({ length: 10 }, (_, i) => `│ ${`colA-${i}`.padEnd(23)} │ ${`colB-${i}`.padEnd(23)} │`),
+      `╰${"─".repeat(25)}┴${"─".repeat(25)}╯`,
+      "⠋ 작업 중 (11s)",
+    ];
+    expect(findSplitRegion(tableBase, 0, caches)).toBeNull();
+    expect(findSplitRegion(tableBase, 0)).toBeNull();
+    const paneLinesRef = caches.paneLines;
+    expect(paneLinesRef.size).toBeGreaterThan(0);
+
+    // 무관한 스피너 줄만 바뀐 다음 틱: 캐시된 null 판정을 그대로 재사용해 paneLines 를 다시 만들지 않는다.
+    const tableTick = [...tableBase.slice(0, -1), "⠙ 작업 중 (12s)"];
+    expect(findSplitRegion(tableTick, 0, caches)).toBeNull();
+    expect(caches.paneLines).toBe(paneLinesRef);
+
+    // 2) 실제 세로 분할 화면(좌·우 28칸, 10줄 + 아래 입력창).
+    const makeSplit = (right0: string, prompt: string, top = "header") => [
+      top,
+      ...Array.from({ length: 10 }, (_, i) => `${`left line ${i}`.padEnd(28)}│${i === 0 ? right0.padEnd(28) : `right line ${i}`.padEnd(28)}`),
+      "─".repeat(57),
+      prompt,
+    ];
+    const s1 = makeSplit("right line 0", "❯ hi");
+    const r1 = findSplitRegion(s1, 0, caches);
+    const r1Plain = findSplitRegion(s1, 0);
+    expect(r1).toEqual(r1Plain);
+    expect(r1).not.toBeNull();
+
+    // 분할 구간 바깥(입력창)만 바뀌면 직전 SplitRegion 참조를 그대로 재사용한다.
+    const s2 = makeSplit("right line 0", "❯ hi!");
+    const r2 = findSplitRegion(s2, r1!.col, caches);
+    expect(r2).toEqual(findSplitRegion(s2, r1!.col));
+    const r2Again = findSplitRegion(makeSplit("right line 0", "❯ hi!!"), r1!.col, caches);
+    expect(r2Again).toBe(r2);
+
+    // 분할 구간 안의 줄이 바뀌면 pairs 를 새로 계산해 비캐시 결과와 일치시킨다.
+    const s3 = makeSplit("right CHANGED", "❯ hi!!");
+    const r3 = findSplitRegion(s3, r1!.col, caches);
+    expect(r3).toEqual(findSplitRegion(s3, r1!.col));
+    expect(r3).not.toBe(r2);
+    expect(r3!.pairs[0]![1]).toContain("right CHANGED");
+
+    // 분할 구간 바로 위(start - 1)에 표 이음매 ┬ 가 생기면 즉시 무효화되어 null 을 돌려준다.
+    const s4 = makeSplit("right CHANGED", "❯ hi!!", `${"─".repeat(28)}┬${"─".repeat(28)}`);
+    expect(findSplitRegion(s4, r1!.col, caches)).toBeNull();
+    expect(findSplitRegion(s4, r1!.col)).toBeNull();
+  });
+
+  test("sameLineMetrics 는 동일 칸 수 스피너 치환만 불변으로 판정하고 길이·공백·클래스 변동은 보수적으로 감지한다", () => {
+    // 같은 길이·칸 수 스피너/초 변경 → 불변
+    expect(sameLineMetrics("⠋ 작업 중 (12s)", "⠙ 작업 중 (13s)", "tl", "tl", 15, 15, 0)).toBe(true);
+    // 평문 동일(SGR 색만 바뀐 경우) → 불변
+    expect(sameLineMetrics("hello", "hello", "tl", "tl", 5, 5, 0)).toBe(true);
+    // 자릿수 증가(칸 수 변경) → 높이 변동 가능
+    expect(sameLineMetrics("⠋ 작업 중 (9s)", "⠙ 작업 중 (10s)", "tl", "tl", 14, 15, 0)).toBe(false);
+    // 클래스 전환(.rule) → 높이 변동 가능
+    expect(sameLineMetrics("──────────", "──────────", "tl", "tl rule", 10, 10, 0)).toBe(false);
+    // 접힌 줄(maxLineCols 초과)에서 공백 경계 변경 → 줄바꿈 변동 가능
+    expect(sameLineMetrics("aaaa bbbb", "aaa bbbbb", "tl", "tl", 9, 9, 6)).toBe(false);
+    // 한 줄 폭 안에 들어가는 동일 칸 수 줄 → 불변
+    expect(sameLineMetrics("aaaa bbbb", "aaa bbbbb", "tl", "tl", 9, 9, 20)).toBe(true);
+    // 접힌 줄에서 한글(2칸)↔ASCII(1칸) 치환 → 보수적으로 변동 가능
+    expect(sameLineMetrics("한a", "a한", "tl", "tl", 3, 3, 2)).toBe(false);
   });
 });
 

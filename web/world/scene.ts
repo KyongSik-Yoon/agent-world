@@ -94,6 +94,8 @@ const FREE_MARGIN = 56;
 const FREE_TOP = 120;
 /** 걷는 캐릭터가 없을 때 그림자 지도를 다시 그리는 간격(제자리 몸짓·수정 회전은 초당 ~15회면 충분하다). */
 const SHADOW_MS = 65;
+/** 걷거나 활발히 움직이는 캐릭터가 하나도 없을 때(수면·정적 대기 + 수정만 회전)의 그림자 지도 갱신 간격. */
+const SHADOW_IDLE_MS = 200;
 /** 셸 단말기 이름표의 중심·크기 상수(매 프레임 배열 할당 방지). */
 const SHELL_CENTER: readonly [number, number] = [0.5, 0.5];
 const SHELL_SIZES: readonly Size[] = [[30, 16]];
@@ -146,6 +148,7 @@ export class WorldScene {
   /** 에이전트 없는 셸 pane 들 — 집 앞의 작은 단말기로 세운다. */
   private readonly shells = new Map<string, THREE.Group>();
   private shellKey = "";
+  private placeKey = "";
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
   /**
@@ -416,6 +419,7 @@ export class WorldScene {
       this.layout = buildLayout(lots);
       this.env.rebuild(this.layout, snapshot.workspaces);
       if (first) this.overview(false);
+      this.shadowAt = 0;
       labelsChanged = true;
     } else {
       for (const ws of snapshot.workspaces) if (this.env.labelSign(ws)) labelsChanged = true;
@@ -454,6 +458,8 @@ export class WorldScene {
     if (actorsChanged) {
       this.actorList = [...this.actors.values()];
       this.hitList = this.actorList.map((a) => a.hit);
+      this.placeKey = "";
+      this.shadowAt = 0;
     }
 
     if (this.syncShells(snapshot)) labelsChanged = true;
@@ -513,24 +519,47 @@ export class WorldScene {
 
   /** 광장 순번과 집터 안 순번을 매긴다 — 먼저 끝난 에이전트가 광장 앞자리에 선다. */
   private place(agents: readonly AgentView[]): void {
-    const done = agents.filter((a) => a.status === "done").sort((a, b) => a.statusSince - b.statusSince || a.id.localeCompare(b.id));
-    done.forEach((a, i) => {
-      const actor = this.actors.get(a.id);
-      if (actor) actor.placement = { plaza: i, inPlot: 0 };
-    });
+    let key = "";
+    for (let i = 0; i < agents.length; i += 1) {
+      const a = agents[i]!;
+      const bucket = a.status === "unknown" ? "idle" : a.status;
+      key += `${a.id}\0${a.workspaceId}\0${bucket}\0${bucket === "done" ? a.statusSince : 0}\n`;
+    }
+    if (key === this.placeKey) return;
+    this.placeKey = key;
+
+    const done: AgentView[] = [];
     const groups = new Map<string, AgentView[]>();
-    for (const a of agents) {
-      if (a.status === "done") continue;
+    for (let i = 0; i < agents.length; i += 1) {
+      const a = agents[i]!;
+      if (a.status === "done") {
+        done.push(a);
+        continue;
+      }
       const bucket = a.status === "unknown" ? "idle" : a.status;
       const k = `${a.workspaceId}|${bucket}`;
-      groups.set(k, [...(groups.get(k) ?? []), a]);
+      let list = groups.get(k);
+      if (!list) {
+        list = [];
+        groups.set(k, list);
+      }
+      list.push(a);
+    }
+    done.sort((a, b) => a.statusSince - b.statusSince || a.id.localeCompare(b.id));
+    for (let i = 0; i < done.length; i += 1) {
+      const actor = this.actors.get(done[i]!.id);
+      if (actor && (actor.placement.plaza !== i || actor.placement.inPlot !== 0)) {
+        actor.placement = { plaza: i, inPlot: 0 };
+      }
     }
     for (const list of groups.values()) {
       list.sort((a, b) => a.id.localeCompare(b.id));
-      list.forEach((a, i) => {
-        const actor = this.actors.get(a.id);
-        if (actor) actor.placement = { plaza: 0, inPlot: i };
-      });
+      for (let i = 0; i < list.length; i += 1) {
+        const actor = this.actors.get(list[i]!.id);
+        if (actor && (actor.placement.plaza !== 0 || actor.placement.inPlot !== i)) {
+          actor.placement = { plaza: 0, inPlot: i };
+        }
+      }
     }
   }
 
@@ -972,9 +1001,11 @@ export class WorldScene {
 
     const actors = this.actorList;
     let walking = false;
+    let activeShadow = false;
     for (const actor of actors) {
       actor.update(t, dt, this.layout, this.camera);
       walking ||= actor.moving;
+      activeShadow ||= actor.shadowActive;
     }
     this.walking = walking;
     // 걸어가는 동안에는 서로 겹치지 않게 살짝 비켜 간다. 자리에 닿은 배우는 밀지도 밀리지도 않는다.
@@ -1042,8 +1073,9 @@ export class WorldScene {
       this.camera.position.z += dz;
     }
     // 그림자 지도는 걷는 캐릭터가 있으면 매 프레임 다시 그린다 — 한 프레임만 늦어도 그림자가 발밑에서 앞뒤로 떨린다.
-    // 아무도 걷지 않으면 제자리 몸짓과 수정뿐이라 SHADOW_MS 마다면 충분하다(빠른 화면에서는 두세 프레임에 한 번).
-    if (this.walking || now - this.shadowAt >= SHADOW_MS) {
+    // 아무도 걷지 않으면 활동 자세가 있을 때는 SHADOW_MS, 모두 수면·대기 상태면 SHADOW_IDLE_MS 마다 갱신한다.
+    const shadowInterval = activeShadow ? SHADOW_MS : SHADOW_IDLE_MS;
+    if (this.walking || now - this.shadowAt >= shadowInterval) {
       this.renderer.shadowMap.needsUpdate = true;
       this.shadowAt = now;
     }

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr } from "./diff.ts";
+import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr, resetDiffCacheForTest } from "./diff.ts";
 
 describe("parseDiff", () => {
   test("토막의 줄 수로 끝을 세어, 본문에 적힌 diff 머리에 속지 않는다", () => {
@@ -98,6 +98,7 @@ describe("readDiff", () => {
     let mine = "";
     let other = "";
     const seen = async (): Promise<object> => {
+      resetDiffCacheForTest();
       const v = (await readDiff(mine))!.view;
       return { base: v.base, landed: v.landed?.how, files: v.files.map((f) => f.path) };
     };
@@ -117,6 +118,7 @@ describe("readDiff", () => {
       put(mine, "pushed.ts", "하나\n둘\n");
       expect(await seen()).toEqual({ base: "origin/main", landed: undefined, files: ["pushed.ts"] });
       at(mine, "push", "-q");
+      resetDiffCacheForTest();
       const got = await readDiff(mine);
       expect(got?.view.files.map((f) => f.path)).toEqual(["pushed.ts"]);
       expect(got?.view.landed).toMatchObject({ how: "push", to: at(mine, "rev-parse", "HEAD").slice(0, 9) });
@@ -127,6 +129,7 @@ describe("readDiff", () => {
       put(other, "pushed.ts", "남이 고침\n");
       at(other, "push", "-q");
       at(mine, "pull", "-q");
+      resetDiffCacheForTest();
       const later = await readDiff(mine);
       expect(later?.view.landed?.to).toBe(got!.view.landed!.to);
       expect(await readDiffFile(mine, "pushed.ts", later!.rev)).toBe("하나\n둘\n");
@@ -148,6 +151,7 @@ describe("readDiff", () => {
       put(mine, "after.ts", "그 뒤\n");
       at(mine, "push", "-q");
       at(mine, "checkout", "-q", "fix/a");
+      resetDiffCacheForTest();
       const got = await readDiff(mine);
       expect(got?.view.landed?.how).toBe("merge");
       expect(got?.view.files.map((f) => f.path)).toEqual(["fix.ts"]);
@@ -162,6 +166,7 @@ describe("readDiff", () => {
   describe("이 폴더에서 하던 다른 브랜치", () => {
     let work = "";
     const seen = async (cwd = work): Promise<object> => {
+      resetDiffCacheForTest();
       const v = (await readDiff(cwd))!.view;
       return { branch: v.branch, here: v.away && (v.away.here ?? "(없음)"), landed: v.landed?.how, files: v.files.map((f) => f.path) };
     };
@@ -241,6 +246,7 @@ describe("readDiff", () => {
     const fetched = (...rows: Array<[number, string]>): void => writeFileSync(join(farm, ".git", "FETCH_HEAD"), rows.map(([id, sha]) => `${sha}\tnot-for-merge\t'refs/merge-requests/${id}/head' of https://gitlab.example.com/farm/farm\n`).join(""));
     const reading = (id: number, over: object = {}, editedAt?: number): Reading => ({ mark: { id, at: new Date(since).toISOString(), dir: farm, ...over }, ...(editedAt ? { editedAt: new Date(editedAt).toISOString() } : {}) });
     const seen = async (r: Reading, pick?: number, fresh = false): Promise<object> => {
+      resetDiffCacheForTest();
       const { view, rev } = (await readDiff(farm, r, pick, fresh))!;
       return { branch: view.branch, files: view.files.map((f) => f.path), rev, review: view.review };
     };
@@ -375,7 +381,10 @@ describe("readDiff", () => {
     test("하는 일 단위로 나눈 답은 그 변경에만 붙이고, 뒤에 코드가 바뀌었으면 알린다", async () => {
       const items = [{ what: "잇습니다", refs: [{ path: "link.ts", from: 1 }] }, { what: "시험합니다", refs: [] }];
       const cut = (mr: number | null, when: number): Reading["slices"] => ({ at: new Date(when).toISOString(), items, mr });
-      const got = async (r: Reading, pick?: number): Promise<object | undefined> => (await readDiff(farm, r, pick))!.view.slices;
+      const got = async (r: Reading, pick?: number): Promise<object | undefined> => {
+        resetDiffCacheForTest();
+        return (await readDiff(farm, r, pick))!.view.slices;
+      };
       const later = since + 60_000;
       const at7 = { at: new Date(later).toISOString(), items };
       expect(await got({ ...reading(7), slices: cut(7, later) })).toEqual(at7);
@@ -400,6 +409,7 @@ describe("readDiff", () => {
       // 폴더가 그 MR 의 브랜치에 있으면 폴더의 변경이 곧 그 MR 이다.
       at(farm, "checkout", "-qb", "feat/link", head);
       try {
+        resetDiffCacheForTest();
         const { view } = (await readDiff(farm, { ...reading(7), slices: cut(7, later) }))!;
         expect([view.review, view.slices]).toEqual([undefined, at7]);
       } finally {
@@ -423,9 +433,37 @@ describe("readDiff", () => {
     expect(one.hunks[0]!.lines.map((l) => l.length)).toEqual([1001, 5]);
     expect(one.hunks[0]!.long).toEqual([[0, 299_001]]);
     writeFileSync(join(far, "b.js"), `${"x".repeat(300_000)}b\n짧은 줄\n`);
+    resetDiffCacheForTest();
     const two = (await readDiff(far))!.view.files[0]!;
     expect(two.hunks).toEqual(one.hunks);
     expect(two.hash).not.toBe(one.hash);
+  });
+
+  test("readDiff 는 1.5초 캐시·in-flight 병합·fresh 우회와 추적 전 파일 병렬 읽기를 수행한다", async () => {
+    const cdir = join(dir, "cache-repo");
+    mkdirSync(cdir);
+    at(cdir, "init", "-q", "-b", "main");
+    put(cdir, "init.ts", "base\n");
+    for (let i = 0; i < 20; i += 1) {
+      writeFileSync(join(cdir, `u${String(i).padStart(2, "0")}.txt`), `line ${i}\n`);
+    }
+
+    resetDiffCacheForTest();
+    // 동시 호출은 동일 in-flight Promise 결과를 공유한다.
+    const [r1, r2] = await Promise.all([readDiff(cdir), readDiff(cdir)]);
+    expect(r1).toBe(r2);
+    expect(r1?.view.files.length).toBe(20);
+
+    // 1.5초 TTL 안에는 fresh=false 로 호출 시 캐시된 결과를 반환한다.
+    writeFileSync(join(cdir, "u99.txt"), "new\n");
+    const cached = await readDiff(cdir);
+    expect(cached).toBe(r1);
+    expect(cached?.view.files.length).toBe(20);
+
+    // fresh=true 는 캐시를 우회해 새 추적 전 파일을 즉시 반영한다.
+    const freshRes = await readDiff(cdir, undefined, undefined, true);
+    expect(freshRes).not.toBe(r1);
+    expect(freshRes?.view.files.length).toBe(21);
   });
 
   test("git 저장소가 아니면 없다", async () => {

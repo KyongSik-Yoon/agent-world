@@ -19,6 +19,8 @@ interface Hooks {
 
 /** 이 안에서 누른 것은 블록을 고르는 것이 아니다. */
 const OWN = "a, button, input, textarea, select, .plan-cmt";
+/** `.df-here` 단추는 손가락 기기(pointer: coarse)에서만 보인다 — 데스크톱에서는 숨은 요소의 좌표를 재지 않는다. */
+const touchDevice = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : undefined;
 
 export class AboutNotes {
   /** 그린 설명의 원문 줄과 그 MR(`MR !12`). MR 이 없으면 비어 있다. */
@@ -225,6 +227,10 @@ export class AboutNotes {
   }
 
   private placeSay(): void {
+    if (!touchDevice?.matches) {
+      this.say.hidden = true;
+      return;
+    }
     const end = this.painted.at(-1);
     this.say.hidden = !end || this.pick !== undefined || tucked(end);
     if (!end || this.say.hidden) return;

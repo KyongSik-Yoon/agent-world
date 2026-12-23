@@ -108,9 +108,58 @@ async function findCommonGitDir(startDir: string): Promise<string | null> {
   return null;
 }
 
-async function repoWorktreeRoots(startDir: string): Promise<string[]> {
-  const commonGitDir = await findCommonGitDir(startDir);
-  if (!commonGitDir) return [];
+const ROOTS_TTL_MS = 3_000;
+const REPO_FILES_TTL_MS = 3_000;
+const ROOTS_CACHE_MAX = 128;
+const REPO_FILES_CACHE_MAX = 64;
+
+const worktreeRootsCache = new Map<string, { at: number; roots: string[] }>();
+const allowedRootsCache = new Map<string, { at: number; roots: string[] }>();
+const repoFilesCache = new Map<string, { at: number; files: string[]; set: Set<string> }>();
+const repoFilesInflight = new Map<string, Promise<{ files: string[]; set: Set<string> }>>();
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+/** 테스트 전용: 허용 루트·저장소 파일 목록 캐시를 비운다. */
+export function resetReplyFilesCacheForTest(): void {
+  worktreeRootsCache.clear();
+  allowedRootsCache.clear();
+  repoFilesCache.clear();
+  repoFilesInflight.clear();
+}
+
+async function cachedRepoFiles(root: string, rev?: string): Promise<{ files: string[]; set: Set<string> }> {
+  const key = `${root}\0${rev ?? ""}`;
+  const now = Date.now();
+  const hit = repoFilesCache.get(key);
+  if (hit && now - hit.at < REPO_FILES_TTL_MS) return hit;
+  let pending = repoFilesInflight.get(key);
+  if (!pending) {
+    pending = repoFiles(root, rev)
+      .then((files) => {
+        const entry = { at: Date.now(), files, set: new Set(files) };
+        setBounded(repoFilesCache, key, entry, REPO_FILES_CACHE_MAX);
+        return entry;
+      })
+      .finally(() => {
+        if (repoFilesInflight.get(key) === pending) repoFilesInflight.delete(key);
+      });
+    repoFilesInflight.set(key, pending);
+  }
+  return pending;
+}
+
+async function worktreeRootsForCommonGitDir(commonGitDir: string): Promise<string[]> {
+  const now = Date.now();
+  const hit = worktreeRootsCache.get(commonGitDir);
+  if (hit && now - hit.at < ROOTS_TTL_MS) return hit.roots;
   const dirs = [dirname(commonGitDir)];
   const worktreesDir = join(commonGitDir, "worktrees");
   try {
@@ -132,15 +181,33 @@ async function repoWorktreeRoots(startDir: string): Promise<string[]> {
   } catch {
     // 연결된 워크트리가 없는 저장소다.
   }
+  setBounded(worktreeRootsCache, commonGitDir, { at: Date.now(), roots: dirs }, ROOTS_CACHE_MAX);
   return dirs;
 }
 
 async function allowedRoots(ctx: ReplyFileContext): Promise<string[]> {
-  const candidates: string[] = [];
-  if (ctx.cwd) candidates.push(ctx.cwd);
-  if (ctx.repoRoot) candidates.push(ctx.repoRoot);
-  if (ctx.cwd) candidates.push(...(await repoWorktreeRoots(ctx.cwd)));
-  if (ctx.repoRoot && ctx.repoRoot !== ctx.cwd) candidates.push(...(await repoWorktreeRoots(ctx.repoRoot)));
+  const cacheKey = `${ctx.cwd}\0${ctx.repoRoot ?? ""}`;
+  const now = Date.now();
+  const cached = allowedRootsCache.get(cacheKey);
+  if (cached && now - cached.at < ROOTS_TTL_MS) return cached.roots;
+
+  const candidates = new Set<string>();
+  if (ctx.cwd) candidates.add(ctx.cwd);
+  if (ctx.repoRoot) candidates.add(ctx.repoRoot);
+
+  // cwd 와 repoRoot 가 같은 저장소(동일 commonGitDir)를 가리키면 worktrees/ 를 한 번만 스캔한다.
+  const gitDirs = new Set<string>();
+  const lookDirs = ctx.repoRoot && ctx.repoRoot !== ctx.cwd ? [ctx.cwd, ctx.repoRoot] : [ctx.cwd];
+  const foundCommon = await Promise.all(lookDirs.map((d) => (d ? findCommonGitDir(d) : Promise.resolve(null))));
+  for (const common of foundCommon) {
+    if (common) gitDirs.add(common);
+  }
+  if (gitDirs.size > 0) {
+    const groups = await Promise.all([...gitDirs].map((g) => worktreeRootsForCommonGitDir(g)));
+    for (const group of groups) {
+      for (const dir of group) candidates.add(dir);
+    }
+  }
 
   const roots: string[] = [];
   for (const dir of candidates) {
@@ -152,6 +219,7 @@ async function allowedRoots(ctx: ReplyFileContext): Promise<string[]> {
       // 존재하지 않는 루트(삭제된 워크트리 등)는 건너뛴다.
     }
   }
+  setBounded(allowedRootsCache, cacheKey, { at: Date.now(), roots }, ROOTS_CACHE_MAX);
   return roots;
 }
 
@@ -294,8 +362,8 @@ async function locate(refs: readonly ReplyFileRef[], ctx: ReplyFileContext): Pro
   for (const f of diff.files) changed.set(f.path, f);
   const names = [...changed.keys()];
   const at = review ? rev : undefined;
-  let listed: Promise<string[]> | undefined;
-  const tracked = (): Promise<string[]> => (listed ??= repoFiles(root, at));
+  let listed: Promise<{ files: string[]; set: Set<string> }> | undefined;
+  const tracked = (): Promise<{ files: string[]; set: Set<string> }> => (listed ??= cachedRepoFiles(root, at));
   /** 저장소 기준 경로. 같은 저장소의 어느 워크트리로 적었든 같은 파일이다. */
   const within = (path: string): string | undefined => {
     const top = roots.filter((r) => isWithin(path, r) && path !== r).sort((x, y) => y.length - x.length)[0];
@@ -309,7 +377,7 @@ async function locate(refs: readonly ReplyFileRef[], ctx: ReplyFileContext): Pro
         if (got.status === "ok") return { file: got.file, diff: isWithin(got.file.realPath!, root) ? changed.get(relative(root, got.file.realPath!)) : undefined };
         if (got.status === "denied") return {};
         const said = expandHome(ref.path);
-        const path = isAbsolute(said) ? within(resolve(said)) : pathIn(said, names, await tracked());
+        const path = isAbsolute(said) ? within(resolve(said)) : pathIn(said, names, (await tracked()).files);
         const again = path && !isAbsolute(said) ? await resolveCandidate(ref, join(root, path), roots, relRoots[0] ?? root) : got;
         return { ...placeOf(again), diff: path ? changed.get(path) : undefined };
       }),
@@ -321,13 +389,13 @@ async function locate(refs: readonly ReplyFileRef[], ctx: ReplyFileContext): Pro
     return places.map((p) => (p.file && p.diff && moved.has(p.diff.path) ? { file: p.file } : p));
   }
 
-  const all = await tracked();
+  const { files: all, set: allSet } = await tracked();
   const cwd = await realpath(expandHome(ctx.cwd)).catch(() => root);
   const paths = refs.map((ref) => {
     const said = expandHome(ref.path);
     if (isAbsolute(said)) return within(resolve(said));
     const here = isWithin(cwd, root) ? relative(root, resolve(cwd, said)) : said;
-    return all.includes(here) ? here : pathIn(said, names, all);
+    return allSet.has(here) ? here : pathIn(said, names, all);
   });
   const sizes = await blobSizes(root, at, paths.filter((p) => p !== undefined));
   return Promise.all(

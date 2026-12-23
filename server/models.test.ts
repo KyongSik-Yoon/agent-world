@@ -203,4 +203,35 @@ describe("sakana 모델", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("sakanaDefault 와 codexDefault 는 TOML 파싱 결과를 캐시하고 파일 변경 시 즉시 반영한다", async () => {
+    const sakanaDir = await mkdtemp(join(tmpdir(), "agent-world-sakana-toml-"));
+    const codexDir = await mkdtemp(join(tmpdir(), "agent-world-codex-toml-"));
+    const prevSakana = process.env.SAKANA_HOME;
+    const prevCodex = process.env.CODEX_HOME;
+    process.env.SAKANA_HOME = sakanaDir;
+    process.env.CODEX_HOME = codexDir;
+    try {
+      await writeFile(join(sakanaDir, "config.toml"), 'model = "sakana-namazu"\nreasoning_effort = "xhigh"\n', "utf8");
+      expect(await defaultModel("sakana")).toEqual({ model: "sakana-namazu", effort: "xhigh" });
+      expect(await defaultModel("sakana")).toEqual({ model: "sakana-namazu", effort: "xhigh" });
+      await Bun.sleep(15);
+      await writeFile(join(sakanaDir, "config.toml"), 'model = "fugu-max"\neffort = "high"\n', "utf8");
+      expect(await defaultModel("sakana")).toEqual({ model: "fugu-max", effort: "high" });
+
+      await writeFile(join(codexDir, "config.toml"), 'model = "gpt-5.4"\nmodel_reasoning_effort = "high"\n[profiles.fast]\nmodel = "ignored"\n', "utf8");
+      expect(await defaultModel("codex")).toEqual({ model: "gpt-5.4", effort: "high" });
+      expect(await defaultModel("codex")).toEqual({ model: "gpt-5.4", effort: "high" });
+      await Bun.sleep(15);
+      await writeFile(join(codexDir, "config.toml"), 'model = "gpt-5.5"\nmodel_reasoning_effort = "medium"\n', "utf8");
+      expect(await defaultModel("codex")).toEqual({ model: "gpt-5.5", effort: "medium" });
+    } finally {
+      if (prevSakana === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevSakana;
+      if (prevCodex === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodex;
+      await rm(sakanaDir, { recursive: true, force: true });
+      await rm(codexDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { parseStreamMode, projectWatchAgent, WatchStreamTracker } from "./watch-stream.ts";
+import { diffSnapshotRest, FullStreamTracker, parseStreamMode, projectWatchAgent, sameWatchAgent, WatchStreamTracker } from "./watch-stream.ts";
+import { sameValue } from "./world.ts";
 
 function makeAgent(overrides: Partial<AgentView> = {}): AgentView {
   return {
@@ -171,5 +172,155 @@ describe("경량 보고 SSE 스트림(mode=watch)", () => {
     expect(removed.dirty).toBe(true);
     expect(removed.patch.order).toEqual(["w1:p1"]);
     expect(removed.patch.agents).toEqual([]);
+  });
+
+  test("sameWatchAgent 구조 비교로 유휴 틱에서 JSON.stringify 를 호출하지 않고 needSnapshot=false 일 때 snapshot 생성을 생략한다", () => {
+    const tracker = new WatchStreamTracker();
+    const snap1 = makeSnapshot([makeAgent()], 1_000);
+    const init = tracker.diff(snap1, false);
+    expect(init.snapshot).toBeDefined();
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      const idle = tracker.diff(makeSnapshot([makeAgent({ logUpdatedAt: 2_000 })], 2_000), true, false);
+      expect(idle.dirty).toBe(false);
+      expect(idle.snapshot).toBeUndefined();
+      expect(stringifyCalls).toBe(0);
+
+      const withSnap = tracker.diff(makeSnapshot([makeAgent({ logUpdatedAt: 3_000 })], 3_000), true, true);
+      expect(withSnap.dirty).toBe(false);
+      expect(withSnap.snapshot?.agents).toHaveLength(1);
+      expect(stringifyCalls).toBe(0);
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    const a = projectWatchAgent(makeAgent({ status: "done", logUpdatedAt: 100 }));
+    const b = projectWatchAgent(makeAgent({ status: "done", logUpdatedAt: 200 }));
+    expect(sameWatchAgent(a, b)).toBe(true);
+    expect(sameWatchAgent(a, projectWatchAgent(makeAgent({ status: "done", title: "변경됨" })))).toBe(false);
+  });
+});
+
+describe("전체 SSE 스트림 증분 추적(FullStreamTracker · diffSnapshotRest)", () => {
+  test("유휴 틱에서 JSON.stringify 0회·dirty=false 를 유지하고 바뀐 최상위 필드만 패치에 싣는다", () => {
+    const tracker = new FullStreamTracker();
+    const baseSnap = makeSnapshot([makeAgent()], 1_000, {
+      herdr: false,
+      herdrError: { ko: "연결 끊김", en: "disconnected" },
+      session: "dev",
+      reservedNames: ["agy-1"],
+    });
+    expect(tracker.diff(baseSnap, false).dirty).toBe(true);
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      // 동일 내용 + logUpdatedAt 만 바뀐 경우: dirty=false, JSON.stringify 0회
+      const unchanged = tracker.diff(
+        makeSnapshot([makeAgent({ logUpdatedAt: 2_000 })], 2_000, {
+          herdr: false,
+          herdrError: { ko: "연결 끊김", en: "disconnected" },
+          session: "dev",
+          reservedNames: ["agy-1"],
+        }),
+        true,
+      );
+      expect(unchanged.dirty).toBe(false);
+      expect(unchanged.patch).toBeUndefined();
+      expect(stringifyCalls).toBe(0);
+
+      // usage 만 바뀌면 패치에 workspaces·tabs·panes·reservedNames 없이 usage 만 담긴다.
+      const usageChanged = tracker.diff(
+        makeSnapshot([makeAgent()], 3_000, {
+          herdr: false,
+          herdrError: { ko: "연결 끊김", en: "disconnected" },
+          session: "dev",
+          reservedNames: ["agy-1"],
+          usage: [{ vendor: "agy", windows: [{ usedPct: 25 }] }],
+        }),
+        true,
+      );
+      expect(usageChanged.dirty).toBe(true);
+      expect(usageChanged.patch).toEqual({
+        at: 3_000,
+        order: ["w1:p1"],
+        agents: [],
+        usage: [{ vendor: "agy", windows: [{ usedPct: 25 }] }],
+      });
+      expect(stringifyCalls).toBe(0);
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    // 선택 필드(herdrError·session)가 undefined 로 사라지면 null 패치를 내려 클라이언트 옛 값을 지우고, 다음 틱은 dirty=false 다.
+    const cleared = tracker.diff(
+      makeSnapshot([makeAgent()], 4_000, {
+        herdr: true,
+        herdrError: undefined,
+        session: undefined,
+        reservedNames: ["agy-1"],
+        usage: [{ vendor: "agy", windows: [{ usedPct: 25 }] }],
+      }),
+      true,
+    );
+    expect(cleared.dirty).toBe(true);
+    expect(cleared.patch).toEqual({
+      at: 4_000,
+      order: ["w1:p1"],
+      agents: [],
+      herdr: true,
+      herdrError: null as unknown as WorldSnapshot["herdrError"],
+      session: null as unknown as WorldSnapshot["session"],
+    });
+
+    const settled = tracker.diff(
+      makeSnapshot([makeAgent()], 5_000, {
+        herdr: true,
+        herdrError: undefined,
+        session: undefined,
+        reservedNames: ["agy-1"],
+        usage: [{ vendor: "agy", windows: [{ usedPct: 25 }] }],
+      }),
+      true,
+    );
+    expect(settled.dirty).toBe(false);
+  });
+
+  test("sameValue 는 NaN 을 동등하게 다루고 diffSnapshotRest 는 캐시 복제로 제자리 변이 오염을 막는다", () => {
+    expect(sameValue(Number.NaN, Number.NaN)).toBe(true);
+    expect(sameValue({ v: Number.NaN }, { v: Number.NaN })).toBe(true);
+    expect(sameValue(0, -0)).toBe(true);
+
+    const ws = [{ id: "w1", number: 1, label: "a", focused: true, managed: true }];
+    const first = diffSnapshotRest(undefined, {
+      herdr: true,
+      control: true,
+      workspaces: ws,
+      tabs: [],
+      panes: [],
+      usage: [],
+    });
+    // 원본 배열을 제자리 변이해도 캐시(stored)가 오염되지 않아 변경을 감지한다.
+    ws[0]!.label = "mutated";
+    const second = diffSnapshotRest(first.stored, {
+      herdr: true,
+      control: true,
+      workspaces: ws,
+      tabs: [],
+      panes: [],
+      usage: [],
+    });
+    expect(second.changed).toBe(true);
+    expect(second.patch.workspaces?.[0]?.label).toBe("mutated");
   });
 });

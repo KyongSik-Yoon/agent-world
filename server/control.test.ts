@@ -1345,4 +1345,55 @@ describe("완료 알림의 답장", () => {
     expect(rows[0]!.ageMs).toBeGreaterThanOrEqual(120_000);
     expect(rows[0]!.ageMs).toBeLessThan(130_000);
   });
+
+  test("TermPoller 는 미변경 원문에서 건너뛴 칸 정리를 재실행하지 않고 poke 뒤 첫 에코 변화가 잡히면 16ms 스핀에서 감속한다", async () => {
+    let screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nline2\nline3";
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "pane.read") return { result: { read: { text: screenText } } };
+      if (method === "pane.send_input") return { result: {} };
+      return {
+        result: {
+          snapshot: {
+            workspaces: [],
+            tabs: [],
+            panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1" }],
+            agents: [],
+          },
+        },
+      };
+    });
+
+    const routes = makeRoutes();
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const res1 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1", { signal: ac1.signal }));
+    const res2 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1", { signal: ac2.signal }));
+    const r1 = res1.body!.getReader();
+    const r2 = res2.body!.getReader();
+
+    const init1 = await readEvent(r1);
+    const init2 = await readEvent(r2);
+    // 건너뛴 칸 배경색 정리가 적용된 화면을 두 구독자가 동일하게 받는다.
+    expect(init1).toEqual({ event: "screen", data: { text: "\x1b[48;5;0m▄▄\x1b[49m   \x1b[0m\nline2\nline3" } });
+    expect(init2).toEqual(init1);
+
+    // 입력(/api/keys -> poke) 직후 화면이 바뀌면 첫 에코를 즉시 전달하고 16ms 스핀 대신 TERM_LIVE_MS(60ms) 로 감속한다.
+    screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nechoed\nline3";
+    await routes["/api/keys"]!.POST!(new Request("http://localhost/api/keys", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "a" }) }));
+    const ev1 = await readEvent(r1);
+    const ev2 = await readEvent(r2);
+    expect(ev1).toEqual({ event: "lines", data: { set: [[1, "echoed"]] } });
+    expect(ev2).toEqual(ev1);
+
+    // 에코가 잡힌 뒤 240ms 동안 16ms(약 15회)가 아니라 60ms 감속 주기(최대 ~6회)로만 폴링한다.
+    const readsAfterEcho = calls.filter((c) => c.method === "pane.read").length;
+    await Bun.sleep(240);
+    const readsDuringCalm = calls.filter((c) => c.method === "pane.read").length - readsAfterEcho;
+    expect(readsDuringCalm).toBeLessThanOrEqual(7);
+
+    ac1.abort();
+    ac2.abort();
+    await r1.cancel();
+    await r2.cancel();
+  });
 });

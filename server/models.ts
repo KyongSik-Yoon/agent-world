@@ -411,6 +411,10 @@ interface ConfigEntry {
   text?: string;
   jsonParsed?: boolean;
   json?: unknown;
+  codexTomlParsed?: boolean;
+  codexToml?: { model?: string; effort?: string };
+  sakanaTomlParsed?: boolean;
+  sakanaToml?: { model?: string; effort?: string };
 }
 const configCache = new Map<string, ConfigEntry>();
 
@@ -442,10 +446,6 @@ async function cachedConfigEntry(path: string): Promise<ConfigEntry | undefined>
     putConfigCache(path, { at: now });
     return undefined;
   }
-}
-
-async function cachedConfig(path: string): Promise<string | undefined> {
-  return (await cachedConfigEntry(path))?.text;
 }
 
 /** 설정 파일의 JSON 파싱 결과를 원문과 함께 캐싱해 매 스냅샷 JSON.parse 반복을 막는다. */
@@ -541,17 +541,23 @@ async function agyDefault(chosenModel: string | undefined): Promise<{ model?: st
 
 async function codexDefault(chosenModel: string | undefined): Promise<{ model?: string; effort?: string } | undefined> {
   const root = process.env.CODEX_HOME || join(homedir(), ".codex");
-  const raw = await cachedConfig(join(root, "config.toml"));
-  if (!raw) return undefined;
-  let model: string | undefined;
-  let effort: string | undefined;
-  for (const line of raw.split(/\r?\n/)) {
-    if (/^\s*\[/.test(line)) break;
-    const m = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
-    if (m) model = m[1]!.trim();
-    const e = /^\s*model_reasoning_effort\s*=\s*"([^"]+)"/.exec(line);
-    if (e) effort = e[1]!.trim().toLowerCase();
+  const entry = await cachedConfigEntry(join(root, "config.toml"));
+  if (!entry?.text) return undefined;
+  if (!entry.codexTomlParsed) {
+    entry.codexTomlParsed = true;
+    let model: string | undefined;
+    let effort: string | undefined;
+    for (const line of entry.text.split(/\r?\n/)) {
+      if (/^\s*\[/.test(line)) break;
+      const m = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
+      if (m) model = m[1]!.trim();
+      const e = /^\s*model_reasoning_effort\s*=\s*"([^"]+)"/.exec(line);
+      if (e) effort = e[1]!.trim().toLowerCase();
+    }
+    entry.codexToml = model || effort ? { model, effort } : undefined;
   }
+  const model = entry.codexToml?.model;
+  let effort = entry.codexToml?.effort;
   if (chosenModel && chosenModel !== model) {
     const choice = (await codexModels()).find((c) => c.id === chosenModel);
     if (choice) effort = effort && choice.efforts.includes(effort) ? effort : choice.defaultEffort;
@@ -560,17 +566,21 @@ async function codexDefault(chosenModel: string | undefined): Promise<{ model?: 
 }
 
 async function sakanaDefault(): Promise<{ model?: string; effort?: string } | undefined> {
-  const raw = await cachedConfig(join(sakanaHome(), "config.toml"));
-  let model: string | undefined;
-  let effort: string | undefined;
-  if (raw) {
-    for (const line of raw.split(/\r?\n/)) {
+  const entry = await cachedConfigEntry(join(sakanaHome(), "config.toml"));
+  if (entry?.text && !entry.sakanaTomlParsed) {
+    entry.sakanaTomlParsed = true;
+    let model: string | undefined;
+    let effort: string | undefined;
+    for (const line of entry.text.split(/\r?\n/)) {
       const m = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
       if (m && !model) model = m[1]!.trim();
       const e = /^\s*(?:reasoning_effort|effort)\s*=\s*"([^"]+)"/.exec(line);
       if (e && !effort) effort = e[1]!.trim().toLowerCase();
     }
+    entry.sakanaToml = model || effort ? { model, effort } : undefined;
   }
+  let model = entry?.sakanaToml?.model;
+  let effort = entry?.sakanaToml?.effort;
   if (!model) {
     const listed = await sakanaModelsRaw();
     model = listed.preferred ?? listed.models[0]?.id;

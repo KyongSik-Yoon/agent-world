@@ -88,6 +88,41 @@ export async function readLineAt(path: string, pos: number): Promise<string | un
 }
 
 const SCAN_CHUNK = 2 * 1024 * 1024;
+/** `markedLines` 에서 청크 경계를 넘는 단일 줄을 이어 붙일 때의 메모리 상한. 넘으면 그 줄은 건너뛴다. */
+const MAX_MARKED_CARRY = 16 * 1024 * 1024;
+
+function* scanBufferSlice(
+  buf: Buffer,
+  lo: number,
+  hi: number,
+  base: number,
+  marks: readonly Buffer[],
+  back: boolean,
+): Generator<{ pos: number; line: string }> {
+  if (lo >= hi) return;
+  const starts = new Set<number>();
+  for (const mark of marks) {
+    for (let at = buf.indexOf(mark, lo); at >= 0 && at < hi; ) {
+      const head = buf.lastIndexOf(NEWLINE, at) + 1;
+      const tail = buf.indexOf(NEWLINE, at);
+      if (head >= lo) starts.add(head);
+      // 같은 줄의 다음 표시는 건너뛴다.
+      at = tail < 0 ? -1 : buf.indexOf(mark, tail + 1);
+    }
+  }
+  if (starts.size === 0) return;
+  for (const head of [...starts].sort((a, b) => (back ? b - a : a - b))) {
+    const tail = buf.indexOf(NEWLINE, head);
+    yield { pos: base + head, line: buf.toString("utf8", head, tail < 0 || tail > hi ? hi : tail) };
+  }
+}
+
+function hasAnyMark(buf: Buffer, marks: readonly Buffer[]): boolean {
+  for (const mark of marks) {
+    if (buf.indexOf(mark) >= 0) return true;
+  }
+  return false;
+}
 
 /**
  * [from, to) 에서 marks 가운데 하나를 품은 줄을 차례로 내준다(back 이면 뒤에서부터). pos 는 그 줄이 파일에서 시작하는 자리.
@@ -95,42 +130,159 @@ const SCAN_CHUNK = 2 * 1024 * 1024;
  * 내주지 않는다(to 가 줄 끝이면 잘리지 않는다).
  */
 export async function* markedLines(file: FileHandle, from: number, to: number, marks: readonly Buffer[], back: boolean): AsyncGenerator<{ pos: number; line: string }> {
-  /** 덩어리 끝에서 줄이 잘려 다음 덩어리로 넘긴 조각과, 그 조각이 파일에서 시작하는 자리. */
-  let carry: Buffer = Buffer.alloc(0);
+  /** 덩어리 끝에서 줄이 잘려 다음 덩어리로 넘긴 조각들(O(N²) Buffer.concat 방지)과 누적 바이트·상한 초과 여부. */
+  let carryParts: Buffer[] = [];
+  let carryBytes = 0;
+  let hasCarry = false;
+  let carryOverflow = false;
   let edge = back ? to : from;
+
+  const pushCarry = (part: Buffer): void => {
+    if (carryOverflow) return;
+    if (carryBytes + part.length > MAX_MARKED_CARRY) {
+      carryOverflow = true;
+      carryParts = [];
+      carryBytes = 0;
+      return;
+    }
+    if (part.length > 0) {
+      carryParts.push(part);
+      carryBytes += part.length;
+    }
+  };
+
   while (back ? edge > from : edge < to) {
     const start = back ? Math.max(from, edge - SCAN_CHUNK) : edge;
     const end = back ? edge : Math.min(to, edge + SCAN_CHUNK);
     const chunk = await readRangeFrom(file, start, end);
     if (chunk.length < end - start && !back) to = start + chunk.length; // 파일이 그보다 짧다.
-    const buf = back ? (carry.length ? Buffer.concat([chunk, carry]) : chunk) : carry.length ? Buffer.concat([carry, chunk]) : chunk;
-    const base = back ? start : start - carry.length;
-    // 온전한 줄들의 범위: 거슬러 읽을 때는 첫 줄의 머리가, 앞으로 읽을 때는 끝 줄의 꼬리가 다음 덩어리에 있을 수 있다.
     const last = back ? start === from : end >= to;
-    const lo = back && !last ? buf.indexOf(NEWLINE) + 1 : 0;
-    const hi = !back && !last ? buf.lastIndexOf(NEWLINE) + 1 : buf.length;
-    if ((back && !last && lo === 0) || (!back && !last && hi === 0)) {
-      // 줄바꿈이 하나도 없다 — 줄 하나가 덩어리보다 길다. 통째로 넘겨 이어 붙인다.
-      carry = buf;
-      edge = back ? start : end;
-      continue;
-    }
-    const starts = new Set<number>();
-    for (const mark of marks) {
-      for (let at = buf.indexOf(mark, lo); at >= 0 && at < hi; ) {
-        const head = buf.lastIndexOf(NEWLINE, at) + 1;
-        const tail = buf.indexOf(NEWLINE, at);
-        if (head >= lo) starts.add(head);
-        // 같은 줄의 다음 표시는 건너뛴다.
-        at = tail < 0 ? -1 : buf.indexOf(mark, tail + 1);
+
+    if (!back) {
+      const firstNl = chunk.indexOf(NEWLINE);
+      if (firstNl === -1 && !last) {
+        // 줄바꿈이 하나도 없다 — 줄 하나가 덩어리보다 길다. 배열에 누적만 하고 상한 초과 시 버린다.
+        hasCarry = true;
+        pushCarry(chunk);
+        edge = end;
+        continue;
+      }
+
+      let chunkOffset = 0;
+      if (hasCarry) {
+        if (carryOverflow) {
+          carryOverflow = false;
+          hasCarry = false;
+          if (firstNl === -1) {
+            edge = end;
+            continue;
+          }
+          chunkOffset = firstNl + 1;
+        } else {
+          const piece = firstNl === -1 ? chunk : chunk.subarray(0, firstNl);
+          const total = carryBytes + piece.length;
+          if (total > 0 && total <= MAX_MARKED_CARRY) {
+            if (piece.length > 0) carryParts.push(piece);
+            const lineBuf = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts, total);
+            if (hasAnyMark(lineBuf, marks)) {
+              yield { pos: start - carryBytes, line: lineBuf.toString("utf8") };
+            }
+          }
+          carryParts = [];
+          carryBytes = 0;
+          hasCarry = false;
+          if (firstNl === -1) {
+            edge = end;
+            continue;
+          }
+          chunkOffset = firstNl + 1;
+        }
+      }
+
+      const hi = !last ? chunk.lastIndexOf(NEWLINE) + 1 : chunk.length;
+      if (hi > chunkOffset) {
+        yield* scanBufferSlice(chunk, chunkOffset, hi, start, marks, false);
+      }
+      if (!last && hi < chunk.length) {
+        const tailStart = hi > chunkOffset ? hi : chunkOffset;
+        const tail = chunk.subarray(tailStart);
+        hasCarry = true;
+        if (tail.length > MAX_MARKED_CARRY) {
+          carryOverflow = true;
+        } else if (tail.length > 0) {
+          // 작은 경계 조각은 2MB 청크 슬랩 전체를 붙들지 않도록 복사해 둔다.
+          carryParts = [tail.length < chunk.length / 2 ? Buffer.from(tail) : tail];
+          carryBytes = tail.length;
+        }
+      }
+      edge = end;
+    } else {
+      // 역방향 스캔(back=true)
+      if (!hasCarry) {
+        const firstNl = !last ? chunk.indexOf(NEWLINE) : -1;
+        if (!last && firstNl === -1) {
+          hasCarry = true;
+          pushCarry(chunk);
+          edge = start;
+          continue;
+        }
+        const lo = !last ? firstNl + 1 : 0;
+        yield* scanBufferSlice(chunk, lo, chunk.length, start, marks, true);
+        if (!last) {
+          hasCarry = true;
+          if (firstNl > MAX_MARKED_CARRY) {
+            carryOverflow = true;
+          } else if (firstNl > 0) {
+            const head = chunk.subarray(0, firstNl);
+            carryParts = [firstNl < chunk.length / 2 ? Buffer.from(head) : head];
+            carryBytes = firstNl;
+          }
+        }
+        edge = start;
+      } else {
+        const lastNl = chunk.lastIndexOf(NEWLINE);
+        if (lastNl === -1 && !last) {
+          pushCarry(chunk);
+          edge = start;
+          continue;
+        }
+        const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+        if (!carryOverflow) {
+          const headPiece = chunk.subarray(tailStart);
+          const total = headPiece.length + carryBytes;
+          if (total > 0 && total <= MAX_MARKED_CARRY) {
+            carryParts.reverse();
+            const parts = headPiece.length > 0 ? [headPiece, ...carryParts] : carryParts;
+            const lineBuf = parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
+            if (hasAnyMark(lineBuf, marks)) {
+              yield { pos: start + tailStart, line: lineBuf.toString("utf8") };
+            }
+          }
+        }
+        carryParts = [];
+        carryBytes = 0;
+        carryOverflow = false;
+        hasCarry = false;
+
+        if (lastNl !== -1) {
+          const prefix = chunk.subarray(0, lastNl + 1);
+          const firstNl = !last ? prefix.indexOf(NEWLINE) : -1;
+          const lo = !last ? firstNl + 1 : 0;
+          yield* scanBufferSlice(prefix, lo, prefix.length, start, marks, true);
+          if (!last) {
+            hasCarry = true;
+            if (firstNl > MAX_MARKED_CARRY) {
+              carryOverflow = true;
+            } else if (firstNl > 0) {
+              const head = prefix.subarray(0, firstNl);
+              carryParts = [firstNl < chunk.length / 2 ? Buffer.from(head) : head];
+              carryBytes = firstNl;
+            }
+          }
+        }
+        edge = start;
       }
     }
-    for (const head of [...starts].sort((a, b) => (back ? b - a : a - b))) {
-      const tail = buf.indexOf(NEWLINE, head);
-      yield { pos: base + head, line: buf.toString("utf8", head, tail < 0 || tail > hi ? hi : tail) };
-    }
-    carry = back ? buf.subarray(0, lo) : buf.subarray(hi);
-    edge = back ? start : end;
   }
 }
 

@@ -94,7 +94,8 @@ export class Environment {
 
   constructor(private readonly onPlotClick: (workspaceId: string) => void) {
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    const shadowSize = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches ? 1024 : 2048;
+    this.sun.shadow.mapSize.set(shadowSize, shadowSize);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.03;
     this.group.add(this.sun, this.sun.target, this.sky, this.plazaLight, this.staticGroup, this.plotGroup);

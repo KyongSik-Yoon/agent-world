@@ -262,6 +262,7 @@ function clawd(seed: number): Rig {
   };
   const SPARK_Y = BODY_H + 0.34;
   let tempo = 1;
+  let lastLookKey = "";
   let spark: THREE.Group | undefined;
   const sparkOf = (): THREE.Group => {
     if (spark) return spark;
@@ -355,10 +356,13 @@ function clawd(seed: number): Rig {
     setDim: (a) => paint.dim(a),
     setLook(look) {
       const code = look.codeMode === true;
+      const tier = claudeTier(look.model);
+      const key = `${code ? 1 : 0}|${tier ?? "opus"}`;
+      if (key === lastLookKey) return;
+      lastLookKey = key;
       plain.visible = !code;
       if (code) faceOf().visor.visible = faceOf().prompt.visible = true;
       else if (face) face.visor.visible = face.prompt.visible = false;
-      const tier = claudeTier(look.model);
       const build = BUILD[tier ?? "opus"];
       tempo = build.tempo;
       root.scale.setScalar(build.scale);

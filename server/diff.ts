@@ -27,6 +27,44 @@ const MAX_TEXT_BYTES = 1024 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 const FORGE_TIMEOUT_MS = 8_000;
 const MR_TTL_MS = 60_000;
+const DIFF_CACHE_TTL_MS = 1_500;
+const REPO_AT_TTL_MS = 1_500;
+const DIFF_CACHE_MAX = 64;
+const REPO_AT_CACHE_MAX = 128;
+const FORGE_CACHE_MAX = 200;
+const UNTRACKED_CONCURRENCY = 16;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function getLRU<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const hit = map.get(key);
+  if (hit !== undefined) {
+    map.delete(key);
+    map.set(key, hit);
+  }
+  return hit;
+}
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  if (items.length === 0) return out;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 
 interface Ran {
   ok: boolean;
@@ -185,7 +223,10 @@ interface Repo {
   main?: string;
 }
 
-async function repoAt(cwd: string): Promise<Repo | undefined> {
+const repoAtCache = new Map<string, { at: number; repo: Repo | undefined }>();
+const repoAtInflight = new Map<string, Promise<Repo | undefined>>();
+
+async function loadRepoAt(cwd: string): Promise<Repo | undefined> {
   const root = await line(cwd, ["rev-parse", "--show-toplevel"]);
   if (!root) return undefined;
   const [branch, remotes] = await Promise.all([line(root, ["symbolic-ref", "--short", "-q", "HEAD"]), line(root, ["remote"])]);
@@ -197,6 +238,33 @@ async function repoAt(cwd: string): Promise<Repo | undefined> {
     if (head) repo.main = head.slice(remote.length + 1);
   }
   return repo;
+}
+
+async function repoAt(cwd: string, fresh = false): Promise<Repo | undefined> {
+  const now = Date.now();
+  if (!fresh) {
+    const hit = getLRU(repoAtCache, cwd);
+    if (hit && now - hit.at < REPO_AT_TTL_MS) return hit.repo ? { ...hit.repo } : undefined;
+    const inflight = repoAtInflight.get(cwd);
+    if (inflight) {
+      const got = await inflight;
+      return got ? { ...got } : undefined;
+    }
+  }
+  const promise = loadRepoAt(cwd).then((repo) => {
+    setBounded(repoAtCache, cwd, { at: Date.now(), repo }, REPO_AT_CACHE_MAX);
+    return repo;
+  });
+  if (!fresh) {
+    const tracked = promise.finally(() => {
+      if (repoAtInflight.get(cwd) === tracked) repoAtInflight.delete(cwd);
+    });
+    repoAtInflight.set(cwd, tracked);
+    const got = await tracked;
+    return got ? { ...got } : undefined;
+  }
+  const got = await promise;
+  return got ? { ...got } : undefined;
 }
 
 /** 견줄 자리: MR 의 대상(알면), 원격의 기본 브랜치, 흔한 이름 순으로 처음 있는 것과 갈라진 커밋. */
@@ -395,10 +463,14 @@ async function ownDiff(repo: Repo): Promise<Found> {
   const dirty = new Set(names(dirtyOut.out));
   let { files: parsed, cut } = diff;
   for (const f of parsed) if (dirty.has(f.path)) f.dirty = true;
-  for (const path of names(newOut.out)) {
-    if (parsed.length >= MAX_FILES) break;
-    const f = await untracked(root, path);
-    if (f) parsed.push(f);
+  const extra = names(newOut.out);
+  for (let i = 0; i < extra.length && parsed.length < MAX_FILES; ) {
+    const take = Math.min(extra.length - i, Math.max(UNTRACKED_CONCURRENCY, MAX_FILES - parsed.length));
+    const batch = await mapConcurrent(extra.slice(i, i + take), UNTRACKED_CONCURRENCY, (path) => untracked(root, path));
+    i += take;
+    for (const f of batch) {
+      if (f && parsed.length < MAX_FILES) parsed.push(f);
+    }
   }
   let landed: Landed | undefined;
   let away: Away | undefined;
@@ -441,15 +513,23 @@ async function slicesFor(id: number | undefined, slices: SliceMark | undefined, 
   return { at: slices.at, items: slices.items, ...((await moved(Date.parse(slices.at) || 0)) ? { moved: true } : {}) };
 }
 
-/**
- * 에이전트의 폴더에서 읽을 변경. git 저장소가 아니면 undefined.
- *
- * 세션이 남의 MR 을 읽는 중이면 그 MR 의 것을, 아니면 폴더의 브랜치가 바꾼 것을 읽는다. 제목이나 상태만 본 MR(glance)은 폴더에 볼 것이
- * 하나도 없을 때만 보인다. pick 은 화면이 고른 것이다: 0 은 폴더의 것, n 은 MR n, -n 은 MR n 말고 폴더의 것. 그 사이 세션이 다른 MR 로
- * 넘어갔으면 고른 것은 잊는다.
- */
-export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
-  const repo = await repoAt(cwd);
+const diffCache = new Map<string, { at: number; value: ReadDiff | undefined }>();
+const diffInflight = new Map<string, Promise<ReadDiff | undefined>>();
+
+/** 테스트 전용: readDiff / repoAt 의 짧은 TTL 캐시를 비운다. */
+export function resetDiffCacheForTest(includeForge = false): void {
+  diffCache.clear();
+  diffInflight.clear();
+  repoAtCache.clear();
+  repoAtInflight.clear();
+  if (includeForge) {
+    mrs.clear();
+    known.clear();
+  }
+}
+
+async function computeDiff(cwd: string, reading: Reading | undefined, pick: number | undefined, fresh: boolean): Promise<ReadDiff | undefined> {
+  const repo = await repoAt(cwd, fresh);
   if (!repo) return undefined;
   const { root, remote } = repo;
   const { mark, editedAt, slices } = reading ?? {};
@@ -467,6 +547,35 @@ export async function readDiff(cwd: string, reading?: Reading, pick?: number, fr
   const { files, cut } = await filesOf(root, [base.sha, tip]);
   const sliced = await slicesFor(mark!.id, slices, async (since) => Number(await line(root, ["show", "-s", "--format=%ct", tip])) * 1000 > since);
   return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review, sliced);
+}
+
+/**
+ * 에이전트의 폴더에서 읽을 변경. git 저장소가 아니면 undefined.
+ *
+ * 세션이 남의 MR 을 읽는 중이면 그 MR 의 것을, 아니면 폴더의 브랜치가 바꾼 것을 읽는다. 제목이나 상태만 본 MR(glance)은 폴더에 볼 것이
+ * 하나도 없을 때만 보인다. pick 은 화면이 고른 것이다: 0 은 폴더의 것, n 은 MR n, -n 은 MR n 말고 폴더의 것. 그 사이 세션이 다른 MR 로
+ * 넘어갔으면 고른 것은 잊는다.
+ */
+export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
+  const key = `${cwd}\0${pick ?? ""}\0${reading ? JSON.stringify(reading) : ""}`;
+  if (!fresh) {
+    const hit = getLRU(diffCache, key);
+    if (hit && Date.now() - hit.at < DIFF_CACHE_TTL_MS) return hit.value;
+    const inflight = diffInflight.get(key);
+    if (inflight) return inflight;
+  }
+  const promise = computeDiff(cwd, reading, pick, fresh).then((value) => {
+    setBounded(diffCache, key, { at: Date.now(), value }, DIFF_CACHE_MAX);
+    return value;
+  });
+  if (!fresh) {
+    const tracked = promise.finally(() => {
+      if (diffInflight.get(key) === tracked) diffInflight.delete(key);
+    });
+    diffInflight.set(key, tracked);
+    return tracked;
+  }
+  return promise;
 }
 
 /**
@@ -586,11 +695,11 @@ async function askForge(repo: Repo): Promise<MrAnswer> {
 
 /** 그 브랜치(안 주면 폴더의 지금 브랜치)로 열린(없으면 그 커밋 그대로 합쳐진) MR·PR. 1분 동안 기억하고, fresh 면 다시 묻는다. */
 export async function readMr(cwd: string, fresh = false, branch?: string): Promise<MrAnswer> {
-  const repo = await repoAt(cwd);
+  const repo = await repoAt(cwd, fresh);
   if (repo && branch) repo.branch = branch;
   if (!repo?.branch) return { why: "none" };
   const key = mrKey(repo.root, repo.branch);
-  const hit = mrs.get(key);
+  const hit = getLRU(mrs, key);
   if (hit && !fresh && Date.now() - hit.at < MR_TTL_MS) return hit.answer;
   let p = asking.get(key);
   if (!p) {
@@ -600,8 +709,7 @@ export async function readMr(cwd: string, fresh = false, branch?: string): Promi
   const answer = await p;
   // 잠깐 닿지 못한 것이면 알던 MR 을 버리지 않는다 — 견주는 자리가 바뀌어 변경이 통째로 달라 보인다.
   if (answer.why === "failed" && hit?.answer.mr) return hit.answer;
-  if (mrs.size > 200) mrs.clear();
-  mrs.set(key, { at: Date.now(), answer });
+  setBounded(mrs, key, { at: Date.now(), answer }, FORGE_CACHE_MAX);
   return answer;
 }
 
@@ -663,8 +771,7 @@ function askNumber(root: string, url: string, id: number): Promise<Known> {
       const had = known.get(key);
       // 잠깐 닿지 못한 것이면 알던 것을 버리지 않는다.
       const now: Known = { at: Date.now(), got: got ?? had?.got, tip: had?.tip };
-      if (known.size > 200) known.clear();
-      known.set(key, now);
+      setBounded(known, key, now, FORGE_CACHE_MAX);
       return now;
     })().finally(() => askingId.delete(key));
     askingId.set(key, p);
@@ -674,7 +781,7 @@ function askNumber(root: string, url: string, id: number): Promise<Known> {
 
 /** 그 번호의 MR. 아는 것이 있으면 바로 주고, 묵었으면 뒤에서 다시 묻는다. since 뒤로 물은 적이 없으면(에이전트가 새로 받았다) 기다린다. */
 async function numberOf(root: string, url: string, id: number, since: number, fresh: boolean): Promise<Known> {
-  const had = known.get(idKey(root, id));
+  const had = getLRU(known, idKey(root, id));
   if (!had || fresh || had.at < since) return askNumber(root, url, id);
   if (Date.now() - had.at > MR_TTL_MS) void askNumber(root, url, id);
   return had;

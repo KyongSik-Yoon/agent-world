@@ -95,6 +95,7 @@ export class PlanReader {
   private body: HTMLElement | undefined;
   private file: HTMLElement | undefined;
   private agentId = "";
+  private agentStatus: AgentView["status"] | undefined;
   private kind: Kind = "plan";
   private mode: Mode = "readonly";
   /** 활동 로그 원문을 열었을 때의 줄 열쇠·시각·고정폭 표시 여부. */
@@ -189,6 +190,7 @@ export class PlanReader {
   private openDialog(a: AgentView, kind: Kind, stamp: number | string, activity?: ActivityOpen): void {
     this.dlg?.close();
     this.agentId = a.id;
+    this.agentStatus = a.status;
     this.kind = kind;
     this.plan = undefined;
     this.lines = false;
@@ -397,6 +399,7 @@ export class PlanReader {
       this.prevMulti = undefined;
       this.skills?.close();
       this.skills = undefined;
+      this.agentStatus = undefined;
       this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
       this.onClose?.();
     });
@@ -713,10 +716,9 @@ export class PlanReader {
       if (isReply) {
         body.dataset.fileAgent = this.agentId;
         const found = getCachedReplyFiles(this.agentId, plan.text);
-        if (found === undefined && extractReplyFiles(plan.text).length > 0) {
-          const agentId = this.agentId;
-          const replyText = plan.text;
-          void awaitReplyFiles(this, agentId, replyText, () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText, () => this.render(true));
+        // working 스트리밍 중 매 350ms 갱신마다 /api/reply-files 를 호출하지 않고, 처음 열었을 때(!keep) 또는 완료 시점에 1회 검증한다.
+        if (found === undefined && (!keep || this.agentStatus !== "working")) {
+          this.verifyReplyFiles(this.agentId, plan.text);
         }
         body.replaceChildren(prose(plan.text, 0, replyLinks(found)));
       } else {
@@ -985,6 +987,8 @@ export class PlanReader {
       this.dlg.close();
       return;
     }
+    const prevStatus = this.agentStatus;
+    this.agentStatus = agent.status;
     if (this.mode === "approve") {
       // 보내는 중에는 건드리지 않는다 — 닿으면 창이 닫히고, 닿지 않으면 다음 스냅샷에서 잠근다.
       if (this.sending) return;
@@ -998,7 +1002,33 @@ export class PlanReader {
         this.applyReply(full ?? stamp, stamp);
         if (agent.lastReplyTruncated && full === undefined) this.loadFullReply(agent.id, stamp);
       } else if (typeof stamp === "number") this.load(stamp);
+    } else if (this.kind === "reply" && prevStatus === "working" && agent.status !== "working") {
+      // 스트리밍 완료 전환 시점: 대기 중이던 마지막 청크가 있으면 즉시 반영하고, 이미 반영됐으면 파일 링크를 1회 검증한다.
+      if (this.pendingReply !== undefined && typeof stamp === "string") {
+        const next = this.pendingReply;
+        this.clearReplyTimer();
+        this.commitReply(next, stamp);
+      } else if (this.plan && !this.lines) {
+        this.verifyReplyFiles(this.agentId, this.plan.text);
+      }
     }
+  }
+
+  /** 마지막 응답의 파일 링크를 1회 검증한다. 발견된 파일·추가 줄이 없으면 불필요한 재렌더를 건너뛴다. */
+  private verifyReplyFiles(agentId: string, replyText: string): void {
+    if (getCachedReplyFiles(agentId, replyText) !== undefined) return;
+    if (extractReplyFiles(replyText).length === 0) return;
+    void awaitReplyFiles(
+      this,
+      agentId,
+      replyText,
+      () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText,
+      () => {
+        const resolved = getCachedReplyFiles(agentId, replyText);
+        if (!resolved || (resolved.files.length === 0 && !resolved.added?.length)) return;
+        this.render(true);
+      },
+    );
   }
 
   private clearReplyTimer(): void {
@@ -1038,7 +1068,7 @@ export class PlanReader {
     const base = this.pendingReply ?? this.plan?.text;
     const again = this.plan !== undefined;
     const grew = base !== undefined && text.startsWith(base);
-    if (again && grew) {
+    if (again && grew && this.agentStatus === "working") {
       const wait = REPLY_THROTTLE_MS - (performance.now() - this.replyRenderedAt);
       if (wait > 0) {
         this.at = stamp;

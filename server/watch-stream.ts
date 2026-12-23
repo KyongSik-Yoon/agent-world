@@ -1,6 +1,132 @@
-import type { Activity, AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
+import type { Activity, AgentStatus, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import { sameAgentView, sameValue } from "./world.ts";
 
 export type StreamMode = "full" | "watch";
+export type SnapshotRest = Omit<WorldSnapshot, "agents" | "at">;
+
+function cloneValue<T>(v: T): T {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(cloneValue) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = cloneValue(val);
+  return out as T;
+}
+
+/** TailedLog 가 `recent` 배열과 활동 `error` 필드를 제자리에서 갱신하므로 캐시 보관 시 얕게 복제해 분리한다. */
+function cloneAgentForCache(agent: AgentView): AgentView {
+  return {
+    ...agent,
+    recent: agent.recent.map((a) => ({ ...a })),
+    activity: agent.activity ? { ...agent.activity } : undefined,
+    queued: agent.queued ? [...agent.queued] : undefined,
+  };
+}
+
+/**
+ * 직전 `rest`(agents·at 제외 최상위 필드)와 새 `rest`를 최상위 필드별로 비교해 달라진 필드만 패치에 담는다.
+ * 이전에 값이 있던 선택 필드(`herdrError`, `session` 등)가 `undefined` 로 사라지면 `null` 로 내려
+ * 클라이언트의 `{ ...current, ...rest }` 병합에서 옛 값이 지워지도록 보장한다.
+ */
+export function diffSnapshotRest(
+  prev: SnapshotRest | undefined,
+  next: SnapshotRest,
+): { changed: boolean; patch: Partial<SnapshotRest>; stored: SnapshotRest } {
+  const prevRec = prev as unknown as Record<string, unknown> | undefined;
+  const nextRec = next as unknown as Record<string, unknown>;
+  if (!prevRec) {
+    return { changed: true, patch: next, stored: cloneValue(next) };
+  }
+  const stored: Record<string, unknown> = {};
+  const patch: Record<string, unknown> = {};
+  let changed = false;
+
+  for (const key of Object.keys(nextRec)) {
+    const prevVal = prevRec[key];
+    const nextVal = nextRec[key];
+    if (sameValue(prevVal, nextVal)) {
+      if (prevVal !== undefined) stored[key] = prevVal;
+    } else {
+      changed = true;
+      if (nextVal === undefined) {
+        patch[key] = null;
+      } else {
+        stored[key] = cloneValue(nextVal);
+        patch[key] = nextVal;
+      }
+    }
+  }
+  for (const key of Object.keys(prevRec)) {
+    if (key in nextRec) continue;
+    if (prevRec[key] !== undefined) {
+      changed = true;
+      patch[key] = null;
+    }
+  }
+
+  return { changed, patch: patch as Partial<SnapshotRest>, stored: stored as unknown as SnapshotRest };
+}
+
+/**
+ * `mode=full` SSE 구독자 전체가 공유하는 증분 상태 추적기.
+ * `sameAgentView` 와 최상위 필드별 `sameValue` 비교로 유휴 틱에서 `JSON.stringify` 를 0회로 줄인다.
+ */
+export class FullStreamTracker {
+  private sentAgents = new Map<string, AgentView>();
+  private sentOrder = "";
+  private sentRest: SnapshotRest | undefined;
+
+  get hasBaseline(): boolean {
+    return this.sentRest !== undefined || this.sentOrder !== "" || this.sentAgents.size > 0;
+  }
+
+  clear(): void {
+    this.sentAgents.clear();
+    this.sentOrder = "";
+    this.sentRest = undefined;
+  }
+
+  diff(
+    snapshot: WorldSnapshot,
+    hasPrimed: boolean,
+  ): {
+    dirty: boolean;
+    patch?: SnapshotPatch;
+  } {
+    const { agents, at, ...rest } = snapshot;
+    const now = new Map<string, AgentView>();
+    const changed: AgentView[] = [];
+    const orderList = new Array<string>(agents.length);
+    for (let i = 0; i < agents.length; i += 1) {
+      const agent = agents[i]!;
+      orderList[i] = agent.id;
+      const prev = this.sentAgents.get(agent.id);
+      if (prev && sameAgentView(prev, agent)) {
+        now.set(agent.id, prev);
+        continue;
+      }
+      now.set(agent.id, cloneAgentForCache(agent));
+      if (hasPrimed) changed.push(agent);
+    }
+    const order = orderList.join("\n");
+    const orderChanged = order !== this.sentOrder;
+    const restDiff = diffSnapshotRest(this.sentRest, rest);
+    const restChanged = hasPrimed ? restDiff.changed : true;
+    const dirty = !hasPrimed || changed.length > 0 || orderChanged || restChanged;
+
+    this.sentAgents = now;
+    this.sentOrder = order;
+    this.sentRest = restDiff.stored;
+
+    if (!hasPrimed || !dirty) return { dirty };
+    const patch: SnapshotPatch = {
+      at,
+      order: orderList,
+      agents: changed,
+      ...(restDiff.changed ? restDiff.patch : {}),
+    };
+    return { dirty: true, patch };
+  }
+}
 
 /**
  * 자비스 보고 모드(`mode=watch`) 클라이언트에 내려보내는 경량 에이전트 뷰.
@@ -121,17 +247,32 @@ export function projectWatchAgent(agent: AgentView, prev?: WatchAgentView): Watc
   return out;
 }
 
-function compareBody(view: WatchAgentView): string {
-  // logUpdatedAt 단독 변경은 알림·목록 의미 변화가 없으므로 diff 기준에서 제외한다.
-  return JSON.stringify({ ...view, logUpdatedAt: undefined });
+/** 두 WatchAgentView 가 `logUpdatedAt` 을 제외한 모든 보고·HUD 의미 필드에서 동일한지 구조 비교한다. */
+export function sameWatchAgent(a: WatchAgentView, b: WatchAgentView): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.workspaceLabel !== b.workspaceLabel ||
+    a.title !== b.title ||
+    a.status !== b.status ||
+    a.compacted !== b.compacted ||
+    a.summarized !== b.summarized ||
+    a.lastReply !== b.lastReply ||
+    a.lastTextAt !== b.lastTextAt ||
+    a.lastCompact !== b.lastCompact
+  ) {
+    return false;
+  }
+  return sameValue(a.pending, b.pending) && sameValue(a.ask, b.ask);
 }
 
 /**
  * `mode=watch` SSE 구독자 전체가 공유하는 증분 상태 추적기.
- * 직전 투영 결과와 비교해 실제 보고·HUD 의미 변화가 생긴 에이전트만 패치로 반환한다.
+ * 직전 투영 결과와 구조 비교해 실제 보고·HUD 의미 변화가 생긴 에이전트만 패치로 반환한다(유휴 시 JSON.stringify 0회).
  */
 export class WatchStreamTracker {
-  private sent = new Map<string, { view: WatchAgentView; body: string }>();
+  private sent = new Map<string, WatchAgentView>();
   private sentOrder = "";
 
   get hasBaseline(): boolean {
@@ -145,15 +286,16 @@ export class WatchStreamTracker {
 
   /** 신규 `mode=watch` 클라이언트에 즉시 내려줄 경량 전체 스냅샷을 만들고 기준 캐시가 비어 있으면 초기화한다. */
   snapshot(full: WorldSnapshot): WatchSnapshotPayload {
-    const order: string[] = [];
-    const agents: WatchAgentView[] = [];
-    const next = new Map<string, { view: WatchAgentView; body: string }>();
-    for (const agent of full.agents) {
-      const prev = this.sent.get(agent.id)?.view;
+    const order = new Array<string>(full.agents.length);
+    const agents = new Array<WatchAgentView>(full.agents.length);
+    const next = new Map<string, WatchAgentView>();
+    for (let i = 0; i < full.agents.length; i += 1) {
+      const agent = full.agents[i]!;
+      const prev = this.sent.get(agent.id);
       const projected = projectWatchAgent(agent, prev);
-      order.push(agent.id);
-      agents.push(projected);
-      next.set(agent.id, { view: projected, body: compareBody(projected) });
+      order[i] = agent.id;
+      agents[i] = projected;
+      next.set(agent.id, projected);
     }
     if (!this.hasBaseline) {
       this.sent = next;
@@ -165,28 +307,45 @@ export class WatchStreamTracker {
   /**
    * 새 전체 스냅샷과 직전 경량 기준을 비교한다.
    * `hasPrimed` 가 참일 때만 `patch` 변경 목록을 계산하며, 의미 있는 변화가 없으면 `dirty=false` 를 돌려준다.
+   * `needSnapshot` 이 거짓이고 `hasPrimed` 가 참이면 불필요한 `projectedAll` 배열 할당을 생략한다.
    */
   diff(
     full: WorldSnapshot,
+    hasPrimed: false,
+  ): { dirty: boolean; snapshot: WatchSnapshotPayload; patch: WatchPatchPayload };
+  diff(
+    full: WorldSnapshot,
     hasPrimed: boolean,
+    needSnapshot: true,
+  ): { dirty: boolean; snapshot: WatchSnapshotPayload; patch: WatchPatchPayload };
+  diff(
+    full: WorldSnapshot,
+    hasPrimed: boolean,
+    needSnapshot?: boolean,
+  ): { dirty: boolean; snapshot?: WatchSnapshotPayload; patch: WatchPatchPayload };
+  diff(
+    full: WorldSnapshot,
+    hasPrimed: boolean,
+    needSnapshot = !hasPrimed,
   ): {
     dirty: boolean;
-    snapshot: WatchSnapshotPayload;
+    snapshot?: WatchSnapshotPayload;
     patch: WatchPatchPayload;
   } {
-    const order: string[] = [];
-    const projectedAll: WatchAgentView[] = [];
+    const buildSnapshot = !hasPrimed || needSnapshot;
+    const order = new Array<string>(full.agents.length);
+    const projectedAll = buildSnapshot ? new Array<WatchAgentView>(full.agents.length) : undefined;
     const changed: WatchAgentView[] = [];
-    const next = new Map<string, { view: WatchAgentView; body: string }>();
+    const next = new Map<string, WatchAgentView>();
 
-    for (const agent of full.agents) {
+    for (let i = 0; i < full.agents.length; i += 1) {
+      const agent = full.agents[i]!;
       const prev = this.sent.get(agent.id);
-      const projected = projectWatchAgent(agent, prev?.view);
-      const body = compareBody(projected);
-      order.push(agent.id);
-      projectedAll.push(projected);
-      next.set(agent.id, { view: projected, body });
-      if (hasPrimed && prev?.body !== body) {
+      const projected = projectWatchAgent(agent, prev);
+      order[i] = agent.id;
+      if (projectedAll) projectedAll[i] = projected;
+      next.set(agent.id, projected);
+      if (hasPrimed && (!prev || !sameWatchAgent(prev, projected))) {
         changed.push(projected);
       }
     }
@@ -199,7 +358,7 @@ export class WatchStreamTracker {
 
     return {
       dirty,
-      snapshot: { at: full.at, order, agents: projectedAll },
+      ...(projectedAll ? { snapshot: { at: full.at, order, agents: projectedAll } } : {}),
       patch: { at: full.at, order, agents: changed },
     };
   }

@@ -28,7 +28,7 @@ import { AboutNotes } from "./diff-about.ts";
 import { SliceNav, counts } from "./diff-slice-nav.ts";
 import { type Cut, type Part, type Rest, cutParts, inSpans, isGap, isRest, placeSlices } from "./diff-slices.ts";
 import { DiffSplit, type Side } from "./diff-split.ts";
-import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, locate, minified, rowSpan } from "./diff-text.ts";
+import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, locate, markChanges, minified, rowSpan } from "./diff-text.ts";
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
@@ -68,6 +68,7 @@ interface FileUi {
   /** 덩어리로 좁히기 전의 모습 — 변경 전체로 나오면 되살린다. */
   kept: Pick<FileUi, "parts" | "folded" | "full"> | undefined;
   lines: Line[];
+  marked: boolean;
   drawn: boolean;
   folded: boolean;
   /** L 로 파일 전체를 편 상태. */
@@ -119,6 +120,7 @@ const GENERATED = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\
 const cutKey = (c: Cut): string => `\n${c.n}`;
 /** 처음부터 접어 둘 파일. */
 const heavy = (f: DiffFile, rows: number): boolean => rows > FOLD_ROWS || GENERATED.test(f.path) || minified(f);
+const rowOfLine = (l: Line): Row => l.r;
 
 export class DiffReader {
   private dlg: HTMLDialogElement | undefined;
@@ -164,6 +166,9 @@ export class DiffReader {
   private aim: { u: FileUi; top: number } | undefined;
   private awake: FileUi[] = [];
   private drawTimer: ReturnType<typeof setTimeout> | undefined;
+  private followFrame = 0;
+  private barSig = "|";
+  private nextSame: { view: DiffView; next: DiffView; same: boolean } | undefined;
 
   private cur: Line | undefined;
   private anchor: Line | undefined;
@@ -200,7 +205,8 @@ export class DiffReader {
     this.agent = a;
     this.spot = spot;
     this.want = spot ? (spot.mr ?? 0) : this.wants.get(a.id);
-    this.view = this.next = this.mr = this.mrOf = this.asked = this.current = this.aim = this.cut = this.lastCut = undefined;
+    this.view = this.next = this.mr = this.mrOf = this.asked = this.current = this.aim = this.cut = this.lastCut = this.nextSame = undefined;
+    this.barSig = "|";
     this.files = this.page = [];
     this.cuts = [];
     this.sending = false;
@@ -307,7 +313,18 @@ export class DiffReader {
     });
     this.bindMain(this.main);
     this.about.addEventListener("click", (e) => this.onAboutClick(e));
-    this.main.addEventListener("scroll", () => this.follow(), { passive: true });
+    this.main.addEventListener(
+      "scroll",
+      () => {
+        if (this.followFrame) return;
+        // perf-ok: 스크롤 이벤트 프레임 병합 — 유휴 시 돌지 않는다
+        this.followFrame = requestAnimationFrame(() => {
+          this.followFrame = 0;
+          if (this.dlg) this.follow();
+        });
+      },
+      { passive: true },
+    );
 
     // 휴대폰 자판이 올라오면 코드 칸이 줄어든다 — 적던 댓글 칸이 가려지지 않게 다시 굴린다(plan.ts 와 같다).
     const stop = new AbortController();
@@ -337,6 +354,13 @@ export class DiffReader {
       clearTimeout(this.drawTimer);
       clearTimeout(this.checkTimer);
       this.checkTimer = undefined;
+      if (this.followFrame) {
+        cancelAnimationFrame(this.followFrame);
+        this.followFrame = 0;
+      }
+      this.texts.clear();
+      this.nextSame = undefined;
+      this.barSig = "|";
       this.save();
       this.skills?.close();
       this.skills = this.ui = this.dlg = this.agent = this.view = this.next = this.current = this.cut = undefined;
@@ -575,10 +599,11 @@ export class DiffReader {
     const cursor = this.cur && { path: this.cur.u.f.path, rows: [this.cur.r], body: "" };
     const folds = new Map(this.files.map((u) => [u.f.path, { folded: (u.kept ?? u).folded, hash: u.f.hash }]));
     const wasCut = this.view?.slices?.at;
+    if (this.view?.sig !== view.sig) this.texts.clear();
     clearTimeout(this.drawTimer);
     this.resetMarks();
     this.view = view;
-    this.next = undefined;
+    this.next = this.nextSame = undefined;
     this.current = this.aim = undefined;
 
     this.renderSub(view);
@@ -782,26 +807,39 @@ export class DiffReader {
     const u = this.page.find((x) => x.f.path === note.path);
     if (!u || u.folded) return undefined;
     if (!u.drawn) this.draw(u);
-    const at = locate(note, u.lines.map((l) => l.r));
+    const at = locate(note, u.lines, rowOfLine);
     return at && u.lines.slice(at[0], at[1] + 1);
   }
 
   /** 접지 않은 파일을 앞에서부터 그린다. 큰 변경이 창을 멈추지 않게 나눠 그리되, 찾기(Ctrl+F)가 닿도록 끝까지 다 그린다. */
-  private drawSome(first?: FileUi): void {
-    if (first && !first.folded) this.draw(first);
+  private drawSome(first?: FileUi, afterChunk = false): void {
+    const drawn: FileUi[] = [];
+    if (first && !first.folded && !first.drawn) {
+      this.draw(first);
+      drawn.push(first);
+    }
     let rows = 0;
+    let more = false;
     for (const u of this.page) {
       if (u.drawn || u.folded) continue;
       if (rows > DRAW_ROWS) {
-        this.drawTimer = setTimeout(() => {
-          this.drawSome();
-          this.decorate();
-        }, 0);
-        return;
+        more = true;
+        break;
       }
       // 읽던 자리 위에 그려 넣어 높이가 늘면 그만큼 굴려 자리를 지킨다(브라우저의 스크롤 고정이 해 준다).
       this.draw(u);
+      drawn.push(u);
       rows += u.lines.length;
+    }
+    if (afterChunk && drawn.length > 0) {
+      const notes = this.draft()?.notes;
+      if (notes && notes.length > 0) {
+        const paths = new Set(drawn.map((u) => u.f.path));
+        if (notes.some((n) => n.mr === undefined && paths.has(n.path))) this.decorate();
+      }
+    }
+    if (more) {
+      this.drawTimer = setTimeout(() => this.drawSome(undefined, true), 0);
     }
   }
 
@@ -829,11 +867,11 @@ export class DiffReader {
     const lost = h("div", { class: "df-lost" });
     const code = h("div", { class: "df-code" });
     const el = h("section", { class: "df-file", "data-f": String(i), "aria-label": f.path }, head, lost, code);
-    const u: FileUi = { f, i, lang: langOfExt(/\.([^./]+)$/.exec(name)?.[1] ?? name), el, lost, code, fold, whole, viewed, item, badge, base: [], rows: [], parts: [], out: undefined, kept: undefined, lines: [], drawn: false, folded: false, full: false };
+    const u: FileUi = { f, i, lang: langOfExt(/\.([^./]+)$/.exec(name)?.[1] ?? name), el, lost, code, fold, whole, viewed, item, badge, base: [], rows: [], parts: [], out: undefined, kept: undefined, lines: [], marked: false, drawn: false, folded: false, full: false };
     const gaps = gapsOf(f);
     f.hunks.forEach((hunk, k) => {
       if (gaps[k]) u.base.push(gaps[k]!);
-      const rows = hunkRows(hunk);
+      const rows = hunkRows(hunk, { mark: false });
       u.base.push(rows.map((r) => ({ r, u, i: 0, el: code })));
       u.rows.push(...rows);
     });
@@ -873,6 +911,13 @@ export class DiffReader {
     if (f.secret) return u.code.replaceChildren(note(t("비밀이 든 파일로 보여 내용을 싣지 않았습니다.")));
     if (f.binary) return u.code.replaceChildren(note(t("글이 아닌 파일이라 내용을 보여 줄 수 없습니다.")));
     if (u.parts.length === 0) return u.code.replaceChildren(note(f.cut ? t("파일이 너무 커서 싣지 않았습니다.") : f.status === "renamed" ? t("이름만 바뀌었습니다.") : f.status === "modified" ? t("권한만 바뀌었습니다.") : t("빈 파일입니다.")));
+    // 접힌 파일의 wordDiff LCS 는 처음 실제로 그릴 때 한 번만 계산한다.
+    if (!u.marked) {
+      u.marked = true;
+      for (const part of u.base) {
+        if (Array.isArray(part)) markChanges(part.map(rowOfLine));
+      }
+    }
     const out = document.createDocumentFragment();
     u.lines = [];
     // 옛 줄과 새 줄은 주석이 따로 열리고 닫힌다 — 색칠 상태도 따로 이어 간다.
@@ -1209,25 +1254,32 @@ export class DiffReader {
     if (aim) this.aim = { u: aim, top: this.main.scrollTop };
     else if (this.aim && Math.abs(this.aim.top - this.main.scrollTop) > 2) this.aim = undefined;
     let now = this.aim?.u;
-    if (!now) {
+    if (!now && this.page.length > 0) {
       const top = this.main.getBoundingClientRect().top + 8;
-      now = this.page[0];
-      for (const u of this.page) {
-        if (u.el.getBoundingClientRect().top > top) break;
-        now = u;
+      // this.page 는 문서 순서대로 세로 배치된 파일들이라 rect.top 이 단조 비감소한다 — 이진 탐색으로 O(log N)에 찾는다.
+      let lo = 0;
+      let hi = this.page.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (this.page[mid]!.el.getBoundingClientRect().top <= top) lo = mid;
+        else hi = mid - 1;
       }
+      now = this.page[lo];
     }
     if (now === this.current) return;
+    // .cur 클래스 쓰기 전에 목록 geometry 를 먼저 읽어 강제 리플로우를 피한다.
+    let scrollDelta = 0;
+    if (now && this.list.clientHeight > 0) {
+      const box = this.list.getBoundingClientRect();
+      const r = now.item.getBoundingClientRect();
+      if (r.top < box.top) scrollDelta = r.top - box.top;
+      else if (r.bottom > box.bottom) scrollDelta = r.bottom - box.bottom;
+    }
     for (const el of [this.current?.item, this.current?.el]) el?.classList.remove("cur");
     this.current = now;
     for (const el of [now?.item, now?.el]) el?.classList.add("cur");
     // 목록이 숨어 있으면 굴리지 않는다. scrollIntoView 는 바깥(창)까지 굴릴 수 있어 목록만 움직인다.
-    if (now && this.list.clientHeight > 0) {
-      const box = this.list.getBoundingClientRect();
-      const r = now.item.getBoundingClientRect();
-      if (r.top < box.top) this.list.scrollTop += r.top - box.top;
-      else if (r.bottom > box.bottom) this.list.scrollTop += r.bottom - box.bottom;
-    }
+    if (scrollDelta !== 0) this.list.scrollTop += scrollDelta;
   }
 
   /**
@@ -1244,7 +1296,8 @@ export class DiffReader {
       near.push(f);
       if (!f.folded && !f.drawn) this.draw(f);
       f.code.style.contentVisibility = "visible";
-      if (f !== u) above += f.el.offsetHeight;
+      // 루프 안 offsetHeight 읽기로 인한 강제 리플로우 스래싱을 피하려고 줄 수 기반 높이 추정치를 쓴다.
+      if (f !== u) above += f.folded ? 42 : f.lines.length * LINE_PX + 42;
     }
     for (const f of this.awake) if (!near.includes(f)) f.code.style.contentVisibility = "";
     this.awake = near;
@@ -1649,7 +1702,7 @@ export class DiffReader {
       const last = u && this.cuts.length ? locate(note, u.rows)?.[1] : undefined;
       if (u && last !== undefined) for (const [i, c] of this.cuts.entries()) if (inSpans(c.at.get(u.i) ?? [], last)) inCut[i]! += 1;
       // 덩어리를 보는 중이면 거기 보이는 줄의 것만 놓는다. 나머지는 자리를 잃은 것이 아니다.
-      const at = u && this.page.includes(u) && u.drawn ? locate(note, u.lines.map((l) => l.r)) : undefined;
+      const at = u && this.page.includes(u) && u.drawn ? locate(note, u.lines, rowOfLine) : undefined;
       if (this.cut !== undefined && !at) continue;
       const row = noteRow(rowSpan(note.rows), note.body, () => {
         this.dropNote(note);
@@ -1904,33 +1957,50 @@ export class DiffReader {
     }
   }
 
+  private isNextSame(): boolean {
+    const { view, next } = this;
+    if (!view || !next) return false;
+    if (this.nextSame?.view === view && this.nextSame.next === next) return this.nextSame.same;
+    const same = sameFiles(view, next);
+    this.nextSame = { view, next, same };
+    return same;
+  }
+
   /** 글 칸 위의 알림 줄: 보낸 것을 읽는 중인지, 답이 왔는지, 코드가 바뀌었는지. */
   private updateBar(): void {
-    const { agent: a, asked } = this;
+    const { agent: a, asked, next } = this;
+    let askState = "";
+    if (a && asked) {
+      if (a.status === "blocked") askState = "blocked";
+      else if (a.status === "working" || !asked.started) askState = "working";
+      else if (a.lastReply && a.lastReply !== asked.reply) askState = "done";
+    }
+    let nextState = "";
+    if (next) {
+      const r = next.review;
+      const other = (r?.shown ? r.id : 0) !== this.shown;
+      nextState = other ? "other" : this.isNextSame() ? "slices" : "changed";
+    }
+    const sig = `${askState}|${nextState}`;
+    if (this.barSig === sig) return;
+    this.barSig = sig;
     const out: HTMLElement[] = [];
     const link = (cls: string, label: string, button: string, run: () => void): HTMLElement => {
       const b = h("button", { class: "btn", type: "button" }, button);
       b.addEventListener("click", run);
       return h("div", { class: `df-say ${cls}` }, h("span", {}, label), b);
     };
-    if (a && asked) {
-      if (a.status === "blocked") out.push(h("div", { class: "df-say ask" }, h("span", {}, t("에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요."))));
-      else if (a.status === "working" || !asked.started) out.push(h("div", { class: "df-say" }, h("span", {}, t("보냈습니다. 에이전트가 읽고 있어요…"))));
-      else if (a.lastReply && a.lastReply !== asked.reply)
-        out.push(
-          link("done", t("답이 왔어요."), t("답 읽기 (A)"), () => {
-            if (this.agent) this.onReply?.(this.agent);
-          }),
-        );
+    if (askState === "blocked") out.push(h("div", { class: "df-say ask" }, h("span", {}, t("에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요."))));
+    else if (askState === "working") out.push(h("div", { class: "df-say" }, h("span", {}, t("보냈습니다. 에이전트가 읽고 있어요…"))));
+    else if (askState === "done")
+      out.push(
+        link("done", t("답이 왔어요."), t("답 읽기 (A)"), () => {
+          if (this.agent) this.onReply?.(this.agent);
+        }),
+      );
+    if (nextState) {
+      out.push(link("new", nextState === "other" ? t("에이전트가 다른 변경을 읽기 시작했어요.") : nextState === "slices" ? t("에이전트가 덩어리를 다시 나눴어요.") : t("읽는 사이 코드가 바뀌었어요."), t("새로 보기 (R)"), () => this.reload()));
     }
-    if (this.next) {
-      const r = this.next.review;
-      const other = (r?.shown ? r.id : 0) !== this.shown;
-      out.push(link("new", other ? t("에이전트가 다른 변경을 읽기 시작했어요.") : this.view && sameFiles(this.view, this.next) ? t("에이전트가 덩어리를 다시 나눴어요.") : t("읽는 사이 코드가 바뀌었어요."), t("새로 보기 (R)"), () => this.reload()));
-    }
-    const sig = out.map((el) => el.textContent).join("|");
-    if (this.bar.dataset.sig === sig) return;
-    this.bar.dataset.sig = sig;
     this.bar.hidden = out.length === 0;
     this.bar.replaceChildren(...out);
   }

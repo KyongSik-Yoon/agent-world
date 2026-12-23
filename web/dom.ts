@@ -260,14 +260,38 @@ function codeBox(box: CodeBox, code: readonly string[], files: Files): { el: HTM
   const head = named || box.tag ? h("div", { class: "code-head" }, ...title, copy) : null;
   const pre = h("pre", {}, h("code", {}, ...(plain ? [code.join("\n")] : drawn.map((d) => d.el))));
   const signed = drawn.some(({ row }) => row.k === "add" || row.k === "del");
-  const el = h("div", { class: ["code", head && "has-head", !plain && "rows", signed && "signs"].filter(Boolean).join(" ") }, head, pre, head ? null : copy);
+  const el = h("div", { class: ["code", head && "has-head", !plain && "rows", !plain && box.nums && "nums", signed && "signs"].filter(Boolean).join(" ") }, head, pre, head ? null : copy);
   if (!plain && box.nums) el.style.setProperty("--digits", String(Math.max(...box.rows.map((r) => String(Math.max(r.o ?? 0, r.n ?? 0)).length))));
   copies.set(el, plain ? code.join("\n") : codeToCopy(box, code));
   return { el, rows: drawn.filter(({ row }) => row.k !== "hunk" && row.k !== "file").map(({ el: at, row }) => ({ el: at, at: row.at })) };
 }
 
-/** 처음과 다르게 펴거나 접어 둔 `<details>`(원문 → 폄). 글을 다시 그려도 읽던 것이 닫히지 않게 한다. */
+/** 처음과 다르게 펴거나 접어 둔 `<details>`(고정 길이 지문 → 폄). 글을 다시 그려도 읽던 것이 닫히지 않게 하되 메모리 상한을 둔다. */
+const TURNED_MAX = 128;
 const turned = new Map<string, boolean>();
+
+/** 긴 `<details>` 원문을 통째로 키로 붙들지 않도록 짧은 글은 그대로, 긴 글은 고정 길이 지문(`길이:해시`)으로 바꾼다. */
+export function turnedKey(src: string): string {
+  if (src.length <= 128) return src;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < src.length; i += 1) {
+    const c = src.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `${src.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function rememberTurned(key: string, open: boolean): void {
+  turned.delete(key);
+  turned.set(key, open);
+  while (turned.size > TURNED_MAX) {
+    const oldest = turned.keys().next().value;
+    if (oldest === undefined) break;
+    turned.delete(oldest);
+  }
+}
 
 /** from 줄에서 열린 `<details>` 의 짝을 찾는다. 코드 속의 태그는 세지 않는다. */
 function detailsEnd(lines: readonly string[], from: number): { line: number; at: number; end: number } | undefined {
@@ -354,11 +378,12 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
         const name = h("span");
         inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), files);
         const first = /\sopen\b/i.test(open[1] ?? "");
-        const el = h("details", (turned.get(src) ?? first) ? { open: "" } : {});
+        const key = turnedKey(src);
+        const el = h("details", (turned.get(key) ?? first) ? { open: "" } : {});
         el.append(tag(h("summary", {}, icon("chevron"), name), start + lead, last), inside(src.slice(sum?.[0].length ?? 0), last));
         el.addEventListener("toggle", () => {
-          if (el.open === first) turned.delete(src);
-          else turned.set(src, el.open);
+          if (el.open === first) turned.delete(key);
+          else rememberTurned(key, el.open);
         });
         frag.append(el);
         // 닫는 태그 뒤에 이어 쓴 글은 다음 문단이다.

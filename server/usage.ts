@@ -439,7 +439,7 @@ function agyWindowName(key: string): { group?: string; minutes?: number } {
 }
 
 /** 동일 틱·짧은 구간 안의 중복 lstat·stat·readFile 을 막는 캐시 수명(파일 미존재·신뢰 불가 포함). */
-const AGY_PAYLOAD_TTL_MS = 1000;
+const AGY_PAYLOAD_TTL_MS = 5_000;
 /** 비원자적 덮어쓰기 경합(0바이트·잘린 JSON)을 만났을 때 재시도 전 대기 시간. */
 const AGY_RETRY_MS = 15;
 
@@ -670,9 +670,10 @@ export class UsageWatch {
   private checkedAt = 0;
   private busy = false;
 
-  /** 유휴에서 복귀했을 때 다음 활성 조회에서 즉시 1회 비동기 갱신이 돌게 시각을 초기화한다. */
+  /** 유휴에서 복귀했을 때 다음 활성 조회에서 즉시 1회 비동기 갱신이 돌게 시각과 AGY 페이로드 캐시를 초기화한다. */
   wake(): void {
     this.checkedAt = 0;
+    agyPayloadCache = undefined;
   }
 
   /** 지금 아는 값. 활성 상태이고 볼 때가 됐으면 뒤에서 다시 읽는다 — 스냅샷을 기다리게 하지 않는다. */

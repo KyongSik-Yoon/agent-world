@@ -275,8 +275,8 @@ export function doneStamp(sessionId: string | undefined, recent: readonly Activi
 }
 
 /** 두 값이 JSON 직렬화 관점에서 같은지 비교한다(참조 동일이면 즉시 통과). */
-function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b || (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b))) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;

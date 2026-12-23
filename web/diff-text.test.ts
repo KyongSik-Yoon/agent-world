@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DiffFile } from "../shared/diff.ts";
-import { type DiffNote, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, indentOf, locate, minified, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
+import { type DiffNote, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, indentOf, locate, markChanges, minified, opensInComment, rowSpan, wordDiff } from "./diff-text.ts";
 
 const file = (over: Partial<DiffFile>): DiffFile => ({ path: "a.kt", status: "modified", add: 0, del: 0, hunks: [], hash: "", sha1: "a".repeat(40), sha256: "b".repeat(64), ...over });
 const cut = (t: string, marks: Array<[number, number]> | undefined): string[] => (marks ?? []).map(([a, b]) => t.slice(a, b));
@@ -45,6 +45,57 @@ describe("줄 안에서 달라진 글자", () => {
     expect(wordDiff("    go()", "        go()")).toEqual({ x: [], y: [[4, 8]] });
     expect(cut("x new two y", wordDiff("x old y", "x new two y").y)).toEqual(["new two"]);
   });
+
+  test("지연 markChanges 옵션은 marks 를 미루고, 뒤이어 실행하면 기본 결과와 동일하다", () => {
+    const hunk = {
+      o: 1,
+      n: 1,
+      head: "",
+      lines: [
+        " fun demo() {",
+        "-  val a = foo(x, x, y)",
+        "-  val b = bar(1, 2, 3)",
+        "-  unrelatedOld()",
+        "+  val a = foo(x, z, y)",
+        "+  // 중간 주석",
+        "+  val b = bar(1, 2, 4)",
+        " }",
+      ],
+    };
+    const eager = hunkRows(hunk);
+    const lazy = hunkRows(hunk, { mark: false });
+    expect(lazy.every((r) => r.marks === undefined)).toBe(true);
+    markChanges(lazy);
+    expect(lazy).toEqual(eager);
+    expect(cut(lazy[1]!.t, lazy[1]!.marks)).toEqual(["x"]);
+    expect(cut(lazy[4]!.t, lazy[4]!.marks)).toEqual(["z"]);
+    expect(cut(lazy[2]!.t, lazy[2]!.marks)).toEqual(["3"]);
+    expect(cut(lazy[6]!.t, lazy[6]!.marks)).toEqual(["4"]);
+    expect(lazy[3]!.marks).toBeUndefined();
+    expect(lazy[5]!.marks).toBeUndefined();
+  });
+
+  test("중복 토큰 빈도와 들여쓰기 차이·대규모 덩어리 경계에서도 짝맞춤이 정확하다", () => {
+    const dup = hunkRows({
+      o: 1,
+      n: 1,
+      head: "",
+      lines: ["-foo foo bar baz", "-foo bar bar baz", "+  foo foo bar qux", "+  foo bar bar qux"],
+    });
+    expect(cut(dup[0]!.t, dup[0]!.marks)).toEqual(["baz"]);
+    expect(cut(dup[1]!.t, dup[1]!.marks)).toEqual(["baz"]);
+    expect(cut(dup[2]!.t, dup[2]!.marks)).toEqual(["  ", "qux"]);
+    expect(cut(dup[3]!.t, dup[3]!.marks)).toEqual(["  ", "qux"]);
+
+    // 51 x 51 = 2601 > 2500 경계에서는 짝을 찾지 않고 건너뛴다.
+    const big = hunkRows({
+      o: 1,
+      n: 1,
+      head: "",
+      lines: [...Array.from({ length: 51 }, (_, i) => `-const v${i} = oldValue`), ...Array.from({ length: 51 }, (_, i) => `+const v${i} = newValue`)],
+    });
+    expect(big.every((r) => r.marks === undefined)).toBe(true);
+  });
 });
 
 describe("접힌 줄", () => {
@@ -81,6 +132,10 @@ describe("댓글", () => {
     expect(locate(note(3, 3), rows)).toEqual([3, 3]);
     expect(locate(note(1, 2), [{ k: "add", n: 1, t: "위에 끼움" }, ...rows])).toEqual([2, 3]);
     expect(locate(note(2, 2), rows.filter((r) => r.t !== "new"))).toBeUndefined();
+    // 래퍼 배열을 임시 변환 없이 직접 스캔해도 동일하다.
+    const wrapped = rows.map((r, i) => ({ r, i }));
+    expect(locate(note(1, 2), wrapped, (l) => l.r)).toEqual([1, 2]);
+    expect(locate(note(3, 3), wrapped, (l) => l.r)).toEqual([3, 3]);
   });
 
   test("보낼 글: 경로와 줄, 부호 붙은 인용, 뺀 줄은 옛 번호라고 적는다", () => {

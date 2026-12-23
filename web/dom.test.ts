@@ -9,11 +9,14 @@ class FakeEl {
   children: Array<FakeEl | string> = [];
   vars: Record<string, string> = {};
   style = { setProperty: (k: string, v: string): void => void (this.vars[k] = v) };
+  open = false;
+  listeners: Record<string, Array<() => void>> = {};
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
   }
   setAttribute(k: string, v: string): void {
     this.attrs[k] = v;
+    if (k === "open") this.open = true;
   }
   append(...nodes: Array<FakeEl | string>): void {
     for (const n of nodes) this.children.push(n);
@@ -22,7 +25,13 @@ class FakeEl {
     this.children.push(node);
     return node;
   }
-  addEventListener(): void {}
+  addEventListener(type: string, fn: () => void): void {
+    (this.listeners[type] ??= []).push(fn);
+  }
+  toggle(open: boolean): void {
+    this.open = open;
+    for (const fn of this.listeners.toggle ?? []) fn();
+  }
   get textContent(): string {
     return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
   }
@@ -101,7 +110,7 @@ describe("prose 코드 블록 렌더링", () => {
       const { prose } = await import("./dom.ts");
       const md = ["앞", "", "```kotlin", "// src/A.kt — 부르는 쪽", "98  fun a() {", "99      b() // 부른다", "    ...", "120 }", "```"].join("\n");
       const box = (prose(md, 0, { files: new Map([["src/A.kt", {}]]) }) as unknown as FakeEl).children[1] as FakeEl;
-      expect(box.className).toBe("code has-head rows");
+      expect(box.className).toBe("code has-head rows nums");
       expect(box.dataset.l).toBeUndefined();
       const [name] = box.all("code-file");
       expect([name!.tagName, name!.textContent, name!.attrs["data-file-path"]]).toEqual(["BUTTON", "src/A.kt", "src/A.kt:98"]);
@@ -176,7 +185,7 @@ describe("prose 코드 블록 렌더링", () => {
       const { prose } = await import("./dom.ts");
       const draw = (...md: string[]): FakeEl => (prose(md.join("\n"), 0) as unknown as FakeEl).children[0] as FakeEl;
       const diff = draw("```diff", "--- a/v.yaml", "+++ b/v.yaml", "@@ -1,2 +1,2 @@", " gate:", "-  wait: 5s", "+  wait: 30s", "```");
-      expect(diff.className).toBe("code has-head rows signs");
+      expect(diff.className).toBe("code has-head rows nums signs");
       expect(diff.all("code-file")[0]!.tagName).toBe("SPAN");
       expect(diff.all("df-row").map((r) => [r.className, r.dataset.l, r.all("ln")[0]!.dataset.n])).toEqual([["df-row ctx", "5", "1"], ["df-row del", "6", "2"], ["df-row add", "7", "2"]]);
       expect(diff.all("wd").map((el) => el.textContent)).toEqual(["5s", "30s"]);
@@ -234,5 +243,35 @@ describe("prose 접는 글(<details>)", () => {
     expect(await draw("<details> 태그를 그린다", "- 항목")).toEqual(["P:1-1 <details> 태그를 그린다", ["UL", "LI:2-2 항목"]]);
     // 끝이 잘린 글은 끝까지를 속으로 본다.
     expect(await draw("- 앞", "  <details><summary>가</summary>", "  속")).toEqual([["UL", "LI:1-1 앞"], ["DETAILS", "SUMMARY:2-2 가", "P:3-3   속"]]);
+  });
+
+  test("turnedKey 는 긴 본문을 고정 길이 지문으로 압축하고, <details> 토글 기록은 128건 FIFO 상한을 지킨다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { prose, turnedKey } = await import("./dom.ts");
+      expect(turnedKey("짧은 글")).toBe("짧은 글");
+      const longA = "가나다라마바사아자차카타파하".repeat(40);
+      const longB = `${longA.slice(0, -1)}X`;
+      const keyA = turnedKey(longA);
+      expect(keyA.length).toBeLessThan(40);
+      expect(keyA).toBe(turnedKey(longA));
+      expect(turnedKey(longB)).not.toBe(keyA);
+
+      // 132개의 서로 다른 <details> 를 모두 열면 처음 4개는 FIFO 로 밀려나고 마지막 128개만 열린 상태를 유지한다.
+      const mdOf = (i: number): string => `<details><summary>항목 ${i}</summary>\n\n본문 ${"내용".repeat(80)} #${i}\n</details>`;
+      for (let i = 0; i < 132; i += 1) {
+        const frag = prose(mdOf(i)) as unknown as FakeEl;
+        const det = frag.children[0] as FakeEl;
+        det.toggle(true);
+      }
+      const evicted = (prose(mdOf(0)) as unknown as FakeEl).children[0] as FakeEl;
+      const keptFirst = (prose(mdOf(4)) as unknown as FakeEl).children[0] as FakeEl;
+      const keptLast = (prose(mdOf(131)) as unknown as FakeEl).children[0] as FakeEl;
+      expect("open" in evicted.attrs).toBe(false);
+      expect("open" in keptFirst.attrs).toBe(true);
+      expect("open" in keptLast.attrs).toBe(true);
+    } finally {
+      restore();
+    }
   });
 });

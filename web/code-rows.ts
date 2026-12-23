@@ -93,9 +93,16 @@ export function codeRows(box: CodeBox, start: HighlightLang, name: (file: CodeFi
   const news = createHighlightState();
   const out: Array<{ el: HTMLElement; row: CodeRow }> = [];
   let lang = start;
+  let nextTextIdx = -1;
   for (const [i, row] of rows.entries()) {
     // 다음 파일의 이름 앞을 띄운 빈 줄은 코드가 아니다.
-    if (row.k === "ctx" && !row.t && rows.slice(i).find((r) => r.t)?.k === "file") continue;
+    if (row.k === "ctx" && !row.t) {
+      if (nextTextIdx < i) {
+        nextTextIdx = i + 1;
+        while (nextTextIdx < rows.length && !rows[nextTextIdx]!.t) nextTextIdx += 1;
+      }
+      if (rows[nextTextIdx]?.k === "file") continue;
+    }
     const el = span(`df-row ${row.k}`);
     const prev = rows[i - 1];
     if (row.k === "file") {

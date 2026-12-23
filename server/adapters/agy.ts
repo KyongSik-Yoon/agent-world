@@ -7,6 +7,7 @@
 // 꼬리만 읽고 이어서 읽으므로 파일이 두 배 커도 읽는 비용은 거의 같다(갱신 한 번 0.16ms 안팎으로 같았다).
 // 제목과 서브에이전트의 부모 대화는 로그에 없어서 `conversation_summaries.db` 에서 읽는다.
 import { Database } from "bun:sqlite";
+import { statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -144,13 +145,25 @@ const modelKey = (model: string): string =>
 
 const seenWindows = new Map<string, number>();
 const seenSessionWindows = new Map<string, number>();
+const WINDOW_PAYLOAD_REFRESH_MS = 15_000;
+let windowPayloadCheckedAt = 0;
 
 export function resetAgyWindowCacheForTest(): void {
   seenWindows.clear();
   seenSessionWindows.clear();
+  windowPayloadCheckedAt = 0;
 }
 
 async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
+  const cachedBySession = sessionId ? seenSessionWindows.get(sessionId) : undefined;
+  const cachedByModel = model ? seenWindows.get(modelKey(model)) : undefined;
+  const known = cachedBySession ?? cachedByModel;
+  const now = Date.now();
+  // 이미 알고 있는 세션·모델의 창 크기는 매초 payload 파일을 다시 읽지 않고 15초 주기로만 갱신한다.
+  if (known !== undefined && now - windowPayloadCheckedAt < WINDOW_PAYLOAD_REFRESH_MS) {
+    return known;
+  }
+  windowPayloadCheckedAt = now;
   const got = await agyStatusPayload();
   if (got) {
     const m = got.body.model;
@@ -648,16 +661,49 @@ function parseParentCascadeId(data: Uint8Array): string | undefined {
   return undefined;
 }
 
-function readConversationParent(sessionId: string): string | undefined {
-  const dbPath = join(root(), "conversations", `${sessionId}.db`);
-  let db: Database | undefined;
+const PARENT_MISS_TTL_MS = 5_000;
+const parentRows = new Map<string, { at: number; stamp: string; parent: string | undefined }>();
+
+function tryStatSync(path: string): { mtimeMs: number; size: number } | null {
   try {
-    db = new Database(dbPath, { readonly: true });
+    const st = statSync(path);
+    return { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return null;
+  }
+}
+
+export function readConversationParent(
+  sessionId: string,
+  now = Date.now(),
+  openDb: (path: string) => Database = (p) => new Database(p, { readonly: true }),
+): string | undefined {
+  const dbPath = join(root(), "conversations", `${sessionId}.db`);
+  const hit = parentRows.get(dbPath);
+  if (hit && hit.stamp === "" && now - hit.at < PARENT_MISS_TTL_MS) return undefined;
+  const dbSt = tryStatSync(dbPath);
+  if (!dbSt) {
+    setBounded(parentRows, dbPath, { at: now, stamp: "", parent: undefined }, ROWS_CACHE_MAX);
+    return undefined;
+  }
+  const walSt = tryStatSync(`${dbPath}-wal`);
+  const stamp = `${dbSt.mtimeMs}:${dbSt.size}|${walSt ? `${walSt.mtimeMs}:${walSt.size}` : "-"}`;
+  if (hit && hit.stamp === stamp) {
+    hit.at = now;
+    return hit.parent;
+  }
+  let db: Database | undefined;
+  let parent: string | undefined;
+  try {
+    db = openDb(dbPath);
     const refs = db.query("select data from parent_references order by idx asc limit 4").all() as { data?: Uint8Array }[];
     for (const ref of refs) {
       if (!(ref.data instanceof Uint8Array)) continue;
-      const parent = parseParentCascadeId(ref.data);
-      if (parent && parent !== sessionId) return parent;
+      const found = parseParentCascadeId(ref.data);
+      if (found && found !== sessionId) {
+        parent = found;
+        break;
+      }
     }
   } catch {
     // DB 파일이나 테이블이 없으면 무시한다.
@@ -668,11 +714,14 @@ function readConversationParent(sessionId: string): string | undefined {
       // 이미 닫힌 핸들은 무시한다.
     }
   }
-  return undefined;
+  setBounded(parentRows, dbPath, { at: now, stamp, parent }, ROWS_CACHE_MAX);
+  return parent;
 }
 
 /** DB 경로 → Orchestrator 모드 여부와 파일 스탬프. TTL 이 지나도 db/-wal 의 mtime·size 가 같으면 SQLite 를 다시 열지 않는다. */
 const ORCH_TTL_MS = 5_000;
+/** `executor_metadata` 최신 행에서 읽을 앞부분 바이트 수(표식은 앞부분에 적힌다). */
+const EXEC_META_PREFIX_BYTES = 128 * 1024;
 /** 첫 턴 진행 중 `gen_metadata` 최신 행에서 읽을 앞부분 바이트 수(표식은 수 KB 안에 적힌다). */
 const GEN_META_PREFIX_BYTES = 65_536;
 const orchRows = new Map<string, { at: number; stamp: string; orchestrator: boolean | undefined }>();
@@ -705,7 +754,9 @@ export async function readConversationOrchestrator(
   try {
     db = openDb(dbPath);
     try {
-      const row = db.query("select data from executor_metadata order by idx desc limit 1").get() as { data?: Uint8Array } | null;
+      const row = db.query("select substr(data, 1, ?) as data from executor_metadata order by idx desc limit 1").get(EXEC_META_PREFIX_BYTES) as {
+        data?: Uint8Array;
+      } | null;
       if (row?.data instanceof Uint8Array) {
         orchestrator = Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).includes("plan_execute_protocol");
       }
