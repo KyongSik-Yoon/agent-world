@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { claude, claudeReader, resolveContextWindow } from "./claude.ts";
+import { claude, claudeCwdSlug, claudeReader, countSubagents, resetClaudeDiscoverCacheForTest, resolveContextWindow } from "./claude.ts";
 import { shouldUseTypedCommand } from "../world.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
@@ -368,5 +368,103 @@ describe("shouldUseTypedCommand", () => {
     expect(shouldUseTypedCommand("/context", logAt, { text: "/context", at: "10500" })).toBe(false);
     expect(shouldUseTypedCommand("/context", logAt, { text: "/goal 끝까지 진행", at: "11000" })).toBe(true);
     expect(shouldUseTypedCommand("/context", logAt, { text: "/context", at: "16000" })).toBe(true);
+  });
+});
+
+describe("Claude subagents 재활성화 및 resolve·discover 캐시", () => {
+  const origDir = process.env.CLAUDE_CONFIG_DIR;
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    resetClaudeDiscoverCacheForTest();
+    if (origDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = origDir;
+    while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  test("20초 이상 침묵해 비활성화된 기존 서브에이전트 파일에 append 되면 디렉터리 mtime 불변 상태에서도 5초 주기로 재감지한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "aw-claude-sub-resume-"));
+    dirs.push(dir);
+    const sessionLog = join(dir, "11111111-1111-1111-1111-111111111111.jsonl");
+    const subDir = join(dir, "11111111-1111-1111-1111-111111111111", "subagents");
+    await mkdir(subDir, { recursive: true });
+
+    const recentDead = join(subDir, "agent-recent.jsonl");
+    const ancientDead = join(subDir, "agent-ancient.jsonl");
+    await writeFile(recentDead, "{}\n", "utf8");
+    await writeFile(ancientDead, "{}\n", "utf8");
+
+    const t0 = Date.now();
+    // recentDead 는 30초 전(20초 초과·30분 이내), ancientDead 는 40분 전(30분 초과).
+    const recentDate = new Date(t0 - 30_000);
+    const ancientDate = new Date(t0 - 40 * 60_000);
+    await utimes(recentDead, recentDate, recentDate);
+    await utimes(ancientDead, ancientDate, ancientDate);
+
+    const dirMtimeBefore = (await stat(subDir)).mtimeMs;
+    expect(await countSubagents(sessionLog, t0)).toBe(0);
+
+    // 기존 파일에 append — 디렉터리 mtimeMs 는 그대로지만 파일 mtimeMs 만 갱신된다.
+    await appendFile(recentDead, '{"type":"assistant"}\n', "utf8");
+    const resumedDate = new Date(t0 + 4_000);
+    await utimes(recentDead, resumedDate, resumedDate);
+    await appendFile(ancientDead, '{"type":"assistant"}\n', "utf8");
+    await utimes(ancientDead, resumedDate, resumedDate);
+    expect((await stat(subDir)).mtimeMs).toBe(dirMtimeBefore);
+
+    // 5초 재확인 주기 전에는 재-stat 하지 않는다.
+    expect(await countSubagents(sessionLog, t0 + 1_000)).toBe(0);
+    // 5초 주기 도달 시 최근 30분 내 수정 이력이 있던 recentDead 만 재활성으로 감지하고, 30분 넘게 정지했던 ancientDead 는 건너뛴다.
+    expect(await countSubagents(sessionLog, t0 + 5_000)).toBe(1);
+  });
+
+  test("claude.resolve 는 cwd slug 폴더를 최우선으로 찾고, 워크트리 등으로 어긋나면 전체 스캔으로 폴백한다", async () => {
+    const cfg = await mkdtemp(join(tmpdir(), "aw-claude-resolve-"));
+    dirs.push(cfg);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+
+    const cwd = "/home/sam/dev/my_repo.v1";
+    const s1 = "aaaaaaaa-1111-2222-3333-444444444444";
+    const s2 = "bbbbbbbb-1111-2222-3333-444444444444";
+    const slugDir = join(cfg, "projects", claudeCwdSlug(cwd));
+    const otherDir = join(cfg, "projects", "-home-sam-dev-other-worktree");
+    await mkdir(slugDir, { recursive: true });
+    await mkdir(otherDir, { recursive: true });
+    const f1 = join(slugDir, `${s1}.jsonl`);
+    const f2 = join(otherDir, `${s2}.jsonl`);
+    await writeFile(f1, "{}\n", "utf8");
+    await writeFile(f2, "{}\n", "utf8");
+
+    expect(await claude.resolve(s1, cwd)).toBe(f1);
+    expect(await claude.resolve(s2, cwd)).toBe(f2);
+    expect(await claude.resolve(s1)).toBe(f1);
+  });
+
+  test("claude.discover 는 비활성 파일 전수 스캔을 생략하면서도 새 프로젝트·새 세션 파일은 즉시 감지한다", async () => {
+    const cfg = await mkdtemp(join(tmpdir(), "aw-claude-discover-"));
+    dirs.push(cfg);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+
+    const projA = join(cfg, "projects", "-tmp-proj-a");
+    await mkdir(projA, { recursive: true });
+    const oldId = "11111111-aaaa-bbbb-cccc-000000000001";
+    const activeId = "22222222-aaaa-bbbb-cccc-000000000002";
+    const newId = "33333333-aaaa-bbbb-cccc-000000000003";
+    const oldFile = join(projA, `${oldId}.jsonl`);
+    const activeFile = join(projA, `${activeId}.jsonl`);
+    await writeFile(oldFile, "{}\n", "utf8");
+    await writeFile(activeFile, "{}\n", "utf8");
+    const past = new Date(Date.now() - 120_000);
+    await utimes(oldFile, past, past);
+
+    const since = Date.now() - 60_000;
+    const first = await claude.discover!(since);
+    expect(first.map((f) => f.sessionId)).toEqual([activeId]);
+
+    // 같은 프로젝트 폴더에 새 세션 파일 추가 → 폴더 mtime 변경으로 0지연 감지.
+    await Bun.sleep(15);
+    await writeFile(join(projA, `${newId}.jsonl`), "{}\n", "utf8");
+    const second = await claude.discover!(since);
+    expect(second.map((f) => f.sessionId).sort()).toEqual([activeId, newId]);
   });
 });

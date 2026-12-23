@@ -360,7 +360,7 @@ export class Actor {
   private syncFollowers(): void {
     const want = this.view.status === "working" ? Math.min(this.view.subagents, MAX_FOLLOWERS) : 0;
     while (this.followers.length < want) {
-      const rig = createRig(this.view.vendor, this.seed + this.followers.length * 7.3);
+      const rig = createRig(this.view.vendor, this.seed + this.followers.length * 7.3, { lite: true });
       rig.group.scale.setScalar(0.38);
       this.group.add(rig.group);
       this.followers.push({ rig, phase: this.followers.length });

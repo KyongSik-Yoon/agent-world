@@ -184,7 +184,7 @@ describe("termimages", () => {
       }
       globalThis.Image = FakeImage as unknown as typeof Image;
 
-      const makeRow = (line: string, imgId?: string, imgRow?: number, imgCols?: number) => {
+      const makeRow = (line: string, imgId?: string, imgRow?: number, imgCols?: number, key = line) => {
         const node = document.createElement("div");
         node.className = "tl";
         if (imgId) {
@@ -195,7 +195,7 @@ describe("termimages", () => {
           span.dataset.imgCols = String(imgCols ?? 2);
           node.append(span);
         }
-        return { line, node };
+        return { key, line, node };
       };
 
       const imgLine0 = `  │\x1b[38;2;31;41;59m${IMAGE_CELL}\u0305\u0305${IMAGE_CELL}\u0305\u030D\x1b[0m│`;
@@ -258,6 +258,28 @@ describe("termimages", () => {
       const scrolledRows = [makeRow(""), ...tickRows];
       mgr.sync("pane-early-exit", scrolledLines, scrolledRows, onReady);
       expect(qsCount).toBe(4);
+
+      // 6회차(#A7): 같은 row.node·row.line 이지만 앞줄 SGR 전파로 row.key 가 바뀌면 캐시 미스로 재동기화한다.
+      const sgrRows = scrolledRows.map((r, idx) => (idx === 3 ? { ...r, key: `rgb(1,2,3)||0\n${r.line}` } : r));
+      mgr.sync("pane-early-exit", scrolledLines, sgrRows, onReady);
+      expect(qsCount).toBe(5);
+      expect(rImg0.node.querySelector(".term-shot-clip")).not.toBeNull();
+      qsCount = 5;
+
+      // 7회차(#A7): patchLine 으로 row.node 내부의 .img 요소가 새 span 으로 교체되면(row.node·row.line·row.key 동일)
+      // 기존 활성 .img 가 분리됐음을 감지해 캐시 미스로 오버레이를 새 .img 위에 복원한다.
+      const replacedSpan = document.createElement("span");
+      replacedSpan.className = "img";
+      replacedSpan.dataset.imgId = "rgb(31,41,59)";
+      replacedSpan.dataset.imgRow = "0";
+      replacedSpan.dataset.imgCols = "2";
+      rImg0.node.replaceChildren(replacedSpan);
+      expect(rImg0.node.querySelector(".term-shot-clip")).toBeNull();
+      qsCount = 5;
+      mgr.sync("pane-early-exit", scrolledLines, sgrRows, onReady);
+      expect(qsCount).toBe(6);
+      expect(replacedSpan.classList.contains("has-shot")).toBe(true);
+      expect(replacedSpan.querySelector(".term-shot-clip")).not.toBeNull();
     } finally {
       document.createElement = origCreateElement;
       globalThis.fetch = origFetch;

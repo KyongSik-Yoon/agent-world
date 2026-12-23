@@ -150,8 +150,8 @@ function flushPlain(out: MutableToken[], src: string, start: number, end: number
   if (start >= 0 && end > start) pushToken(out, "", src.slice(start, end));
 }
 
-function scanCommentBlock(line: string, start: number, closeMark: string, state: HighlightState, out: MutableToken[]): number {
-  const end = line.indexOf(closeMark, start);
+function scanCommentBlock(line: string, start: number, closeMark: string, state: HighlightState, out: MutableToken[], openLen = 0): number {
+  const end = line.indexOf(closeMark, start + openLen);
   if (end < 0) {
     pushToken(out, "com", line.slice(start));
     return line.length;
@@ -187,7 +187,7 @@ function tokenizeCode(line: string, lang: "js" | "code" | "sql" | "shell", state
       flushPlain(out, line, plainStart, i);
       plainStart = -1;
       state.block = "/*";
-      i = scanCommentBlock(line, i, "*/", state, out);
+      i = scanCommentBlock(line, i, "*/", state, out, 2);
       continue;
     }
     // 문자열 리터럴 (", ', `)
@@ -295,7 +295,7 @@ function tokenizeJson(line: string, state: HighlightState): Token[] {
         flushPlain(out, line, plainStart, i);
         plainStart = -1;
         state.block = "/*";
-        i = scanCommentBlock(line, i, "*/", state, out);
+        i = scanCommentBlock(line, i, "*/", state, out, 2);
         continue;
       }
     }
@@ -366,7 +366,7 @@ function tokenizeCss(line: string, state: HighlightState): Token[] {
       plainStart = -1;
       atLineStart = false;
       state.block = "/*";
-      i = scanCommentBlock(line, i, "*/", state, out);
+      i = scanCommentBlock(line, i, "*/", state, out, 2);
       continue;
     }
     if (code === 34 || code === 39) {
@@ -437,6 +437,15 @@ function tokenizeCss(line: string, state: HighlightState): Token[] {
         continue;
       }
     }
+    // !important 키워드
+    if (code === 33 && line.startsWith("!important", i) && (i + 10 >= len || !isCssIdentPart(line.charCodeAt(i + 10)))) {
+      flushPlain(out, line, plainStart, i);
+      plainStart = -1;
+      atLineStart = false;
+      pushToken(out, "kw", "!important");
+      i += 10;
+      continue;
+    }
     if (isCssIdentStart(code)) {
       atLineStart = false;
       let j = i + 1;
@@ -446,10 +455,6 @@ function tokenizeCss(line: string, state: HighlightState): Token[] {
         flushPlain(out, line, plainStart, i);
         plainStart = -1;
         pushToken(out, "fn", word);
-      } else if (word === "!important") {
-        flushPlain(out, line, plainStart, i);
-        plainStart = -1;
-        pushToken(out, "kw", word);
       } else if (plainStart < 0) {
         plainStart = i;
       }
@@ -472,7 +477,7 @@ function tokenizeHtml(line: string, state: HighlightState): Token[] {
   while (i < len) {
     if (line.startsWith("<!--", i)) {
       state.block = "<!--";
-      i = scanCommentBlock(line, i, "-->", state, out);
+      i = scanCommentBlock(line, i, "-->", state, out, 4);
       continue;
     }
     if (line.charCodeAt(i) === 60) {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { awaitFullReply, awaitReplyFiles, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplies } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplies } from "./filepreview.ts";
 
 describe("replyCacheKey", () => {
   it("keeps short replies exact and compresses long replies to a fixed-size fingerprint", () => {
@@ -219,5 +219,33 @@ describe("awaitReplyFiles · awaitFullReply", () => {
     retryReplies();
     await settle();
     expect([drawn, got]).toEqual([1, [FULL]]);
+  });
+
+  it("에이전트·응답 전환이나 취소 시 이전 대기 루프와 visibilitychange 리스너가 즉시 정리된다", async () => {
+    const who = {};
+    // 같은 창에서 여러 에이전트·응답을 연속 전환해도 대기 중인 visibilitychange 리스너는 1개만 남는다.
+    for (let i = 0; i < 12; i += 1) {
+      awaitReplyFiles(who, `a-${i}`, `\`web/f${i}.ts\` 수정`, () => true, () => (drawn += 1));
+      await settle();
+      expect(page.watchers.size).toBe(1);
+    }
+
+    // 창 닫기·전환 취소 호출 시 리스너가 즉시 0이 되고 시간이 지나도 재시도하지 않는다.
+    const beforeCancel = asked;
+    cancelReplyAwait(who);
+    await settle();
+    expect(page.watchers.size).toBe(0);
+    await pass(120_000);
+    expect(asked).toBe(beforeCancel);
+
+    // 화면이 가려진(hidden) 상태에서 still() 이 false 가 되면 깨울 때 누수 없이 종료된다.
+    let alive = true;
+    awaitReplyFiles(who, "a-hidden", "`web/h.ts` 수정", () => alive, () => (drawn += 1));
+    await settle();
+    expect(page.watchers.size).toBe(1);
+    page.turn("hidden");
+    alive = false;
+    await pass(3_000);
+    expect(page.watchers.size).toBe(0);
   });
 });

@@ -9,11 +9,11 @@ import { homedir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 
 import { isRecord } from "./summary.ts";
+import { markedLines } from "./tail.ts";
 
 /** 이보다 큰 파일은 플랜으로 보지 않는다 — 이 길은 휴대폰에서도 닿는다. */
 const MAX_PLAN_BYTES = 512 * 1024;
-const MARK = '"planFilePath"';
-const SCAN_CHUNK = 1024 * 1024;
+const PLAN_MARK = Buffer.from('"planFilePath"');
 
 function plansDir(): string {
   return resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "plans");
@@ -60,31 +60,11 @@ export async function planPathIn(logPath: string): Promise<string | undefined> {
     return undefined;
   }
   try {
-    let pos = (await file.stat()).size;
-    /** 앞 덩어리에서 줄 머리가 잘린 채 넘어온 조각. */
-    let carry: Buffer = Buffer.alloc(0);
-    while (pos > 0) {
-      const start = Math.max(0, pos - SCAN_CHUNK);
-      const chunk = Buffer.alloc(pos - start);
-      await file.read(chunk, 0, chunk.length, start);
-      const buf = carry.length ? Buffer.concat([chunk, carry]) : chunk;
-      pos = start;
-      // 덩어리의 첫 줄은 앞이 잘렸을 수 있다 — 파일 머리에 닿기 전에는 다음 덩어리에 붙여 본다.
-      const head = start === 0 ? 0 : buf.indexOf(10) + 1;
-      if (head === 0 && start > 0) {
-        carry = buf;
-        continue;
-      }
-      for (let end = buf.length; end > head; ) {
-        const at = buf.lastIndexOf(MARK, end);
-        if (at < head) break;
-        const from = buf.lastIndexOf(10, at) + 1;
-        const to = buf.indexOf(10, at);
-        const found = planPathOf(buf.toString("utf8", from, to < 0 ? buf.length : to));
-        if (found !== undefined) return found ?? undefined;
-        end = from - 1;
-      }
-      carry = buf.subarray(0, head);
+    const size = (await file.stat()).size;
+    // markedLines 는 Buffer[] 누적 + 16MB carry 상한을 적용해 초대형 줄에서도 O(N²) 복사를 피한다.
+    for await (const { line } of markedLines(file, 0, size, [PLAN_MARK], true)) {
+      const found = planPathOf(line);
+      if (found !== undefined) return found ?? undefined;
     }
     return undefined;
   } catch {

@@ -6,6 +6,7 @@ import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
+import { codeBoxes } from "../shared/code-box.ts";
 import type { DiffView, MrAnswer } from "../shared/diff.ts";
 import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
@@ -23,12 +24,11 @@ import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSn
 import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
-import { type ReadDiff, type Reading, readDiff, readDiffFile, readMr, readReviewMr } from "./diff.ts";
-import { deskLookIn, docMtime, findDoc, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
-import { findMrMark } from "./mr-mark.ts";
-import { findSlices, settleSlices } from "./slices.ts";
+import { type ReadDiff, type ReadDiffOptions, type Reading, readDiff, readDiffFile, readMr, readReviewMr } from "./diff.ts";
+import { deskLookIn, docMtime, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
+import { findMrAndSlices, settleSlices } from "./slices.ts";
 import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyDiff, type ReplyFileContext } from "./reply-files.ts";
-import { findReview, readReview } from "./review.ts";
+import { findReviewAndDoc, readReview } from "./review.ts";
 import { type AgyPick, applyAgyModel, isAgyDefault } from "./agymodel.ts";
 import { AgyModelStore, ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { agyLabelOf, agyPickFromLog, defaultModel, splitAgyModel } from "./models.ts";
@@ -165,6 +165,19 @@ const UNKNOWN_SESSION_HOLD_MS = 10_000;
 
 /** 스냅샷 사이가 이보다 벌어지면 "지켜보던 중"이 아니었다고 본다. */
 const WATCH_GAP_MS = 5_000;
+/** `world.has()` 가 최근 스냅샷의 존재 여부를 herdr 재조회 없이 신뢰하는 짧은 시간 창. */
+const RECENT_SNAP_TTL_MS = 1_500;
+
+/** 응답 본문의 비-diff 번호 코드 상자에서 추가 줄 판별이 필요한 파일명(basename) 집합을 뽑는다. */
+function codeBoxFileNames(reply: string): Set<string> {
+  const names = new Set<string>();
+  for (const { box } of codeBoxes(reply)) {
+    if (box.patch || box.nums === 0 || box.rows.some((r) => r.k === "add" || r.k === "del")) continue;
+    if (box.file) names.add(box.file.name);
+    for (const row of box.rows) if (row.k === "file" && row.file) names.add(row.file.name);
+  }
+  return names;
+}
 
 const STATUSES = new Set<AgentStatus>(["working", "blocked", "done", "idle", "unknown"]);
 
@@ -339,6 +352,14 @@ export class World {
   private discovering = false;
   /** 직전 스냅샷을 다 만든 시각. */
   private builtAt = 0;
+  /** 최근 herdr 스냅샷의 대상 id 집합(`has()` 에서 매 요청마다 herdr IPC 를 재호출하지 않기 위한 짧은 캐시). */
+  private recentHerdr?: {
+    at: number;
+    workspaces: Set<string>;
+    tabs: Set<string>;
+    panes: Set<string>;
+    agents: Set<string>;
+  };
   /** 이번 스냅샷에서 읽은 로그들 — 끝나면 나머지는 놓아준다. */
   private used = new Set<string>();
   private readonly seen = new SeenStore();
@@ -407,7 +428,7 @@ export class World {
   }
 
   /** eager: 못 찾은 로그를 기다리지 않고 지금 다시 찾는다 — 새 세션의 로그는 첫 지시가 적힐 때 생긴다. */
-  private async track(harness: Harness, sessionId: string, knownPath?: string, eager = false): Promise<Tracked | undefined> {
+  private async track(harness: Harness, sessionId: string, knownPath?: string, eager = false, cwd?: string): Promise<Tracked | undefined> {
     const key = `${harness.vendor}:${sessionId}`;
     this.used.add(key);
     let entry = this.tracked.get(key);
@@ -416,7 +437,7 @@ export class World {
       const retryMs = eager ? EAGER_RESOLVE_RETRY_MS : RESOLVE_RETRY_MS;
       const missedAt = this.unresolved.get(key);
       if (!knownPath && missedAt !== undefined && Date.now() - missedAt < retryMs) return undefined;
-      const path = knownPath ?? (await harness.resolve(sessionId));
+      const path = knownPath ?? (await harness.resolve(sessionId, cwd));
       if (!path) {
         this.unresolved.set(key, Date.now());
         return undefined;
@@ -432,7 +453,7 @@ export class World {
       if (entry.tail.gone) {
         const missedAt = this.unresolved.get(key);
         if (missedAt === undefined || Date.now() - missedAt >= RESOLVE_RETRY_MS) {
-          const path = await harness.resolve(sessionId);
+          const path = await harness.resolve(sessionId, cwd);
           if (path && path !== entry.path) {
             this.unresolved.delete(key);
             entry = { harness, path, tail: new TailedLog(path, harness.reader) };
@@ -441,21 +462,23 @@ export class World {
           } else this.unresolved.set(key, Date.now());
         }
       }
-      // 다시 띄운 서버의 꼬리 창은 마지막 지시까지만 읽는다 — 그 앞에 남은 리뷰 보고를 한 번 찾아 이어 붙인다.
+      // 다시 띄운 서버의 꼬리 창은 마지막 지시까지만 읽는다 — Claude 는 리뷰 보고와 문서를 단일 8MB 패스로 함께 찾는다.
       const tail = entry.tail;
-      if (harness.vendor === "claude" && entry.reviewScan !== tail.loads) {
+      if (harness.vendor === "claude") {
+        const needReview = entry.reviewScan !== tail.loads && !tail.state.review && tail.start > 0;
+        const needDoc = entry.docScan !== tail.loads && !tail.state.doc && tail.start > 0;
         entry.reviewScan = tail.loads;
-        if (!tail.state.review && tail.start > 0) {
-          const found = await findReview(entry.path, tail.start, harness.reader);
-          // 찾는 사이에 꼬리 창에 새 보고가 들어왔으면 그것이 더 새것이다.
-          if (found && !tail.state.review) tail.state.review = found;
+        entry.docScan = tail.loads;
+        if (needReview || needDoc) {
+          const found = await findReviewAndDoc(entry.path, tail.start, harness.reader, { review: needReview, doc: needDoc });
+          // 찾는 사이에 꼬리 창에 새 보고·문서가 들어왔으면 그것이 더 새것이다.
+          if (found.review && !tail.state.review) tail.state.review = found.review;
+          if (found.doc && !tail.state.doc) tail.state.doc = found.doc;
         }
-      }
-      // 앞 턴에 desk-look 이 띄운 문서나 Sakana 가 쓴 문서도 같다.
-      if ((harness.vendor === "claude" || harness.vendor === "sakana") && entry.docScan !== tail.loads) {
+      } else if (harness.vendor === "sakana" && entry.docScan !== tail.loads) {
         entry.docScan = tail.loads;
         if (!tail.state.doc && tail.start > 0) {
-          const found = harness.vendor === "sakana" ? await findSakanaDoc(entry.path, tail.start) : await findDoc(entry.path, tail.start);
+          const found = await findSakanaDoc(entry.path, tail.start);
           if (found && !tail.state.doc) tail.state.doc = found;
         }
       }
@@ -501,7 +524,7 @@ export class World {
     followContinued = true,
   ): Promise<LogSummary | undefined> {
     let activeId = sessionId;
-    let entry = await this.track(harness, activeId, knownPath, eager);
+    let entry = await this.track(harness, activeId, knownPath, eager, view.cwd);
     if (!entry) return undefined;
     // 세션이 백그라운드 전환 등으로 새 세션 id 로 이어졌으면(Claude 의 continued-in) 체인을 끝까지 따라가 최신 로그를 읽는다.
     if (followContinued) {
@@ -510,7 +533,7 @@ export class World {
         const nextId = entry.tail.state.continuedIn;
         if (visited.has(nextId)) break;
         visited.add(nextId);
-        const next = await this.track(harness, nextId, undefined, true);
+        const next = await this.track(harness, nextId, undefined, true, view.cwd);
         if (!next) break;
         entry = next;
         activeId = nextId;
@@ -1077,6 +1100,16 @@ export class World {
     return inRepo;
   }
 
+  private recordHerdr(snap: HerdrSnapshot): void {
+    this.recentHerdr = {
+      at: Date.now(),
+      workspaces: new Set(snap.workspaces.map((w) => w.workspace_id)),
+      tabs: new Set(snap.tabs.map((t) => t.tab_id)),
+      panes: new Set(snap.panes.map((p) => p.pane_id)),
+      agents: new Set(snap.agents.filter((p) => p.agent).map((p) => p.pane_id)),
+    };
+  }
+
   private async build(active: boolean): Promise<WorldSnapshot> {
     this.used = new Set();
     await Promise.all([this.seen.load(), this.names.load(), this.closed.load(), this.twins.load(), this.agyModels.load(), this.shellAgents.load()]);
@@ -1084,7 +1117,9 @@ export class World {
     let herdrError: Text | undefined;
     try {
       snap = await herdrSnapshot();
+      this.recordHerdr(snap);
     } catch (e) {
+      this.recentHerdr = undefined;
       herdrError = e instanceof HerdrError ? e.text : asText((e as Error).message);
     }
 
@@ -1471,15 +1506,24 @@ export class World {
 
   /**
    * 지금 herdr 에 있는 대상인지 — 조작 요청은 실제로 있는 것에만 보낸다.
-   * herdr 에 묻지 못했으면 HerdrError 를 던진다. "없다"로 답하면 화면이 멀쩡한 pane 을 닫힌 것으로 안다.
+   * 최근 스냅샷(1.5초 이내)에 대상이 이미 존재하면 herdr 재조회 없이 즉시 true 를 돌려주고,
+   * 없거나 오래됐으면 herdrSnapshot() 으로 재확인한다. herdr 에 묻지 못했으면 HerdrError 를 던진다.
    */
   async has(kind: Kind, id: string): Promise<boolean> {
     if (!id) return false;
+    const recent = this.recentHerdr;
+    if (recent && Date.now() - recent.at < RECENT_SNAP_TTL_MS) {
+      if (kind === "workspace" && recent.workspaces.has(id)) return true;
+      if (kind === "tab" && recent.tabs.has(id)) return true;
+      if (kind === "agent" && (recent.agents.has(id) || (recent.panes.has(id) && this.shellAgents.has(id)))) return true;
+      if (kind === "pane" && recent.panes.has(id)) return true;
+    }
     const snap = await herdrSnapshot();
-    if (kind === "workspace") return snap.workspaces.some((w) => w.workspace_id === id);
-    if (kind === "tab") return snap.tabs.some((t) => t.tab_id === id);
-    if (kind === "agent") return snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && this.shellAgents.has(id));
-    return snap.panes.some((p) => p.pane_id === id);
+    this.recordHerdr(snap);
+    if (kind === "workspace") return this.recentHerdr!.workspaces.has(id);
+    if (kind === "tab") return this.recentHerdr!.tabs.has(id);
+    if (kind === "agent") return this.recentHerdr!.agents.has(id) || (this.recentHerdr!.panes.has(id) && this.shellAgents.has(id));
+    return this.recentHerdr!.panes.has(id);
   }
 
   /** 플랜 승인 카드가 뜬 pane 의 플랜 파일이 고쳐진 시각. 파일을 찾지 못했으면 undefined. */
@@ -1488,7 +1532,7 @@ export class World {
     const key = `${session}|${card.since}`;
     let found = this.plans.get(paneId);
     if (found?.card !== key) {
-      const log = session ? await claude.resolve(session) : null;
+      const log = session ? await claude.resolve(session, this.replyFileContexts.get(paneId)?.cwd) : null;
       found = { card: key, since: card.since, path: log ? await planPathIn(log) : undefined };
       this.plans.set(paneId, found);
     }
@@ -1511,7 +1555,7 @@ export class World {
   async revisePlan(paneId: string, card: number, text: string): Promise<{ log?: string; from: number } | false> {
     const now = (await this.asking.check()).get(paneId);
     if (!now?.plan || now.since !== card) return false;
-    const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
+    const log = now.sessionId ? ((await claude.resolve(now.sessionId, this.replyFileContexts.get(paneId)?.cwd)) ?? undefined) : undefined;
     const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
     await answerCard(now, { kind: "revise", text });
     return { log, from };
@@ -1546,7 +1590,7 @@ export class World {
   async answerAsk(paneId: string, card: number, answers: Record<string, string>): Promise<{ kind: "claude" | "agy"; log?: string; from: number } | false> {
     const now = (await this.asking.check()).get(paneId);
     if (now?.questions && now.since === card) {
-      const log = now.sessionId ? ((await claude.resolve(now.sessionId)) ?? undefined) : undefined;
+      const log = now.sessionId ? ((await claude.resolve(now.sessionId, this.replyFileContexts.get(paneId)?.cwd)) ?? undefined) : undefined;
       const from = log ? await stat(log).then((s) => s.size, () => 0) : 0;
       await answerCard(now, { kind: "answer", answers });
       return { kind: "claude", log, from };
@@ -1609,7 +1653,7 @@ export class World {
    */
   private readonly diffs = new Map<string, { own?: ReplyDiff & { branch?: string }; mr?: ReplyDiff & { branch?: string } }>();
 
-  /** 이 세션이 읽고 있는 MR 과 그것을 나눈 덩어리. 다시 띄운 서버의 꼬리 창에 없으면 로그를 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
+  /** 이 세션이 읽고 있는 MR 과 그것을 나눈 덩어리. 다시 띄운 서버의 꼬리 창에 없으면 로그를 단일 패스로 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
   private async readingOf(agentId: string): Promise<Reading | undefined> {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
@@ -1619,12 +1663,26 @@ export class World {
     if (start > 0 && entry.mrScan !== tail.loads) {
       entry.mrScan = tail.loads;
       const { reader } = entry.harness;
-      const [mark, slices] = await Promise.all([
-        state.mr ? undefined : findMrMark(entry.path, start, reader, state.mrSeen).catch(() => undefined),
-        state.slices ? undefined : findSlices(entry.path, start, reader).catch(() => undefined),
-      ]);
-      if (mark) state[mark.glance ? "mrSeen" : "mr"] ??= mark;
-      state.slices ??= slices;
+      const needMr = !state.mr;
+      const needSlices = !state.slices;
+      const needSettle = Boolean(state.slices && state.slices.mr === undefined);
+      if (needMr || needSlices || needSettle) {
+        const found = await findMrAndSlices(entry.path, start, reader, {
+          wantMr: needMr,
+          wantSlices: needSlices,
+          after: state.mrSeen,
+          wantSettle: needSettle,
+          settleAfter: needSettle ? state.slices!.seen : undefined,
+        }).catch(() => undefined);
+        if (found) {
+          if (found.mark) state[found.mark.glance ? "mrSeen" : "mr"] ??= found.mark;
+          if (found.slices) state.slices ??= found.slices;
+          if (needSettle && state.slices && state.slices.mr === undefined) {
+            const mr = found.settledMr;
+            state.slices.mr = (mr && !mr.glance ? mr : (state.slices.seen ?? mr))?.id ?? null;
+          }
+        }
+      }
     }
     if (state.slices) await settleSlices(state.slices, entry.path, start, entry.harness.reader).catch(() => {});
     const { mr, mrSeen, editedAt, slices } = state;
@@ -1636,15 +1694,19 @@ export class World {
   }
 
   /** pick: 화면이 고른 변경(diff.ts readDiff). */
-  private async diffOf(agentId: string, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
+  private async diffOf(agentId: string, pick?: number, fresh = false, opts?: ReadDiffOptions): Promise<ReadDiff | undefined> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    const read = cwd ? await readDiff(cwd, await this.readingOf(agentId), pick, fresh) : undefined;
+    const reading = cwd ? await this.readingOf(agentId) : undefined;
+    const read = cwd ? await readDiff(cwd, reading, pick, fresh, opts) : undefined;
     if (!read) return undefined;
     const { root, rev, view } = read;
     const review = view.review?.shown ? view.review : undefined;
     // 줄까지 들고 있지는 않는다 — 어느 파일이 들었는지만 있으면 된다.
+    // 경량 모드에서 MR 원격 API 조회를 생략해 review 를 놓친 경우 기존 MR 슬롯을 덮어쓰지 않도록 own 만 갱신한다.
     const kept = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
-    this.diffs.set(agentId, { ...this.diffs.get(agentId), [review ? "mr" : "own"]: kept });
+    if (!opts?.light || !reading?.mark || review) {
+      this.diffs.set(agentId, { ...this.diffs.get(agentId), [review ? "mr" : "own"]: kept });
+    }
     return read;
   }
 
@@ -1708,9 +1770,15 @@ export class World {
   /** 마지막 응답에 언급된 파일 가운데 읽을 수 있거나 이 에이전트의 변경에 든 것과, 옮겨 적은 코드에서 그 변경이 더한 줄. */
   async replyFiles(agentId: string): Promise<ReplyFiles> {
     const ctx = await this.replyFileContext(agentId);
-    if (!ctx?.lastReply || extractReplyFiles(ctx.lastReply).length === 0) return { files: [] };
-    // 변경을 읽지 못해도(깨진 저장소) 파일은 찾는다.
-    const read = await this.diffOf(agentId).catch(() => undefined);
+    if (!ctx?.lastReply) return { files: [] };
+    const refs = extractReplyFiles(ctx.lastReply);
+    if (refs.length === 0) return { files: [] };
+    const hunkNames = codeBoxFileNames(ctx.lastReply);
+    const mentionedNames = new Set(refs.map((r) => r.name));
+    // 변경을 읽지 못해도(깨진 저장소) 파일은 찾는다. 해시·미언급 untracked 본문·원격 MR API 를 생략하는 경량 경로를 쓴다.
+    const read = await this.diffOf(agentId, undefined, false, {
+      light: { needHunks: hunkNames.size > 0, untrackedNames: hunkNames, mentionedNames },
+    }).catch(() => undefined);
     const review = read?.view.review?.shown ? read.view.review : undefined;
     return listReplyFiles({ ...ctx, ...(read ? { diff: { root: read.root, rev: read.rev, files: read.view.files, ...(review ? { review } : {}) } } : {}) });
   }
@@ -1796,7 +1864,7 @@ export class World {
     const snap = await herdrSnapshot().catch(() => undefined);
     const pane = snap?.agents.find((p) => p.pane_id === paneId);
     const sessionId = pane?.agent_session?.agent === "claude" ? pane.agent_session.value : undefined;
-    return sessionId ? ((await claude.resolve(sessionId)) ?? undefined) : undefined;
+    return sessionId ? ((await claude.resolve(sessionId, pane?.cwd)) ?? undefined) : undefined;
   }
 
   hasPane(paneId: string): Promise<boolean> {

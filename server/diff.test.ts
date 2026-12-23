@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, u
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr, resetDiffCacheForTest } from "./diff.ts";
+import { listReplyFiles } from "./reply-files.ts";
 
 describe("parseDiff", () => {
   test("토막의 줄 수로 끝을 세어, 본문에 적힌 diff 머리에 속지 않는다", () => {
@@ -464,6 +465,167 @@ describe("readDiff", () => {
     const freshRes = await readDiff(cdir, undefined, undefined, true);
     expect(freshRes).not.toBe(r1);
     expect(freshRes?.view.files.length).toBe(21);
+  });
+
+  test("세대 보호: fresh=true 가 먼저 완료된 뒤 느린 fresh=false 요청이 늦게 끝나도 캐시를 옛 결과로 덮어쓰지 않는다", async () => {
+    const rdir = join(dir, "race-repo");
+    const binDir = join(dir, "race-bin");
+    const realGit = Bun.which("git")!;
+    mkdirSync(rdir);
+    mkdirSync(binDir);
+    at(rdir, "init", "-q", "-b", "main");
+    put(rdir, "a.ts", "v1\n");
+    writeFileSync(join(rdir, "a.ts"), "v2\n");
+
+    const marker = join(binDir, "slow-once");
+    writeFileSync(marker, "1");
+    // 첫 번째 `git diff` 만 잠시 지연시켜, fresh=false 가 뒤늦게 끝나고 fresh=true 가 먼저 끝나게 유도한다.
+    const wrapper = join(binDir, "git");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "diff" ] && [ -f '${marker}' ]; then
+    rm -f '${marker}'
+    sleep 0.25
+    break
+  fi
+done
+exec '${realGit}' "$@"
+`,
+    );
+    chmodSync(wrapper, 0o755);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath}`;
+    try {
+      resetDiffCacheForTest();
+      const slowOld = readDiff(rdir, undefined, undefined, false);
+      // 첫 번째 요청이 지연 중인 동안 새 파일을 추가하고 fresh=true 로 즉시 조회한다.
+      await Bun.sleep(40);
+      writeFileSync(join(rdir, "fresh-only.ts"), "added\n");
+      const fastFresh = await readDiff(rdir, undefined, undefined, true);
+      expect(fastFresh?.view.files.map((f) => f.path)).toEqual(["a.ts", "fresh-only.ts"]);
+
+      // 느린 첫 번째 요청이 끝난 뒤에도 캐시에는 최신 fresh=true 결과가 유지돼야 한다.
+      await slowOld;
+      const afterBoth = await readDiff(rdir, undefined, undefined, false);
+      expect(afterBoth).toBe(fastFresh);
+      expect(afterBoth?.view.files.map((f) => f.path)).toEqual(["a.ts", "fresh-only.ts"]);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  test("repoAt 정적 캐시와 .git/HEAD 직접 읽기 및 readReviewMr 의 fresh 전달이 일관되게 동작한다", async () => {
+    const sdir = join(dir, "static-repo");
+    const binDir = join(dir, "static-bin");
+    const logFile = join(dir, "static-git.log");
+    const realGit = Bun.which("git")!;
+    mkdirSync(sdir);
+    mkdirSync(binDir);
+    at(sdir, "init", "-q", "-b", "main");
+    put(sdir, "base.ts", "0\n");
+    at(sdir, "checkout", "-qb", "feat/one");
+    put(sdir, "one.ts", "1\n");
+
+    const wrapper = join(binDir, "git");
+    writeFileSync(wrapper, `#!/bin/sh\necho "$*" >> '${logFile}'\nexec '${realGit}' "$@"\n`);
+    chmodSync(wrapper, 0o755);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath}`;
+    try {
+      resetDiffCacheForTest(true);
+      const first = await readDiff(sdir);
+      expect(first?.view.branch).toBe("feat/one");
+
+      // 브랜치를 전환한 뒤 다른 pick 으로 호출하면 repoStaticCache(45초)는 재사용하고 .git/HEAD 에서 새 브랜치를 즉시 읽는다.
+      writeFileSync(logFile, "");
+      at(sdir, "checkout", "-qb", "feat/two");
+      const second = await readDiff(sdir, undefined, 0, false);
+      expect(second?.view.branch).toBe("feat/two");
+      const logged = readFileSync(logFile, "utf8");
+      expect(logged).not.toContain("rev-parse --show-toplevel");
+      expect(logged).not.toContain("symbolic-ref --short -q HEAD");
+      // baseOf 는 존재하는 ref 만 추려 merge-base 를 1회만 호출한다.
+      const mergeBases = logged.split("\n").filter((l) => l.includes("merge-base"));
+      expect(mergeBases.length).toBe(1);
+
+      // 원격이 나중에 추가돼도 readReviewMr(..., fresh=true) 는 repoAt(cwd, true) 를 호출해 새 원격을 반영한다.
+      expect(await readReviewMr(sdir, 99, false)).toEqual({ why: "none" });
+      at(sdir, "remote", "add", "origin", "https://gitlab.example.com/team/app.git");
+      const refreshed = await readReviewMr(sdir, 99, true);
+      // 원격이 감지되면 none 이 아니라 glab 조회 결과(failed 또는 tool)가 나온다.
+      expect(refreshed.why).not.toBe("none");
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  test("readDiff 경량 경로(light)는 해시·미언급 untracked 본문을 생략하면서 listReplyFiles 결과를 전체 경로와 100% 일치시킨다", async () => {
+    const ldir = join(dir, "light-repo");
+    mkdirSync(ldir);
+    at(ldir, "init", "-q", "-b", "main");
+    put(ldir, "tracked.ts", "one\ntwo\nthree\n");
+    writeFileSync(join(ldir, "tracked.ts"), "one\nTWO\nthree\nfour\n");
+    writeFileSync(join(ldir, "mentioned-new.ts"), "alpha\nbeta\n");
+    for (let i = 0; i < 30; i += 1) {
+      writeFileSync(join(ldir, `unmentioned-${i}.txt`), `body-${i}\n`.repeat(50));
+    }
+
+    const replyWithCode = [
+      "수정한 파일: `tracked.ts`, `mentioned-new.ts`",
+      "",
+      "```ts",
+      "// tracked.ts",
+      "1  one",
+      "2  TWO",
+      "3  three",
+      "4  four",
+      "```",
+      "",
+      "```ts",
+      "// mentioned-new.ts",
+      "1  alpha",
+      "2  beta",
+      "```",
+    ].join("\n");
+
+    const replyPlain = "확인할 파일: `tracked.ts`, `mentioned-new.ts`";
+
+    resetDiffCacheForTest();
+    const lightWithHunks = (await readDiff(ldir, undefined, undefined, true, {
+      light: {
+        needHunks: true,
+        untrackedNames: new Set(["tracked.ts", "mentioned-new.ts"]),
+        mentionedNames: new Set(["tracked.ts", "mentioned-new.ts"]),
+      },
+    }))!;
+    const lightNoHunks = (await readDiff(ldir, undefined, undefined, true, {
+      light: {
+        needHunks: false,
+        mentionedNames: new Set(["tracked.ts", "mentioned-new.ts"]),
+      },
+    }))!;
+    const full = (await readDiff(ldir, undefined, undefined, true))!;
+
+    // 경량 경로는 해시·sig 와 미언급 untracked 본문을 생략한다.
+    expect(lightWithHunks.view.sig).toBe("");
+    expect(lightWithHunks.view.files.every((f) => f.hash === "" && f.sha1 === "" && f.sha256 === "")).toBe(true);
+    expect(lightWithHunks.view.files.find((f) => f.path === "unmentioned-0.txt")?.hunks).toEqual([]);
+    expect(lightWithHunks.view.files.find((f) => f.path === "mentioned-new.ts")?.hunks.length).toBeGreaterThan(0);
+    expect(lightNoHunks.view.files.every((f) => f.hunks.length === 0)).toBe(true);
+
+    // listReplyFiles 결과는 코드 상자 추가 줄 표시까지 전체 경로와 100% 일치한다.
+    const fullCodeList = await listReplyFiles({ cwd: ldir, lastReply: replyWithCode, diff: { root: full.root, rev: full.rev, files: full.view.files } });
+    const lightCodeList = await listReplyFiles({ cwd: ldir, lastReply: replyWithCode, diff: { root: lightWithHunks.root, rev: lightWithHunks.rev, files: lightWithHunks.view.files } });
+    expect(lightCodeList).toEqual(fullCodeList);
+    expect(lightCodeList.added).toEqual([6, 8, 13, 14]);
+
+    const fullPlainList = await listReplyFiles({ cwd: ldir, lastReply: replyPlain, diff: { root: full.root, rev: full.rev, files: full.view.files } });
+    const lightPlainList = await listReplyFiles({ cwd: ldir, lastReply: replyPlain, diff: { root: lightNoHunks.root, rev: lightNoHunks.rev, files: lightNoHunks.view.files } });
+    expect(lightPlainList).toEqual(fullPlainList);
   });
 
   test("git 저장소가 아니면 없다", async () => {

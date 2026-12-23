@@ -9,16 +9,19 @@ import { lang, t } from "./i18n.ts";
 import { bindSearchInput } from "./search.ts";
 import { UsageChip } from "./usage.ts";
 
-function matches(a: AgentView, query: string): boolean {
-  if (!query) return true;
+function matches(a: AgentView, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true;
   const hay = [a.title, a.workspaceLabel, a.vendor, a.model, a.orchestrator ? "orchestrator" : "", a.cwd, a.branch, a.paneLabel, a.tabLabel, brandFor(a.vendor).name]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .every((word) => hay.includes(word));
+  for (let i = 0; i < tokens.length; i += 1) if (!hay.includes(tokens[i]!)) return false;
+  return true;
+}
+
+function splitQuery(query: string): string[] {
+  const trimmed = query.trim().toLowerCase();
+  return trimmed ? trimmed.split(/\s+/) : [];
 }
 
 /**
@@ -190,6 +193,10 @@ export class Hud {
   private hoveredId: string | null = null;
   private statusFilter: AgentStatus | null = null;
   private query = "";
+  private queryTokens: string[] = [];
+  private rosterSig = "";
+  private rosterShown = new Set<string>();
+  private readonly matchCache = new WeakMap<AgentView, { query: string; hit: boolean }>();
   private readonly rows = new Map<string, RowEntry>();
   private readonly groupHeads = new Map<AgentStatus, { el: HTMLDivElement; label: Text }>();
   private readonly chips = document.getElementById("chips")!;
@@ -214,6 +221,7 @@ export class Hud {
     }, document.getElementById("stage") ?? undefined);
     this.searchSync = bindSearchInput(this.search, this.searchClear, (query, fromEvent) => {
       this.query = query;
+      this.queryTokens = splitQuery(query);
       this.applyFilter();
       if (fromEvent && this.snapshot) this.renderRoster();
     });
@@ -315,9 +323,18 @@ export class Hud {
     this.search.select();
   }
 
+  private matchesCached(a: AgentView): boolean {
+    if (this.queryTokens.length === 0) return true;
+    const hit = this.matchCache.get(a);
+    if (hit && hit.query === this.query) return hit.hit;
+    const ok = matches(a, this.queryTokens);
+    this.matchCache.set(a, { query: this.query, hit: ok });
+    return ok;
+  }
+
   private pass(a: AgentView): boolean {
     const bucket = a.status === "unknown" ? "idle" : a.status;
-    return (!this.statusFilter || bucket === this.statusFilter) && matches(a, this.query);
+    return (!this.statusFilter || bucket === this.statusFilter) && this.matchesCached(a);
   }
 
   private applyFilter(): void {
@@ -341,10 +358,9 @@ export class Hud {
   private render(): void {
     if (!this.snapshot) return;
     this.searchSync.sync(false);
-    this.renderChips();
+    const waiting = this.renderChips();
     this.renderRoster();
     this.panel.render(this.snapshot, this.selectedId);
-    const waiting = this.attention().length;
     const waitingText = String(waiting);
     if (this.nextCount.textContent !== waitingText) this.nextCount.textContent = waitingText;
     const hot = String(waiting > 0);
@@ -365,7 +381,7 @@ export class Hud {
     if (this.snapshot) this.render();
   }
 
-  private renderChips(): void {
+  private renderChips(): number {
     const agents = this.snapshot!.agents;
     const order: AgentStatus[] = ["blocked", "done", "working", "idle"];
     if (this.chipEls.size === 0) {
@@ -382,8 +398,20 @@ export class Hud {
         this.chips.append(chip);
       }
     }
+    let blocked = 0;
+    let done = 0;
+    let working = 0;
+    let idle = 0;
+    for (let i = 0; i < agents.length; i += 1) {
+      const s = agents[i]!.status;
+      if (s === "blocked") blocked += 1;
+      else if (s === "done") done += 1;
+      else if (s === "working") working += 1;
+      else idle += 1;
+    }
+    const counts: Record<"blocked" | "done" | "working" | "idle", number> = { blocked, done, working, idle };
     for (const [status, { chip, count }] of this.chipEls) {
-      const n = agents.filter((a) => (a.status === "unknown" ? "idle" : a.status) === status).length;
+      const n = counts[status as keyof typeof counts];
       const nText = String(n);
       if (count.textContent !== nText) count.textContent = nText;
       const pressed = String(this.statusFilter === status);
@@ -391,6 +419,7 @@ export class Hud {
       const zero = String(n === 0);
       if (chip.dataset.zero !== zero) chip.dataset.zero = zero;
     }
+    return blocked + done;
   }
 
   /** 목록에 지금 보이는 줄의 순서(위에서 아래로). Alt+숫자가 이 순서로 고른다. */
@@ -410,7 +439,25 @@ export class Hud {
   }
 
   private renderRoster(): void {
-    const all = this.snapshot!.agents;
+    const snap = this.snapshot!;
+    const all = snap.agents;
+    const hasQuery = this.queryTokens.length > 0;
+    // 에이전트 상태·정렬 키·필터·검색어 시그니처가 직전과 같으면 전체 재필터·재정렬·DOM 비교를 건너뛰고 개별 행 내용만 갱신한다.
+    let sig = `${this.statusFilter ?? ""}\0${this.query}\0${all.length === 0 ? `${snap.herdr ? 1 : 0}:${snap.control ? 1 : 0}:${snap.herdrError?.[lang] ?? ""}` : ""}`;
+    for (let i = 0; i < all.length; i += 1) {
+      const a = all[i]!;
+      const sortKey = a.status === "working" ? a.workspaceNumber : a.statusSince;
+      sig += `\x01${a.id}:${a.status}:${sortKey}${hasQuery ? (this.matchesCached(a) ? ":1" : ":0") : ""}`;
+    }
+    if (sig === this.rosterSig) {
+      for (let i = 0; i < all.length; i += 1) {
+        const a = all[i]!;
+        if (this.rosterShown.has(a.id)) this.row(a);
+      }
+      return;
+    }
+    this.rosterSig = sig;
+
     const agents = all.filter((a) => this.pass(a));
     const children: Node[] = [];
     const shown = new Set<string>();
@@ -435,6 +482,7 @@ export class Hud {
         children.push(this.row(a));
       }
     }
+    this.rosterShown = shown;
     this.rosterOrder = [...shown];
     // 스냅샷에서 실제로 사라진 에이전트만 폐기하고, 상태·검색 필터로 일시 숨겨진 행은 유지해 토글 시 타일 재생성을 막는다.
     const alive = new Set(all.map((a) => a.id));
@@ -448,7 +496,6 @@ export class Hud {
       }
     }
     if (children.length === 0) {
-      const snap = this.snapshot!;
       // 처음 띄운 사람이 가장 먼저 보는 글이다 — 왜 비었고 무엇을 하면 되는지까지 적는다.
       const paragraphs =
         snap.agents.length > 0

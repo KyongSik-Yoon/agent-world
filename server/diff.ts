@@ -29,6 +29,8 @@ const FORGE_TIMEOUT_MS = 8_000;
 const MR_TTL_MS = 60_000;
 const DIFF_CACHE_TTL_MS = 1_500;
 const REPO_AT_TTL_MS = 1_500;
+/** 저장소 루트·원격·기본 브랜치 등 거의 바뀌지 않는 정적 메타의 캐시 TTL. */
+const REPO_STATIC_TTL_MS = 45_000;
 const DIFF_CACHE_MAX = 64;
 const REPO_AT_CACHE_MAX = 128;
 const FORGE_CACHE_MAX = 200;
@@ -213,70 +215,124 @@ export function parseDiff(text: string): Parsed[] {
   return out;
 }
 
-interface Repo {
+interface RepoStatic {
   root: string;
-  branch?: string;
-  /** 읽을 커밋. HEAD 이거나, 다른 브랜치를 대신 보여 줄 때는 그 브랜치의 끝. */
-  tip: string;
-  /** 원격의 이름과 그 기본 브랜치. */
   remote?: string;
   main?: string;
 }
 
-const repoAtCache = new Map<string, { at: number; repo: Repo | undefined }>();
-const repoAtInflight = new Map<string, Promise<Repo | undefined>>();
-
-async function loadRepoAt(cwd: string): Promise<Repo | undefined> {
-  const root = await line(cwd, ["rev-parse", "--show-toplevel"]);
-  if (!root) return undefined;
-  const [branch, remotes] = await Promise.all([line(root, ["symbolic-ref", "--short", "-q", "HEAD"]), line(root, ["remote"])]);
-  const list = remotes?.split("\n") ?? [];
-  const remote = list.includes("origin") ? "origin" : list[0];
-  const repo: Repo = { root, branch, tip: "HEAD", remote };
-  if (remote) {
-    const head = await line(root, ["symbolic-ref", "--short", "-q", `refs/remotes/${remote}/HEAD`]);
-    if (head) repo.main = head.slice(remote.length + 1);
-  }
-  return repo;
+interface Repo extends RepoStatic {
+  branch?: string;
+  /** 읽을 커밋. HEAD 이거나, 다른 브랜치를 대신 보여 줄 때는 그 브랜치의 끝. */
+  tip: string;
 }
 
-async function repoAt(cwd: string, fresh = false): Promise<Repo | undefined> {
-  const now = Date.now();
-  if (!fresh) {
-    const hit = getLRU(repoAtCache, cwd);
-    if (hit && now - hit.at < REPO_AT_TTL_MS) return hit.repo ? { ...hit.repo } : undefined;
-    const inflight = repoAtInflight.get(cwd);
-    if (inflight) {
-      const got = await inflight;
-      return got ? { ...got } : undefined;
+let repoStaticSeq = 0;
+const repoStaticCache = new Map<string, { at: number; seq: number; value: RepoStatic | undefined }>();
+const repoStaticInflight = new Map<string, Promise<RepoStatic | undefined>>();
+
+/** `.git/HEAD` 를 직접 읽어(git 프로세스 미실행) 체크아웃된 브랜치를 얻는다. */
+async function readBranchDirect(root: string): Promise<{ ok: boolean; branch?: string }> {
+  const dotGit = join(root, ".git");
+  let head: string | undefined;
+  try {
+    head = await readFile(join(dotGit, "HEAD"), "utf8");
+  } catch {
+    try {
+      const raw = await readFile(dotGit, "utf8");
+      const gitdir = /^gitdir:\s*(.+)$/m.exec(raw)?.[1]?.trim();
+      if (gitdir) head = await readFile(join(resolve(root, gitdir), "HEAD"), "utf8");
+    } catch {
+      return { ok: false };
     }
   }
-  const promise = loadRepoAt(cwd).then((repo) => {
-    setBounded(repoAtCache, cwd, { at: Date.now(), repo }, REPO_AT_CACHE_MAX);
-    return repo;
+  if (head === undefined) return { ok: false };
+  const m = /^ref:\s*refs\/heads\/(.+)$/m.exec(head);
+  return { ok: true, branch: m ? m[1]!.trim() : undefined };
+}
+
+async function loadRepoStatic(cwd: string): Promise<RepoStatic | undefined> {
+  const root = await line(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!root) return undefined;
+  const remotes = await line(root, ["remote"]);
+  const list = remotes?.split("\n") ?? [];
+  const remote = list.includes("origin") ? "origin" : list[0];
+  let main: string | undefined;
+  if (remote) {
+    const head = await line(root, ["symbolic-ref", "--short", "-q", `refs/remotes/${remote}/HEAD`]);
+    if (head) main = head.slice(remote.length + 1);
+  }
+  return { root, remote, main };
+}
+
+async function repoStaticAt(cwd: string, fresh = false): Promise<RepoStatic | undefined> {
+  const now = Date.now();
+  if (!fresh) {
+    const hit = getLRU(repoStaticCache, cwd);
+    if (hit) {
+      const ttl = hit.value ? REPO_STATIC_TTL_MS : REPO_AT_TTL_MS;
+      if (now - hit.at < ttl) return hit.value;
+    }
+    const inflight = repoStaticInflight.get(cwd);
+    if (inflight) return inflight;
+  }
+  const seq = ++repoStaticSeq;
+  const promise = loadRepoStatic(cwd).then((value) => {
+    const prev = repoStaticCache.get(cwd);
+    if (!prev || prev.seq < seq) {
+      setBounded(repoStaticCache, cwd, { at: Date.now(), seq, value }, REPO_AT_CACHE_MAX);
+    }
+    return value;
   });
   if (!fresh) {
     const tracked = promise.finally(() => {
-      if (repoAtInflight.get(cwd) === tracked) repoAtInflight.delete(cwd);
+      if (repoStaticInflight.get(cwd) === tracked) repoStaticInflight.delete(cwd);
     });
-    repoAtInflight.set(cwd, tracked);
-    const got = await tracked;
-    return got ? { ...got } : undefined;
+    repoStaticInflight.set(cwd, tracked);
+    return tracked;
   }
-  const got = await promise;
-  return got ? { ...got } : undefined;
+  return promise;
+}
+
+async function repoAt(cwd: string, fresh = false): Promise<Repo | undefined> {
+  let st = await repoStaticAt(cwd, fresh);
+  if (!st) return undefined;
+  let direct = await readBranchDirect(st.root);
+  // 워크트리 삭제·이동 등으로 캐시된 root 의 .git/HEAD 를 못 읽으면 정적 메타를 한 번 갱신한다.
+  if (!direct.ok && !fresh) {
+    st = await repoStaticAt(cwd, true);
+    if (!st) return undefined;
+    direct = await readBranchDirect(st.root);
+  }
+  const branch = direct.ok ? direct.branch : await line(st.root, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  return { root: st.root, branch, tip: "HEAD", remote: st.remote, main: st.main };
 }
 
 /** 견줄 자리: MR 의 대상(알면), 원격의 기본 브랜치, 흔한 이름 순으로 처음 있는 것과 갈라진 커밋. */
 async function baseOf(repo: Repo, target: string | undefined): Promise<{ name: string; sha: string }> {
   const { root, remote, tip } = repo;
-  const head = await line(root, ["rev-parse", "--verify", "-q", `${tip}^{commit}`]);
+  const candidates: Array<{ name: string; ref: string }> = [];
+  const seenNames = new Set<string>();
+  for (const b of [target, repo.main, "main", "master"]) {
+    if (!b) continue;
+    const namesFor = remote ? [`${remote}/${b}`, b] : [b];
+    for (const name of namesFor) {
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+      candidates.push({ name, ref: remote !== undefined && name.startsWith(`${remote}/`) ? `refs/remotes/${name}` : `refs/heads/${name}` });
+    }
+  }
+  // 존재하는 ref 를 git for-each-ref 1회로 일괄 확인해 불필요한 직렬 merge-base spawn 을 없앤다.
+  const [head, existingOut] = await Promise.all([
+    line(root, ["rev-parse", "--verify", "-q", `${tip}^{commit}`]),
+    candidates.length > 0 ? git(root, ["for-each-ref", "--format=%(refname)", ...candidates.map((c) => c.ref)]) : Promise.resolve({ ok: true, out: "", cut: false }),
+  ]);
   // 커밋이 하나도 없는 저장소 — 빈 나무와 견준다.
   if (!head) return { name: "∅", sha: (await line(root, ["hash-object", "-t", "tree", "/dev/null"])) ?? "4b825dc642cb6eb9a060e54bf8d69288fbee4904" };
-  const want: string[] = [];
-  for (const b of [target, repo.main, "main", "master"]) if (b) want.push(...(remote ? [`${remote}/${b}`] : []), b);
-  for (const name of new Set(want)) {
-    const sha = await line(root, ["merge-base", tip, name.startsWith(`${remote}/`) ? `refs/remotes/${name}` : `refs/heads/${name}`]);
+  const existing = existingOut.ok ? new Set(existingOut.out.split("\n").filter(Boolean)) : undefined;
+  const list = existing ? candidates.filter((c) => existing.has(c.ref)) : candidates;
+  for (const { name, ref } of list) {
+    const sha = await line(root, ["merge-base", tip, ref]);
     if (sha) return { name, sha };
   }
   return { name: "HEAD", sha: head };
@@ -403,6 +459,21 @@ async function landedOf(repo: Repo, base: string, work: Work | undefined): Promi
 
 // 접두어·문맥 줄 수·이름 바뀜 찾기는 사람마다 설정이 달라 여기서 못 박는다. histogram 은 옮긴 괄호 줄에 덜 휘둘려 읽기 좋다.
 const DIFF = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U3", "--inter-hunk-context=4", "--diff-algorithm=histogram", "--submodule=short", "--ignore-submodules=dirty"];
+const DIFF_NAME_STATUS = ["diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", "-M", "--submodule=short", "--ignore-submodules=dirty"];
+
+/** `/api/reply-files` 전용 경량 조회 옵션. */
+export interface LightDiffOptions {
+  /** 응답 코드 상자에서 추가 줄 판별을 위해 hunk 가 필요한지. false 면 `--name-status` 만 읽어 전체 패치 본문을 생략한다. */
+  needHunks: boolean;
+  /** untracked 파일 중 추가 줄 판별(hunks)이 필요한 파일명(basename) 집합. */
+  untrackedNames?: ReadonlySet<string>;
+  /** 응답에 언급된 전체 파일명(basename) 집합(심볼릭 링크 등 비일반 파일 필터링용). */
+  mentionedNames?: ReadonlySet<string>;
+}
+
+export interface ReadDiffOptions {
+  light?: LightDiffOptions;
+}
 
 /** 너무 긴 줄을 앞부분만 남긴다. 지문(hash)은 줄이기 전의 것으로 낸 뒤에 부른다 — 뒤쪽만 고쳐도 '봤음'이 풀려야 한다. */
 function shorten(h: DiffHunk): DiffHunk {
@@ -431,6 +502,45 @@ async function filesOf(root: string, revs: string[]): Promise<{ files: Parsed[];
   return { files, cut: diff.cut };
 }
 
+/** `git diff --name-status -z` 출력을 파일 메타 목록으로 파싱한다(경량 경로용). */
+function parseNameStatus(out: string): Parsed[] {
+  const parts = out.split("\0");
+  const files: Parsed[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const code = parts[i++];
+    if (!code) break;
+    const ch = code[0];
+    if (ch === "R" || ch === "C") {
+      const old = parts[i++];
+      const path = parts[i++];
+      if (!path) break;
+      files.push({ path, ...(ch === "R" && old ? { old } : {}), status: ch === "R" ? "renamed" : "added", add: 0, del: 0, hunks: [] });
+    } else {
+      const path = parts[i++];
+      if (!path) break;
+      const status: Parsed["status"] = ch === "A" ? "added" : ch === "D" ? "deleted" : "modified";
+      files.push({ path, status, add: 0, del: 0, hunks: [] });
+    }
+  }
+  return files;
+}
+
+async function filesOfNameStatus(root: string, revs: string[]): Promise<{ files: Parsed[]; cut: boolean }> {
+  const diff = await git(root, [...DIFF_NAME_STATUS, ...revs, "--"]);
+  if (!diff.ok) throw new Error("git diff failed");
+  const files = parseNameStatus(diff.out);
+  if (diff.cut) files.pop();
+  for (const f of files) {
+    if (isSensitive(join(root, f.path))) f.secret = true;
+  }
+  return { files, cut: diff.cut };
+}
+
+function baseNameOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash >= 0 ? path.slice(slash + 1) : path;
+}
+
 /** 읽은 변경. 화면에 보낼 모양(pack)이 되기 전의 것이다. */
 interface Found {
   files: Parsed[];
@@ -450,26 +560,84 @@ function pack(root: string, { files: parsed, about, rev }: Found, review?: Revie
   return { root, view: { sig, branch, base, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(review ? { review } : {}), ...(slices ? { slices } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
 }
 
+/** 경량 모드(`/api/reply-files`)용 pack: 파일별 SHA1/SHA256·sig 해시 계산과 긴 줄 자르기를 생략한다. */
+function packLight(root: string, { files: parsed, about, rev }: Found, review?: Review): ReadDiff {
+  const files: DiffFile[] = parsed
+    .slice(0, MAX_FILES)
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((f) => ({ ...f, hash: "", sha1: "", sha256: "" }));
+  const { branch, base, landed, away } = about;
+  const cut = about.cut || parsed.length >= MAX_FILES;
+  return { root, view: { sig: "", branch, base, files, ...(away ? { away } : {}), ...(landed ? { landed } : {}), ...(review ? { review } : {}), ...(cut ? { cut } : {}) }, ...(rev ? { rev } : {}) };
+}
+
+async function untrackedMeta(root: string, path: string): Promise<Parsed | undefined> {
+  const full = join(root, path);
+  const info = await lstat(full).catch(() => undefined);
+  if (!info?.isFile()) return undefined;
+  return { path, status: "added", add: 0, del: 0, hunks: [], dirty: true, ...(isSensitive(full) ? { secret: true } : {}) };
+}
+
 /** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). */
-async function ownDiff(repo: Repo): Promise<Found> {
+async function ownDiff(repo: Repo, light?: LightDiffOptions): Promise<Found> {
   const { root } = repo;
   let { branch } = repo;
   const base = await baseOf(repo, branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined);
+  const fetchFiles = (revs: string[]) => (light && !light.needHunks ? filesOfNameStatus(root, revs) : filesOf(root, revs));
   const [diff, dirtyOut, newOut] = await Promise.all([
-    filesOf(root, [base.sha]),
-    git(root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"]),
+    fetchFiles([base.sha]),
+    light ? Promise.resolve({ ok: true, out: "", cut: false }) : git(root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"]),
     git(root, ["ls-files", "-z", "--others", "--exclude-standard"]),
   ]);
-  const dirty = new Set(names(dirtyOut.out));
   let { files: parsed, cut } = diff;
-  for (const f of parsed) if (dirty.has(f.path)) f.dirty = true;
+  if (!light) {
+    const dirty = new Set(names(dirtyOut.out));
+    for (const f of parsed) if (dirty.has(f.path)) f.dirty = true;
+  }
   const extra = names(newOut.out);
-  for (let i = 0; i < extra.length && parsed.length < MAX_FILES; ) {
-    const take = Math.min(extra.length - i, Math.max(UNTRACKED_CONCURRENCY, MAX_FILES - parsed.length));
-    const batch = await mapConcurrent(extra.slice(i, i + take), UNTRACKED_CONCURRENCY, (path) => untracked(root, path));
-    i += take;
-    for (const f of batch) {
-      if (f && parsed.length < MAX_FILES) parsed.push(f);
+  if (!light) {
+    for (let i = 0; i < extra.length && parsed.length < MAX_FILES; ) {
+      const take = Math.min(extra.length - i, Math.max(UNTRACKED_CONCURRENCY, MAX_FILES - parsed.length));
+      const batch = await mapConcurrent(extra.slice(i, i + take), UNTRACKED_CONCURRENCY, (path) => untracked(root, path));
+      i += take;
+      for (const f of batch) {
+        if (f && parsed.length < MAX_FILES) parsed.push(f);
+      }
+    }
+  } else {
+    // 경량 모드: 응답 코드 상자에 언급된 파일만 untracked 본문(hunks)을 읽고, 미언급 파일은 경로 메타만 유지한다.
+    const wantHunks = light.needHunks ? light.untrackedNames : undefined;
+    const wantMeta = light.mentionedNames;
+    const needFull: string[] = [];
+    const needStat: string[] = [];
+    const fastMeta: string[] = [];
+    for (const path of extra) {
+      const name = baseNameOf(path);
+      if (wantHunks?.has(name)) needFull.push(path);
+      else if (!wantMeta || wantMeta.has(name)) needStat.push(path);
+      else fastMeta.push(path);
+    }
+    for (let i = 0; i < needFull.length && parsed.length < MAX_FILES; ) {
+      const take = Math.min(needFull.length - i, Math.max(UNTRACKED_CONCURRENCY, MAX_FILES - parsed.length));
+      const batch = await mapConcurrent(needFull.slice(i, i + take), UNTRACKED_CONCURRENCY, (path) => untracked(root, path));
+      i += take;
+      for (const f of batch) if (f && parsed.length < MAX_FILES) parsed.push(f);
+    }
+    for (let i = 0; i < needStat.length && parsed.length < MAX_FILES; ) {
+      const take = Math.min(needStat.length - i, Math.max(UNTRACKED_CONCURRENCY, MAX_FILES - parsed.length));
+      const batch = await mapConcurrent(needStat.slice(i, i + take), UNTRACKED_CONCURRENCY, (path) => untrackedMeta(root, path));
+      i += take;
+      for (const f of batch) if (f && parsed.length < MAX_FILES) parsed.push(f);
+    }
+    for (let i = 0; i < fastMeta.length && parsed.length < MAX_FILES; i += 1) {
+      const path = fastMeta[i]!;
+      // 추적 변경·언급 파일이 전혀 없을 때만 첫 일반 파일 여부를 확인해 깨진 심볼릭 링크로 landed 폴백이 막히지 않게 한다.
+      if (parsed.length === 0) {
+        const meta = await untrackedMeta(root, path);
+        if (meta) parsed.push(meta);
+      } else {
+        parsed.push({ path, status: "added", add: 0, del: 0, hunks: [], dirty: true });
+      }
     }
   }
   let landed: Landed | undefined;
@@ -483,7 +651,7 @@ async function ownDiff(repo: Repo): Promise<Found> {
     for (const it of [other, own && { repo, base: base.name, range: own }]) {
       if (!it) continue;
       const { from, to, landed: how } = it.range;
-      const got = await filesOf(root, [from, to]);
+      const got = await fetchFiles([from, to]);
       // 들어갔지만 결국 달라진 것이 없으면 보여 줄 것도 없다.
       if (got.files.length === 0) continue;
       ({ files: parsed, cut } = got);
@@ -513,31 +681,48 @@ async function slicesFor(id: number | undefined, slices: SliceMark | undefined, 
   return { at: slices.at, items: slices.items, ...((await moved(Date.parse(slices.at) || 0)) ? { moved: true } : {}) };
 }
 
-const diffCache = new Map<string, { at: number; value: ReadDiff | undefined }>();
+let diffSeq = 0;
+const diffCache = new Map<string, { at: number; seq: number; value: ReadDiff | undefined }>();
 const diffInflight = new Map<string, Promise<ReadDiff | undefined>>();
+const lightDiffCache = new Map<string, { at: number; seq: number; value: ReadDiff | undefined }>();
+const lightDiffInflight = new Map<string, Promise<ReadDiff | undefined>>();
 
 /** 테스트 전용: readDiff / repoAt 의 짧은 TTL 캐시를 비운다. */
 export function resetDiffCacheForTest(includeForge = false): void {
   diffCache.clear();
   diffInflight.clear();
-  repoAtCache.clear();
-  repoAtInflight.clear();
+  lightDiffCache.clear();
+  lightDiffInflight.clear();
+  repoStaticCache.clear();
+  repoStaticInflight.clear();
   if (includeForge) {
     mrs.clear();
     known.clear();
   }
 }
 
-async function computeDiff(cwd: string, reading: Reading | undefined, pick: number | undefined, fresh: boolean): Promise<ReadDiff | undefined> {
+async function computeDiff(cwd: string, reading: Reading | undefined, pick: number | undefined, fresh: boolean, light?: LightDiffOptions): Promise<ReadDiff | undefined> {
   const repo = await repoAt(cwd, fresh);
   if (!repo) return undefined;
   const { root, remote } = repo;
   const { mark, editedAt, slices } = reading ?? {};
   const glance = mark?.glance === true && Math.abs(pick ?? 0) !== mark.id;
-  const own = glance ? await ownDiff(repo) : undefined;
+  const own = glance ? await ownDiff(repo, light) : undefined;
+  if (light) {
+    if (own && own.files.length > 0) return packLight(root, own);
+    const seen = mark && (await reviewOf(repo, cwd, mark, editedAt, pick, fresh, true));
+    if (!seen?.tip) return packLight(root, own ?? (await ownDiff(repo, light)), glance ? undefined : seen?.review);
+    const { asked, tip } = seen;
+    const branch = asked && `${asked.source}${asked.fork ? " (fork)" : ""}`;
+    const target = asked?.mr.target;
+    const sha = asked?.base && (await line(root, ["merge-base", asked.base, tip]));
+    const base = sha ? { name: `${remote}/${target}`, sha } : await baseOf({ ...repo, branch, tip }, target);
+    const { files, cut } = light.needHunks ? await filesOf(root, [base.sha, tip]) : await filesOfNameStatus(root, [base.sha, tip]);
+    return packLight(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review);
+  }
   const ownSlices = (id?: number): Promise<Slices | undefined> => slicesFor(id, slices, (since) => workedSince(repo, since));
   if (own && own.files.length > 0) return pack(root, own, undefined, await ownSlices());
-  const seen = mark && (await reviewOf(repo, cwd, mark, editedAt, pick, fresh));
+  const seen = mark && (await reviewOf(repo, cwd, mark, editedAt, pick, fresh, false));
   if (!seen?.tip) return pack(root, own ?? (await ownDiff(repo)), glance ? undefined : seen?.review, (await ownSlices(seen?.here ? mark?.id : undefined)) ?? (await ownSlices()));
   const { asked, tip } = seen;
   const branch = asked && `${asked.source}${asked.fork ? " (fork)" : ""}`;
@@ -549,6 +734,12 @@ async function computeDiff(cwd: string, reading: Reading | undefined, pick: numb
   return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review, sliced);
 }
 
+function lightKeyOf(light: LightDiffOptions): string {
+  const u = light.untrackedNames && light.untrackedNames.size > 0 ? [...light.untrackedNames].sort().join(",") : "";
+  const m = light.mentionedNames && light.mentionedNames.size > 0 ? [...light.mentionedNames].sort().join(",") : "";
+  return `${light.needHunks ? 1 : 0}\0${u}\0${m}`;
+}
+
 /**
  * 에이전트의 폴더에서 읽을 변경. git 저장소가 아니면 undefined.
  *
@@ -556,23 +747,60 @@ async function computeDiff(cwd: string, reading: Reading | undefined, pick: numb
  * 하나도 없을 때만 보인다. pick 은 화면이 고른 것이다: 0 은 폴더의 것, n 은 MR n, -n 은 MR n 말고 폴더의 것. 그 사이 세션이 다른 MR 로
  * 넘어갔으면 고른 것은 잊는다.
  */
-export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false): Promise<ReadDiff | undefined> {
-  const key = `${cwd}\0${pick ?? ""}\0${reading ? JSON.stringify(reading) : ""}`;
+export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false, opts?: ReadDiffOptions): Promise<ReadDiff | undefined> {
+  const fullKey = `${cwd}\0${pick ?? ""}\0${reading ? JSON.stringify(reading) : ""}`;
+  const light = opts?.light;
+  if (light) {
+    if (!fresh) {
+      // 직전에 계산된 전체 diff 캐시가 살아 있으면 경량 경로에서도 그대로 재사용한다.
+      const fullHit = getLRU(diffCache, fullKey);
+      if (fullHit && Date.now() - fullHit.at < DIFF_CACHE_TTL_MS) return fullHit.value;
+    }
+    const key = `${fullKey}\0L\0${lightKeyOf(light)}`;
+    if (!fresh) {
+      const hit = getLRU(lightDiffCache, key);
+      if (hit && Date.now() - hit.at < DIFF_CACHE_TTL_MS) return hit.value;
+      const inflight = lightDiffInflight.get(key);
+      if (inflight) return inflight;
+    }
+    const seq = ++diffSeq;
+    const promise = computeDiff(cwd, reading, pick, fresh, light).then((value) => {
+      const prev = lightDiffCache.get(key);
+      if (!prev || prev.seq < seq) {
+        setBounded(lightDiffCache, key, { at: Date.now(), seq, value }, DIFF_CACHE_MAX);
+      }
+      return value;
+    });
+    if (!fresh) {
+      const tracked = promise.finally(() => {
+        if (lightDiffInflight.get(key) === tracked) lightDiffInflight.delete(key);
+      });
+      lightDiffInflight.set(key, tracked);
+      return tracked;
+    }
+    return promise;
+  }
+
   if (!fresh) {
-    const hit = getLRU(diffCache, key);
+    const hit = getLRU(diffCache, fullKey);
     if (hit && Date.now() - hit.at < DIFF_CACHE_TTL_MS) return hit.value;
-    const inflight = diffInflight.get(key);
+    const inflight = diffInflight.get(fullKey);
     if (inflight) return inflight;
   }
+  const seq = ++diffSeq;
   const promise = computeDiff(cwd, reading, pick, fresh).then((value) => {
-    setBounded(diffCache, key, { at: Date.now(), value }, DIFF_CACHE_MAX);
+    // 요청 세대(seq)를 비교해 fresh=true 결과가 먼저 저장된 뒤 느린 fresh=false 요청이 옛 결과로 덮어쓰지 못하게 막는다.
+    const prev = diffCache.get(fullKey);
+    if (!prev || prev.seq < seq) {
+      setBounded(diffCache, fullKey, { at: Date.now(), seq, value }, DIFF_CACHE_MAX);
+    }
     return value;
   });
   if (!fresh) {
     const tracked = promise.finally(() => {
-      if (diffInflight.get(key) === tracked) diffInflight.delete(key);
+      if (diffInflight.get(fullKey) === tracked) diffInflight.delete(fullKey);
     });
-    diffInflight.set(key, tracked);
+    diffInflight.set(fullKey, tracked);
     return tracked;
   }
   return promise;
@@ -807,7 +1035,15 @@ async function workedSince(repo: Repo, since: number): Promise<boolean> {
 }
 
 /** 세션이 읽고 있는 MR. tip 이 있으면 그 변경을 보일 차례다. 폴더의 브랜치가 곧 그 MR 이면 here, 이 저장소의 MR 이 아니면 undefined. */
-async function reviewOf(repo: Repo, cwd: string, mark: MrMark, editedAt: string | undefined, pick: number | undefined, fresh: boolean): Promise<{ review?: Review; asked?: Numbered; tip?: string; here?: true } | undefined> {
+async function reviewOf(
+  repo: Repo,
+  cwd: string,
+  mark: MrMark,
+  editedAt: string | undefined,
+  pick: number | undefined,
+  fresh: boolean,
+  skipForgeApi = false,
+): Promise<{ review?: Review; asked?: Numbered; tip?: string; here?: true } | undefined> {
   const { root, branch, remote } = repo;
   const url = remote && (await line(root, ["remote", "get-url", remote]));
   if (!url) return undefined;
@@ -818,7 +1054,8 @@ async function reviewOf(repo: Repo, cwd: string, mark: MrMark, editedAt: string 
     if (!ours || ours !== theirs) return undefined;
   }
   const since = Date.parse(mark.at) || 0;
-  const info = await numberOf(root, url, mark.id, since, fresh);
+  // 경량 모드(`/api/reply-files`)에서는 원격 glab·gh API 를 막지 않고 캐시·FETCH_HEAD 만으로 로컬 조회한다.
+  const info = skipForgeApi ? (getLRU(known, idKey(root, mark.id)) ?? { at: 0 }) : await numberOf(root, url, mark.id, since, fresh);
   const asked = info.got;
   const tip = await tipHere(root, mark.id, info);
   if (asked && branch && !asked.fork) {
@@ -840,7 +1077,7 @@ async function reviewOf(repo: Repo, cwd: string, mark: MrMark, editedAt: string 
 
 /** 세션이 읽고 있는 MR 의 제목과 설명. 변경을 읽을 때 이미 물어 두었다. */
 export async function readReviewMr(cwd: string, id: number, fresh = false): Promise<MrAnswer> {
-  const repo = await repoAt(cwd);
+  const repo = await repoAt(cwd, fresh);
   const url = repo?.remote && (await line(repo.root, ["remote", "get-url", repo.remote]));
   if (!url) return { why: "none" };
   const { got } = await numberOf(repo.root, url, id, 0, fresh);

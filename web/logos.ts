@@ -37,16 +37,15 @@ function orbitDefs(name: string, p: OrbitPaint): string {
 <linearGradient id="lg-orbit-${name}-light" ${along}>${stops([[0, p.light, 0], [30, p.light, 0.95], [72, p.light, 0.95], [98, p.light, 0]])}</linearGradient>`;
 }
 
-/** 모든 로고가 같이 쓰는 그라디언트·필터·오려 내기. 문서에 한 번만 둔다. */
+/** 모든 로고가 같이 쓰는 그라디언트·오려 내기. 문서에 한 번만 둔다. feGaussianBlur 필터는 오프스크린 패스를 유발하므로 소프트 radialGradient 로 대신한다. */
 const DEFS = `
 <clipPath id="lg-clawd-torso"><path d="M8 11H34V27H8Z"/></clipPath>
-<filter id="lg-clawd-glow" x="-35%" y="-35%" width="170%" height="170%"><feGaussianBlur stdDeviation="2.4"/></filter>
+<radialGradient id="lg-clawd-halo" cx="21" cy="21" r="18" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E07A57" stop-opacity="0.58"/><stop offset="56%" stop-color="#E07A57" stop-opacity="0.24"/><stop offset="100%" stop-color="#E07A57" stop-opacity="0"/></radialGradient>
 <linearGradient id="lg-clawd-body" x1="8" y1="11" x2="34" y2="27" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#F09676"/><stop offset="52%" stop-color="#D77757"/><stop offset="100%" stop-color="#B55437"/></linearGradient>
 <linearGradient id="lg-clawd-arm" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#DF8160"/><stop offset="100%" stop-color="#9E442A"/></linearGradient>
 <linearGradient id="lg-clawd-leg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#9C4128"/><stop offset="32%" stop-color="#BC583B"/><stop offset="100%" stop-color="#7E2E1A"/></linearGradient>
 <linearGradient id="lg-clawd-sheen" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#FFF5EE" stop-opacity="0"/><stop offset="35%" stop-color="#FFF5EE" stop-opacity="0.16"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.54"/><stop offset="68%" stop-color="#FFD6C2" stop-opacity="0.16"/><stop offset="100%" stop-color="#FFF5EE" stop-opacity="0"/></linearGradient>
 <clipPath id="lg-agy-clip"><path d="${AGY_ARCH}"/></clipPath>
-<filter id="lg-agy-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="6"/></filter>
 <radialGradient id="lg-agy-red" cx="56" cy="24" r="38" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#EA4335"/><stop offset="48%" stop-color="#EA4335" stop-opacity="0.72"/><stop offset="100%" stop-color="#EA4335" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-yellow" cx="37" cy="50" r="27" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FBBC04"/><stop offset="50%" stop-color="#FBBC04" stop-opacity="0.68"/><stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/></radialGradient>
 <radialGradient id="lg-agy-green" cx="31" cy="71" r="28" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34A853" stop-opacity="0.95"/><stop offset="55%" stop-color="#34A853" stop-opacity="0.5"/><stop offset="100%" stop-color="#34A853" stop-opacity="0"/></radialGradient>
@@ -77,7 +76,9 @@ ${orbitDefs("sky", ORBIT_PAINTS.flash)}
 <radialGradient id="lg-orbit-pearl-shade" cx="0.4" cy="0.36" r="0.66"><stop offset="42%" stop-color="#0B1030" stop-opacity="0"/><stop offset="100%" stop-color="#0B1030" stop-opacity="0.46"/></radialGradient>
 <radialGradient id="lg-orbit-pearl-light" cx="0.35" cy="0.3" r="0.46"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/><stop offset="34%" stop-color="#FFFFFF" stop-opacity="0.62"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
 <clipPath id="lg-sakana-body"><path d="${SAKANA_BODY}"/></clipPath>
-<filter id="lg-sakana-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.4"/></filter>
+<radialGradient id="lg-sakana-halo-red" cx="34" cy="34.5" r="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E10600" stop-opacity="0.58"/><stop offset="55%" stop-color="#E10600" stop-opacity="0.22"/><stop offset="100%" stop-color="#E10600" stop-opacity="0"/></radialGradient>
+<radialGradient id="lg-sakana-halo-slate" cx="34" cy="34.5" r="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#475569" stop-opacity="0.56"/><stop offset="55%" stop-color="#475569" stop-opacity="0.22"/><stop offset="100%" stop-color="#475569" stop-opacity="0"/></radialGradient>
+<radialGradient id="lg-sakana-halo-blue" cx="34" cy="34.5" r="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2563EB" stop-opacity="0.58"/><stop offset="55%" stop-color="#2563EB" stop-opacity="0.22"/><stop offset="100%" stop-color="#2563EB" stop-opacity="0"/></radialGradient>
 <linearGradient id="lg-sakana-default" x1="20" y1="18" x2="50" y2="49" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF5A5F"/><stop offset="48%" stop-color="#E10600"/><stop offset="100%" stop-color="#96060B"/></linearGradient>
 <linearGradient id="lg-sakana-default-fin" x1="8" y1="22" x2="36" y2="46" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF7A70"/><stop offset="55%" stop-color="#E10600"/><stop offset="100%" stop-color="#8B070C"/></linearGradient>
 <linearGradient id="lg-sakana-ultra" x1="20" y1="18" x2="50" y2="49" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF6B4A"/><stop offset="44%" stop-color="#E10600"/><stop offset="82%" stop-color="#A60A18"/><stop offset="100%" stop-color="#780712"/></linearGradient>
@@ -93,7 +94,7 @@ ${orbitDefs("sky", ORBIT_PAINTS.flash)}
 
 const CLAWD = `
 <ellipse class="logo-clawd-shadow" cx="21" cy="33.6" rx="13.5" ry="2.1" fill="#2A120A" opacity="0.22"/>
-<path d="${CLAWD_BODY}" fill="#E07A57" filter="url(#lg-clawd-glow)" opacity="0.46"/>
+<ellipse cx="21" cy="21" rx="18" ry="13.5" fill="url(#lg-clawd-halo)"/>
 <g class="logo-clawd-float">
   <g class="logo-clawd-legs-a">
     <rect x="8" y="25.8" width="2.5" height="5.2" rx="0.35" fill="url(#lg-clawd-leg)"/><rect x="8" y="27" width="2.5" height="1" fill="#742B17" opacity="0.55"/>
@@ -307,8 +308,8 @@ function agyLogo(key: string, turn = 0): { viewBox: string; body: string } {
   const twin = base.includes("-twin");
   const theme = (tier && AGY_THEMES[tier]) || AGY_THEMES.default!;
   const hasSpark = tier === "carbon";
-  const haloFill = `<path d="${AGY_ARCH}" fill="${theme.base}"/>${theme.grads.map((id) => `<path d="${AGY_ARCH}" fill="url(#${id})"/>`).join("")}`;
-  const rects = `<rect width="112" height="112" fill="${theme.base}"/>${theme.grads.map((id) => `<rect width="112" height="112" fill="url(#${id})"/>`).join("")}`;
+  const haloFill = theme.grads.map((id) => `<rect width="112" height="112" fill="url(#${id})"/>`).join("");
+  const rects = `<rect width="112" height="112" fill="${theme.base}"/>${haloFill}`;
   const archCore = `
   <g clip-path="url(#lg-agy-clip)">
     ${rects}
@@ -328,7 +329,7 @@ function agyLogo(key: string, turn = 0): { viewBox: string; body: string } {
   const haloTransform = [hasSpark ? "translate(0 6)" : "", twin ? "translate(-6 4) scale(0.88)" : ""].filter(Boolean).join(" ");
   const haloMoved = haloTransform ? ` transform="${haloTransform}"` : "";
   let body = `
-<g class="logo-agy-halo" opacity="0.48" filter="url(#lg-agy-glow)"${haloMoved}>${haloFill}</g>
+<g class="logo-agy-halo" opacity="0.34"${haloMoved}>${haloFill}</g>
 <circle class="logo-agy-mote-a" opacity="0" cx="50" cy="90" r="2.6" fill="${theme.moteA}"/><circle class="logo-agy-mote-b" opacity="0" cx="62" cy="92" r="2.1" fill="${theme.moteB}"/>
 <g class="logo-agy-levitate">${archMoved}${hasSpark ? AGY_SPARK : ""}</g>`;
   // 발밑(56, 96)을 붙든 채 줄인다 — 작은 모델(flash·hydrogen·helium·argon)도 같은 바닥에 선다.
@@ -339,18 +340,18 @@ function agyLogo(key: string, turn = 0): { viewBox: string; body: string } {
 interface SakanaTileTheme {
   body: string;
   fin: string;
-  glow: string;
+  halo: string;
   bubbleA: string;
   bubbleB: string;
   stroke: string;
 }
 
 const SAKANA_THEMES: Record<string, SakanaTileTheme> = {
-  default: { body: "lg-sakana-default", fin: "lg-sakana-default-fin", glow: "#E10600", bubbleA: "#FFE4E6", bubbleB: "#FCA5A5", stroke: "#FFE4E6" },
-  ultra: { body: "lg-sakana-ultra", fin: "lg-sakana-ultra-fin", glow: "#E10600", bubbleA: "#FEF08A", bubbleB: "#FCA5A5", stroke: "#FDE68A" },
-  cyber: { body: "lg-sakana-cyber", fin: "lg-sakana-cyber-fin", glow: "#E10600", bubbleA: "#67E8F9", bubbleB: "#A5B4FC", stroke: "#BAE6FD" },
-  namazu: { body: "lg-sakana-namazu", fin: "lg-sakana-namazu-fin", glow: "#475569", bubbleA: "#E2E8F0", bubbleB: "#FCA5A5", stroke: "#E2E8F0" },
-  marlin: { body: "lg-sakana-marlin", fin: "lg-sakana-marlin-fin", glow: "#2563EB", bubbleA: "#BAE6FD", bubbleB: "#FCA5A5", stroke: "#E0F2FE" },
+  default: { body: "lg-sakana-default", fin: "lg-sakana-default-fin", halo: "lg-sakana-halo-red", bubbleA: "#FFE4E6", bubbleB: "#FCA5A5", stroke: "#FFE4E6" },
+  ultra: { body: "lg-sakana-ultra", fin: "lg-sakana-ultra-fin", halo: "lg-sakana-halo-red", bubbleA: "#FEF08A", bubbleB: "#FCA5A5", stroke: "#FDE68A" },
+  cyber: { body: "lg-sakana-cyber", fin: "lg-sakana-cyber-fin", halo: "lg-sakana-halo-red", bubbleA: "#67E8F9", bubbleB: "#A5B4FC", stroke: "#BAE6FD" },
+  namazu: { body: "lg-sakana-namazu", fin: "lg-sakana-namazu-fin", halo: "lg-sakana-halo-slate", bubbleA: "#E2E8F0", bubbleB: "#FCA5A5", stroke: "#E2E8F0" },
+  marlin: { body: "lg-sakana-marlin", fin: "lg-sakana-marlin-fin", halo: "lg-sakana-halo-blue", bubbleA: "#BAE6FD", bubbleB: "#FCA5A5", stroke: "#E0F2FE" },
 };
 
 const SAKANA_SPARK = `<path d="M36 4.8L37.9 9.1L42.2 11L37.9 12.9L36 17.2L34.1 12.9L29.8 11L34.1 9.1Z" fill="#FFD766" stroke="#780712" stroke-opacity="0.24" stroke-width="0.6"/><path d="M47.6 6.8L48.7 9.4L51.3 10.5L48.7 11.6L47.6 14.2L46.5 11.6L43.9 10.5L46.5 9.4Z" fill="#FFF0B3" stroke="#780712" stroke-opacity="0.2" stroke-width="0.5"/>`;
@@ -362,9 +363,8 @@ function sakanaLogo(key: string): { viewBox: string; body: string } {
   const hasSpark = tier === "ultra";
   const body = `
 <ellipse class="logo-sakana-shadow" cx="35" cy="56" rx="16.5" ry="2.6" fill="#3B080A" opacity="0.22"/>
-<g class="logo-sakana-halo" opacity="0.38" filter="url(#lg-sakana-glow)">
-  <path d="${SAKANA_BODY}" fill="${theme.glow}"/>
-  <path d="${SAKANA_TAIL}" fill="${theme.glow}"/>
+<g class="logo-sakana-halo" opacity="0.62">
+  <ellipse cx="34" cy="34.5" rx="25" ry="20" fill="url(#${theme.halo})"/>
 </g>
 <circle class="logo-sakana-bubble-a" opacity="0" cx="55.5" cy="24" r="2.2" fill="${theme.bubbleA}"/>
 <circle class="logo-sakana-bubble-b" opacity="0" cx="51" cy="18.5" r="1.5" fill="${theme.bubbleB}"/>
@@ -640,9 +640,40 @@ export function stepLogos(): void {
   }
 }
 
-/** 움직이는 띠를 타일에 얹는다. 칸은 다른 로고와 같이 센다 — 새로 만든 타일이 처음부터 다시 시작하지 않고 이어서 움직인다. */
+/** 타일마다 떼어 둔 정지 SVG 를 보관해 애니메이션 종료 시 복제 없이 복원한다. */
+const staticSvgs = new WeakMap<HTMLElement, SVGSVGElement>();
+
+function protoOf(key: string): SVGSVGElement {
+  let proto = protos.get(key);
+  if (!proto) {
+    proto = document.createElementNS(NS, "svg");
+    proto.setAttribute("viewBox", logoOf(key)!.viewBox);
+    proto.setAttribute("aria-hidden", "true");
+    proto.innerHTML = logoOf(key)!.body;
+    protos.set(key, proto);
+  }
+  return proto;
+}
+
+/** 정지 SVG 를 타일에 부착한다(이미 있으면 건드리지 않는다). */
+function attachStaticSvg(tile: HTMLElement, key: string): void {
+  if (tile.querySelector("svg")) return;
+  let svg = staticSvgs.get(tile);
+  if (!svg) {
+    svg = protoOf(key).cloneNode(true) as SVGSVGElement;
+    staticSvgs.set(tile, svg);
+  }
+  tile.append(svg);
+}
+
+/** 움직이는 띠를 타일에 얹고, 뒤에 숨어 있을 정지 SVG 는 DOM 에서 분리해 유지 비용을 없앤다. */
 function play(tile: HTMLElement, key: string, url: string): void {
   if (!tile.hasAttribute("data-active") || tile.querySelector(".logo-strip")) return;
+  const svg = tile.querySelector("svg");
+  if (svg) {
+    staticSvgs.set(tile, svg);
+    svg.remove();
+  }
   const strip = document.createElement("span");
   strip.className = "logo-strip";
   strip.style.backgroundImage = `url(${url})`;
@@ -658,19 +689,13 @@ function play(tile: HTMLElement, key: string, url: string): void {
 /** 타일 자리에 놓을 로고. active 면 움직인다. */
 export function logoTile(key: string, size: number, active: boolean): HTMLElement {
   ensureDefs();
-  let proto = protos.get(key);
-  if (!proto) {
-    proto = document.createElementNS(NS, "svg");
-    proto.setAttribute("viewBox", logoOf(key)!.viewBox);
-    proto.setAttribute("aria-hidden", "true");
-    proto.innerHTML = logoOf(key)!.body;
-    protos.set(key, proto);
-  }
   const tile = document.createElement("span");
   tile.className = "brand-tile brand-logo";
   tile.dataset.logo = key;
   tile.style.width = tile.style.height = `${size}px`;
-  tile.append(proto.cloneNode(true));
+  // 이미 구워 둔 띠가 있고 바로 움직일 타일이면 정지 SVG 를 붙였다 떼지 않는다.
+  const readyStrip = active && !stillness.matches && typeof strips.get(key) === "string";
+  if (!readyStrip) attachStaticSvg(tile, key);
   setLogoActive(tile, active);
   return tile;
 }
@@ -679,7 +704,11 @@ export function logoTile(key: string, size: number, active: boolean): HTMLElemen
 export function setLogoActive(tile: Element, active: boolean): void {
   if (!(tile instanceof HTMLElement) || !tile.classList.contains("brand-logo")) return;
   const on = active && !stillness.matches;
-  if (on === tile.hasAttribute("data-active")) return;
+  const key = tile.dataset.logo!;
+  if (on === tile.hasAttribute("data-active")) {
+    if (!on) attachStaticSvg(tile, key);
+    return;
+  }
   tile.toggleAttribute("data-active", on);
   if (!on) {
     const existing = tile.querySelector<HTMLElement>(".logo-strip");
@@ -687,9 +716,9 @@ export function setLogoActive(tile: Element, active: boolean): void {
       activeStrips.delete(existing);
       existing.remove();
     }
+    attachStaticSvg(tile, key);
     return;
   }
-  const key = tile.dataset.logo!;
   let strip = strips.get(key);
   if (!strip) {
     strip = bake(key).then((url) => {

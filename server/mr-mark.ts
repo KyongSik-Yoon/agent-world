@@ -157,11 +157,55 @@ function sure({ glance, ...mark }: MrMark): MrMark {
 }
 
 /** 꼬리 창 앞을 거슬러 찾을 한도. 창을 열 때 한 번만 찾으므로 리뷰 보고(8MB)보다 멀리 본다 — 32MB 에 100ms 안쪽이다. */
-const MAX_BACK = 32 * 1024 * 1024;
-const MARKS = [
+export const MR_MAX_BACK = 32 * 1024 * 1024;
+export const MR_MARKS: readonly Buffer[] = [
   ...["merge-requests/", "/merge_requests/", "pull/", "/pulls/", " mr diff", " pr diff", " mr view", " pr view"],
   ...["<command-name>/", '"name":"Skill"', "/mr-", "$mr-", "/pr-", "$pr-", "/review ", "-review "],
 ].map((x) => Buffer.from(x));
+
+/** 줄에 MR 관련 명령·호출이 들어 있을 가능성이 있는지 빠르게 거른다. */
+export function maybeMrLine(line: string): boolean {
+  return MAYBE_PULL.test(line) || MAYBE_LOOK.test(line) || MAYBE_CALL.test(line);
+}
+
+/** 역방향 스캔에서 MR 마크를 추적하는 상태 기계(단일 패스 통합 스캔과 공유한다). */
+export interface MrScanner {
+  readonly done: boolean;
+  feed(s: LogSummary): void;
+  result(): MrMark | undefined;
+}
+
+export function createMrScanner(after?: MrMark): MrScanner {
+  let done = false;
+  let found: MrMark | undefined;
+  let glance: MrMark | undefined;
+  /** 지금 읽는 줄의 바로 뒤에서 본 것. */
+  let next = after;
+  return {
+    get done() {
+      return done;
+    },
+    feed(s: LogSummary) {
+      if (done) return;
+      if (s.mr) {
+        found = s.mr;
+        done = true;
+        return;
+      }
+      // 번호 없이 부른 리뷰가 그 뒤에 본 MR 이다. 이보다 앞의 것은 지난 리뷰다.
+      if (s.mrAsked) {
+        found = next && sure(next);
+        done = true;
+        return;
+      }
+      glance ??= s.mrSeen;
+      next = s.mrSeen ?? next;
+    },
+    result() {
+      return done ? found : glance;
+    },
+  };
+}
 
 /**
  * 꼬리 창(before 부터) 앞에서 마지막으로 읽은 MR. 없으면 마지막으로 제목이나 상태를 본 MR. 리뷰는 처음에 한 번 부르고 길게 이야기하므로,
@@ -169,26 +213,21 @@ const MARKS = [
  * after 는 꼬리 창 안에서 제목이나 상태를 본 MR 이다.
  */
 export async function findMrMark(path: string, before: number, reader: LogReader<LogSummary>, after?: MrMark): Promise<MrMark | undefined> {
-  let glance: MrMark | undefined;
-  /** 지금 읽는 줄의 바로 뒤에서 본 것. */
-  let next = after;
+  const scanner = createMrScanner(after);
   const file = await open(path, "r");
   try {
-    for await (const { pos, line } of markedLines(file, Math.max(0, before - MAX_BACK), before, MARKS, true)) {
-      if (!(MAYBE_PULL.test(line) || MAYBE_LOOK.test(line) || MAYBE_CALL.test(line)) || (reader.want && !reader.want(line))) continue;
+    for await (const { pos, line } of markedLines(file, Math.max(0, before - MR_MAX_BACK), before, MR_MARKS, true)) {
+      if (!maybeMrLine(line) || (reader.want && !reader.want(line))) continue;
       try {
         const s = reader.init();
         reader.feed(s, JSON.parse(line), pos);
-        if (s.mr) return s.mr;
-        // 번호 없이 부른 리뷰가 그 뒤에 본 MR 이다. 이보다 앞의 것은 지난 리뷰다.
-        if (s.mrAsked) return next && sure(next);
-        glance ??= s.mrSeen;
-        next = s.mrSeen ?? next;
+        scanner.feed(s);
+        if (scanner.done) return scanner.result();
       } catch {
         // 쓰는 중이거나 잘린 줄.
       }
     }
-    return glance;
+    return scanner.result();
   } finally {
     await file.close();
   }

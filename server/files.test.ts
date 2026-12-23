@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { filePath, isImage, safeName, saveFile } from "./files.ts";
+import { filePath, isImage, resetPruneCooldownForTest, safeName, saveFile } from "./files.ts";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const text = (s: string): Uint8Array => new TextEncoder().encode(s);
@@ -74,5 +74,42 @@ describe("saveFile / filePath", () => {
     expect(await filePath(`${saved.id}/../../../../etc/passwd`)).toBeNull();
     expect(await filePath("a.txt")).toBeNull();
     expect(await filePath(saved.id.replace(/a\.txt$/, "b.txt"))).toBeNull();
+  });
+
+  test("prune 은 첫 업로드 때 오래된 파일을 지우고 1시간 쿨다운 내 후속 업로드에서는 재스캔을 건너뛴다", async () => {
+    resetPruneCooldownForTest();
+    const filesDir = join(cache, "agent-world", "files");
+    await mkdir(filesDir, { recursive: true });
+    const oldDate = new Date(Date.now() - 8 * 24 * 3600_000);
+    const old1 = join(filesDir, "aaaaaa-0123456789ab-old1.txt");
+    await writeFile(old1, "old1", "utf8");
+    await utimes(old1, oldDate, oldDate);
+
+    // 첫 업로드에서 비동기 prune 이 실행돼 old1 을 지운다.
+    const saved1 = await saveFile(text("fresh1"), "fresh1.txt");
+    for (let i = 0; i < 40; i += 1) {
+      const names = await readdir(filesDir);
+      if (!names.includes("aaaaaa-0123456789ab-old1.txt")) break;
+      await Bun.sleep(10);
+    }
+    expect(await readdir(filesDir)).toEqual([saved1.id]);
+
+    // 쿨다운 내 두 번째 오래된 파일은 후속 saveFile 에서 즉시 스캔·삭제되지 않는다.
+    const old2 = join(filesDir, "bbbbbb-0123456789ab-old2.txt");
+    await writeFile(old2, "old2", "utf8");
+    await utimes(old2, oldDate, oldDate);
+    await saveFile(text("fresh2"), "fresh2.txt");
+    await Bun.sleep(30);
+    expect(await readdir(filesDir)).toContain("bbbbbb-0123456789ab-old2.txt");
+
+    // 쿨다운 초기화 후 업로드하면 다시 정리된다.
+    resetPruneCooldownForTest();
+    await saveFile(text("fresh3"), "fresh3.txt");
+    for (let i = 0; i < 40; i += 1) {
+      const names = await readdir(filesDir);
+      if (!names.includes("bbbbbb-0123456789ab-old2.txt")) break;
+      await Bun.sleep(10);
+    }
+    expect(await readdir(filesDir)).not.toContain("bbbbbb-0123456789ab-old2.txt");
   });
 });

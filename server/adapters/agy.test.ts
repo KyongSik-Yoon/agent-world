@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agy, agyReader, readConversationOrchestrator, readConversationParent, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
+import { agy, agyReader, readConversationOrchestrator, readConversationParent, resetAgyDiscoverCacheForTest, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
 import { findArtifacts, resetArtifactCacheForTest } from "../artifact.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
@@ -444,6 +444,93 @@ describe("agy contextWindow (Orchestrator)", () => {
       resetAgyWindowCacheForTest();
       if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
       else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("같은 세션에서 모델이 바뀌면 이전 모델의 세션 창 크기 캐시를 무시하고 새 모델 창 크기로 폴백한다", async () => {
+    resetAgyWindowCacheForTest();
+    const prevPayload = process.env.AGENT_WORLD_AGY_PAYLOAD;
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-switch-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const sidA = "aaaaaaaa-1111-2222-3333-444444444444";
+      const sidB = "bbbbbbbb-1111-2222-3333-444444444444";
+
+      // 먼저 다른 세션에서 gemini-4-neon (1M) 관측 → seenWindows 등록.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidB,
+        model: { id: "Gemini 4 Neon (High)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      expect(await agy.contextWindow!(sidB, "gemini-4-neon-high")).toBe(1_048_576);
+
+      // sidA 는 claude-opus-5-5 (200k) 로 시작 → seenSessionWindows[sidA] = { modelKey: "claude-opus-5-5", size: 200_000 }.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidA,
+        model: { id: "Claude Opus 5.5 (High)" },
+        context_window: { context_window_size: 200_000 },
+      });
+      expect(await agy.contextWindow!(sidA, "claude-opus-5-5-high")).toBe(200_000);
+
+      // sidA 가 /model 로 gemini-4-neon 으로 전환하면 기존 claude-opus-5-5 세션 캐시(200k)를 무시하고 seenWindows(1M)를 쓴다.
+      expect(await agy.contextWindow!(sidA, "gemini-4-neon-high")).toBe(1_048_576);
+
+      // 아직 seenWindows 에 없는 새 모델(gemini-5-pro)로 바뀌면 15초 쿨다운을 우회해 새 payload 를 즉시 읽는다.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidA,
+        model: { id: "Gemini 5 Pro (High)" },
+        context_window: { context_window_size: 2_000_000 },
+      });
+      expect(await agy.contextWindow!(sidA, "gemini-5-pro-high")).toBe(2_000_000);
+    } finally {
+      resetAgyWindowCacheForTest();
+      if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
+      else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+});
+
+describe("agy.discover 증분 캐시", () => {
+  test("새 brain 디렉터리와 뒤늦게 생성된 transcript 를 0지연으로 감지하고 비활성 대화는 건너뛴다", async () => {
+    resetAgyDiscoverCacheForTest();
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-disc-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const oldId = "10000000-0000-0000-0000-000000000001";
+      const activeId = "20000000-0000-0000-0000-000000000002";
+      const newId = "30000000-0000-0000-0000-000000000003";
+
+      const oldLogDir = join(home, "brain", oldId, ".system_generated", "logs");
+      const activeLogDir = join(home, "brain", activeId, ".system_generated", "logs");
+      await mkdir(oldLogDir, { recursive: true });
+      await mkdir(activeLogDir, { recursive: true });
+      const oldLog = join(oldLogDir, "transcript_full.jsonl");
+      await writeFile(oldLog, `${JSON.stringify(userRow("old", "2026-12-10T01:00:00Z"))}\n`, "utf8");
+      const past = new Date(Date.now() - 120_000);
+      await utimes(oldLog, past, past);
+      await writeFile(join(activeLogDir, "transcript_full.jsonl"), `${JSON.stringify(userRow("active", "2026-12-10T01:00:00Z"))}\n`, "utf8");
+
+      const since = Date.now() - 60_000;
+      expect((await agy.discover!(since)).map((f) => f.sessionId)).toEqual([activeId]);
+
+      // 새 대화 디렉터리만 먼저 생기고 로그가 조금 뒤 기록돼도 즉시 감지한다.
+      await Bun.sleep(15);
+      const newLogDir = join(home, "brain", newId, ".system_generated", "logs");
+      await mkdir(newLogDir, { recursive: true });
+      expect((await agy.discover!(since)).map((f) => f.sessionId)).toEqual([activeId]);
+
+      await writeFile(join(newLogDir, "transcript_full.jsonl"), `${JSON.stringify(userRow("new", "2026-12-10T01:00:00Z"))}\n`, "utf8");
+      expect((await agy.discover!(since)).map((f) => f.sessionId).sort()).toEqual([activeId, newId]);
+    } finally {
+      resetAgyDiscoverCacheForTest();
       if (prevHome === undefined) delete process.env.AGY_HOME;
       else process.env.AGY_HOME = prevHome;
     }

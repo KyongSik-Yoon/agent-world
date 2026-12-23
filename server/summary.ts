@@ -397,8 +397,131 @@ export async function readFullReply(
 
 const PAGE_CHUNK_BYTES = 128 * 1024;
 const PAGE_MAX_SCAN_BYTES = 8 * 1024 * 1024;
-const PAGE_MAX_CARRY_BYTES = 8 * 1024 * 1024;
+/** 역방향 청크 스캔에서 청크 경계를 넘는 단일 줄을 이어 붙일 때의 메모리 상한. 넘으면 그 줄은 건너뛴다. */
+const PAGE_MAX_CARRY_BYTES = 16 * 1024 * 1024;
 const PAGE_NEWLINE = 0x0a;
+
+function feedBufferLines(s: LogSummary, reader: LogReader<LogSummary>, buf: Buffer, base: number): void {
+  let from = 0;
+  while (from < buf.length) {
+    let nl = buf.indexOf(PAGE_NEWLINE, from);
+    if (nl === -1) nl = buf.length;
+    if (nl > from) {
+      const line = buf.toString("utf8", from, nl);
+      if (!reader.want || reader.want(line)) {
+        try {
+          reader.feed(s, JSON.parse(line), base + from);
+        } catch {
+          // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
+        }
+      }
+    }
+    from = nl + 1;
+  }
+}
+
+function feedSingleLine(s: LogSummary, reader: LogReader<LogSummary>, buf: Buffer, pos: number): void {
+  if (buf.length === 0) return;
+  const line = buf.toString("utf8");
+  if (reader.want && !reader.want(line)) return;
+  try {
+    reader.feed(s, JSON.parse(line), pos);
+  } catch {
+    // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
+  }
+}
+
+interface ReverseChunkSlice {
+  /** 이 청크에서 처리한 가장 이른 줄 시작 바이트(다음 페이지네이션 경계). */
+  base: number;
+  /** 청크 내부의 완전한 줄들(Buffer.concat 없이 바로 슬라이스). */
+  complete: Buffer;
+  /** 청크 끝과 직전 carry 가 합쳐진 경계 단일 줄(있을 때만). */
+  boundary?: { pos: number; buf: Buffer };
+}
+
+/**
+ * `startCursor` 앞쪽을 고정 크기 청크로 역방향 스캔하며 완전한 줄 구간을 내준다.
+ * 청크 경계를 여러 번 넘는 초대형 줄은 Buffer[] 에 누적해 O(N²) Buffer.concat 을 방지하고,
+ * PAGE_MAX_CARRY_BYTES 를 초과하면 즉시 버려 메모리를 보호한다.
+ */
+async function* reverseCompleteChunks(
+  handle: Awaited<ReturnType<typeof open>>,
+  startCursor: number,
+  chunkBytes: number,
+  maxScanBytes: number,
+): AsyncGenerator<ReverseChunkSlice> {
+  let cursor = startCursor;
+  let scanned = 0;
+  /** 역순으로 쌓인 carry 조각들(최신 조각이 앞쪽, 경계 완성 시 한 번만 reverse+concat). */
+  let carryParts: Buffer[] = [];
+  let carryBytes = 0;
+  let carryOverflow = false;
+
+  const pushCarry = (part: Buffer): void => {
+    if (carryOverflow || part.length === 0) return;
+    if (carryBytes + part.length > PAGE_MAX_CARRY_BYTES) {
+      carryOverflow = true;
+      carryParts = [];
+      carryBytes = 0;
+      return;
+    }
+    carryParts.push(part);
+    carryBytes += part.length;
+  };
+
+  while (cursor > 0 && scanned < maxScanBytes) {
+    const start = Math.max(0, cursor - chunkBytes);
+    const chunk = await readRangeFrom(handle, start, cursor);
+    scanned += cursor - start;
+    const lastNl = chunk.lastIndexOf(PAGE_NEWLINE);
+
+    if (start > 0 && lastNl === -1) {
+      // 청크 전체에 줄바꿈이 없다 — 단일 줄이 여러 청크에 걸쳐 있으므로 배열에만 누적한다.
+      pushCarry(chunk);
+      cursor = start;
+      yield { base: start, complete: Buffer.alloc(0) };
+      continue;
+    }
+
+    const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+    let boundary: { pos: number; buf: Buffer } | undefined;
+    if (!carryOverflow) {
+      const tailPiece = chunk.subarray(tailStart);
+      const total = tailPiece.length + carryBytes;
+      if (total > 0 && total <= PAGE_MAX_CARRY_BYTES) {
+        carryParts.reverse();
+        const parts = tailPiece.length > 0 ? [tailPiece, ...carryParts] : carryParts;
+        const buf = parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
+        boundary = { pos: start + tailStart, buf };
+      }
+    }
+    carryParts = [];
+    carryBytes = 0;
+    carryOverflow = false;
+
+    let base: number;
+    let complete: Buffer;
+    if (start === 0) {
+      base = 0;
+      complete = lastNl === -1 ? Buffer.alloc(0) : chunk.subarray(0, lastNl + 1);
+    } else {
+      const firstNl = chunk.indexOf(PAGE_NEWLINE);
+      base = start + firstNl + 1;
+      complete = lastNl > firstNl ? chunk.subarray(firstNl + 1, lastNl + 1) : Buffer.alloc(0);
+      if (firstNl > PAGE_MAX_CARRY_BYTES) {
+        carryOverflow = true;
+      } else if (firstNl > 0) {
+        const head = chunk.subarray(0, firstNl);
+        carryParts = [firstNl < chunk.length / 2 ? Buffer.from(head) : head];
+        carryBytes = firstNl;
+      }
+    }
+
+    cursor = start;
+    yield { base, complete, boundary };
+  }
+}
 
 export interface ReadActivitiesOptions {
   /** 이 바이트 위치보다 앞의 완전한 줄들만 읽는다. */
@@ -425,60 +548,20 @@ export async function readActivitiesBefore(path: string, reader: LogReader<LogSu
   const handle = await open(path, "r");
   try {
     const info = await handle.stat();
-    let cursor = Math.min(Math.floor(opts.before), info.size);
-    if (cursor <= 0) return { items: [], nextBefore: null, hasMore: false };
+    const startCursor = Math.min(Math.floor(opts.before), info.size);
+    if (startCursor <= 0) return { items: [], nextBefore: null, hasMore: false };
 
     const items: ActivityPageItem[] = [];
-    let scanned = 0;
-    let carry: Buffer = Buffer.alloc(0);
-    let nextBefore: number | null = cursor;
+    let nextBefore: number | null = startCursor;
     // 역방향 스캔 중 다음(더 최신) 청크 앞머리에서 미매칭된 도구 실패가 있으면 직전(더 과거) 청크의 마지막 도구에 이어 붙인다.
     let carryToolError = false;
 
-    while (cursor > 0 && items.length < limit && scanned < maxScanBytes) {
-      const start = Math.max(0, cursor - chunkBytes);
-      const chunk = await readRangeFrom(handle, start, cursor);
-      scanned += cursor - start;
-      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
-
-      let base: number;
-      let complete: Buffer;
-      if (start === 0) {
-        base = 0;
-        carry = Buffer.alloc(0);
-        complete = buf;
-      } else {
-        const firstNl = buf.indexOf(PAGE_NEWLINE);
-        if (firstNl === -1) {
-          carry = buf.length <= PAGE_MAX_CARRY_BYTES ? Buffer.from(buf) : Buffer.alloc(0);
-          cursor = start;
-          nextBefore = start;
-          continue;
-        }
-        base = start + firstNl + 1;
-        carry = Buffer.from(buf.subarray(0, firstNl + 1));
-        complete = buf.subarray(firstNl + 1);
-      }
-
-      if (complete.length > 0) {
+    for await (const { base, complete, boundary } of reverseCompleteChunks(handle, startCursor, chunkBytes, maxScanBytes)) {
+      if (complete.length > 0 || boundary) {
         const s = reader.init();
         s.maxRecent = Number.POSITIVE_INFINITY;
-        let from = 0;
-        while (from < complete.length) {
-          let nl = complete.indexOf(PAGE_NEWLINE, from);
-          if (nl === -1) nl = complete.length;
-          if (nl > from) {
-            const line = complete.toString("utf8", from, nl);
-            if (!reader.want || reader.want(line)) {
-              try {
-                reader.feed(s, JSON.parse(line), base + from);
-              } catch {
-                // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
-              }
-            }
-          }
-          from = nl + 1;
-        }
+        if (complete.length > 0) feedBufferLines(s, reader, complete, base);
+        if (boundary) feedSingleLine(s, reader, boundary.buf, boundary.pos);
 
         let appliedCarry = false;
         if (carryToolError) {
@@ -522,7 +605,6 @@ export async function readActivitiesBefore(path: string, reader: LogReader<LogSu
         }
       }
 
-      cursor = start;
       nextBefore = base;
     }
 
@@ -558,68 +640,27 @@ export async function findActivityText(
   let foundRef: string | undefined;
   try {
     const info = await handle.stat();
-    let cursor = info.size;
-    if (cursor <= 0) return undefined;
-    let scanned = 0;
-    let carry: Buffer = Buffer.alloc(0);
+    if (info.size <= 0) return undefined;
     let matched = 0;
 
-    while (cursor > 0 && scanned < maxScanBytes && !foundRef) {
-      const start = Math.max(0, cursor - chunkBytes);
-      const chunk = await readRangeFrom(handle, start, cursor);
-      scanned += cursor - start;
-      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+    for await (const { base, complete, boundary } of reverseCompleteChunks(handle, info.size, chunkBytes, maxScanBytes)) {
+      if (complete.length === 0 && !boundary) continue;
+      const s = reader.init();
+      s.maxRecent = Number.POSITIVE_INFINITY;
+      if (complete.length > 0) feedBufferLines(s, reader, complete, base);
+      if (boundary) feedSingleLine(s, reader, boundary.buf, boundary.pos);
 
-      let base: number;
-      let complete: Buffer;
-      if (start === 0) {
-        base = 0;
-        carry = Buffer.alloc(0);
-        complete = buf;
-      } else {
-        const firstNl = buf.indexOf(PAGE_NEWLINE);
-        if (firstNl === -1) {
-          carry = buf.length <= PAGE_MAX_CARRY_BYTES ? Buffer.from(buf) : Buffer.alloc(0);
-          cursor = start;
-          continue;
+      for (let i = s.recent.length - 1; i >= 0; i -= 1) {
+        const a = s.recent[i]!;
+        if (a.kind === "thinking") continue;
+        if (a.at !== at || a.text !== text) continue;
+        if (matched === n) {
+          foundRef = refOf(a);
+          break;
         }
-        base = start + firstNl + 1;
-        carry = Buffer.from(buf.subarray(0, firstNl + 1));
-        complete = buf.subarray(firstNl + 1);
+        matched += 1;
       }
-
-      if (complete.length > 0) {
-        const s = reader.init();
-        s.maxRecent = Number.POSITIVE_INFINITY;
-        let from = 0;
-        while (from < complete.length) {
-          let nl = complete.indexOf(PAGE_NEWLINE, from);
-          if (nl === -1) nl = complete.length;
-          if (nl > from) {
-            const line = complete.toString("utf8", from, nl);
-            if (!reader.want || reader.want(line)) {
-              try {
-                reader.feed(s, JSON.parse(line), base + from);
-              } catch {
-                // 잘린 줄이나 JSON 이 아닌 줄은 건너뛴다.
-              }
-            }
-          }
-          from = nl + 1;
-        }
-
-        for (let i = s.recent.length - 1; i >= 0; i -= 1) {
-          const a = s.recent[i]!;
-          if (a.kind === "thinking") continue;
-          if (a.at !== at || a.text !== text) continue;
-          if (matched === n) {
-            foundRef = refOf(a);
-            break;
-          }
-          matched += 1;
-        }
-      }
-      cursor = start;
+      if (foundRef) break;
     }
   } finally {
     await handle.close();

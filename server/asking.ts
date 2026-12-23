@@ -182,6 +182,8 @@ interface DirCache {
 interface ScanCaches {
   dirs: Map<string, DirCache>;
   readerAlive: Map<string, { at: number; alive: boolean | null }>;
+  holdsPane: Map<string, { at: number; ok: boolean }>;
+  isFifo: Map<string, { at: number; ok: boolean }>;
   invalidMarkers: Map<string, number>;
 }
 
@@ -189,14 +191,33 @@ interface ScanCaches {
 async function scan(socket: string, readers: Map<string, number>, caches: ScanCaches, graceMs = READER_GRACE_MS, dirs = markerDirs()): Promise<Map<string, Card>> {
   const found = new Map<string, Card>();
   const now = Date.now();
-  const readerTtl = graceMs >= READER_GRACE_MS ? READER_CACHE_TTL_MS : 0;
+  const checkTtl = graceMs >= READER_GRACE_MS ? READER_CACHE_TTL_MS : 0;
   const invalidTtl = Math.min(INVALID_MARKER_TTL_MS, graceMs);
 
+  const checkHoldsPane = async (pid: number, pane: string): Promise<boolean> => {
+    if (checkTtl <= 0) return holdsPane(pid, pane);
+    const key = `${pid}\0${pane}`;
+    const hit = caches.holdsPane.get(key);
+    if (hit && now - hit.at < checkTtl) return hit.ok;
+    const ok = await holdsPane(pid, pane);
+    setBounded(caches.holdsPane, key, { at: now, ok }, ASKING_CACHE_MAX);
+    return ok;
+  };
+
+  const checkIsFifo = async (fifo: string): Promise<boolean> => {
+    if (checkTtl <= 0) return isFifo(fifo);
+    const hit = caches.isFifo.get(fifo);
+    if (hit && now - hit.at < checkTtl) return hit.ok;
+    const ok = await isFifo(fifo);
+    setBounded(caches.isFifo, fifo, { at: now, ok }, ASKING_CACHE_MAX);
+    return ok;
+  };
+
   const checkReaderAlive = async (pid: number, fifo: string): Promise<boolean | null> => {
-    if (readerTtl <= 0) return fifoReaderAlive(pid, fifo);
+    if (checkTtl <= 0) return fifoReaderAlive(pid, fifo);
     const key = `${pid}\0${fifo}`;
     const hit = caches.readerAlive.get(key);
-    if (hit && now - hit.at < readerTtl) return hit.alive;
+    if (hit && now - hit.at < checkTtl) return hit.alive;
     const alive = await fifoReaderAlive(pid, fifo);
     setBounded(caches.readerAlive, key, { at: now, alive }, ASKING_CACHE_MAX);
     return alive;
@@ -253,7 +274,7 @@ async function scan(socket: string, readers: Map<string, number>, caches: ScanCa
             const m = parsed.marker;
             if (!m || typeof m.pane !== "string" || typeof m.socket !== "string" || typeof m.fifo !== "string" || typeof m.pid !== "number") return;
             const fifo = resolve(m.fifo);
-            if (resolve(m.socket) !== socket || !(await holdsPane(m.pid, m.pane)) || !(await isFifo(fifo))) {
+            if (resolve(m.socket) !== socket || !(await checkHoldsPane(m.pid, m.pane)) || !(await checkIsFifo(fifo))) {
               if (invalidTtl > 0) setBounded(caches.invalidMarkers, invalidKey, now, ASKING_CACHE_MAX);
               return;
             }
@@ -299,6 +320,8 @@ export class AskingPanes {
   private readonly caches: ScanCaches = {
     dirs: new Map(),
     readerAlive: new Map(),
+    holdsPane: new Map(),
+    isFifo: new Map(),
     invalidMarkers: new Map(),
   };
 

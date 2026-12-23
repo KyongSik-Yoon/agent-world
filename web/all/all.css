@@ -19,7 +19,7 @@ body[data-theme="day"] {
   --tree-1: #4fae62; --tree-2: #3c9652; --tree-3: #2f7f47; --trunk: #8a5a3c;
   --pebble: #9aa1b0; --pebble-2: #b7bdc9;
   --plate: rgba(22, 28, 46, 0.86);
-  --roof-dim: 1;
+  --roof-l1: 100%; --roof-l2: 100%;
 }
 body[data-theme="night"] {
   --sky: radial-gradient(ellipse at 72% 6%, #2b3a78 0%, transparent 42%), linear-gradient(180deg, #080c1f 0%, #141a36 55%, #2a2648 100%);
@@ -34,7 +34,7 @@ body[data-theme="night"] {
   --tree-1: #1f6c6a; --tree-2: #185a5c; --tree-3: #12494e; --trunk: #3a2f4a;
   --pebble: #4a4f78; --pebble-2: #5c6190;
   --plate: rgba(8, 10, 20, 0.86);
-  --roof-dim: 0.55;
+  --roof-l1: 55%; --roof-l2: 55%;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -64,7 +64,7 @@ header h1 { font: 700 16px var(--body); margin: 0 8px 0 0; }
 .f-rock1 { fill: var(--rock-1); } .f-rock2 { fill: var(--rock-2); } .f-rock3 { fill: var(--rock-3); }
 .f-sand { fill: var(--sand); } .s-sand { stroke: var(--sand); } .f-stone { fill: var(--stone); } .s-stone { stroke: var(--stone-line); fill: none; }
 .f-wall { fill: var(--wall); } .f-wall2 { fill: var(--wall-2); } .f-door { fill: var(--door); } .f-pane { fill: var(--pane); }
-.roof1 { fill: var(--r1); } .roof2 { fill: var(--r2); } .roof1, .roof2 { filter: brightness(var(--roof-dim)); }
+.roof1 { fill: color-mix(in srgb, var(--r1) var(--roof-l1), #000); } .roof2 { fill: color-mix(in srgb, var(--r2) var(--roof-l2), #000); }
 .f-t1 { fill: var(--tree-1); } .f-t2 { fill: var(--tree-2); } .f-t3 { fill: var(--tree-3); } .f-trunk { fill: var(--trunk); }
 .f-pebble { fill: var(--pebble); } .f-pebble2 { fill: var(--pebble-2); }
 

@@ -275,3 +275,145 @@ describe("prose 접는 글(<details>)", () => {
     }
   });
 });
+
+describe("fitCompose · growCompose maxed 캐시 무효화", () => {
+  function makeComposeFixture() {
+    const classes = new Set<string>();
+    const parent = {
+      classList: {
+        contains: (c: string) => classes.has(c),
+        add: (c: string) => { classes.add(c); },
+        remove: (c: string) => { classes.delete(c); },
+      },
+    };
+    const listeners: Record<string, Array<() => void>> = {};
+    let scrollHeight = 40;
+    let clientHeight = 40;
+    let offsetHeight = 42;
+    let scrollReads = 0;
+    const style = { height: "", maxHeight: "" };
+    const input = {
+      isConnected: true,
+      parentElement: parent,
+      value: "",
+      style,
+      get scrollHeight() {
+        scrollReads += 1;
+        return scrollHeight;
+      },
+      get clientHeight() {
+        return clientHeight;
+      },
+      get offsetHeight() {
+        return offsetHeight;
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        (listeners[type] ??= []).push(fn);
+      },
+    };
+    return {
+      input: input as unknown as HTMLTextAreaElement,
+      classes,
+      style,
+      setHeights(sh: number, ch = sh, oh = ch + 2) {
+        scrollHeight = sh;
+        clientHeight = ch;
+        offsetHeight = oh;
+      },
+      resetReads() {
+        scrollReads = 0;
+      },
+      get scrollReads() {
+        return scrollReads;
+      },
+    };
+  }
+
+  test("maxHeight(capPx)가 바뀌면 maxed 캐시를 무효화하고 높이를 다시 잰다", async () => {
+    const prevGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    (globalThis as Record<string, unknown>).getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
+    try {
+      const { fitCompose } = await import("./dom.ts");
+      const fx = makeComposeFixture();
+      fx.input.value = "첫 줄\n둘째 줄\n셋째 줄";
+      fx.style.maxHeight = "120px";
+      fx.setHeights(130, 120, 122);
+      fitCompose(fx.input);
+      expect(fx.classes.has("tall")).toBe(true);
+      expect(fx.style.height).toBe("132px");
+
+      // 같은 capPx 에서 글이 늘면 maxed 스킵으로 scrollHeight 측정을 생략한다.
+      fx.resetReads();
+      fx.input.value += " 추가";
+      fitCompose(fx.input);
+      expect(fx.scrollReads).toBe(0);
+
+      // maxHeight 가 220px 로 늘어나면 maxed 캐시가 무효화되어 다시 측정한다.
+      fx.style.maxHeight = "220px";
+      fx.setHeights(160, 130, 132);
+      fx.resetReads();
+      fx.input.value += " 더";
+      fitCompose(fx.input);
+      expect(fx.scrollReads).toBeGreaterThan(0);
+      expect(fx.style.height).toBe("162px");
+    } finally {
+      (globalThis as Record<string, unknown>).getComputedStyle = prevGcs;
+    }
+  });
+
+  test("growCompose 는 폭이 넓어지면 maxed 글을 재측정하고, 좁아지거나 상한 줄 수를 넘기면 스킵한다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevRO = g.ResizeObserver;
+    const prevRaf = g.requestAnimationFrame;
+    const prevGcs = g.getComputedStyle;
+    let onResize: ((entries: Array<{ contentRect: { width: number } }>) => void) | undefined;
+    let rafCount = 0;
+    g.ResizeObserver = class {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        onResize = cb;
+      }
+      observe() {}
+    };
+    g.requestAnimationFrame = (cb: () => void) => {
+      rafCount += 1;
+      cb();
+      return rafCount;
+    };
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
+    try {
+      const { fitCompose, growCompose } = await import("./dom.ts");
+      const fx = makeComposeFixture();
+      growCompose(fx.input);
+      // 초기 폭 300px 기록
+      onResize!([{ contentRect: { width: 300 } }]);
+
+      // 줄바꿈은 적지만 좁은 폭에서 상한 높이(220px)에 도달한 상태
+      fx.input.value = "가".repeat(200);
+      fx.setHeights(240, 220, 222);
+      fitCompose(fx.input);
+      expect(fx.style.height).toBe("242px");
+
+      // 폭이 300 -> 240 으로 줄어들면 maxed 스킵(rAF 예약 없음)
+      rafCount = 0;
+      onResize!([{ contentRect: { width: 240 } }]);
+      expect(rafCount).toBe(0);
+
+      // 폭이 240 -> 500 으로 넓어지면 줄바꿈이 줄어들 수 있으므로 재측정한다.
+      fx.setHeights(100, 100, 102);
+      onResize!([{ contentRect: { width: 500 } }]);
+      expect(rafCount).toBe(1);
+      expect(fx.style.height).toBe("102px");
+
+      // 줄바꿈이 COMPOSE_MAX_LINES(12)개 이상이면 폭이 더 넓어져도 스킵한다.
+      fx.input.value = Array.from({ length: 14 }, (_, i) => `줄 ${i}`).join("\n");
+      fitCompose(fx.input);
+      rafCount = 0;
+      onResize!([{ contentRect: { width: 700 } }]);
+      expect(rafCount).toBe(0);
+    } finally {
+      g.ResizeObserver = prevRO;
+      g.requestAnimationFrame = prevRaf;
+      g.getComputedStyle = prevGcs;
+    }
+  });
+});

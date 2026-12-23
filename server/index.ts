@@ -112,8 +112,6 @@ let ticking = false;
 const fullTracker = new FullStreamTracker();
 /** `mode=watch` 경량 스트림 구독자용 증분 상태 추적기. */
 const watchTracker = new WatchStreamTracker();
-/** 중계(전체 보기)에 최소 한 번 스냅샷을 넘겼는지. */
-let relayPrimed = false;
 
 function removeClient(client: Client): void {
   if (!clients.delete(client)) return;
@@ -245,11 +243,8 @@ async function tick(force = false): Promise<void> {
     latest = snapshot;
     madeFrom = from;
     // 달라진 것이 없으면 아무것도 보내지 않는다 — 조용한 동안에는 브라우저가 아무 일도 하지 않는다.
-    const dirty = publish(snapshot);
-    if (relay && (dirty || !relayPrimed || clients.size === 0)) {
-      relay.update(snapshot);
-      relayPrimed = true;
-    }
+    publish(snapshot);
+    if (relay) relay.update(snapshot);
     pusher.observe(snapshot);
   } catch (e) {
     console.error(say(L("스냅샷 실패:", "Snapshot failed:")), e);

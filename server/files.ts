@@ -13,6 +13,17 @@ export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_FILES = 8;
 /** 이보다 오래된 파일은 다음 업로드 때 지운다. */
 const KEEP_MS = 7 * 24 * 3600_000;
+/** 업로드마다 캐시 폴더 전체를 매번 훑지 않도록 정리 최소 간격을 둔다. */
+const PRUNE_COOLDOWN_MS = 60 * 60_000;
+let lastPruneAt = 0;
+let lastPruneRoot = "";
+let pruning: Promise<void> | undefined;
+
+/** 테스트에서 캐시 정리 쿨다운을 초기화한다. */
+export function resetPruneCooldownForTest(): void {
+  lastPruneAt = 0;
+  lastPruneRoot = "";
+}
 const STAMP = "[0-9a-z]{6,12}-[0-9a-f]{12}";
 const IMAGE_NAME = new RegExp(`^${STAMP}\\.(png|jpg|gif|webp)$`);
 /** 다듬은 이름에 남기는 글자 — 글자·숫자와 `.` `_` `-` 뿐이라 경로를 벗어나지 못하고, 글에 실어도 빈칸·따옴표로 끊기지 않는다. */
@@ -59,18 +70,29 @@ export function safeName(raw: string): string {
 }
 
 async function prune(): Promise<void> {
-  const cutoff = Date.now() - KEEP_MS;
-  for (const [kind, mine] of [["images", IMAGE_NAME], ["files", FILE_NAME]] as const) {
-    for (const name of await readdir(dir(kind)).catch(() => [] as string[])) {
-      if (!mine.test(name)) continue;
-      const path = join(dir(kind), name);
-      try {
-        if ((await stat(path)).mtimeMs < cutoff) await unlink(path);
-      } catch {
-        // 그새 사라졌으면 그만이다.
+  const cacheRoot = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+  const now = Date.now();
+  if (pruning) return;
+  if (lastPruneRoot === cacheRoot && now - lastPruneAt < PRUNE_COOLDOWN_MS) return;
+  lastPruneRoot = cacheRoot;
+  lastPruneAt = now;
+  pruning = (async () => {
+    const cutoff = Date.now() - KEEP_MS;
+    for (const [kind, mine] of [["images", IMAGE_NAME], ["files", FILE_NAME]] as const) {
+      for (const name of await readdir(dir(kind)).catch(() => [] as string[])) {
+        if (!mine.test(name)) continue;
+        const path = join(dir(kind), name);
+        try {
+          if ((await stat(path)).mtimeMs < cutoff) await unlink(path);
+        } catch {
+          // 그새 사라졌으면 그만이다.
+        }
       }
     }
-  }
+  })().finally(() => {
+    pruning = undefined;
+  });
+  await pruning;
 }
 
 /** 파일을 적어 두고 그 이름(id)과 이미지인지를 돌려준다. name 은 요청이 준 원래 이름 — 이미지에는 쓰지 않는다. */

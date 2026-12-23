@@ -30,7 +30,7 @@ const fullReplyCache = new Map<string, string>();
 let fullReplyCacheChars = 0;
 const fullReplyInFlight = new Map<string, Promise<string | undefined>>();
 /** 창마다 지금 기다리는 응답. 큰 창은 파일 목록과 전문을 함께 기다리므로 물음마다 따로 둔다. */
-type Waiting = WeakMap<object, { key: string }>;
+type Waiting = WeakMap<object, { key: string; cancel: () => void }>;
 const replyFilesWaiting: Waiting = new WeakMap();
 const fullReplyWaiting: Waiting = new WeakMap();
 /** 못 받고 쉬는 물음을 깨우는 함수들. */
@@ -142,18 +142,28 @@ function ensureReplyFiles(agentId: string, reply: string): Promise<ReplyFiles | 
   return req;
 }
 
-/** 쉰다. 화면으로 돌아오거나 서버와 다시 이어지면 바로 깨고, 가려져 있는 동안에는 시간이 다 돼도 깨지 않는다. */
-function rest(ms: number): Promise<void> {
+/** 쉰다. 화면으로 돌아오거나 서버와 다시 이어지면 바로 깨고, 가려져 있는 동안에는 시간이 다 돼도 깨지 않는다. 취소(signal)되면 즉시 정리한다. */
+function rest(ms: number, signal?: AbortSignal, still?: () => boolean): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const wake = (): void => {
-      if (document.visibilityState === "hidden") return;
+    const cleanup = (): void => {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", wake);
+      signal?.removeEventListener("abort", abort);
       resting.delete(wake);
+    };
+    const wake = (): void => {
+      if (document.visibilityState === "hidden" && (!still || still())) return;
+      cleanup();
+      resolve();
+    };
+    const abort = (): void => {
+      cleanup();
       resolve();
     };
     const timer = setTimeout(wake, ms);
     document.addEventListener("visibilitychange", wake);
+    signal?.addEventListener("abort", abort, { once: true });
     resting.add(wake);
   });
 }
@@ -161,6 +171,16 @@ function rest(ms: number): Promise<void> {
 /** 서버와 다시 이어졌다 — 쉬던 물음을 바로 다시 묻는다. */
 export function retryReplies(): void {
   for (const wake of [...resting]) wake();
+}
+
+/** 해당 창(who)이 쉬며 기다리던 응답 파일·전문 재시도를 즉시 취소하고 리스너·타이머를 정리한다. */
+export function cancelReplyAwait(who: object): void {
+  for (const waiting of [replyFilesWaiting, fullReplyWaiting]) {
+    const cur = waiting.get(who);
+    if (!cur) continue;
+    waiting.delete(who);
+    cur.cancel();
+  }
 }
 
 /**
@@ -172,13 +192,23 @@ export function retryReplies(): void {
 async function keepAsking<T>(waiting: Waiting, ask: (agentId: string, reply: string) => Promise<T | undefined>, who: object, agentId: string, reply: string, still: () => boolean, done: (got: T) => void): Promise<void> {
   if (!agentId || !reply) return;
   const key = replyCacheKey(agentId, reply);
-  if (waiting.get(who)?.key === key) return;
-  const mine = { key };
+  const prev = waiting.get(who);
+  if (prev?.key === key) {
+    if (!still()) {
+      waiting.delete(who);
+      prev.cancel();
+    }
+    return;
+  }
+  // 이전 요청이 쉬고 있었다면 타이머와 visibilitychange 리스너를 즉시 정리한다.
+  prev?.cancel();
+  const ac = new AbortController();
+  const mine = { key, cancel: () => ac.abort() };
   waiting.set(who, mine);
-  const wanted = (): boolean => waiting.get(who) === mine && still();
+  const wanted = (): boolean => !ac.signal.aborted && waiting.get(who) === mine && still();
   let got = await ask(agentId, reply);
   for (let i = 0; got === undefined && wanted(); i += 1) {
-    await rest(RETRY_REST_MS[Math.min(i, RETRY_REST_MS.length - 1)]!);
+    await rest(RETRY_REST_MS[Math.min(i, RETRY_REST_MS.length - 1)]!, ac.signal, wanted);
     if (wanted()) got = await ask(agentId, reply);
   }
   const draw = wanted();

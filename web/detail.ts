@@ -26,7 +26,7 @@ import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { awaitFullReply, awaitReplyFiles, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
 import type { ActivityOpen } from "./plan.ts";
 import { SkillPicker, pruneSkillCache, supportsSkills } from "./skills.ts";
 import { TermKeys, TermMouse, TermScreen } from "./term.ts";
@@ -323,12 +323,15 @@ export class DetailPanel {
     ws?: WorkspaceView;
     tab?: unknown;
     houseRefs?: readonly unknown[];
+    inRepo: boolean;
     control: boolean;
     staged: boolean;
     covered: boolean;
     asleep: boolean;
     stopping: boolean;
   } | null = null;
+  /** 직전 스냅샷의 에이전트 ID 목록 — 에이전트가 사라진 때만 Set 을 만들어 스킬 캐시를 정리한다. */
+  private lastSkillAgentIds: string[] = [];
   /** 본문 DOM 이 실제로 바뀌기 직전에만 한 번 캡처하는 스크롤 고정 정보. */
   private pendingScroll: { same: boolean; captured?: { top: number; pin: { node?: Element; key?: string; top: number } | undefined } } | null = null;
   /** 활동 로그 필터(칩 선택은 로컬 저장소에 기억, 검색어는 세션 내 임시 상태). */
@@ -342,6 +345,8 @@ export class DetailPanel {
   private logLastRecent: Activity[] | null = null;
   /** `/api/activities` 로 추가로 받아 둔 과거 활동(최신순, 현재 필터 기준). */
   private logOlder: ActivityPageItem[] = [];
+  /** 과거 활동 필터 결과 캐시 — logLive 추가 시 logOlder 전체를 매초 재필터링하지 않는다. */
+  private logOlderFiltered: { ref: ActivityPageItem[]; len: number; fSig: string; items: Array<{ item: ActivityPageItem; sig: string }> } | undefined;
   private logCursor: number | null = null;
   private logHasMore = true;
   private logLoading = false;
@@ -1097,8 +1102,28 @@ export class DetailPanel {
     }
     this.held = false;
 
-    // 스냅샷에서 사라진 에이전트의 스킬 캐시는 즉시 정리한다.
-    pruneSkillCache(new Set(snapshot.agents.map((a) => a.id)));
+    // 스냅샷에서 에이전트가 실제로 사라졌을 때만 Set 을 만들어 스킬 캐시를 정리한다.
+    const prevSkillIds = this.lastSkillAgentIds;
+    let agentsChanged = prevSkillIds.length !== snapshot.agents.length;
+    if (!agentsChanged) {
+      for (let i = 0; i < prevSkillIds.length; i += 1) {
+        if (prevSkillIds[i] !== snapshot.agents[i]!.id) {
+          agentsChanged = true;
+          break;
+        }
+      }
+    }
+    if (agentsChanged) {
+      const liveIds = new Set<string>();
+      const nextIds: string[] = [];
+      for (let i = 0; i < snapshot.agents.length; i += 1) {
+        const id = snapshot.agents[i]!.id;
+        liveIds.add(id);
+        nextIds.push(id);
+      }
+      if (prevSkillIds.some((id) => !liveIds.has(id))) pruneSkillCache(liveIds);
+      this.lastSkillAgentIds = nextIds;
+    }
     // 내려간 질문 카드의 초안은 즉시 정리한다(보내는 중인 것은 답이 돌아올 때까지 둔다).
     if (this.askDrafts.size > 0) {
       for (const [k, d] of this.askDrafts) {
@@ -1112,6 +1137,7 @@ export class DetailPanel {
     }
 
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
+    const agentRepo = agent ? inRepo(agent, snapshot) : false;
     const pane = !agent && selectedId ? snapshot.panes.find((p) => p.id === selectedId) : undefined;
     const ws = selectedId?.startsWith("ws:") ? snapshot.workspaces.find((w) => workspaceKey(w.id) === selectedId) : undefined;
     const paneWs = pane ? snapshot.workspaces.find((w) => w.id === pane.workspaceId) : undefined;
@@ -1141,7 +1167,7 @@ export class DetailPanel {
       prev.covered === this.covered &&
       prev.asleep === this.asleep &&
       prev.stopping === stopping &&
-      ((agent !== undefined && prev.agent === agent) ||
+      ((agent !== undefined && prev.agent === agent && prev.inRepo === agentRepo) ||
         (pane !== undefined && prev.pane === pane && prev.ws === paneWs && prev.tab === paneTab) ||
         (ws !== undefined && prev.ws === ws && prev.houseRefs !== undefined && houseRefs !== undefined && prev.houseRefs.length === houseRefs.length && prev.houseRefs.every((r, i) => r === houseRefs[i])))
     ) {
@@ -1153,6 +1179,7 @@ export class DetailPanel {
     const sameTarget = selectedId === this.selectedId;
     this.pendingScroll = { same: sameTarget };
     if (!sameTarget) {
+      cancelReplyAwait(this);
       this.open.prompt = this.open.screen = false;
       this.open.reply = true;
       this.sent = null;
@@ -1169,6 +1196,7 @@ export class DetailPanel {
       this.logLiveRev += 1;
       this.logLastRecent = null;
       this.logOlder = [];
+      this.logOlderFiltered = undefined;
       this.logCursor = null;
       this.logHasMore = true;
       this.logLoading = false;
@@ -1222,6 +1250,7 @@ export class DetailPanel {
       ws: pane ? paneWs : ws,
       tab: paneTab,
       houseRefs,
+      inRepo: agentRepo,
       control: snapshot.control,
       staged: this.staged,
       covered: this.covered,
@@ -1246,7 +1275,7 @@ export class DetailPanel {
       this.body.scrollTop = scroll.captured.top;
       const pin = scroll.captured.pin;
       if (pin) {
-        const el = pin.node?.isConnected ? pin.node : [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === pin.key);
+        const el = pin.node?.isConnected ? pin.node : this.findPinnedEl(pin.key);
         if (el) this.body.scrollTop += el.getBoundingClientRect().top - pin.top;
       }
     }
@@ -1847,32 +1876,7 @@ export class DetailPanel {
    *  모르는 값은 자리를 만들지 않고, 로그가 없어 비는 까닭은 같은 카드 끝에 적는다. */
   private facts(a: AgentView): HTMLElement | null {
     const busy = a.status === "working" || a.status === "blocked";
-    const sig = JSON.stringify([
-      a.id,
-      a.vendor,
-      a.model,
-      a.effort,
-      a.twin === true,
-      a.orchestrator === true,
-      a.orchestratorCalls?.planner,
-      a.orchestratorCalls?.executor,
-      a.paneId,
-      Boolean(this.snapshot?.control),
-      busy,
-      a.contextTokens,
-      a.contextWindow,
-      a.permissionMode,
-      a.subagents,
-      a.branch,
-      a.cwd,
-      a.harnessVersion,
-      a.title,
-      a.tabLabel,
-      a.paneLabel,
-      a.hasLog,
-      a.sessionId,
-      a.readable,
-    ]);
+    const sig = `${a.id}\0${a.vendor}\0${a.model ?? ""}\0${a.effort ?? ""}\0${a.twin ? 1 : 0}\0${a.orchestrator ? 1 : 0}\0${a.orchestratorCalls?.planner ?? ""}\0${a.orchestratorCalls?.executor ?? ""}\0${a.paneId ?? ""}\0${this.snapshot?.control ? 1 : 0}\0${busy ? 1 : 0}\0${a.contextTokens ?? ""}\0${a.contextWindow ?? ""}\0${a.permissionMode ?? ""}\0${a.subagents}\0${a.branch ?? ""}\0${a.cwd}\0${a.harnessVersion ?? ""}\0${a.title}\0${a.tabLabel ?? ""}\0${a.paneLabel ?? ""}\0${a.hasLog ? 1 : 0}\0${a.sessionId ?? ""}\0${a.readable ? 1 : 0}`;
     if (this.factsCache?.sig === sig) return this.factsCache.el;
     const card = h("div", { class: "spec" });
     const top: Child[] = [];
@@ -2803,9 +2807,19 @@ export class DetailPanel {
       filtered.push(item);
       seenSig.add(activitySig(item));
     }
-    for (const item of this.logOlder) {
-      if (!matchesActivityFilter(item, this.logFilter)) continue;
-      if (seenSig.has(activitySig(item))) continue;
+    // 과거 활동(logOlder)은 배열 참조·길이·필터 시그니처가 같으면 필터링과 서명 계산을 캐시해 매초 재순회를 피한다.
+    let olderCache = this.logOlderFiltered;
+    if (!olderCache || olderCache.ref !== this.logOlder || olderCache.len !== this.logOlder.length || olderCache.fSig !== fSig) {
+      const items: Array<{ item: ActivityPageItem; sig: string }> = [];
+      for (const item of this.logOlder) {
+        if (!matchesActivityFilter(item, this.logFilter)) continue;
+        items.push({ item, sig: activitySig(item) });
+      }
+      olderCache = { ref: this.logOlder, len: this.logOlder.length, fSig, items };
+      this.logOlderFiltered = olderCache;
+    }
+    for (const { item, sig: itemSig } of olderCache.items) {
+      if (seenSig.has(itemSig)) continue;
       filtered.push(item);
       if (filtered.length >= MAX_LOG_ITEMS) break;
     }
@@ -2882,9 +2896,40 @@ export class DetailPanel {
     // 통째로 오르내린다. 화면에 조금 걸친 정도면 평소대로 위쪽을 붙든다.
     const screen = this.preview.el.isConnected ? this.preview.el.getBoundingClientRect() : undefined;
     if (screen && Math.min(screen.bottom, view.bottom) - Math.max(screen.top, view.top) >= PIN_SCREEN_PX) return { node: this.preview.el, top: screen.top };
-    for (const el of this.body.querySelectorAll<HTMLElement>("[data-k]")) {
-      const top = el.getBoundingClientRect().top;
-      if (top >= view.top) return top < view.bottom ? { key: el.dataset.k, top } : undefined;
+    // 먼저 직계 섹션([data-k])만 검사하고, 뷰포트 상단이 활동 로그 섹션 안에 걸린 경우에만 <ol> 안의 <li> 를 훑는다.
+    for (const child of this.body.children) {
+      if (!(child instanceof HTMLElement)) continue;
+      const k = child.dataset.k;
+      if (!k) continue;
+      const rect = child.getBoundingClientRect();
+      if (rect.top >= view.top) return rect.top < view.bottom ? { key: k, top: rect.top } : undefined;
+      if (k === "log" && rect.bottom > view.top && this.logCache?.list.isConnected) {
+        for (const row of this.logCache.list.children) {
+          if (!(row instanceof HTMLElement) || !row.dataset.k) continue;
+          const rowTop = row.getBoundingClientRect().top;
+          if (rowTop >= view.top) return rowTop < view.bottom ? { key: row.dataset.k, top: rowTop } : undefined;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /** data-k 열쇠로 기준 요소를 O(1) 또는 섹션 직계 자식 범위에서 찾는다(전체 querySelectorAll 회피). */
+  private findPinnedEl(key: string | undefined): HTMLElement | undefined {
+    if (!key) return undefined;
+    if (key.startsWith("log:")) {
+      const cached = this.logCache?.rows.get(key.slice(4))?.el;
+      if (cached?.isConnected) return cached;
+      const list = this.logCache?.list;
+      if (list?.isConnected) {
+        for (const child of list.children) {
+          if (child instanceof HTMLElement && child.dataset.k === key) return child;
+        }
+      }
+      return undefined;
+    }
+    for (const child of this.body.children) {
+      if (child instanceof HTMLElement && child.dataset.k === key) return child;
     }
     return undefined;
   }
@@ -2918,7 +2963,7 @@ export class DetailPanel {
   private toggleLog(agentId: string, item: ActivityPageItem, n: number): void {
     const ref = logKey(item, n);
     const key = `log:${ref}`;
-    const row = [...this.body.querySelectorAll<HTMLElement>("[data-k]")].find((e) => e.dataset.k === key);
+    const row = this.findPinnedEl(key);
     if (row) this.logPin = { key, top: row.getBoundingClientRect().top };
     const prevOpen = this.logOpen;
     if (prevOpen === ref) this.logRevealKey = ref;
@@ -3066,7 +3111,7 @@ export class DetailPanel {
     if (this.stageSub.textContent !== where) this.stageSub.textContent = where;
 
     const staged = this.staged;
-    const sig = JSON.stringify([p.id, p.workspaceId, p.label ?? "", p.title ?? "", p.cols ?? 0, p.rows ?? 0, p.cwd ?? "", tab?.label ?? "", snap.control, staged, Boolean(this.stage && this.stageRoom && this.stageOff)]);
+    const sig = `${p.id}\0${p.workspaceId}\0${p.label ?? ""}\0${p.title ?? ""}\0${p.cols ?? 0}\0${p.rows ?? 0}\0${p.cwd ?? ""}\0${tab?.label ?? ""}\0${snap.control ? 1 : 0}\0${staged ? 1 : 0}\0${this.stage && this.stageRoom && this.stageOff ? 1 : 0}`;
     if (this.shellCache?.sig === sig && (staged || this.shellCache.parts.some((n) => n instanceof Node && n.contains(this.preview.el)))) {
       this.setBody(...this.shellCache.parts);
       return p.id;
@@ -3121,33 +3166,36 @@ export class DetailPanel {
     const kin = repoKey ? snap.workspaces.filter((w) => w.id !== ws.id && w.worktree?.repoKey === repoKey) : [];
     const wsTabs = ws.managed ? snap.tabs.filter((tb) => tb.workspaceId === ws.id) : [];
     const agentById = new Map(agents.map((a) => [a.id, a]));
-    const agentSig = (a: AgentView): unknown[] => [a.id, tileLook(a), a.status, Boolean(a.seen), a.title];
-    const sig = JSON.stringify([
+    const agentSig = (a: AgentView): string => `${a.id}\x02${tileLook(a)}\x02${a.status}\x02${a.seen ? 1 : 0}\x02${a.title}`;
+    const sigParts: string[] = [
       ws.id,
       ws.label,
-      ws.managed,
-      ws.number,
+      ws.managed ? "1" : "0",
+      String(ws.number),
       ws.repo ?? "",
       ws.topic ?? "",
-      Boolean(ws.inRepo),
-      Boolean(ws.worktree?.linked),
+      ws.inRepo ? "1" : "0",
+      ws.worktree?.linked ? "1" : "0",
       ws.worktree?.path ?? "",
       repoKey ?? "",
-      snap.control,
-      kin.map((w) => [w.id, w.number, w.label, Boolean(w.worktree?.linked), w.worktree?.path ?? ""]),
-      ws.managed
-        ? wsTabs.map((tb) => [
-            tb.id,
-            tb.label,
-            panes
-              .filter((x) => x.tabId === tb.id)
-              .map((p) => {
-                const a = p.agentId ? agentById.get(p.agentId) : undefined;
-                return a ? ["a", ...agentSig(a)] : ["p", p.id, p.label ?? "", p.title ?? "", p.cwd ?? ""];
-              }),
-          ])
-        : agents.map(agentSig),
-    ]);
+      snap.control ? "1" : "0",
+    ];
+    for (const w of kin) {
+      sigParts.push(`k:${w.id}\x02${w.number}\x02${w.label}\x02${w.worktree?.linked ? 1 : 0}\x02${w.worktree?.path ?? ""}`);
+    }
+    if (ws.managed) {
+      for (const tb of wsTabs) {
+        sigParts.push(`t:${tb.id}\x02${tb.label}`);
+        for (const p of panes) {
+          if (p.tabId !== tb.id) continue;
+          const a = p.agentId ? agentById.get(p.agentId) : undefined;
+          sigParts.push(a ? `a:${agentSig(a)}` : `p:${p.id}\x02${p.label ?? ""}\x02${p.title ?? ""}\x02${p.cwd ?? ""}`);
+        }
+      }
+    } else {
+      for (const a of agents) sigParts.push(`a:${agentSig(a)}`);
+    }
+    const sig = sigParts.join("\0");
     if (this.houseCache?.sig === sig) {
       this.houseAges = this.houseCache.ages;
       for (const item of this.houseAges) {

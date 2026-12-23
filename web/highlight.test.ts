@@ -255,4 +255,51 @@ describe("web/highlight", () => {
     const longLine = `const x = "${"a".repeat(2100)}";`;
     expect(tokenizeLine(longLine, "js", createHighlightState())).toEqual([["", longLine]]);
   });
+
+  test("CSS !important 와 /*/ · <!--> · <!---> 주석 경계를 정확히 처리한다", () => {
+    const css = tokenizeLine("  color: red !important; /* !importantx */", "css", createHighlightState());
+    expect(css).toEqual([
+      ["", "  "],
+      ["attr", "color"],
+      ["", ": red "],
+      ["kw", "!important"],
+      ["", "; "],
+      ["com", "/* !importantx */"],
+    ]);
+    // 식별자 문자가 바로 이어지면 !important 키워드로 오탐하지 않는다.
+    const notKw = tokenizeLine("  content: !important-note;", "css", createHighlightState());
+    expect(notKw.some(([kind, text]) => kind === "kw" && text === "!important")).toBe(false);
+
+    // /*/ 는 여는 기호와 닫는 기호가 겹치므로 주석이 닫히지 않고 다음 줄까지 이어진다.
+    for (const lang of ["js", "css", "json"] as const) {
+      const st = createHighlightState();
+      expect(tokenizeLine("/*/ still open", lang, st)).toEqual([["com", "/*/ still open"]]);
+      expect(st.block).toBe("/*");
+      expect(tokenizeLine("closed */", lang, st)).toEqual([["com", "closed */"]]);
+      expect(st.block).toBe("");
+    }
+
+    // <!--> 와 <!---> 는 닫힌 HTML 주석이 아니므로 블록 주석 상태를 유지하고, <!----> 만 닫힌다.
+    for (const bad of ["<!-->", "<!--->", "<!--> <b>not tag</b>"]) {
+      const st = createHighlightState();
+      expect(tokenizeLine(bad, "html", st)).toEqual([["com", bad]]);
+      expect(st.block).toBe("<!--");
+      expect(tokenizeLine("done --> <i>ok</i>", "html", st)).toEqual([
+        ["com", "done -->"],
+        ["", " "],
+        ["tag", "<i>"],
+        ["", "ok"],
+        ["tag", "</i>"],
+      ]);
+      expect(st.block).toBe("");
+    }
+    const okHtml = createHighlightState();
+    expect(tokenizeLine("<!----><b>ok</b>", "html", okHtml)).toEqual([
+      ["com", "<!---->"],
+      ["tag", "<b>"],
+      ["", "ok"],
+      ["tag", "</b>"],
+    ]);
+    expect(okHtml.block).toBe("");
+  });
 });

@@ -140,7 +140,7 @@ function parse(line: string): Record<string, unknown> | undefined {
 
 /** 대화 행이 아닌 부기 행(`{"type":"api-request-blob"` 따위)은 수백 KB 라 풀지 않는다 — 대화가 통째로 인용돼 표시가 걸린다. */
 const BOOKKEEPING = '{"type":"';
-const CALL_MARKS = [Buffer.from('"name":"Write"'), Buffer.from(`"name":"${PREVIEW_TOOL}"`)];
+export const DOC_CALL_MARKS: readonly Buffer[] = [Buffer.from('"name":"Write"'), Buffer.from(`"name":"${PREVIEW_TOOL}"`)];
 
 /** 그 호출의 결과 행이 성공으로 왔는가. 아직 오지 않았거나 한도 밖이면 아니다. */
 async function succeeded(file: FileHandle, after: number, size: number, id: string): Promise<boolean> {
@@ -154,6 +154,31 @@ async function succeeded(file: FileHandle, after: number, size: number, id: stri
   return false;
 }
 
+/** 단일 줄에서 성공한 문서 호출(Write·preview)을 찾는다(findReviewAndDoc 단일 패스 통합과 공유한다). */
+export async function matchDocInLine(
+  file: FileHandle,
+  size: number,
+  pos: number,
+  line: string,
+  parsed?: Record<string, unknown>,
+): Promise<DocMark | undefined> {
+  if (line.startsWith(BOOKKEEPING)) return undefined;
+  if (!line.includes('"name":"Write"') && !line.includes(`"name":"${PREVIEW_TOOL}"`)) return undefined;
+  const row = parsed ?? parse(line);
+  // 대화에 인용된 같은 글자열이 아니라 맨 위 세션의 도구 호출 행인지 본다.
+  if (!row || row.type !== "assistant" || row.isSidechain === true || !isRecord(row.message) || !Array.isArray(row.message.content)) return undefined;
+  const at = str(row.timestamp) ?? "";
+  const cwd = str(row.cwd);
+  const after = pos + Buffer.byteLength(line) + 1;
+  // 한 행에 호출이 여럿이면 뒤엣것이 나중에 뜬 문서다.
+  for (const part of [...row.message.content].reverse()) {
+    const id = isRecord(part) && part.type === "tool_use" ? str(part.id) : undefined;
+    const mark = id && isRecord(part) ? docOfCall(str(part.name) ?? "", part.input, cwd, at) : undefined;
+    if (id && mark && (await succeeded(file, after, size, id))) return mark;
+  }
+  return undefined;
+}
+
 /**
  * 꼬리 창(before 부터) 앞에 놓인 마지막 문서. 서버를 다시 띄우면 꼬리 창은 마지막 지시까지만 읽으므로, 그 앞 턴에 뜬
  * 문서는 이것으로 찾는다. 실패한 호출(읽지 않고 쓴 Write, 거절된 preview)은 건너 더 앞을 본다.
@@ -162,20 +187,9 @@ export async function findDoc(path: string, before: number): Promise<DocMark | u
   const file = await open(path, "r");
   try {
     const size = (await file.stat()).size;
-    for await (const { pos, line } of markedLines(file, Math.max(0, before - MAX_BACK), before, CALL_MARKS, true)) {
-      if (line.startsWith(BOOKKEEPING)) continue;
-      const row = parse(line);
-      // 대화에 인용된 같은 글자열이 아니라 맨 위 세션의 도구 호출 행인지 본다.
-      if (!row || row.type !== "assistant" || row.isSidechain === true || !isRecord(row.message) || !Array.isArray(row.message.content)) continue;
-      const at = str(row.timestamp) ?? "";
-      const cwd = str(row.cwd);
-      const after = pos + Buffer.byteLength(line) + 1;
-      // 한 행에 호출이 여럿이면 뒤엣것이 나중에 뜬 문서다.
-      for (const part of [...row.message.content].reverse()) {
-        const id = isRecord(part) && part.type === "tool_use" ? str(part.id) : undefined;
-        const mark = id && isRecord(part) ? docOfCall(str(part.name) ?? "", part.input, cwd, at) : undefined;
-        if (id && mark && (await succeeded(file, after, size, id))) return mark;
-      }
+    for await (const { pos, line } of markedLines(file, Math.max(0, before - MAX_BACK), before, DOC_CALL_MARKS, true)) {
+      const mark = await matchDocInLine(file, size, pos, line);
+      if (mark) return mark;
     }
     return undefined;
   } finally {

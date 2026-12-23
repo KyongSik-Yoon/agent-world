@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ClickGate, HoverSender, InputCaret, TermKeys, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, findSplitRegion, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, sameLineMetrics, shotRanges, stackPanes, undropCol } from "./term.ts";
+import { ClickGate, HoverSender, InputCaret, TermKeys, TermScreen, applyScreenShift, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, findSplitRegion, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, sameLineMetrics, shotRanges, stackPanes, undropCol } from "./term.ts";
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -1106,5 +1106,265 @@ describe("shotRanges", () => {
   test("글이 섞인 줄과 글 상자는 그림 묶음이 아니다", () => {
     const lines = rows(["╭──────────╮", `│ 제목 ${CELL.repeat(3)} │`, "│ 글       │", "╰──────────╯"]);
     expect(shotRanges(lines, lines.length)).toEqual([]);
+  });
+});
+
+describe("applyScreenShift (#C1)", () => {
+  test("정상적인 drop·keep·tail 시프트를 원문과 표시 칸 캐시에 정확히 반영한다", () => {
+    const raw = ["L0", "L1", "L2", "L3", "L4"];
+    const cols = [10, 20, 30, 40, 50];
+    const shifted = applyScreenShift(raw, cols, { drop: 2, keep: 2, tail: ["L5", "L6"] });
+    expect(shifted).toEqual({
+      raw: ["L2", "L3", "L5", "L6"],
+      rawLineCols: [30, 40, -1, -1],
+    });
+  });
+
+  test("rawLineCols 가 비어 있거나 짧아도 keep·tail 길이에 맞춰 인덱스를 정렬한다", () => {
+    const raw = ["A", "B", "C", "D"];
+    const shifted = applyScreenShift(raw, [5], { drop: 1, keep: 2, tail: ["E"] });
+    expect(shifted).toEqual({
+      raw: ["B", "C", "E"],
+      rawLineCols: [-1, -1, -1],
+    });
+
+    const emptyTail = applyScreenShift(raw, [1, 2, 3, 4], { drop: 0, keep: 0, tail: [] });
+    expect(emptyTail).toEqual({ raw: [], rawLineCols: [] });
+  });
+
+  test("범위를 벗어나거나 음수·비정수 파라미터는 null 을 돌려 안전하게 무시한다", () => {
+    const raw = ["A", "B", "C"];
+    expect(applyScreenShift(raw, [], { drop: -1, keep: 2, tail: [] })).toBeNull();
+    expect(applyScreenShift(raw, [], { drop: 0, keep: -1, tail: [] })).toBeNull();
+    expect(applyScreenShift(raw, [], { drop: 2, keep: 2, tail: [] })).toBeNull();
+    expect(applyScreenShift(raw, [], { drop: 1.5, keep: 1, tail: [] })).toBeNull();
+  });
+});
+
+describe("buildRunNodes 스타일 PLAIN_SAFE 빠른 경로 (#B2)", () => {
+  test("스타일이 있는 ASCII·점자 조각은 단일 텍스트 노드로, 한글·상자·커서·이미지는 특수 span 으로 만든다", () => {
+    const styledAscii = renderLine("\x1b[38;2;215;119;87m⠋ Running 42s\x1b[0m", {}, true);
+    expect(styledAscii.node.childNodes).toHaveLength(1);
+    const span = styledAscii.node.childNodes[0] as HTMLElement;
+    expect(span.tagName).toBe("SPAN");
+    expect(span.childNodes).toHaveLength(1);
+    expect(span.firstChild?.nodeType).toBe(3);
+    expect(span.textContent).toBe("⠋ Running 42s");
+
+    // 한글·상자선·커서·이미지 자리표시자가 섞인 스타일 조각은 반드시 cells() 를 거친다.
+    const styledComplex = renderLine("\x1b[38;2;10;20;30m한글─\uFDD0\u{10EEEE}\u0305\u0305\x1b[0m", {}, true);
+    const cSpan = styledComplex.node.childNodes[0] as HTMLElement;
+    const classes = [...cSpan.children].map((c) => c.className);
+    expect(classes).toContain("w2 cjk");
+    expect(classes.some((c) => c.startsWith("blk "))).toBe(true);
+    expect(classes).toContain("caret");
+    expect(classes).toContain("img first");
+  });
+});
+
+describe("TermScreen SSE shift · dirtyLines 빠른 경로 · has-grid 토글 (#C1, #B2)", () => {
+  test("SSE shift 수신, 본문 lines 제자리 패치, 구조 변화 폴백, 표 유무에 따른 has-grid 토글이 정확히 동작한다", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const origResizeObserver = g.ResizeObserver;
+    const origEventSource = g.EventSource;
+    const origRaf = g.requestAnimationFrame;
+    const origCancelRaf = g.cancelAnimationFrame;
+    const origGetComputedStyle = g.getComputedStyle;
+    const origGetSelection = (g.window as Record<string, unknown>).getSelection;
+    const origCreateElement = document.createElement;
+    const docRec = document as unknown as { body?: { append: (...args: unknown[]) => void } };
+    const origBody = docRec.body;
+
+    class FakeEventSource {
+      static CLOSED = 2;
+      static latest: FakeEventSource | undefined;
+      readyState = 1;
+      private readonly map = new Map<string, Array<(e: { data: string }) => void>>();
+      constructor(readonly url: string) {
+        FakeEventSource.latest = this;
+      }
+      addEventListener(type: string, fn: (e: { data: string }) => void): void {
+        const list = this.map.get(type) ?? [];
+        list.push(fn);
+        this.map.set(type, list);
+      }
+      emit(type: string, payload: unknown): void {
+        const data = JSON.stringify(payload);
+        for (const fn of this.map.get(type) ?? []) fn({ data });
+      }
+      close(): void {
+        this.readyState = 2;
+      }
+    }
+
+    const rafQueue: Array<() => void> = [];
+    const flushRaf = () => {
+      while (rafQueue.length > 0) rafQueue.shift()!();
+    };
+
+    const enhanceEl = (el: HTMLElement): HTMLElement => {
+      const style = el.style as unknown as Record<string, unknown>;
+      if (typeof style.getPropertyValue !== "function") {
+        style.getPropertyValue = (k: string) => (typeof style[k] === "string" ? (style[k] as string) : "");
+        style.setProperty = (k: string, v: string) => {
+          style[k] = v;
+        };
+        style.removeProperty = (k: string) => {
+          delete style[k];
+        };
+      }
+      const rec = el as unknown as {
+        appendChild?: (child: Node) => Node;
+        getBoundingClientRect?: () => { left: number; width: number; top: number; bottom: number; right: number; height: number };
+      };
+      if (typeof rec.appendChild !== "function") {
+        rec.appendChild = (child: Node) => {
+          el.append(child);
+          return child;
+        };
+      }
+      if (typeof rec.getBoundingClientRect !== "function") {
+        rec.getBoundingClientRect = () => ({ left: el.tagName === "SPAN" ? 28000 : 0, width: 100, top: 0, bottom: 16, right: 100, height: 16 });
+      }
+      if (!Object.getOwnPropertyDescriptor(el, "nextSibling")) {
+        Object.defineProperty(el, "nextSibling", {
+          configurable: true,
+          get() {
+            const p = (this as { parentNode: { childNodes: Node[] } | null }).parentNode;
+            if (!p) return null;
+            const idx = p.childNodes.indexOf(this as unknown as Node);
+            return idx >= 0 ? (p.childNodes[idx + 1] ?? null) : null;
+          },
+        });
+      }
+      return el;
+    };
+
+    try {
+      g.ResizeObserver = class {
+        observe(): void {}
+        disconnect(): void {}
+      };
+      g.EventSource = FakeEventSource;
+      g.requestAnimationFrame = (fn: () => void) => {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      };
+      g.cancelAnimationFrame = () => {};
+      g.getComputedStyle = () => ({ fontSize: "12px" });
+      (g.window as Record<string, unknown>).getSelection = () => null;
+      docRec.body = { append: () => {} };
+      document.createElement = ((tag: string) => enhanceEl(origCreateElement.call(document, tag))) as typeof document.createElement;
+
+      const screen = new TermScreen({ tail: 40 });
+      screen.fitFooter = true;
+      // 테스트 DOM 에서도 tune() 이 완료되고 syncChildren 이 동작하도록 최소 속성 보강.
+      const elRec = screen.el as unknown as {
+        isConnected: boolean;
+        clientWidth: number;
+        clientHeight: number;
+        scrollHeight: number;
+        scrollTop: number;
+        style: Record<string, unknown>;
+      };
+      elRec.isConnected = false; // tune() 의 DOM probe 를 피하고 아래에서 untuned 만 해제
+      elRec.clientWidth = 480;
+      elRec.clientHeight = 300;
+      elRec.scrollHeight = 300;
+      elRec.scrollTop = 0;
+      (screen as unknown as { untuned: boolean }).untuned = false;
+
+      // 1) 초기 screen 수신: 표 없는 일반 본문 + 입력창 → has-grid 는 꺼져 있다.
+      screen.start("pane-1", 0);
+      const es = FakeEventSource.latest!;
+      const rule = "─".repeat(40);
+      es.emit("screen", {
+        text: [
+          "hello world",
+          "plain follower",
+          "\x1b[38;2;215;119;87m⠋ Working 11s\x1b[0m",
+          "",
+          rule,
+          "❯ prompt",
+          rule,
+        ].join("\n"),
+      });
+      flushRaf();
+
+      expect(screen.el.classList.contains("flow")).toBe(true);
+      expect(screen.el.classList.contains("has-grid")).toBe(false);
+      expect(screen.el.children).toHaveLength(7);
+      const spinnerEl = screen.el.children[2]!;
+      const spinnerSpan = spinnerEl.childNodes[0] as HTMLElement;
+      const spinnerTextNode = spinnerSpan.firstChild;
+
+      // 2) 본문 스피너 줄만 `"lines"` 로 변경 → dirtyLines 빠른 경로로 제자리 갱신(자식 삽입/제거 0회).
+      let insertCalls = 0;
+      const origInsertBefore = screen.el.insertBefore.bind(screen.el);
+      screen.el.insertBefore = ((node: Node, ref: Node | null) => {
+        insertCalls += 1;
+        return origInsertBefore(node, ref);
+      }) as typeof screen.el.insertBefore;
+
+      es.emit("lines", { set: [[2, "\x1b[38;2;215;119;87m⠙ Working 12s\x1b[0m"]] });
+      flushRaf();
+
+      expect(insertCalls).toBe(0);
+      expect(screen.el.children[2]).toBe(spinnerEl);
+      expect(spinnerEl.childNodes[0]).toBe(spinnerSpan);
+      expect(spinnerSpan.firstChild).toBe(spinnerTextNode);
+      expect(spinnerEl.textContent).toBe("⠙ Working 12s");
+
+      // 3) 본문 줄의 SGR 끝 스타일이 다음 줄로 번지면 빠른 경로가 폴백해 다음 줄 시작 스타일까지 정확히 반영한다.
+      es.emit("lines", { set: [[0, "\x1b[38;2;255;0;0mred open"]] });
+      flushRaf();
+      expect(screen.el.children[0]!.textContent).toBe("red open");
+      expect(screen.el.children[1]!.textContent).toBe("plain follower");
+      expect((screen.el.children[1]!.childNodes[0] as HTMLElement).style.cssText).toContain("color:rgb(255,0,0);");
+
+      // 4) SSE `"shift"` 수신: 위 2줄 버리고 아래에 새 줄 추가 → 정상 반영.
+      es.emit("shift", {
+        drop: 2,
+        keep: 5,
+        tail: ["status tail"],
+      });
+      flushRaf();
+      expect(screen.el.children).toHaveLength(6);
+      expect(screen.el.children[0]!.textContent).toBe("⠙ Working 12s");
+      expect(screen.el.children[5]!.textContent).toBe("status tail");
+
+      // 5) 표(grid)가 나타나면 has-grid 클래스가 켜지고, 표가 사라지거나 clear() 하면 꺼진다.
+      const tableLines = [
+        "╭──────┬──────╮",
+        "│ colA │ colB │",
+        "├──────┼──────┤",
+        "│ val1 │ val2 │",
+        "╰──────┴──────╯",
+      ];
+      es.emit("screen", { text: tableLines.join("\n") });
+      flushRaf();
+      expect(screen.el.classList.contains("has-grid")).toBe(true);
+
+      // 표가 없는 일반 화면으로 바뀌면 has-grid 가 즉시 꺼진다.
+      es.emit("screen", { text: ["plain line 1", "plain line 2"].join("\n") });
+      flushRaf();
+      expect(screen.el.classList.contains("has-grid")).toBe(false);
+
+      // clear() 에서도 has-grid 가 제거된다.
+      es.emit("screen", { text: tableLines.join("\n") });
+      flushRaf();
+      expect(screen.el.classList.contains("has-grid")).toBe(true);
+      screen.clear();
+      expect(screen.el.classList.contains("has-grid")).toBe(false);
+    } finally {
+      docRec.body = origBody;
+      document.createElement = origCreateElement;
+      g.ResizeObserver = origResizeObserver;
+      g.EventSource = origEventSource;
+      g.requestAnimationFrame = origRaf;
+      g.cancelAnimationFrame = origCancelRaf;
+      g.getComputedStyle = origGetComputedStyle;
+      (g.window as Record<string, unknown>).getSelection = origGetSelection;
+    }
   });
 });

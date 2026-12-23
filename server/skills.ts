@@ -10,20 +10,24 @@
 // 내장 명령은 로그 어디에도 목록이 없어, 월드에서 보내도 되는 것만 손으로 적어 맨 앞에 싣는다(BUILTINS).
 //
 // Antigravity CLI 는 로그에 스킬 목록을 남기지 않아 디스크만 읽는다(파일 끝의 agySkills).
-import { createReadStream } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 
 import type { SkillView as Skill } from "../shared/types.ts";
+import { type FileHandle, markedLines, readRangeFrom } from "./tail.ts";
 import { L, say, type Lang, type Text } from "./text.ts";
 
 const LISTING_MARK = '"type":"skill_listing"';
+const LISTING_MARK_BUF = Buffer.from(LISTING_MARK);
+const NL = 0x0a;
 /** 디스크에서 읽은 머리말을 다시 쓰는 시간. 고르는 창을 열 때마다 수십 개 파일을 읽지 않게 한다. */
 const DISK_TTL_MS = 30_000;
 const MAX_DESCRIPTION = 300;
 const CACHE_MAX = 200;
+const FRONT_CACHE_MAX = 1024;
+/** SKILL.md 앞머리(YAML 머리말)만 먼저 읽을 바이트 수. 머리말이 이보다 길면 전체 읽기로 폴백한다. */
+const FRONT_HEAD_BYTES = 8 * 1024;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -64,40 +68,74 @@ interface Listing {
 }
 
 const listings = new Map<string, Listing>();
+const listingInflight = new Map<string, Promise<Map<string, string>>>();
 
-/** 로그의 skill_listing 행들을 모은다. 처음엔 전체를, 그 뒤로는 덧붙은 바이트만 읽는다. */
-async function listingOf(path: string): Promise<Map<string, string>> {
-  let size: number;
+/** [from, to) 범위에서 마지막 완전한 줄 끝(마지막 개행 직후 바이트 위치)을 찾는다. */
+async function lastCompleteLineEnd(file: FileHandle, from: number, to: number): Promise<number> {
+  if (to <= from) return from;
+  // 대개 JSONL 파일 끝은 개행이므로 마지막 1바이트만 먼저 확인한다.
+  const tailByte = await readRangeFrom(file, to - 1, to);
+  if (tailByte.length === 1 && tailByte[0] === NL) return to;
+  const step = 64 * 1024;
+  let edge = to;
+  while (edge > from) {
+    const start = Math.max(from, edge - step);
+    const chunk = await readRangeFrom(file, start, edge);
+    const nl = chunk.lastIndexOf(NL);
+    if (nl !== -1) return start + nl + 1;
+    edge = start;
+  }
+  return from;
+}
+
+function applyListingLine(line: string, target: Map<string, string>): boolean {
   try {
-    size = (await stat(path)).size;
+    const a = (JSON.parse(line) as { attachment?: unknown }).attachment as { type?: unknown; names?: unknown; content?: unknown } | undefined;
+    if (a?.type !== "skill_listing" || !Array.isArray(a.names) || typeof a.content !== "string") return false;
+    for (const [name, description] of describe(a.names.filter((n): n is string => typeof n === "string"), a.content)) target.set(name, description);
+    return true;
+  } catch {
+    return false; // 깨진 행은 건너뛴다.
+  }
+}
+
+async function scanListing(path: string): Promise<Map<string, string>> {
+  let file: FileHandle;
+  try {
+    file = await open(path, "r");
   } catch {
     return new Map();
   }
-  let found = listings.get(path);
-  if (!found || found.offset > size) {
-    found = { offset: 0, skills: new Map() };
-    setBounded(listings, path, found, CACHE_MAX);
-  }
-  if (found.offset === size) return found.skills;
-  const stream = createReadStream(path, { start: found.offset, end: size - 1 });
-  let at = found.offset;
-  let done = found.offset;
-  for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-    at += Buffer.byteLength(line) + 1;
-    // 마지막 줄이 아직 쓰는 중이면(줄바꿈 전) 다음에 다시 읽는다.
-    if (at > size) break;
-    done = at;
-    if (!line.includes(LISTING_MARK)) continue;
-    try {
-      const a = (JSON.parse(line) as { attachment?: unknown }).attachment as { type?: unknown; names?: unknown; content?: unknown } | undefined;
-      if (a?.type !== "skill_listing" || !Array.isArray(a.names) || typeof a.content !== "string") continue;
-      for (const [name, description] of describe(a.names.filter((n): n is string => typeof n === "string"), a.content)) found.skills.set(name, description);
-    } catch {
-      // 깨진 행은 건너뛴다.
+  try {
+    const size = (await file.stat()).size;
+    let found = listings.get(path);
+    if (!found || found.offset > size) {
+      found = { offset: 0, skills: new Map() };
+      setBounded(listings, path, found, CACHE_MAX);
     }
+    if (found.offset === size) return found.skills;
+    const scanEnd = await lastCompleteLineEnd(file, found.offset, size);
+    if (scanEnd <= found.offset) return found.skills;
+    // 바이트 단위로 마커가 든 1~2줄만 디코딩·파싱해 대용량 로그 전체 UTF-8 디코딩을 피한다.
+    for await (const { line } of markedLines(file, found.offset, scanEnd, [LISTING_MARK_BUF], false)) {
+      applyListingLine(line, found.skills);
+    }
+    found.offset = scanEnd;
+    return found.skills;
+  } finally {
+    await file.close();
   }
-  found.offset = done;
-  return found.skills;
+}
+
+/** 로그의 skill_listing 행들을 모은다. 처음엔 전체를, 그 뒤로는 덧붙은 바이트만 바이트 스캔으로 읽고 동시 요청을 병합한다. */
+async function listingOf(path: string): Promise<Map<string, string>> {
+  const inflight = listingInflight.get(path);
+  if (inflight) return inflight;
+  const p = scanListing(path).finally(() => {
+    if (listingInflight.get(path) === p) listingInflight.delete(path);
+  });
+  listingInflight.set(path, p);
+  return p;
 }
 
 /**
@@ -187,6 +225,50 @@ interface Disk {
 }
 
 const disks = new Map<string, Disk>();
+const diskInflight = new Map<string, Promise<Disk>>();
+/** SKILL.md·commands/*.md 의 (mtimeMs, size) 기반 머리말 파싱 캐시. */
+const frontCache = new Map<string, { mtimeMs: number; size: number; front: Front | null }>();
+
+/**
+ * 마크다운 파일의 YAML 머리말만 읽는다.
+ * mtimeMs·size 가 같으면 캐시에서 즉시 돌려주고, 미스 시 앞부분(8KB)만 먼저 읽어 긴 본문 I/O 를 생략한다.
+ */
+async function readFrontMatter(filePath: string): Promise<Front | null> {
+  const info = await stat(filePath).catch(() => undefined);
+  if (!info?.isFile()) return null;
+  const cached = frontCache.get(filePath);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    frontCache.delete(filePath);
+    frontCache.set(filePath, cached);
+    return cached.front;
+  }
+  let front: Front | null = null;
+  try {
+    if (info.size <= FRONT_HEAD_BYTES) {
+      front = frontMatter(await readFile(filePath, "utf8"));
+    } else {
+      const fh = await open(filePath, "r");
+      let head: string;
+      try {
+        const bytes = await readRangeFrom(fh, 0, FRONT_HEAD_BYTES);
+        head = bytes.toString("utf8");
+      } finally {
+        await fh.close();
+      }
+      if (!head.startsWith("---")) {
+        front = null;
+      } else {
+        front = frontMatter(head);
+        // 머리말 자체가 8KB 를 넘는 희귀한 경우에만 전체 파일을 읽어 폴백한다.
+        if (front === null) front = frontMatter(await readFile(filePath, "utf8"));
+      }
+    }
+  } catch {
+    return null;
+  }
+  setBounded(frontCache, filePath, { mtimeMs: info.mtimeMs, size: info.size, front }, FRONT_CACHE_MAX);
+  return front;
+}
 
 async function readJson(path: string): Promise<unknown> {
   try {
@@ -207,11 +289,9 @@ async function scanRoot(root: string, prefix: string, into: Disk): Promise<void>
     else if (front.userOnly) into.userOnly.set(name, { name, description: clean(front.description ?? ""), hint: front.hint });
   };
   const skills = await readdir(join(root, "skills")).catch(() => [] as string[]);
-  await Promise.all(skills.map(async (dir) => add(dir, frontMatter(await readFile(join(root, "skills", dir, "SKILL.md"), "utf8").catch(() => "")))));
+  await Promise.all(skills.map(async (dir) => add(dir, await readFrontMatter(join(root, "skills", dir, "SKILL.md")))));
   const commands = await readdir(join(root, "commands")).catch(() => [] as string[]);
-  await Promise.all(
-    commands.filter((f) => f.endsWith(".md")).map(async (f) => add(f.slice(0, -3), frontMatter(await readFile(join(root, "commands", f), "utf8").catch(() => "")))),
-  );
+  await Promise.all(commands.filter((f) => f.endsWith(".md")).map(async (f) => add(f.slice(0, -3), await readFrontMatter(join(root, "commands", f)))));
 }
 
 /** cwd 에서 위로 올라가며 만나는 프로젝트 `.claude` 폴더들(홈의 것은 개인 설정이라 뺀다). */
@@ -244,16 +324,24 @@ async function enabledPlugins(projects: string[]): Promise<Array<{ name: string;
 }
 
 async function diskOf(cwd: string | undefined): Promise<Disk> {
-  const key = cwd ?? "";
+  const key = `${configDir()}\0${cwd ?? ""}`;
   const cached = disks.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached;
-  const disk: Disk = { at: Date.now(), userOnly: new Map(), modelOnly: new Set(), hints: new Map(), all: new Map() };
-  const projects = projectRoots(cwd);
-  await scanRoot(configDir(), "", disk);
-  for (const p of projects) await scanRoot(p, "", disk);
-  for (const plugin of await enabledPlugins(projects)) await scanRoot(plugin.path, `${plugin.name}:`, disk);
-  setBounded(disks, key, disk, CACHE_MAX);
-  return disk;
+  const inflight = diskInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const disk: Disk = { at: Date.now(), userOnly: new Map(), modelOnly: new Set(), hints: new Map(), all: new Map() };
+    const projects = projectRoots(cwd);
+    await scanRoot(configDir(), "", disk);
+    for (const p of projects) await scanRoot(p, "", disk);
+    for (const plugin of await enabledPlugins(projects)) await scanRoot(plugin.path, `${plugin.name}:`, disk);
+    setBounded(disks, key, disk, CACHE_MAX);
+    return disk;
+  })().finally(() => {
+    if (diskInflight.get(key) === p) diskInflight.delete(key);
+  });
+  diskInflight.set(key, p);
+  return p;
 }
 
 // ── 로그가 아직 없을 때 ──────────────────────────────────────────────────────────────────────
@@ -267,50 +355,70 @@ async function diskOf(cwd: string | undefined): Promise<Disk> {
 const BORROW_HEAD = 4 * 1024 * 1024;
 const BORROW_FILES = 5;
 const borrowed = new Map<string, { at: number; skills: Map<string, string> }>();
+const borrowedInflight = new Map<string, Promise<Map<string, string>>>();
+const headListingInflight = new Map<string, Promise<Map<string, string>>>();
 
 /** cwd 로 만든 Claude 의 프로젝트 폴더 이름 — 영숫자가 아닌 글자를 모두 `-` 로 바꾼다. */
 function projectSlug(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
 
-async function headListing(path: string): Promise<Map<string, string>> {
+async function scanHeadListing(path: string): Promise<Map<string, string>> {
   const skills = new Map<string, string>();
-  const stream = createReadStream(path, { end: BORROW_HEAD - 1 });
+  let file: FileHandle;
   try {
-    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-      if (!line.includes(LISTING_MARK)) continue;
-      try {
-        const a = (JSON.parse(line) as { attachment?: unknown }).attachment as { type?: unknown; names?: unknown; content?: unknown } | undefined;
-        if (a?.type !== "skill_listing" || !Array.isArray(a.names) || typeof a.content !== "string") continue;
-        for (const [name, description] of describe(a.names.filter((n): n is string => typeof n === "string"), a.content)) skills.set(name, description);
-        break;
-      } catch {
-        // 앞머리 끝에서 잘린 행이나 깨진 행은 건너뛴다.
-      }
+    file = await open(path, "r");
+  } catch {
+    return skills;
+  }
+  try {
+    const size = (await file.stat()).size;
+    const limit = Math.min(size, BORROW_HEAD);
+    for await (const { line } of markedLines(file, 0, limit, [LISTING_MARK_BUF], false)) {
+      if (applyListingLine(line, skills)) break;
     }
   } finally {
-    stream.destroy();
+    await file.close();
   }
   return skills;
 }
 
+async function headListing(path: string): Promise<Map<string, string>> {
+  const inflight = headListingInflight.get(path);
+  if (inflight) return inflight;
+  const p = scanHeadListing(path).finally(() => {
+    if (headListingInflight.get(path) === p) headListingInflight.delete(path);
+  });
+  headListingInflight.set(path, p);
+  return p;
+}
+
 async function borrowedListing(cwd: string | undefined): Promise<Map<string, string>> {
   if (!cwd) return new Map();
-  const cached = borrowed.get(cwd);
+  const key = `${configDir()}\0${cwd}`;
+  const cached = borrowed.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
-  const dir = join(configDir(), "projects", projectSlug(cwd));
-  const files = await Promise.all(
-    (await readdir(dir).catch(() => [] as string[]))
-      .filter((f) => f.endsWith(".jsonl"))
-      .map(async (f) => ({ path: join(dir, f), mtime: (await stat(join(dir, f)).catch(() => undefined))?.mtimeMs ?? 0 })),
-  );
-  let skills = new Map<string, string>();
-  for (const f of files.sort((a, b) => b.mtime - a.mtime).slice(0, BORROW_FILES)) {
-    skills = await headListing(f.path).catch(() => new Map<string, string>());
-    if (skills.size > 0) break;
-  }
-  setBounded(borrowed, cwd, { at: Date.now(), skills }, CACHE_MAX);
-  return skills;
+  const inflight = borrowedInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const dir = join(configDir(), "projects", projectSlug(cwd));
+    const files = await Promise.all(
+      (await readdir(dir).catch(() => [] as string[]))
+        .filter((f) => f.endsWith(".jsonl"))
+        .map(async (f) => ({ path: join(dir, f), mtime: (await stat(join(dir, f)).catch(() => undefined))?.mtimeMs ?? 0 })),
+    );
+    let skills = new Map<string, string>();
+    for (const f of files.sort((a, b) => b.mtime - a.mtime).slice(0, BORROW_FILES)) {
+      skills = await headListing(f.path).catch(() => new Map<string, string>());
+      if (skills.size > 0) break;
+    }
+    setBounded(borrowed, key, { at: Date.now(), skills }, CACHE_MAX);
+    return skills;
+  })().finally(() => {
+    if (borrowedInflight.get(key) === p) borrowedInflight.delete(key);
+  });
+  borrowedInflight.set(key, p);
+  return p;
 }
 
 /**
@@ -373,7 +481,7 @@ const AGY_PROJECT_DIRS = [".agents", ".agent", "_agents", "_agent"];
 /** `<root>/skills/<폴더>/SKILL.md` 들을 into 에 보탠다. 먼저 들어온 이름이 이긴다(프로젝트 → 개인 → 전역 공용 → 플러그인). */
 async function scanAgyRoot(root: string, prefix: string, into: Map<string, Skill>): Promise<void> {
   const dirs = (await readdir(join(root, "skills")).catch(() => [] as string[])).sort();
-  const fronts = await Promise.all(dirs.map(async (dir) => ({ dir, front: frontMatter(await readFile(join(root, "skills", dir, "SKILL.md"), "utf8").catch(() => "")) })));
+  const fronts = await Promise.all(dirs.map(async (dir) => ({ dir, front: await readFrontMatter(join(root, "skills", dir, "SKILL.md")) })));
   for (const { dir, front } of fronts) {
     if (!front || front.noSlash) continue;
     const name = prefix + (front.name ?? dir);
@@ -382,28 +490,37 @@ async function scanAgyRoot(root: string, prefix: string, into: Map<string, Skill
 }
 
 const agyDisks = new Map<string, { at: number; skills: Skill[] }>();
+const agyDiskInflight = new Map<string, Promise<Skill[]>>();
 
 async function agyDiskOf(cwd: string | undefined): Promise<Skill[]> {
   const home = userHome();
   const key = `${process.env.AGY_HOME ?? ""}\0${home}\0${cwd ?? ""}`;
   const cached = agyDisks.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
-  const found = new Map<string, Skill>();
-  for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
-    for (const name of AGY_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
-    if (dirname(dir) === dir) break;
-  }
-  const config = agyConfigDir();
-  await scanAgyRoot(config, "", found);
-  // AGY 가 읽는 전역 공용 스킬(`~/.agents/skills`). AGY_HOME 을 임시 폴더로 돌린 시험·그림 찍기에서는 실제 홈 스킬을 섞지 않는다.
-  if (!process.env.AGY_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
-  const set = ((await readJson(join(config, "config.json"))) as { plugins?: Record<string, { enabled?: unknown }> } | undefined)?.plugins ?? {};
-  for (const plugin of (await readdir(join(config, "plugins")).catch(() => [] as string[])).sort()) {
-    if (set[plugin]?.enabled !== false) await scanAgyRoot(join(config, "plugins", plugin), `${plugin}:`, found);
-  }
-  const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
-  setBounded(agyDisks, key, { at: Date.now(), skills }, CACHE_MAX);
-  return skills;
+  const inflight = agyDiskInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const found = new Map<string, Skill>();
+    for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
+      for (const name of AGY_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
+      if (dirname(dir) === dir) break;
+    }
+    const config = agyConfigDir();
+    await scanAgyRoot(config, "", found);
+    // AGY 가 읽는 전역 공용 스킬(`~/.agents/skills`). AGY_HOME 을 임시 폴더로 돌린 시험·그림 찍기에서는 실제 홈 스킬을 섞지 않는다.
+    if (!process.env.AGY_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
+    const set = ((await readJson(join(config, "config.json"))) as { plugins?: Record<string, { enabled?: unknown }> } | undefined)?.plugins ?? {};
+    for (const plugin of (await readdir(join(config, "plugins")).catch(() => [] as string[])).sort()) {
+      if (set[plugin]?.enabled !== false) await scanAgyRoot(join(config, "plugins", plugin), `${plugin}:`, found);
+    }
+    const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+    setBounded(agyDisks, key, { at: Date.now(), skills }, CACHE_MAX);
+    return skills;
+  })().finally(() => {
+    if (agyDiskInflight.get(key) === p) agyDiskInflight.delete(key);
+  });
+  agyDiskInflight.set(key, p);
+  return p;
 }
 
 /** AGY 세션에서 빗금으로 부를 수 있는 것. 손으로 적은 명령이 맨 앞이고, 스킬은 AGY 의 목록처럼 이름순이다. */
@@ -434,6 +551,7 @@ const SAKANA_BUILTINS: Array<{ name: string; description: Text; hint?: Text }> =
 
 const SAKANA_PROJECT_DIRS = [".sakana", ".agents"];
 const sakanaDisks = new Map<string, { at: number; skills: Skill[] }>();
+const sakanaDiskInflight = new Map<string, Promise<Skill[]>>();
 
 async function sakanaDiskOf(cwd: string | undefined): Promise<Skill[]> {
   const home = userHome();
@@ -441,16 +559,24 @@ async function sakanaDiskOf(cwd: string | undefined): Promise<Skill[]> {
   const key = `${sakanaDir}\0${home}\0${cwd ?? ""}`;
   const cached = sakanaDisks.get(key);
   if (cached && Date.now() - cached.at < DISK_TTL_MS) return cached.skills;
-  const found = new Map<string, Skill>();
-  for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
-    for (const name of SAKANA_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
-    if (dirname(dir) === dir) break;
-  }
-  await scanAgyRoot(sakanaDir, "", found);
-  if (!process.env.SAKANA_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
-  const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
-  setBounded(sakanaDisks, key, { at: Date.now(), skills }, CACHE_MAX);
-  return skills;
+  const inflight = sakanaDiskInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const found = new Map<string, Skill>();
+    for (let dir = cwd; dir && dir !== home; dir = dirname(dir)) {
+      for (const name of SAKANA_PROJECT_DIRS) await scanAgyRoot(join(dir, name), "", found);
+      if (dirname(dir) === dir) break;
+    }
+    await scanAgyRoot(sakanaDir, "", found);
+    if (!process.env.SAKANA_HOME) await scanAgyRoot(join(home, ".agents"), "", found);
+    const skills = [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+    setBounded(sakanaDisks, key, { at: Date.now(), skills }, CACHE_MAX);
+    return skills;
+  })().finally(() => {
+    if (sakanaDiskInflight.get(key) === p) sakanaDiskInflight.delete(key);
+  });
+  sakanaDiskInflight.set(key, p);
+  return p;
 }
 
 /** Sakana Code 세션에서 빗금으로 부를 수 있는 명령과 스킬. */
@@ -459,4 +585,20 @@ export async function sakanaSkills(cwd: string | undefined, lang?: Lang): Promis
   const taken = new Set(out.map((s) => s.name));
   for (const skill of await sakanaDiskOf(cwd)) if (!taken.has(skill.name)) out.push(skill);
   return out;
+}
+
+/** 테스트 전용: 스킬·머리말·로그 목록 캐시를 모두 비운다. */
+export function resetSkillsCacheForTest(): void {
+  listings.clear();
+  listingInflight.clear();
+  disks.clear();
+  diskInflight.clear();
+  frontCache.clear();
+  borrowed.clear();
+  borrowedInflight.clear();
+  headListingInflight.clear();
+  agyDisks.clear();
+  agyDiskInflight.clear();
+  sakanaDisks.clear();
+  sakanaDiskInflight.clear();
 }

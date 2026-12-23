@@ -298,6 +298,7 @@ export function openTermShotModal(url: string, num?: number): void {
 // ── TermScreen 별 인라인 이미지 오버레이 관리자 ──────────────────────────────────────────────────
 
 interface RenderRowLike {
+  readonly key: string;
   readonly line: string;
   readonly node: HTMLElement;
 }
@@ -322,6 +323,7 @@ export class TermInlineImages {
         rowIndices: number[];
         rowNodes: HTMLElement[];
         rowLines: string[];
+        rowKeys: string[];
       }
     | undefined;
 
@@ -355,12 +357,14 @@ export class TermInlineImages {
     const rowIndices: number[] = [];
     const rowNodes: HTMLElement[] = [];
     const rowLines: string[] = [];
+    const rowKeys: string[] = [];
     for (let i = 0; i < renderedRows.length; i += 1) {
       const row = renderedRows[i]!;
       if (!row.line.includes(IMAGE_CELL)) continue;
       rowIndices.push(i);
       rowNodes.push(row.node);
       rowLines.push(row.line);
+      rowKeys.push(row.key);
     }
 
     const prevSync = this.lastSync;
@@ -375,13 +379,14 @@ export class TermInlineImages {
         if (
           prevSync.rowIndices[i] !== rowIndices[i] ||
           prevSync.rowNodes[i] !== rowNodes[i] ||
-          prevSync.rowLines[i] !== rowLines[i]
+          prevSync.rowLines[i] !== rowLines[i] ||
+          prevSync.rowKeys[i] !== rowKeys[i]
         ) {
           sameRows = false;
           break;
         }
       }
-      if (sameRows) return;
+      if (sameRows && this.allActiveAttached(rowNodes)) return;
     }
 
     bindKittyImageLabels(paneId, scanLines, this.imageIds, this.imageTotalRows, this.wholeShots);
@@ -508,7 +513,26 @@ export class TermInlineImages {
     this.activeEls = nextEls;
     for (const prev of this.activeRows) if (!nextRows.has(prev)) prev.classList.remove("shot-row");
     this.activeRows = nextRows;
-    this.lastSync = allResolved ? { paneId, scanSig, rowIndices, rowNodes, rowLines } : undefined;
+    this.lastSync = allResolved ? { paneId, scanSig, rowIndices, rowNodes, rowLines, rowKeys } : undefined;
+  }
+
+  /** 활성 .img 요소들이 patchLine 등으로 교체·분리되지 않고 여전히 해당 행 요소 아래 붙어 있는지 확인한다. */
+  private allActiveAttached(rowNodes: readonly HTMLElement[]): boolean {
+    if (this.activeEls.size === 0) return true;
+    const rowSet = new Set<Node>(rowNodes);
+    for (const el of this.activeEls) {
+      let cur: Node | null = el.parentNode;
+      let attached = false;
+      while (cur) {
+        if (rowSet.has(cur)) {
+          attached = true;
+          break;
+        }
+        cur = cur.parentNode;
+      }
+      if (!attached) return false;
+    }
+    return true;
   }
 
   /** 활성 오버레이 DOM 만 걷어 낸다(pane 전환·초기화 시). */

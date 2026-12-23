@@ -23,8 +23,8 @@ export interface Harness {
   /** herdr 의 agent 문자열이 이 하네스인지. */
   matches(agent: string): boolean;
   reader: LogReader<LogSummary>;
-  /** 세션 id 로 로그 파일을 찾는다. 없으면 null. */
-  resolve(sessionId: string): Promise<string | null>;
+  /** 세션 id 로 로그 파일을 찾는다(cwd 가 있으면 해당 프로젝트 폴더를 먼저 확인). 없으면 null. */
+  resolve(sessionId: string, cwd?: string): Promise<string | null>;
   /** 최근에 로그가 움직인 서브에이전트 수. */
   subagents?(path: string): Promise<number>;
   /** 로그에 없는 문맥 창 크기(토큰)를 다른 곳에서 읽는다. model 은 로그가 말하는 지금의 모델. */

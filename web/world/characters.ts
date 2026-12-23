@@ -13,6 +13,11 @@ import { agyLook, brandFor, brandKey, claudeTier, sakanaTier, type AgyTier, type
 
 export type Pose = "walk" | "work" | "idle" | "sleep" | "cheer" | "alert";
 
+export interface RigOptions {
+  /** 0.38배 서브에이전트 팔로워용 경량 모드: 미세 입자·눈 광택·그림자 투영을 생략해 드로우콜과 그림자 패스를 줄인다. */
+  lite?: boolean;
+}
+
 export interface Rig {
   /** 원점이 발밑(지면)인 그룹. */
   group: THREE.Group;
@@ -180,7 +185,7 @@ function clawdSparkGeo(): THREE.BufferGeometry {
   return g.spark;
 }
 
-function clawd(seed: number): Rig {
+function clawd(seed: number, lite = false): Rig {
   const paint = new Paint();
   const geos = clawdGeos();
   const group = new THREE.Group();
@@ -196,7 +201,7 @@ function clawd(seed: number): Rig {
   const armMat = paint.mat("#C4603F");
   const legMat = paint.mat("#9C4128");
   const eyeMat = paint.mat("#0B0B0E", { roughness: 0.35 });
-  const glintMat = paint.mat("#FFF5EE", { roughness: 0.3, emissive: "#FFF5EE", emissiveIntensity: 0.25 });
+  const glintMat = lite ? undefined : paint.mat("#FFF5EE", { roughness: 0.3, emissive: "#FFF5EE", emissiveIntensity: 0.25 });
 
   const body = new THREE.Group();
   body.position.y = LEG_H;
@@ -204,7 +209,7 @@ function clawd(seed: number): Rig {
 
   // 몸통과 윗면 베벨 띠(cap)가 합쳐진 단일 메시(원점은 body 기준).
   const torso = new THREE.Mesh(geos.torso, bodyMat);
-  torso.castShadow = true;
+  torso.castShadow = !lite;
   body.add(torso);
 
   const arms: THREE.Group[] = [];
@@ -212,7 +217,7 @@ function clawd(seed: number): Rig {
     const arm = new THREE.Group();
     arm.position.set(side * (BODY_W / 2 + 0.09), 0.3, 0);
     const mesh = new THREE.Mesh(geos.arm, armMat);
-    mesh.castShadow = true;
+    mesh.castShadow = !lite;
     arm.add(mesh);
     body.add(arm);
     arms.push(arm);
@@ -239,16 +244,16 @@ function clawd(seed: number): Rig {
     return face;
   };
   const eyeMesh = new THREE.Mesh(geos.eyes, eyeMat);
-  const glintMesh = new THREE.Mesh(geos.glints, glintMat);
-  plain.add(eyeMesh, glintMesh);
+  plain.add(eyeMesh);
+  if (glintMat) plain.add(new THREE.Mesh(geos.glints, glintMat));
   body.add(eyes);
 
   // 다리 4개(1·3 과 2·4 쌍으로 병합): 로고와 같은 x 위치에 앞뒤로 엇갈려 서서 번갈아 걷는다.
   const legA = new THREE.Mesh(geos.legA, legMat);
-  legA.castShadow = true;
+  legA.castShadow = !lite;
   legA.position.y = LEG_H / 2;
   const legB = new THREE.Mesh(geos.legB, legMat);
-  legB.castShadow = true;
+  legB.castShadow = !lite;
   legB.position.y = LEG_H / 2;
   root.add(legA, legB);
 
@@ -645,7 +650,7 @@ function agyOrbitGeometry(key: AgyThemeKey): THREE.BufferGeometry {
   return geo;
 }
 
-function antigravity(seed: number): Rig {
+function antigravity(seed: number, lite = false): Rig {
   const paint = new Paint();
   const partGeos = agyPartGeos();
   const group = new THREE.Group();
@@ -654,7 +659,7 @@ function antigravity(seed: number): Rig {
 
   const archMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.34, metalness: 0.08 });
   const arch = new THREE.Mesh(agyGeometry("default"), archMat);
-  arch.castShadow = true;
+  arch.castShadow = !lite;
   root.add(arch);
 
   const eyeMat = paint.mat("#FFFFFF", { roughness: 0.3, flatShading: false });
@@ -663,15 +668,17 @@ function antigravity(seed: number): Rig {
   eyes.add(new THREE.Mesh(partGeos.eyes, eyeMat), new THREE.Mesh(partGeos.pupils, pupilMat));
   root.add(eyes);
 
-  // 반중력 광입자: 아치 아래에서 떠오르며 사라진다.
-  const moteMat = paint.mat("#8AB4F8", { emissive: "#669DF6", emissiveIntensity: 1.4, flatShading: false });
-  const motes = [0, 1, 2].map((i) => {
-    const mote = new THREE.Mesh(partGeos.mote, moteMat);
-    mote.userData.phase = i / 3;
-    mote.userData.x = (i - 1) * 0.16;
-    group.add(mote);
-    return mote;
-  });
+  // 반중력 광입자: 아치 아래에서 떠오르며 사라진다. 경량 팔로워에서는 미세 입자를 생략해 드로우콜을 아낀다.
+  const moteMat = lite ? undefined : paint.mat("#8AB4F8", { emissive: "#669DF6", emissiveIntensity: 1.4, flatShading: false });
+  const motes = moteMat
+    ? [0, 1, 2].map((i) => {
+        const mote = new THREE.Mesh(partGeos.mote, moteMat);
+        mote.userData.phase = i / 3;
+        mote.userData.x = (i - 1) * 0.16;
+        group.add(mote);
+        return mote;
+      })
+    : [];
 
   // Carbon 최상위 체급의 금빛 쌍별과 Orchestrator 의 궤도(구슬 둘과 꼬리) — 해당 모델 주민에게만 지연 생성해 일반 AGY 드로우콜을 늘리지 않는다.
   const SPARK_Y = 1.44;
@@ -820,8 +827,10 @@ function antigravity(seed: number): Rig {
       baseEmissive = theme.emissiveIntensity;
       archMat.emissiveIntensity = baseEmissive * (1 - dimAmount * 0.7);
 
-      paint.recolor(moteMat, theme.mote);
-      moteMat.emissive.set(theme.moteEmissive);
+      if (moteMat) {
+        paint.recolor(moteMat, theme.mote);
+        moteMat.emissive.set(theme.moteEmissive);
+      }
       moteCount = theme.moteCount;
       for (let i = 0; i < motes.length; i += 1) {
         motes[i]!.userData.x = moteCount === 2 ? (i === 0 ? -0.14 : 0.14) : (i - 1) * 0.16;
@@ -930,7 +939,7 @@ function robotFaceMat(vendor: string, brand: Brand): THREE.MeshBasicMaterial {
   return mat;
 }
 
-function robot(vendor: string, seed: number): Rig {
+function robot(vendor: string, seed: number, lite = false): Rig {
   const brand = brandFor(vendor);
   const paint = new Paint();
   const geos = robotGeos();
@@ -954,10 +963,10 @@ function robot(vendor: string, seed: number): Rig {
   const accentMat = paint.mat(accent, { emissive: accent, emissiveIntensity: 0.9 });
 
   const legL = new THREE.Mesh(geos.leg, jointMat);
-  legL.castShadow = true;
+  legL.castShadow = !lite;
   legL.position.set(-0.2, LEG_H / 2, 0);
   const legR = new THREE.Mesh(geos.leg, jointMat);
-  legR.castShadow = true;
+  legR.castShadow = !lite;
   legR.position.set(0.2, LEG_H / 2, 0);
   root.add(legL, legR);
 
@@ -965,7 +974,7 @@ function robot(vendor: string, seed: number): Rig {
   body.position.y = LEG_H;
   root.add(body);
   const torso = new THREE.Mesh(geos.torso, shellMat);
-  torso.castShadow = true;
+  torso.castShadow = !lite;
   torso.position.y = 0.21;
   body.add(torso);
 
@@ -973,14 +982,14 @@ function robot(vendor: string, seed: number): Rig {
   head.position.y = 0.46;
   body.add(head);
   const skull = new THREE.Mesh(geos.skull, shellMat);
-  skull.castShadow = true;
+  skull.castShadow = !lite;
   skull.position.y = 0.35;
   head.add(skull);
   const face = new THREE.Mesh(geos.face, robotFaceMat(vendor, brand));
   face.position.set(0, 0.35, 0.365);
   head.add(face);
   const antenna = new THREE.Mesh(geos.antenna, jointMat);
-  antenna.castShadow = true;
+  antenna.castShadow = !lite;
   antenna.position.y = 0.8;
   const bulb = new THREE.Mesh(geos.bulb, accentMat);
   bulb.position.y = 0.94;
@@ -990,7 +999,7 @@ function robot(vendor: string, seed: number): Rig {
     const arm = new THREE.Group();
     arm.position.set(side * 0.42, 0.34, 0);
     const mesh = new THREE.Mesh(geos.arm, jointMat);
-    mesh.castShadow = true;
+    mesh.castShadow = !lite;
     mesh.position.y = -0.13;
     arm.add(mesh);
     body.add(arm);
@@ -1110,14 +1119,15 @@ function sakanaBodyGeometry(key: SakanaThemeKey = "default"): THREE.BufferGeomet
       pos.setXYZ(i, x, y, z);
     }
     g.computeVertexNormals();
+    g.deleteAttribute("uv");
     sakanaBaseBody = g;
   }
-  const geo = sakanaBaseBody.clone();
+  const body = sakanaBaseBody.clone();
   const theme = SAKANA_3D_THEMES[key];
   const topC = new THREE.Color(theme.top);
   const midC = new THREE.Color(theme.mid);
   const bellyC = new THREE.Color(theme.belly);
-  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const pos = body.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
   for (let i = 0; i < pos.count; i += 1) {
@@ -1138,9 +1148,17 @@ function sakanaBodyGeometry(key: SakanaThemeKey = "default"): THREE.BufferGeomet
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
   }
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  sakanaBodyGeos.set(key, geo);
-  return geo;
+  body.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  // 몸통에 고정된 가시·볼터치·입술을 꼭짓점 색으로 통합해 정적 파츠 4개를 단일 드로우콜로 그린다.
+  const parts = sakanaPartGeos();
+  const merged = mergeOwned([
+    body,
+    fillVertexColor(parts.spines.clone(), theme.spine),
+    fillVertexColor(parts.cheeks.clone(), theme.cheek),
+    fillVertexColor(parts.mouth.clone(), "#FF7B7B"),
+  ]);
+  sakanaBodyGeos.set(key, merged);
+  return merged;
 }
 
 interface SakanaPartGeos {
@@ -1148,9 +1166,8 @@ interface SakanaPartGeos {
   tail: THREE.BufferGeometry;
   dorsal: THREE.BufferGeometry;
   pectoral: THREE.BufferGeometry;
-  whites: THREE.BufferGeometry;
-  pupils: THREE.BufferGeometry;
-  glints: THREE.BufferGeometry;
+  eyes: THREE.BufferGeometry;
+  eyesLite: THREE.BufferGeometry;
   cheeks: THREE.BufferGeometry;
   mouth: THREE.BufferGeometry;
   bubble: THREE.BufferGeometry;
@@ -1161,7 +1178,7 @@ let sakanaPartsCache: SakanaPartGeos | undefined;
 function sakanaPartGeos(): SakanaPartGeos {
   if (sakanaPartsCache) return sakanaPartsCache;
 
-  // 둥글고 귀여운 복어 가시 돌기(10개)를 단일 지오메트리로 합쳐 드로우콜 1회로 그린다.
+  // 둥글고 귀여운 복어 가시 돌기(10개)를 단일 지오메트리로 합쳐 몸통 병합에 쓴다.
   const spineDirs: Array<[number, number, number]> = [
     [0, 0.96, 0.22],
     [-0.45, 0.84, 0.16],
@@ -1179,6 +1196,7 @@ function sakanaPartGeos(): SakanaPartGeos {
     spineDirs.map(([dx, dy, dz]) => {
       const dir = new THREE.Vector3(dx, dy, dz).normalize();
       const cone = new THREE.ConeGeometry(0.042, 0.095, 7);
+      cone.deleteAttribute("uv");
       cone.translate(0, 0.032, 0);
       const q = new THREE.Quaternion().setFromUnitVectors(up, dir);
       const m = new THREE.Matrix4().compose(
@@ -1221,30 +1239,71 @@ function sakanaPartGeos(): SakanaPartGeos {
   const pectoral = new THREE.ExtrudeGeometry(pecShape, { depth: 0.026, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.008, bevelSegments: 2 });
   pectoral.translate(0, 0, -0.013);
 
-  // 정면(+Z)을 향하는 크고 또렷한 눈: 얼굴 앞면에 자연스럽게 밀착되도록 배치해 옆으로 튀어나오지 않는다.
+  // 정면(+Z)을 향하는 크고 또렷한 눈: 흰자·동공·광택이 함께 깜빡이므로 꼭짓점 색으로 단일 메시로 병합한다.
   const eyeXs = [-0.155, 0.155];
-  const whites = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.095, 14, 12).scale(1, 1.05, 0.62).translate(x, 0.09, 0.385)));
-  const pupils = mergeOwned(eyeXs.map((x) => new THREE.SphereGeometry(0.064, 12, 10).scale(1, 1.06, 0.55).translate(x * 0.96, 0.09, 0.422)));
-  const glints = mergeOwned([
-    ...eyeXs.map((x) => new THREE.SphereGeometry(0.022, 8, 6).translate(x * 0.96 + 0.024, 0.118, 0.45)),
-    ...eyeXs.map((x) => new THREE.SphereGeometry(0.011, 6, 5).translate(x * 0.96 - 0.018, 0.072, 0.448)),
-  ]);
+  const makeWhitePupil = (): [THREE.BufferGeometry, THREE.BufferGeometry] => [
+    fillVertexColor(
+      mergeOwned(
+        eyeXs.map((x) => {
+          const s = new THREE.SphereGeometry(0.095, 14, 12).scale(1, 1.05, 0.62).translate(x, 0.09, 0.385);
+          s.deleteAttribute("uv");
+          return s;
+        }),
+      ),
+      "#FFFFFF",
+    ),
+    fillVertexColor(
+      mergeOwned(
+        eyeXs.map((x) => {
+          const s = new THREE.SphereGeometry(0.064, 12, 10).scale(1, 1.06, 0.55).translate(x * 0.96, 0.09, 0.422);
+          s.deleteAttribute("uv");
+          return s;
+        }),
+      ),
+      "#111827",
+    ),
+  ];
+  const [whites, pupils] = makeWhitePupil();
+  const glints = fillVertexColor(
+    mergeOwned([
+      ...eyeXs.map((x) => {
+        const s = new THREE.SphereGeometry(0.022, 8, 6).translate(x * 0.96 + 0.024, 0.118, 0.45);
+        s.deleteAttribute("uv");
+        return s;
+      }),
+      ...eyeXs.map((x) => {
+        const s = new THREE.SphereGeometry(0.011, 6, 5).translate(x * 0.96 - 0.018, 0.072, 0.448);
+        s.deleteAttribute("uv");
+        return s;
+      }),
+    ]),
+    "#FFFFFF",
+  );
+  const eyesLite = mergeOwned([whites.clone(), pupils.clone()]);
+  const eyes = mergeOwned([whites, pupils, glints]);
 
-  // 발그레한 양쪽 볼터치
-  const cheeks = mergeOwned([-0.245, 0.245].map((x) => new THREE.SphereGeometry(0.055, 10, 8).scale(1.15, 0.72, 0.35).translate(x, -0.01, 0.375)));
+  // 발그레한 양쪽 볼터치(몸통 병합용)
+  const cheeks = mergeOwned(
+    [-0.245, 0.245].map((x) => {
+      const s = new THREE.SphereGeometry(0.055, 10, 8).scale(1.15, 0.72, 0.35).translate(x, -0.01, 0.375);
+      s.deleteAttribute("uv");
+      return s;
+    }),
+  );
 
-  // 복어 특유의 귀여운 'ㅗ'/'o' 오므린 입술
+  // 복어 특유의 귀여운 'ㅗ'/'o' 오므린 입술(몸통 병합용)
   const mouth = new THREE.TorusGeometry(0.046, 0.021, 10, 16);
+  mouth.deleteAttribute("uv");
   mouth.scale(1.18, 0.82, 0.7);
   mouth.translate(0, -0.04, 0.452);
 
   const bubble = new THREE.SphereGeometry(0.034, 8, 6);
 
-  sakanaPartsCache = { spines, tail, dorsal, pectoral, whites, pupils, glints, cheeks, mouth, bubble };
+  sakanaPartsCache = { spines, tail, dorsal, pectoral, eyes, eyesLite, cheeks, mouth, bubble };
   return sakanaPartsCache;
 }
 
-function sakana(seed: number): Rig {
+function sakana(seed: number, lite = false): Rig {
   const paint = new Paint();
   const parts = sakanaPartGeos();
   const group = new THREE.Group();
@@ -1253,33 +1312,25 @@ function sakana(seed: number): Rig {
 
   const bodyMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.32, metalness: 0.06, emissive: "#E10600", emissiveIntensity: 0.12 });
   const finMat = paint.mat("#FF756B", { flatShading: false, roughness: 0.34, metalness: 0.04, emissive: "#E10600", emissiveIntensity: 0.1 });
-  const spineMat = paint.mat("#FF9B93", { flatShading: false, roughness: 0.38 });
-  const cheekMat = paint.mat("#FF8FA3", { flatShading: false, roughness: 0.55 });
-  const mouthMat = paint.mat("#FF7B7B", { flatShading: false, roughness: 0.35 });
-  const eyeMat = paint.mat("#FFFFFF", { roughness: 0.2, flatShading: false });
-  const pupilMat = paint.mat("#111827", { roughness: 0.15, flatShading: false });
-  const glintMat = paint.mat("#FFFFFF", { emissive: "#FFFFFF", emissiveIntensity: 0.75, flatShading: false });
+  const eyeMat = paint.vertexMat({ roughness: 0.18, flatShading: false });
 
   const fish = new THREE.Group();
   fish.position.y = 0.56;
   root.add(fish);
 
   const bodyMesh = new THREE.Mesh(sakanaBodyGeometry("default"), bodyMat);
-  bodyMesh.castShadow = true;
+  bodyMesh.castShadow = !lite;
   fish.add(bodyMesh);
-
-  const spineMesh = new THREE.Mesh(parts.spines, spineMat);
-  fish.add(spineMesh);
 
   const dorsal = new THREE.Mesh(parts.dorsal, finMat);
   dorsal.position.set(0, 0.35, -0.14);
-  dorsal.castShadow = true;
+  dorsal.castShadow = !lite;
   fish.add(dorsal);
 
   const tail = new THREE.Group();
   tail.position.set(0, 0.01, -0.42);
   const tailMesh = new THREE.Mesh(parts.tail, finMat);
-  tailMesh.castShadow = true;
+  tailMesh.castShadow = !lite;
   tail.add(tailMesh);
   fish.add(tail);
 
@@ -1301,22 +1352,22 @@ function sakana(seed: number): Rig {
   eyes.position.y = 0.09;
   const eyeInner = new THREE.Group();
   eyeInner.position.y = -0.09;
-  eyeInner.add(new THREE.Mesh(parts.whites, eyeMat), new THREE.Mesh(parts.pupils, pupilMat), new THREE.Mesh(parts.glints, glintMat));
+  eyeInner.add(new THREE.Mesh(lite ? parts.eyesLite : parts.eyes, eyeMat));
   eyes.add(eyeInner);
   fish.add(eyes);
 
-  fish.add(new THREE.Mesh(parts.cheeks, cheekMat), new THREE.Mesh(parts.mouth, mouthMat));
-
-  // 물방울 입자 3개: 유영할 때 머리 위쪽으로 부드럽게 떠오른다.
-  const bubbleMat = paint.mat("#E0F2FE", { emissive: "#BAE6FD", emissiveIntensity: 0.75, flatShading: false });
-  const bubbles = [0, 1, 2].map((i) => {
-    const b = new THREE.Mesh(parts.bubble, bubbleMat);
-    b.userData.phase = i / 3;
-    b.userData.x = (i - 1) * 0.2;
-    b.userData.z = 0.2 + (i % 2) * 0.14;
-    group.add(b);
-    return b;
-  });
+  // 물방울 입자 3개: 유영할 때 머리 위쪽으로 부드럽게 떠오른다. 경량 팔로워에서는 생략한다.
+  const bubbleMat = lite ? undefined : paint.mat("#E0F2FE", { emissive: "#BAE6FD", emissiveIntensity: 0.75, flatShading: false });
+  const bubbles = bubbleMat
+    ? [0, 1, 2].map((i) => {
+        const b = new THREE.Mesh(parts.bubble, bubbleMat);
+        b.userData.phase = i / 3;
+        b.userData.x = (i - 1) * 0.2;
+        b.userData.z = 0.2 + (i % 2) * 0.14;
+        group.add(b);
+        return b;
+      })
+    : [];
 
   const SPARK_Y = 1.24;
   let scale = 1;
@@ -1453,10 +1504,10 @@ function sakana(seed: number): Rig {
       bodyMat.emissiveIntensity = baseEmissive * (1 - dimAmount * 0.7);
       paint.recolor(finMat, theme.fin);
       finMat.emissive.set(theme.emissive);
-      paint.recolor(spineMat, theme.spine);
-      paint.recolor(cheekMat, theme.cheek);
-      paint.recolor(bubbleMat, theme.bubble);
-      bubbleMat.emissive.set(theme.bubble);
+      if (bubbleMat) {
+        paint.recolor(bubbleMat, theme.bubble);
+        bubbleMat.emissive.set(theme.bubble);
+      }
 
       scale = theme.scale;
       root.scale.setScalar(scale);
@@ -1473,15 +1524,16 @@ function sakana(seed: number): Rig {
 }
 
 /** 벤더에 맞는 캐릭터를 만든다. seed 는 같은 종끼리 박자가 겹치지 않게 어긋내는 값이다. */
-export function createRig(vendor: string, seed: number): Rig {
+export function createRig(vendor: string, seed: number, opts?: RigOptions): Rig {
+  const lite = opts?.lite === true;
   switch (brandKey(vendor)) {
     case "claude":
-      return clawd(seed);
+      return clawd(seed, lite);
     case "agy":
-      return antigravity(seed);
+      return antigravity(seed, lite);
     case "sakana":
-      return sakana(seed);
+      return sakana(seed, lite);
     default:
-      return robot(vendor, seed);
+      return robot(vendor, seed, lite);
   }
 }

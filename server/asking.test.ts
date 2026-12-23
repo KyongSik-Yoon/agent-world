@@ -8,7 +8,7 @@ import { agy } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { AskingPanes } from "./asking.ts";
 import { herdrSessionTag } from "./herdr.ts";
-import { defaultModel, modelCatalog } from "./models.ts";
+import { defaultModel, expireConfigCacheForTest, modelCatalog } from "./models.ts";
 import { SeenStore } from "./seen.ts";
 
 describe("AskingPanes 디렉터리·프로세스 캐시", () => {
@@ -391,6 +391,9 @@ describe("models.ts JSON·Codex 모델 캐시 및 herdr·seen 최적화", () => 
 
     await Bun.sleep(15);
     await writeFile(cfgPath, JSON.stringify({ model: "sonnet", effortLevel: "low" }), "utf8");
+    // 2.5초 재확인 쿨다운 동안은 기존 캐시를 유지하고, 쿨다운 만료 시 새 설정을 즉시 읽는다.
+    expect(await defaultModel("claude")).toEqual({ model: "opus", effort: "high" });
+    expireConfigCacheForTest();
     expect(await defaultModel("claude")).toEqual({ model: "sonnet", effort: "low" });
   });
 

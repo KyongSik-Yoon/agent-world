@@ -170,8 +170,21 @@ export const codexReader: LogReader<LogSummary> = {
 const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 /** 매번 빠짐없이 살펴보는 날짜 폴더의 수(최근 것부터). 새 세션의 로그는 여기에 생긴다. */
 const RECENT_DAYS = 2;
-/** 그보다 오래된 날짜 폴더를 전부 다시 살펴보는 간격. 그 사이에는 움직이던 로그만 본다. */
-const OLD_SCAN_MS = 5 * 60_000;
+/** 오래된 날짜 폴더 및 비활성 파일을 전부 다시 살펴보는 간격. 그 사이에는 움직이던 로그와 mtime 이 바뀐 폴더만 본다. */
+const FULL_DISCOVER_MS = 5 * 60_000;
+const DISCOVER_CONCURRENCY = 16;
+
+async function mapLimited<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 async function list(dir: string): Promise<string[]> {
   try {
@@ -182,12 +195,12 @@ async function list(dir: string): Promise<string[]> {
 }
 
 /** 날짜 폴더들(`YYYY/MM/DD`)을 최근 것부터. 오래 쓴 사람은 수백 개가 된다. */
-async function dayDirs(): Promise<string[]> {
+async function dayDirs(base: string): Promise<string[]> {
   const newestFirst = (names: string[]) => names.filter((n) => /^\d+$/.test(n)).sort((x, y) => Number(y) - Number(x));
   const out: string[] = [];
-  for (const year of newestFirst(await list(root()))) {
-    for (const month of newestFirst(await list(join(root(), year)))) {
-      for (const day of newestFirst(await list(join(root(), year, month)))) out.push(join(root(), year, month, day));
+  for (const year of newestFirst(await list(base))) {
+    for (const month of newestFirst(await list(join(base, year)))) {
+      for (const day of newestFirst(await list(join(base, year, month)))) out.push(join(base, year, month, day));
     }
   }
   return out;
@@ -206,45 +219,114 @@ async function active(path: string, sessionId: string, sinceMs: number): Promise
 
 async function activeIn(dir: string, sinceMs: number): Promise<LogFile[]> {
   const found: LogFile[] = [];
-  for (const name of await list(dir)) {
+  const names = await list(dir);
+  const candidates: Array<{ path: string; sessionId: string }> = [];
+  for (const name of names) {
     const m = ROLLOUT.exec(name);
-    const hit = m && (await active(join(dir, name), m[1]!, sinceMs));
-    if (hit) found.push(hit);
+    if (m) candidates.push({ path: join(dir, name), sessionId: m[1]! });
   }
+  await mapLimited(candidates, DISCOVER_CONCURRENCY, async ({ path, sessionId }) => {
+    const hit = await active(path, sessionId, sinceMs);
+    if (hit) found.push(hit);
+  });
   return found;
 }
 
-/** 오래된 날짜 폴더에서 마지막으로 전부 살폈을 때 움직이고 있던 로그들(경로 → 세션 id)과 그 시각. */
-let oldActive = new Map<string, string>();
-let oldScannedAt = 0;
+interface CodexDirState {
+  dirMtimeMs: number;
+  activeFiles: Map<string, string>;
+}
+
+interface CodexDiscoverCache {
+  base: string;
+  lastSinceMs: number;
+  fullScannedAt: number;
+  recentDirs: Map<string, CodexDirState>;
+  oldActive: Map<string, string>;
+}
+
+let codexDiscoverCache: CodexDiscoverCache | undefined;
+
+/** 테스트에서 discover 캐시를 초기화한다. */
+export function resetCodexDiscoverCacheForTest(): void {
+  codexDiscoverCache = undefined;
+}
 
 /**
  * 최근에 움직인 로그를 찾는다.
  *
  * 파일의 수정 시각을 보려면 하나하나 stat 해야 하는데, 여러 달 쓴 사람은 로그가 수천 개다. 10초마다 전부 보면
- * 그것만으로 스냅샷이 늦어진다. 며칠째 이어지는 세션은 오래된 폴더에 있으므로 날짜로 잘라 버릴 수는 없다 —
- * 그래서 최근 폴더는 매번, 오래된 폴더는 가끔 전부 보고 그 사이에는 움직이던 것만 다시 본다.
+ * 그것만으로 스냅샷이 늦어진다. 최근 날짜 폴더는 디렉터리 mtime 변경 시 새 파일을 즉시 감지하고 평소엔 활성 파일만
+ * 다시 확인하며, 오래된 폴더와 비활성 파일 전수 스캔은 5분 주기로 제한한다.
  */
 async function discover(sinceMs: number): Promise<LogFile[]> {
-  const days = await dayDirs();
+  const base = root();
+  const now = Date.now();
+  const days = await dayDirs(base);
+  const recentList = days.slice(0, RECENT_DAYS);
+  const oldList = days.slice(RECENT_DAYS);
+  const needFull =
+    !codexDiscoverCache ||
+    codexDiscoverCache.base !== base ||
+    sinceMs < codexDiscoverCache.lastSinceMs ||
+    now - codexDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
+
+  const cache: CodexDiscoverCache = needFull
+    ? { base, lastSinceMs: sinceMs, fullScannedAt: now, recentDirs: new Map(), oldActive: new Map() }
+    : codexDiscoverCache!;
+
   const found: LogFile[] = [];
-  for (const dir of days.slice(0, RECENT_DAYS)) found.push(...(await activeIn(dir, sinceMs)));
-  if (Date.now() - oldScannedAt >= OLD_SCAN_MS) {
+  const recentSet = new Set(recentList);
+  for (const key of [...cache.recentDirs.keys()]) {
+    if (!recentSet.has(key)) cache.recentDirs.delete(key);
+  }
+
+  await mapLimited(recentList, DISCOVER_CONCURRENCY, async (dir) => {
+    let dirMtimeMs: number;
+    try {
+      dirMtimeMs = (await stat(dir)).mtimeMs;
+    } catch {
+      cache.recentDirs.delete(dir);
+      return;
+    }
+    const prev = cache.recentDirs.get(dir);
+    if (needFull || !prev || prev.dirMtimeMs !== dirMtimeMs) {
+      const files = await activeIn(dir, sinceMs);
+      const activeFiles = new Map<string, string>();
+      for (const f of files) {
+        activeFiles.set(f.path, f.sessionId);
+        found.push(f);
+      }
+      cache.recentDirs.set(dir, { dirMtimeMs, activeFiles });
+      return;
+    }
+    await mapLimited([...prev.activeFiles.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
+      const hit = await active(path, sessionId, sinceMs);
+      if (hit) found.push(hit);
+      else prev.activeFiles.delete(path);
+    });
+  });
+
+  if (needFull) {
     const next = new Map<string, string>();
-    for (const dir of days.slice(RECENT_DAYS)) {
+    await mapLimited(oldList, DISCOVER_CONCURRENCY, async (dir) => {
       for (const file of await activeIn(dir, sinceMs)) {
         next.set(file.path, file.sessionId);
         found.push(file);
       }
-    }
-    oldActive = next;
-    oldScannedAt = Date.now();
+    });
+    cache.oldActive = next;
+    cache.fullScannedAt = now;
   } else {
-    for (const [path, sessionId] of oldActive) {
+    await mapLimited([...cache.oldActive.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
       const hit = await active(path, sessionId, sinceMs);
       if (hit) found.push(hit);
-    }
+      else cache.oldActive.delete(path);
+    });
   }
+
+  cache.lastSinceMs = sinceMs;
+  codexDiscoverCache = cache;
   return found;
 }
 
@@ -277,19 +359,21 @@ export const codex: Harness = {
   reader: codexReader,
   async resolve(sessionId) {
     if (!SESSION_ID.test(sessionId)) return null;
-    const cached = pathCache.get(sessionId);
+    const base = root();
+    const cacheKey = `${base}\0${sessionId}`;
+    const cached = pathCache.get(cacheKey);
     if (cached) return cached;
     // 이름에 세션 id 가 들어 있어 stat 없이 찾는다. 대개 최근 세션이라 최근 폴더부터 보고, 찾으면 멈춘다.
-    const days = await dayDirs();
-    for (const dir of missed.has(sessionId) ? days.slice(0, RECENT_DAYS) : days) {
+    const days = await dayDirs(base);
+    for (const dir of missed.has(cacheKey) ? days.slice(0, RECENT_DAYS) : days) {
       const name = (await list(dir)).find((n) => ROLLOUT.exec(n)?.[1] === sessionId);
       if (!name) continue;
       const path = join(dir, name);
-      setBounded(pathCache, sessionId, path, CACHE_MAX);
-      missed.delete(sessionId);
+      setBounded(pathCache, cacheKey, path, CACHE_MAX);
+      missed.delete(cacheKey);
       return path;
     }
-    addBounded(missed, sessionId, CACHE_MAX);
+    addBounded(missed, cacheKey, CACHE_MAX);
     return null;
   },
   discover,

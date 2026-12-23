@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { controlRoutes, shellQuote, withTwinPrefix } from "./control.ts";
+import { controlRoutes, diffScreen, shellQuote, withTwinPrefix } from "./control.ts";
 import { appendRecord } from "./record.ts";
 import type { ShellAgentMark } from "./seen.ts";
 import { sakanaTrustState, World } from "./world.ts";
@@ -1346,7 +1346,7 @@ describe("완료 알림의 답장", () => {
     expect(rows[0]!.ageMs).toBeLessThan(130_000);
   });
 
-  test("TermPoller 는 미변경 원문에서 건너뛴 칸 정리를 재실행하지 않고 poke 뒤 첫 에코 변화가 잡히면 16ms 스핀에서 감속한다", async () => {
+  test("TermPoller 는 poke 직후 0ms 배경 변화로 즉시 감속하지 않고 최소 유예(100ms) 이후 변화에서 감속한다", async () => {
     let screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nline2\nline3";
     const { calls } = await startMockHerdr((method) => {
       if (method === "pane.read") return { result: { read: { text: screenText } } };
@@ -1366,8 +1366,9 @@ describe("완료 알림의 답장", () => {
     const routes = makeRoutes();
     const ac1 = new AbortController();
     const ac2 = new AbortController();
-    const res1 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1", { signal: ac1.signal }));
-    const res2 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1", { signal: ac2.signal }));
+    // calm=1(250ms) 모드로 연결해, 0ms 배경 변화로 조기 감속 시 250ms 지연이 발생하는지 확실히 구분한다.
+    const res1 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1&calm=1", { signal: ac1.signal }));
+    const res2 = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1&calm=1", { signal: ac2.signal }));
     const r1 = res1.body!.getReader();
     const r2 = res2.body!.getReader();
 
@@ -1377,23 +1378,154 @@ describe("완료 알림의 답장", () => {
     expect(init1).toEqual({ event: "screen", data: { text: "\x1b[48;5;0m▄▄\x1b[49m   \x1b[0m\nline2\nline3" } });
     expect(init2).toEqual(init1);
 
-    // 입력(/api/keys -> poke) 직후 화면이 바뀌면 첫 에코를 즉시 전달하고 16ms 스핀 대신 TERM_LIVE_MS(60ms) 로 감속한다.
-    screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nechoed\nline3";
+    // 1) 입력(/api/keys -> poke) 직후 0ms 첫 읽기에서 배경 변화가 잡혀도 최소 유예(100ms) 때문에 16ms 에코 모드를 유지한다.
+    screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nspinner-1\nline3";
     await routes["/api/keys"]!.POST!(new Request("http://localhost/api/keys", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "a" }) }));
+    const bg1 = await readEvent(r1);
+    const bg2 = await readEvent(r2);
+    expect(bg1).toEqual({ event: "lines", data: { set: [[1, "spinner-1"]] } });
+    expect(bg2).toEqual(bg1);
+
+    // 25ms 뒤 도착한 실제 키 에코는 calm(250ms) 이 아니라 16ms 폴링으로 즉시(< 100ms) 포착되어야 한다.
+    await Bun.sleep(25);
+    const echoT0 = performance.now();
+    screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nechoed\nline3";
     const ev1 = await readEvent(r1);
     const ev2 = await readEvent(r2);
+    const echoLatency = performance.now() - echoT0;
     expect(ev1).toEqual({ event: "lines", data: { set: [[1, "echoed"]] } });
     expect(ev2).toEqual(ev1);
+    expect(echoLatency).toBeLessThan(120);
 
-    // 에코가 잡힌 뒤 240ms 동안 16ms(약 15회)가 아니라 60ms 감속 주기(최대 ~6회)로만 폴링한다.
-    const readsAfterEcho = calls.filter((c) => c.method === "pane.read").length;
+    // 2) 최소 유예(100ms)가 지난 뒤 변화가 잡히면 pokedAt=0 으로 감속해 이후 240ms 동안 calm 주기(250ms, <= 3회)로만 폴링한다.
+    await Bun.sleep(90);
+    screenText = "\x1b[48;5;0m▄▄   \x1b[0m\nafter-min\nline3";
+    expect(await readEvent(r1)).toEqual({ event: "lines", data: { set: [[1, "after-min"]] } });
+    expect(await readEvent(r2)).toEqual({ event: "lines", data: { set: [[1, "after-min"]] } });
+
+    const readsAfterDecel = calls.filter((c) => c.method === "pane.read").length;
     await Bun.sleep(240);
-    const readsDuringCalm = calls.filter((c) => c.method === "pane.read").length - readsAfterEcho;
-    expect(readsDuringCalm).toBeLessThanOrEqual(7);
+    const readsDuringCalm = calls.filter((c) => c.method === "pane.read").length - readsAfterDecel;
+    expect(readsDuringCalm).toBeLessThanOrEqual(3);
 
     ac1.abort();
     ac2.abort();
     await r1.cancel();
     await r2.cancel();
+  });
+});
+
+describe("diffScreen 증분 shift 및 needSnap 캐시", () => {
+  const applyShift = (prev: readonly string[], diff: { drop: number; keep: number; tail: string[] }): string[] =>
+    prev.slice(diff.drop, diff.drop + diff.keep).concat(diff.tail);
+
+  test("diffScreen 은 동일·줄 변경·append·위로 스크롤·2000줄 롤링·전면 교체를 정확히 판별하고 shift 동치성 불변식을 항상 지킨다", () => {
+    const base = Array.from({ length: 20 }, (_, i) => `line-${i}`);
+
+    // 동일 화면
+    expect(diffScreen(base, [...base])).toEqual({ kind: "same" });
+
+    // 같은 길이 절반 이하 변경 -> lines
+    const modified = [...base];
+    modified[3] = "edited-3";
+    modified[10] = "edited-10";
+    expect(diffScreen(base, modified)).toEqual({ kind: "lines", set: [[3, "edited-3"], [10, "edited-10"]] });
+
+    // Case A (drop = 0): 하단 append
+    const appended = [...base, "new-20", "new-21"];
+    const dAppend = diffScreen(base, appended);
+    expect(dAppend).toEqual({ kind: "shift", drop: 0, keep: 20, tail: ["new-20", "new-21"] });
+    if (dAppend.kind === "shift") expect(applyShift(base, dAppend)).toEqual(appended);
+
+    // Case B (drop > 0): 위로 스크롤(고정 높이 20줄, 3줄 밀려 올라감 + 하단 3줄 새 내용)
+    const scrolled = [...base.slice(3), "new-20", "new-21", "new-22"];
+    const dScroll = diffScreen(base, scrolled);
+    expect(dScroll).toEqual({ kind: "shift", drop: 3, keep: 17, tail: ["new-20", "new-21", "new-22"] });
+    if (dScroll.kind === "shift") expect(applyShift(base, dScroll)).toEqual(scrolled);
+
+    // 선행 빈 줄이 있어도 첫 비공백 앵커로 shift 를 찾되 불변식을 유지한다.
+    const withBlankPrev = ["", "", ...base];
+    const withBlankNext = ["", "", ...base.slice(0, 18), "tail-a", "tail-b"];
+    const dBlank = diffScreen(withBlankPrev, withBlankNext);
+    expect(dBlank.kind).toBe("lines");
+
+    const blankScrollPrev = ["top-0", "top-1", "", "", "anchor-line", "a1", "a2", "a3", "a4", "a5"];
+    const blankScrollNext = ["", "", "anchor-line", "a1", "a2", "a3", "a4", "a5", "new-1", "new-2"];
+    const dBlankScroll = diffScreen(blankScrollPrev, blankScrollNext);
+    expect(dBlankScroll).toEqual({ kind: "shift", drop: 2, keep: 8, tail: ["new-1", "new-2"] });
+    if (dBlankScroll.kind === "shift") expect(applyShift(blankScrollPrev, dBlankScroll)).toEqual(blankScrollNext);
+
+    // 2000줄 롤링 버퍼(5줄 롤링)
+    const bigPrev = Array.from({ length: 2000 }, (_, i) => `log-${i}`);
+    const bigNext = [...bigPrev.slice(5), "log-2000", "log-2001", "log-2002", "log-2003", "log-2004"];
+    const dBig = diffScreen(bigPrev, bigNext);
+    expect(dBig).toEqual({ kind: "shift", drop: 5, keep: 1995, tail: ["log-2000", "log-2001", "log-2002", "log-2003", "log-2004"] });
+    if (dBig.kind === "shift") expect(applyShift(bigPrev, dBig)).toEqual(bigNext);
+
+    // 전혀 다른 전면 교체 -> screen
+    const totallyDifferent = Array.from({ length: 20 }, (_, i) => `other-${i}`);
+    expect(diffScreen(base, totallyDifferent)).toEqual({ kind: "screen" });
+  });
+
+  test("/api/term SSE 스트림은 스크롤·스크롤백 append 시 screen 대신 shift 이벤트를 전송한다", async () => {
+    let lines = Array.from({ length: 12 }, (_, i) => `row-${i}`);
+    await startMockHerdr((method) => {
+      if (method === "pane.read") return { result: { read: { text: lines.join("\n") } } };
+      return { result: { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1" }], agents: [] } } };
+    });
+
+    const routes = makeRoutes();
+    const ac = new AbortController();
+    const res = await routes["/api/term"]!.GET!(new Request("http://localhost/api/term?pane=p1&live=1", { signal: ac.signal }));
+    const reader = res.body!.getReader();
+
+    expect(await readEvent(reader)).toEqual({ event: "screen", data: { text: lines.join("\n") } });
+
+    // 위로 2줄 스크롤
+    lines = [...lines.slice(2), "row-12", "row-13"];
+    expect(await readEvent(reader)).toEqual({ event: "shift", data: { drop: 2, keep: 10, tail: ["row-12", "row-13"] } });
+
+    // 하단 1줄 추가(back > 0 append 형태)
+    lines = [...lines, "row-14"];
+    expect(await readEvent(reader)).toEqual({ event: "shift", data: { drop: 0, keep: 12, tail: ["row-14"] } });
+
+    ac.abort();
+    await reader.cancel();
+  });
+
+  test("needSnap 캐시는 읽기·비구조 요청을 1.5초 TTL 및 동시 병합으로 재사용하고 상태 변경 직후에는 무효화한다", async () => {
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "w1", number: 1, label: "main" }],
+              tabs: [{ tab_id: "t1", workspace_id: "w1" }],
+              panes: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" }],
+              agents: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "codex", agent_status: "idle" }],
+            },
+          },
+        };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    // 동시 다중 /api/seen 호출은 in-flight 병합 + 1.5초 TTL 로 session.snapshot 1회만 호출한다.
+    const [r1, r2, r3] = await Promise.all([
+      routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) })),
+      routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) })),
+      routes["/api/dirs"]!.GET!(new Request("http://localhost/api/dirs")),
+    ]);
+    expect([r1.status, r2.status, r3.status]).toEqual([200, 200, 200]);
+    expect(calls.filter((c) => c.method === "session.snapshot").length).toBe(1);
+
+    // 쓰기성 변경(/api/prompt) 완료 후에는 캐시가 무효화돼 다음 조회가 최신 스냅샷을 다시 읽는다.
+    await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "go" }) }),
+    );
+    calls.length = 0;
+    await routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }));
+    expect(calls.filter((c) => c.method === "session.snapshot").length).toBe(1);
   });
 });

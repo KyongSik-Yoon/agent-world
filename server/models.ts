@@ -57,7 +57,10 @@ let codexModelsMiss: { path: string; at: number } | undefined;
 async function codexModels(): Promise<ModelChoice[]> {
   const path = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
   const now = Date.now();
-  if (codexModelsMiss && codexModelsMiss.path === path && now - codexModelsMiss.at < CONFIG_MISS_MS) return [];
+  const prevCache = codexModelsCache?.path === path ? codexModelsCache : undefined;
+  if (codexModelsMiss && codexModelsMiss.path === path && now - codexModelsMiss.at < CONFIG_MISS_MS) {
+    return prevCache ? prevCache.models : [];
+  }
   let mtimeMs: number;
   let size: number;
   try {
@@ -74,13 +77,15 @@ async function codexModels(): Promise<ModelChoice[]> {
     codexModelsCache = undefined;
     return [];
   }
-  if (codexModelsCache && codexModelsCache.path === path && codexModelsCache.mtimeMs === mtimeMs && codexModelsCache.size === size) {
-    return codexModelsCache.models;
+  if (prevCache && prevCache.mtimeMs === mtimeMs && prevCache.size === size) {
+    return prevCache.models;
   }
   let body: unknown;
   try {
     body = JSON.parse(await readFile(path, "utf8"));
   } catch {
+    // 비원자적 쓰기 도중 일시 파싱 실패 시 기존 정상 캐시를 유지해 목록이 빈 배열로 깜빡이지 않게 한다.
+    if (prevCache) return prevCache.models;
     codexModelsMiss = { path, at: now };
     return [];
   }
@@ -269,7 +274,10 @@ let sakanaModelsMiss: { path: string; at: number } | undefined;
 async function sakanaModelsRaw(): Promise<{ models: ModelChoice[]; preferred?: string }> {
   const path = join(sakanaHome(), "models.json");
   const now = Date.now();
-  if (sakanaModelsMiss && sakanaModelsMiss.path === path && now - sakanaModelsMiss.at < CONFIG_MISS_MS) return { models: [] };
+  const prevCache = sakanaModelsCache?.path === path ? sakanaModelsCache : undefined;
+  if (sakanaModelsMiss && sakanaModelsMiss.path === path && now - sakanaModelsMiss.at < CONFIG_MISS_MS) {
+    return prevCache ? { models: prevCache.models, preferred: prevCache.preferred } : { models: [] };
+  }
   let mtimeMs: number;
   let size: number;
   try {
@@ -286,13 +294,15 @@ async function sakanaModelsRaw(): Promise<{ models: ModelChoice[]; preferred?: s
     sakanaModelsCache = undefined;
     return { models: [] };
   }
-  if (sakanaModelsCache && sakanaModelsCache.path === path && sakanaModelsCache.mtimeMs === mtimeMs && sakanaModelsCache.size === size) {
-    return { models: sakanaModelsCache.models, preferred: sakanaModelsCache.preferred };
+  if (prevCache && prevCache.mtimeMs === mtimeMs && prevCache.size === size) {
+    return { models: prevCache.models, preferred: prevCache.preferred };
   }
   let body: unknown;
   try {
     body = JSON.parse(await readFile(path, "utf8"));
   } catch {
+    // 비원자적 쓰기 도중 일시 파싱 실패 시 기존 정상 캐시를 유지해 목록이 빈 배열로 깜빡이지 않게 한다.
+    if (prevCache) return { models: prevCache.models, preferred: prevCache.preferred };
     sakanaModelsMiss = { path, at: now };
     return { models: [] };
   }
@@ -401,6 +411,8 @@ export function splitAgyModel(id: string): { model: string; effort?: string } {
 // 파일이 바뀔 때만 다시 읽고, 없는 파일은 잠시 기억해 스냅샷마다 stat 을 반복하지 않는다.
 
 const CONFIG_MISS_MS = 10_000;
+/** 존재하는 설정 파일도 매초 stat 을 반복하지 않도록 짧은 재확인 쿨다운을 둔다. */
+const CONFIG_RECHECK_MS = 2_500;
 const CONFIG_MAX_BYTES = 256 * 1024;
 const CONFIG_CACHE_MAX = 200;
 
@@ -418,6 +430,20 @@ interface ConfigEntry {
 }
 const configCache = new Map<string, ConfigEntry>();
 
+/** 테스트에서 설정 파일 캐시 쿨다운만 만료시켜 즉시 재-stat 경로를 검증한다. */
+export function expireConfigCacheForTest(): void {
+  for (const entry of configCache.values()) entry.at = 0;
+}
+
+/** 테스트에서 설정·모델 캐시를 모두 비운다. */
+export function resetConfigCacheForTest(): void {
+  configCache.clear();
+  codexModelsCache = undefined;
+  codexModelsMiss = undefined;
+  sakanaModelsCache = undefined;
+  sakanaModelsMiss = undefined;
+}
+
 function putConfigCache(path: string, entry: ConfigEntry): void {
   if (configCache.has(path)) configCache.delete(path);
   else if (configCache.size >= CONFIG_CACHE_MAX) {
@@ -430,14 +456,23 @@ function putConfigCache(path: string, entry: ConfigEntry): void {
 async function cachedConfigEntry(path: string): Promise<ConfigEntry | undefined> {
   const now = Date.now();
   const prev = configCache.get(path);
-  if (prev && prev.text === undefined && now - prev.at < CONFIG_MISS_MS) return undefined;
+  if (prev) {
+    if (prev.text === undefined) {
+      if (now - prev.at < CONFIG_MISS_MS) return undefined;
+    } else if (now - prev.at < CONFIG_RECHECK_MS) {
+      return prev;
+    }
+  }
   try {
     const st = await stat(path);
     if (!st.isFile() || st.size > CONFIG_MAX_BYTES) {
       putConfigCache(path, { at: now });
       return undefined;
     }
-    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev;
+    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+      prev.at = now;
+      return prev;
+    }
     const text = await readFile(path, "utf8");
     const entry: ConfigEntry = { at: now, mtimeMs: st.mtimeMs, size: st.size, text };
     putConfigCache(path, entry);

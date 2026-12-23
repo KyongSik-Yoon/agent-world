@@ -559,7 +559,8 @@ function buildRunNodes(spec: RunSpec): ChildNode[] {
     const span = document.createElement("span");
     span.style.cssText = spec.rule;
     if (spec.ownBg) span.style.background = "none";
-    cells(spec.chunk, span, spec.rule);
+    if (PLAIN_SAFE.test(spec.chunk)) span.textContent = spec.chunk;
+    else cells(spec.chunk, span, spec.rule);
     return [span];
   }
   if (PLAIN_SAFE.test(spec.chunk)) return [document.createTextNode(spec.chunk)];
@@ -802,6 +803,8 @@ const isGap = (ch: string): boolean => ch === " " || ch === "\u00a0";
 
 /** 입력창의 범위와 각 줄의 plain 텍스트(아래쪽 구간). */
 interface InputBox {
+  /** 입력창이 시작하는 원문 줄 인덱스(윗 가로줄 포함, Codex 면 `› ` 줄). */
+  start: number;
   head: number;
   last: number;
   cols: number;
@@ -828,7 +831,7 @@ function inputBox(lines: readonly string[]): InputBox | null {
       last = i;
     }
     if (head >= 0 && PROMPT_LINE.test(text[head]!)) {
-      return { head, last, cols: displayCols(text[top]!), sig: text.slice(head, last + 1).join("\n") };
+      return { start: top, head, last, cols: displayCols(text[top]!), sig: text.slice(head, last + 1).join("\n") };
     }
   }
   if (rules.length) return null;
@@ -839,7 +842,7 @@ function inputBox(lines: readonly string[]): InputBox | null {
     // 입력창 아래에는 빈 줄 하나와 상태줄 몇 줄뿐이다. 더 있으면 지난 지시(대화 속의 `› `)다.
     let below = 0;
     for (let j = last + 1; j < lines.length; j += 1) if (text[j] !== "") below += 1;
-    return below <= 3 ? { head: i, last, cols: 0, sig: text.slice(i, last + 1).join("\n") } : null;
+    return below <= 3 ? { start: i, head: i, last, cols: 0, sig: text.slice(i, last + 1).join("\n") } : null;
   }
   return null;
 }
@@ -3304,6 +3307,84 @@ function colBeforeNode(scopeEl: HTMLElement, targetText: Text, charOffset: numbe
   return -1;
 }
 
+/** SSE `"shift"` 증분 이벤트의 페이로드. */
+export interface ScreenShiftPayload {
+  drop: number;
+  keep: number;
+  tail: readonly string[];
+}
+
+/**
+ * SSE `"shift"` 증분 패치를 기존 화면 줄 배열과 줄별 표시 칸 캐시에 적용한다.
+ * 범위가 어긋나면 null 을 돌려 호출자가 안전하게 무시할 수 있게 한다.
+ */
+export function applyScreenShift(
+  raw: readonly string[],
+  rawLineCols: readonly number[],
+  payload: ScreenShiftPayload,
+): { raw: string[]; rawLineCols: number[] } | null {
+  const { drop, keep, tail } = payload;
+  if (
+    !Number.isInteger(drop) ||
+    !Number.isInteger(keep) ||
+    !Array.isArray(tail) ||
+    drop < 0 ||
+    keep < 0 ||
+    drop + keep > raw.length
+  ) {
+    return null;
+  }
+  const next = raw.slice(drop, drop + keep);
+  const nextCols = new Array<number>(keep + tail.length);
+  for (let i = 0; i < keep; i += 1) nextCols[i] = rawLineCols[drop + i] ?? -1;
+  for (let i = 0; i < tail.length; i += 1) {
+    next.push(tail[i]!);
+    nextCols[keep + i] = -1;
+  }
+  return { raw: next, rawLineCols: nextCols };
+}
+
+/**
+ * flow/tail dirtyLines 빠른 경로에서 구조(표·상자·배너·규칙선·사이드바·입력창·상태줄·이미지·커서)를
+ * 새로 만들거나 깰 수 있는 기호가 하나라도 포함됐는지 판정한다(보수적 — 의심스러우면 전체 경로로 폴백).
+ */
+const FAST_STRUCT_CHAR = /[\u2500-\u259F\u{1FB00}-\u{1FBFF}\uE0B0-\uE0D7\u23F5\u23F8\u{10EEEE}\uFDD0|]/u;
+
+/** 한 줄의 끝 SGR 스타일과 줄 도중 배경색(bg) 사용 여부를 한 번에 계산한다. */
+function fastLineEndAndBg(start: Style, full: string): { end: Style; hasBg: boolean } {
+  let s = start;
+  let hasBg = s.bg !== undefined;
+  if (full.includes("\x1b")) {
+    for (const m of full.matchAll(ESCAPE)) {
+      if (m[2] !== "m") continue;
+      s = applySgr(s, (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0));
+      if (s.bg !== undefined) hasBg = true;
+    }
+  }
+  return { end: s, hasBg };
+}
+
+/**
+ * flow/tail 경로에서 직전 전체 렌더의 구조 스냅샷.
+ * 분할·상자·표·배너·그림이 없는 단순 본문 구조일 때만 유지하며,
+ * `"lines"` 증분에서 일반 본문 줄만 바뀐 경우 전체 구조 스캔·syncChildren 을 생략한다.
+ */
+interface FlowFastState {
+  paneId: string;
+  reflow: boolean;
+  fitFooter: boolean;
+  mapTail: boolean;
+  tail: number | undefined;
+  rawLen: number;
+  offset: number;
+  end: number;
+  bodyLimit: number;
+  /** 상태줄 펼침 전의 보이는 줄 배열(원문 offset..end-1 과 1:1 대응). */
+  baseRows: Row[];
+  /** 실제 this.el 에 붙어 있는 자식 노드 수. */
+  renderedCount: number;
+}
+
 /** pane 하나의 화면을 받아 그리는 요소. start 하면 서버의 흐름에 붙고, stop 하면 끊는다. */
 export class TermScreen {
   readonly el = document.createElement("div");
@@ -3365,6 +3446,12 @@ export class TermScreen {
   /** 원문 줄별 표시 칸 수와 그 최댓값 캐시 — hitFlowCell 이 호출될 때마다 전체 원문의 ANSI 를 벗기고 다시 세지 않는다. */
   private rawLineCols: number[] = [];
   private rawMaxCols = -1;
+  /** 직전 그리기 이후 `"lines"` 이벤트로 바뀐 원문 줄 인덱스 집합. undefined 면 전체 재판정. */
+  private dirtyLines: Set<number> | undefined = undefined;
+  /** 마지막으로 this.el 에 syncChildren 한 자식 노드 목록 — 다음 그리기에서 순서·참조가 같으면 syncChildren 을 건너뛴다. */
+  private domNodes: Node[] = [];
+  /** 단순 구조 flow/tail 화면의 직전 스냅샷(dirtyLines 제자리 패치 빠른 경로용). */
+  private flowFast: FlowFastState | undefined;
   /** 전체 화면 줄 접기(flow) 화면에서 각 자식 .tl 의 원본 터미널 행·열 역매핑(미리보기에서는 비워 둔다). */
   private flowOrigins: FlowOrigin[] | undefined;
   /** 아랫줄만 남긴 미리보기에서도 원본 칸 역매핑을 만든다(cellMap). */
@@ -3419,13 +3506,19 @@ export class TermScreen {
       if (widthChanged) this.lastWidth = w;
       this.innerWidth = entries[0]?.contentRect.width ?? 0;
       const tailChanged = this.options.tail !== undefined && this.tailLimit() !== this.lastTail;
-      if ((widthChanged && this.flowing && (this.fitFooter || this.gridded)) || (tailChanged && this.raw !== undefined)) this.redraw();
+      if ((widthChanged && this.flowing && (this.fitFooter || this.gridded)) || (tailChanged && this.raw !== undefined)) {
+        this.dirtyLines = undefined;
+        this.redraw();
+      }
     }).observe(this.el);
     this.el.textContent = t("화면을 읽는 중…");
     cellChanged.addEventListener("change", () => {
       this.tune();
       // 표 줄은 제 눈금을 따로 걸고 있다 — 다시 그려 새 눈금으로 바꾼다(남은 줄과 새 줄의 눈금이 섞이지 않게).
-      if (this.gridded && this.raw !== undefined) this.redraw();
+      if (this.gridded && this.raw !== undefined) {
+        this.dirtyLines = undefined;
+        this.redraw();
+      }
     });
     // 아래에 붙이기를 멈추는 것은 사용자가 직접 올렸을 때뿐이다. 브라우저도 스스로 스크롤 이벤트를 낸다(화면 자판이
     // 열리고 닫힐 때, 위쪽 줄 높이가 바뀌어 보던 자리를 지킬 때) — 그것까지 "올려 읽는 중"으로 알면 휴대폰에서 상태줄이
@@ -3469,8 +3562,15 @@ export class TermScreen {
     if (on === this.flowing) return;
     this.flowing = on;
     this.el.classList.toggle("flow", on);
+    if (!on) {
+      this.gridded = false;
+      this.el.classList.remove("has-grid");
+    }
     this.rows = [];
     this.rowCache.clear();
+    this.domNodes = [];
+    this.flowFast = undefined;
+    this.dirtyLines = undefined;
     this.flowOrigins = undefined;
     this.splitView = undefined;
     this.splitHint = 0;
@@ -3516,6 +3616,7 @@ export class TermScreen {
   /** 다른 자리로 옮겨 붙어 글자 크기가 달라졌다 — 칸 눈금을 다시 맞추고 아래에 붙인다. */
   refit(): void {
     this.tune();
+    this.dirtyLines = undefined;
     this.redraw();
     this.restoreScroll();
   }
@@ -3560,6 +3661,8 @@ export class TermScreen {
   set cellMap(on: boolean) {
     if (on === this.mapTail) return;
     this.mapTail = on;
+    this.flowFast = undefined;
+    this.dirtyLines = undefined;
     if (on) this.redraw();
     else if (this.options.tail !== undefined) this.flowOrigins = undefined;
   }
@@ -3696,11 +3799,28 @@ export class TermScreen {
       this.raw = (JSON.parse((e as MessageEvent<string>).data) as { text: string }).text.split(/\r?\n/);
       this.rawLineCols = [];
       this.rawMaxCols = -1;
+      this.dirtyLines = undefined;
+      this.redraw();
+    });
+    source.addEventListener("shift", (e) => {
+      if (!this.raw) return;
+      const shifted = applyScreenShift(
+        this.raw,
+        this.rawLineCols,
+        JSON.parse((e as MessageEvent<string>).data) as ScreenShiftPayload,
+      );
+      if (!shifted) return;
+      this.raw = shifted.raw;
+      this.rawLineCols = shifted.rawLineCols;
+      this.rawMaxCols = -1;
+      this.dirtyLines = undefined;
       this.redraw();
     });
     source.addEventListener("lines", (e) => {
       if (!this.raw) return;
       for (const [i, line] of (JSON.parse((e as MessageEvent<string>).data) as { set: Array<[number, string]> }).set) {
+        if (i < 0 || i >= this.raw.length) this.dirtyLines = undefined;
+        else this.dirtyLines?.add(i);
         this.raw[i] = line;
         this.rawLineCols[i] = -1;
       }
@@ -3769,7 +3889,10 @@ export class TermScreen {
   /** 웹에서 보낸 키 입력에 맞춰 입력창 커서 오프셋·끝 공백을 옮기고, 바뀐 경우에만 다시 그린다. */
   applyCaret(action: CaretAction): void {
     if (this.back > 0) return;
-    if (this.caret.apply(action)) this.redraw();
+    if (this.caret.apply(action)) {
+      this.dirtyLines = undefined;
+      this.redraw();
+    }
   }
 
   /** pane 으로 보낸 원시 입력을 해석해 커서 추적에 반영한다. */
@@ -3795,6 +3918,9 @@ export class TermScreen {
     this.raw = undefined;
     this.rawLineCols = [];
     this.rawMaxCols = -1;
+    this.dirtyLines = undefined;
+    this.domNodes = [];
+    this.flowFast = undefined;
     this.rows = [];
     this.rowCache.clear();
     this.rawRows = 0;
@@ -3809,6 +3935,7 @@ export class TermScreen {
     this.offscreenRows = [];
     this.band = undefined;
     this.gridded = false;
+    this.el.classList.remove("has-grid");
     this.footerSeen = { pane: "", width: 0, cols: 0, cut: 0 };
     this.savedTop = 0;
     this.images.clearOverlays();
@@ -3819,6 +3946,9 @@ export class TermScreen {
     this.images.clearOverlays();
     this.rows = [];
     this.rowCache.clear();
+    this.domNodes = [];
+    this.flowFast = undefined;
+    this.dirtyLines = undefined;
     this.rawRows = 0;
     this.rawCols = 0;
     this.rawLineCols = [];
@@ -3833,6 +3963,7 @@ export class TermScreen {
     this.offscreenRows = [];
     this.band = undefined;
     this.gridded = false;
+    this.el.classList.remove("has-grid");
     this.el.textContent = message;
   }
 
@@ -3996,11 +4127,87 @@ export class TermScreen {
     return changed;
   }
 
+  /**
+   * flow/tail 경로에서 단순 본문 줄만 `"lines"` 로 바뀌었을 때 전체 구조 스캔·rows.forEach·syncChildren 을
+   * 생략하고 바뀐 줄만 제자리 patchLine 으로 갱신한다. 조금이라도 구조 변동 가능성이 있으면 null 을 돌려
+   * 일반 전체 경로로 폴백한다(거짓 음성 금지).
+   */
+  private tryFastFlowPatch(raw: readonly string[], dirty: ReadonlySet<number> | undefined, tail: number | undefined): { changed: boolean } | null {
+    if (!dirty || dirty.size === 0) return null;
+    const layout = this.flowFast;
+    if (!layout) return null;
+    if (
+      this.back !== 0 ||
+      !this.flowing ||
+      this.flowing !== layout.reflow ||
+      this.untuned ||
+      this.fitFooter !== layout.fitFooter ||
+      this.mapTail !== layout.mapTail ||
+      this.paneId !== layout.paneId ||
+      this.splitView !== undefined ||
+      raw.length !== layout.rawLen ||
+      tail !== layout.tail ||
+      this.domNodes.length !== layout.renderedCount ||
+      this.el.childNodes.length !== layout.renderedCount
+    ) {
+      return null;
+    }
+
+    const patches: Array<{ row: Row; line: string }> = [];
+    for (const i of dirty) {
+      if (i < layout.offset || i >= layout.bodyLimit) return null;
+      const k = i - layout.offset;
+      const row = layout.baseRows[k];
+      if (!row || row.runs === undefined || row.node.parentNode !== this.el || row.node.className !== "tl" || row.bgLogo) {
+        return null;
+      }
+      const full = raw[i]!;
+      if (FAST_STRUCT_CHAR.test(full) || hasTrailingBg(full)) return null;
+      const line = trimTrailing(full);
+      const text = plainText(line);
+      if (PROMPT_LINE.test(text) || TABLE_SEP.test(text)) return null;
+      // 빈 줄 ↔ 비어 있지 않은 줄 전환은 끝 빈 줄 절단·Codex 입력창·배너 간격 판정에 영향을 줄 수 있으므로 폴백.
+      if ((row.text.trim() === "") !== (text.trim() === "")) return null;
+      if (i === layout.end - 1 && text.trim() === "") return null;
+
+      const { end: nextFullEnd, hasBg } = fastLineEndAndBg(row.start, full);
+      if (hasBg) return null;
+      if (k + 1 < layout.baseRows.length && styleKey(nextFullEnd) !== styleKey(layout.baseRows[k + 1]!.start)) {
+        return null;
+      }
+      if (styleKey(row.start) + line !== row.key) patches.push({ row, line });
+    }
+
+    if (patches.length === 0) return { changed: false };
+
+    let patchHeightChanged = false;
+    const maxLineCols = this.innerWidth > 0 && this.cellPx > 0 ? Math.floor((this.innerWidth - 4) / this.cellPx) - 1 : 0;
+    for (const { row, line } of patches) {
+      const prevText = row.text;
+      const prevCls = row.node.className;
+      const prevCols = row.cols ?? displayCols(prevText);
+      patchLine(row, line, row.start, layout.reflow);
+      const nextCols = (row.cols = displayCols(row.text));
+      if (!patchHeightChanged && !sameLineMetrics(prevText, row.text, prevCls, row.node.className, prevCols, nextCols, maxLineCols)) {
+        patchHeightChanged = true;
+      }
+    }
+    if (patchHeightChanged && this.pinned) {
+      if (this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop > 1) this.el.scrollTop = this.el.scrollHeight;
+    }
+    return { changed: true };
+  }
+
   private drawRows(screen: readonly string[]): boolean {
     let raw = screen;
+    const dirty = this.dirtyLines;
+    this.dirtyLines = new Set();
+    const tail = this.tailLimit();
+    const fast = this.tryFastFlowPatch(raw, dirty, tail);
+    if (fast) return fast.changed;
+
     const rowsChanged = raw.length !== this.rawRows;
     this.rawRows = raw.length;
-    const tail = this.tailLimit();
     this.lastTail = tail;
     const reflow = this.flowing;
     if (this.untuned) this.tune();
@@ -4024,6 +4231,12 @@ export class TermScreen {
     const live = this.back === 0;
     const split = !reflow && !tail && live ? findSplitRegion(raw, this.splitHint, this.stackCaches) : null;
     if (split) {
+      this.flowFast = undefined;
+      this.domNodes = [];
+      if (this.gridded) {
+        this.gridded = false;
+        this.el.classList.remove("has-grid");
+      }
       const pool = buildPool();
       this.flowOrigins = undefined;
       this.splitHint = split.col;
@@ -4131,7 +4344,10 @@ export class TermScreen {
       for (const r of bottomRows) nodes.push(r.node);
       const changed = syncChildren(this.el, nodes);
       const dirty = changed || leftChanged || rightChanged;
-      this.images.sync(this.paneId, raw, [...topRows, ...view.leftRows, ...view.rightRows, ...bottomRows], () => this.redraw());
+      this.images.sync(this.paneId, raw, [...topRows, ...view.leftRows, ...view.rightRows, ...bottomRows], () => {
+        this.dirtyLines = undefined;
+        this.redraw();
+      });
       if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
       if (this.pinned && dirty && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return dirty;
@@ -4142,15 +4358,25 @@ export class TermScreen {
     }
     if (!reflow && !tail && live) {
       this.flowOrigins = undefined;
+      this.flowFast = undefined;
+      this.domNodes = [];
+      if (this.gridded) {
+        this.gridded = false;
+        this.el.classList.remove("has-grid");
+      }
       raw = this.decorateInput(raw);
       const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
       const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
-      this.images.sync(this.paneId, raw, m.rows, () => this.redraw());
+      this.images.sync(this.paneId, raw, m.rows, () => {
+        this.dirtyLines = undefined;
+        this.redraw();
+      });
       if (rowsChanged) this.overflowY = this.el.scrollHeight > this.el.clientHeight + 1;
       if (this.pinned && changed && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return changed || m.patched;
     }
+    this.flowFast = undefined;
     const prevRows = this.rows;
     const pool = buildPool();
     const used = new Set<Row>();
@@ -4161,15 +4387,18 @@ export class TermScreen {
     const trackFlow = reflow && live && (!tail || this.mapTail);
     let origins: FlowOrigin[] | undefined;
     let flowed: readonly string[];
+    let stackedNull = true;
     if (reflow) {
       const stackedOrig: FlowOrigin[] | undefined = trackFlow ? [] : undefined;
       const stacked = stackPanes(raw, stackedOrig, this.stackCaches);
+      stackedNull = stacked === null;
       if (trackFlow) origins = stacked ? stackedOrig! : raw.map((_, i) => ({ row: i + 1, col: 0 }));
       flowed = liftSideBoxes(stacked ?? raw, origins);
     } else {
       flowed = raw;
     }
-    const decorated = live ? this.decorateInput(flowed) : flowed;
+    const inBox = live ? inputBox(flowed) : null;
+    const decorated = live ? this.decorateInput(flowed, inBox) : flowed;
     let rows: Row[];
     let whole: Array<{ key: string; text: string; line: string }>;
     let wholeTexts: string[];
@@ -4304,6 +4533,7 @@ export class TermScreen {
       wholeTexts = rows.map((r) => r.text);
     }
     let footerAt = reflow && this.fitFooter ? footerStart(wholeTexts) : -1;
+    const footerAtRaw = footerAt;
     const forceUnfoldFooter = footerAt >= 0 && footerAt === openCodeFooterStart(wholeTexts);
     // 상자·표 묶음은 아랫줄만 남기기 전의 화면에서 찾는다. 긴 표는 머리글 구분선이 잘린 위쪽에 있어, 남은 줄만 보면 표인 줄 모르고
     // 줄마다 따로 접었다(잘린 묶음은 표 판정도 달라진다).
@@ -4313,6 +4543,7 @@ export class TermScreen {
     const gridTexts = shots.length > 0 ? wholeTexts.slice() : wholeTexts;
     for (const [from, to] of shots) gridTexts.fill("", from, to);
     const grids = reflow ? gridRanges(gridTexts, bodyEnd) : [];
+    const baseRows = rows;
     if (tail && footerAt >= 0) footerAt = Math.max(0, footerAt - offset);
     // 상태줄이 하한 크기에서도 넘쳐 끝이 잘리면(넓은 pane 을 좁은 곳에서 볼 때) 줄이지 않고 펴서 접는다.
     let unfolded = false;
@@ -4326,8 +4557,10 @@ export class TermScreen {
         unfolded = true;
       }
     }
+    let hasBanners = false;
     if (reflow) {
       const banners = this.fitFooter ? bannerRanges(rows, footerAt >= 0 ? footerAt : rows.length) : [];
+      hasBanners = banners.length > 0;
 
       const fitCols = new Array<number>(rows.length).fill(0);
       // 상태줄·배너는 넘치는 끝을 잘라도 되지만(fit), 표는 잘리면 값을 잃으므로 넘치면 가로로 민다(grid).
@@ -4476,6 +4709,7 @@ export class TermScreen {
         }
         const cell = shot ?? (fit && grid[i] ? gridFit(cols) : undefined);
         const style = row.node.style;
+        if (wantGrid) gridded = true;
         if (cell) {
           gridded = true;
           const size = `${cell.size}px`;
@@ -4516,6 +4750,10 @@ export class TermScreen {
         }
       });
       this.gridded = gridded;
+      this.el.classList.toggle("has-grid", gridded);
+    } else if (this.gridded) {
+      this.gridded = false;
+      this.el.classList.remove("has-grid");
     }
     const drop = gone;
     if (drop) {
@@ -4524,9 +4762,60 @@ export class TermScreen {
     }
     this.flowOrigins = origins;
     const stick = tail || this.back === 0 || this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight < 40;
-    // 남는 줄은 붙어 있는 채로 두고, 빠진 줄만 떼고 새 줄만 끼운다.
-    const changed = syncChildren(this.el, rows.map((r) => r.node));
-    this.images.sync(this.paneId, whole.map((w) => w.line), rows, () => this.redraw());
+    // 직전 DOM 자식 시퀀스와 길이·참조가 완전히 같으면 배열 생성과 syncChildren 을 건너뛴다.
+    let sameDom = this.domNodes.length === rows.length && this.el.childNodes.length === rows.length;
+    if (sameDom) {
+      for (let i = 0; i < rows.length; i += 1) {
+        if (this.domNodes[i] !== rows[i]!.node) {
+          sameDom = false;
+          break;
+        }
+      }
+    }
+    let changed = false;
+    if (!sameDom) {
+      const nodes = rows.map((r) => r.node);
+      changed = syncChildren(this.el, nodes);
+      this.domNodes = nodes;
+    }
+    const wholeLines = whole.map((w) => w.line);
+    const hasImageCell = wholeLines.some((l) => l.includes(IMAGE_CELL));
+    this.images.sync(this.paneId, wholeLines, rows, () => {
+      this.dirtyLines = undefined;
+      this.redraw();
+    });
+    // 단순 본문 구조(분할·옆 상자·표·상자·배너·그림·이미지 없음)면 다음 `"lines"` 증분의 빠른 경로 스냅샷을 저장한다.
+    if (
+      live &&
+      reflow &&
+      stackedNull &&
+      flowed === raw &&
+      shots.length === 0 &&
+      grids.length === 0 &&
+      !hasBanners &&
+      !this.gridded &&
+      !drop &&
+      !hasImageCell
+    ) {
+      let bodyLimit = whole.length;
+      if (inBox) bodyLimit = Math.min(bodyLimit, inBox.start);
+      if (footerAtRaw >= 0) bodyLimit = Math.min(bodyLimit, forceUnfoldFooter ? Math.max(0, footerAtRaw - 2) : footerAtRaw);
+      if (bodyLimit > offset) {
+        this.flowFast = {
+          paneId: this.paneId,
+          reflow,
+          fitFooter: this.fitFooter,
+          mapTail: this.mapTail,
+          tail,
+          rawLen: raw.length,
+          offset,
+          end: whole.length,
+          bodyLimit,
+          baseRows,
+          renderedCount: rows.length,
+        };
+      }
+    }
     // 지금 화면(전체 화면)도 창보다 길면 입력줄이 있는 아래에 붙인다 — DOM 변화가 없거나 줄 높이가 바뀔 리 없는
     // 제자리 패치(같은 칸 수 스피너 문자 치환 등)면 동기 scrollHeight 강제 리플로우를 생략한다.
     if ((changed || (patched && patchHeightChanged)) && (tail || this.back === 0 ? this.pinned : stick)) {

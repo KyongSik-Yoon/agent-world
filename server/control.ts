@@ -61,9 +61,12 @@ const TERM_LIVE_FOR_MS = 2000;
 /** 휴대폰에서 전체 화면이 바뀌고 있는 동안의 간격. 쉬지 않고 도는 표시(agy 의 진행 표시는 초당 10번 바뀐다)를 60ms 로 따라가면
     화면을 여는 내내 초당 10번 넘게 받고 그리느라 무선과 GPU 가 쉬지 못한다. 친 글자는 TERM_ECHO_MS 가 따로 챙긴다. */
 const TERM_CALM_LIVE_MS = 250;
-/** 입력·휠 직후의 간격과 그 시간 — 60Hz(16ms)로 첫 화면 변화를 포착하고 변화가 잡히면 즉시 TERM_LIVE_MS 로 감속한다. */
+/** 입력·휠 직후의 간격과 그 시간 — 60Hz(16ms)로 첫 화면 변화를 포착하고 최소 유예 뒤 변화가 잡히면 TERM_LIVE_MS 로 감속한다. */
 const TERM_ECHO_MS = 16;
+const TERM_ECHO_MIN_MS = 100;
 const TERM_ECHO_FOR_MS = 600;
+/** control API 의 herdrSnapshot() 짧은 캐시 유지 시간. */
+const SNAP_CACHE_TTL_MS = 1_500;
 const TERM_BACK_POLL_MS = 1500;
 const TERM_BACK_ECHO_MS = 150;
 /** 이만큼 보낸 것이 없으면 연결이 살아 있다는 표시를 보낸다. */
@@ -251,6 +254,71 @@ async function isDir(path: string): Promise<boolean> {
   }
 }
 
+/** 터미널 화면 직전 스냅샷과 현재 스냅샷의 최소 전송 차이. */
+export type ScreenDiff =
+  | { kind: "same" }
+  | { kind: "lines"; set: Array<[number, string]> }
+  | { kind: "shift"; drop: number; keep: number; tail: string[] }
+  | { kind: "screen" };
+
+/**
+ * 직전 화면 줄 배열(`prev`)과 새 화면 줄 배열(`screen`)의 차이를 계산한다.
+ * - 줄 수가 같고 변경이 절반 이하이면 줄 단위(`lines`), 0건이면 `same` 을 돌려준다.
+ * - 줄이 늘거나 위로 스크롤·롤링된 경우 공통 구간을 재사용하는 `shift` 를 찾는다.
+ * - 불변식: `shift` 반환 시 `prev.slice(drop, drop + keep).concat(tail)` 은 항상 `screen` 과 100% 같다.
+ */
+export function diffScreen(prev: readonly string[], screen: readonly string[]): ScreenDiff {
+  if (prev.length === screen.length) {
+    const set: Array<[number, string]> = [];
+    for (let i = 0; i < screen.length; i += 1) {
+      if (screen[i] !== prev[i]) set.push([i, screen[i]!]);
+    }
+    if (set.length === 0) return { kind: "same" };
+    if (set.length <= screen.length / 2) return { kind: "lines", set };
+  }
+  if (prev.length === 0 || screen.length === 0) return { kind: "screen" };
+
+  // Case A (drop = 0): 앞부분 공통 접두 길이를 계산한다(스크롤백 append·하단 변경).
+  const minLen = Math.min(prev.length, screen.length);
+  let bestDrop = 0;
+  let bestKeep = 0;
+  while (bestKeep < minLen && prev[bestKeep] === screen[bestKeep]) bestKeep += 1;
+
+  // Case B (drop > 0): 위로 스크롤·2000줄 롤링 감지를 위해 첫 비공백 앵커로 최대 20개 후보만 검사한다(최악 O(N)).
+  const anchorLimit = Math.min(8, screen.length - 1);
+  let anchor = -1;
+  for (let i = 0; i <= anchorLimit; i += 1) {
+    if (screen[i]!.trim().length > 0) {
+      anchor = i;
+      break;
+    }
+  }
+  if (anchor >= 0) {
+    const anchorLine = screen[anchor]!;
+    const maxJ = Math.min(prev.length - 1, anchor + 200);
+    let checked = 0;
+    for (let j = anchor + 1; j <= maxJ; j += 1) {
+      if (prev[j] !== anchorLine) continue;
+      checked += 1;
+      const drop = j - anchor;
+      const maxK = Math.min(prev.length - drop, screen.length);
+      let k = 0;
+      while (k < maxK && prev[drop + k] === screen[k]) k += 1;
+      if (k > bestKeep) {
+        bestDrop = drop;
+        bestKeep = k;
+      }
+      if (checked >= 20) break;
+    }
+  }
+
+  const minKeep = Math.max(4, Math.floor(screen.length * 0.4));
+  if (bestKeep >= minKeep && screen.length - bestKeep <= screen.length * 0.5) {
+    return { kind: "shift", drop: bestDrop, keep: bestKeep, tail: screen.slice(bestKeep) };
+  }
+  return { kind: "screen" };
+}
+
 /** pane 의 화면을 읽고 있는 흐름 하나. */
 interface Watcher {
   /** 방금 입력이 들어갔다 — 기다리지 말고 지금 다시 읽는다. */
@@ -395,14 +463,13 @@ class TermPoller implements Watcher {
       if (client.sendRaw(screenBytes(), now)) client.last = screen;
       return;
     }
-    const diff: Array<[number, string]> = [];
-    if (prev.length === screen.length) {
-      for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) diff.push([i, screen[i]!]);
-    }
-    if (prev.length !== screen.length || diff.length > screen.length / 2) {
+    const diff = diffScreen(prev, screen);
+    if (diff.kind === "screen") {
       if (!client.sendRaw(screenBytes(), now)) return;
-    } else if (diff.length > 0) {
-      if (!client.sendRaw(sseFrame("lines", { set: diff }), now)) return;
+    } else if (diff.kind === "lines") {
+      if (!client.sendRaw(sseFrame("lines", { set: diff.set }), now)) return;
+    } else if (diff.kind === "shift") {
+      if (!client.sendRaw(sseFrame("shift", { drop: diff.drop, keep: diff.keep, tail: diff.tail }), now)) return;
     } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
       if (!client.keepalive(now)) return;
     }
@@ -450,23 +517,31 @@ class TermPoller implements Watcher {
         } else {
           const screen = rawText.split(/\r?\n/);
           const prev = this.lastScreen;
-          // 달라진 줄만 보낸다. 줄 수가 바뀌었거나 절반 넘게 달라졌으면 원문 통째로 보내는 편이 싸다.
-          const sharedDiff: Array<[number, string]> = [];
-          if (prev?.length === screen.length) {
-            for (let i = 0; i < screen.length; i += 1) if (screen[i] !== prev[i]) sharedDiff.push([i, screen[i]!]);
-          }
-          const changed = !prev || prev.length !== screen.length || sharedDiff.length > 0;
+          // 달라진 줄·스크롤 이동(shift)만 보낸다. 재사용 구간이 작으면 원문 통째로 보내는 편이 싸다.
+          const sharedDiff = prev ? diffScreen(prev, screen) : ({ kind: "screen" } as const);
+          const changed = !prev || sharedDiff.kind !== "same";
           if (changed) {
             this.changedAt = now;
-            // 입력(poke) 뒤 첫 화면 변화가 포착되면 남은 TERM_ECHO_FOR_MS 동안 16ms 스핀을 지속하지 않고 TERM_LIVE_MS 로 감속한다.
-            if (prev && this.pokedAt > 0 && this.pokedAt <= this.lastStartAt) this.pokedAt = 0;
+            // 입력(poke) 직후 0ms 배경 변화로 즉시 꺼지지 않도록 최소 유예(TERM_ECHO_MIN_MS) 이후 변화가 포착될 때만 감속한다.
+            if (prev && this.pokedAt > 0 && this.pokedAt <= this.lastStartAt && now - this.pokedAt >= TERM_ECHO_MIN_MS) {
+              this.pokedAt = 0;
+            }
           }
-          const sendFullShared = !prev || prev.length !== screen.length || sharedDiff.length > screen.length / 2;
 
           let encodedScreen: Uint8Array | undefined;
-          let encodedLines: Uint8Array | undefined;
+          let encodedDelta: Uint8Array | undefined;
           const getScreenBytes = (): Uint8Array => (encodedScreen ??= sseFrame("screen", { text: rawText }));
-          const getLinesBytes = (): Uint8Array => (encodedLines ??= sseFrame("lines", { set: sharedDiff }));
+          const getDeltaBytes = (): Uint8Array => {
+            if (encodedDelta) return encodedDelta;
+            if (sharedDiff.kind === "lines") {
+              encodedDelta = sseFrame("lines", { set: sharedDiff.set });
+            } else if (sharedDiff.kind === "shift") {
+              encodedDelta = sseFrame("shift", { drop: sharedDiff.drop, keep: sharedDiff.keep, tail: sharedDiff.tail });
+            } else {
+              encodedDelta = getScreenBytes();
+            }
+            return encodedDelta;
+          };
 
           for (const client of [...this.clients]) {
             if (client.closed) continue;
@@ -478,10 +553,8 @@ class TermPoller implements Watcher {
               if (!client.sendRaw(getScreenBytes(), now)) continue;
               client.last = screen;
             } else if (client.last === prev) {
-              if (sendFullShared) {
-                if (!client.sendRaw(getScreenBytes(), now)) continue;
-              } else if (sharedDiff.length > 0) {
-                if (!client.sendRaw(getLinesBytes(), now)) continue;
+              if (sharedDiff.kind !== "same") {
+                if (!client.sendRaw(getDeltaBytes(), now)) continue;
               } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
                 if (!client.keepalive(now)) continue;
               }
@@ -559,19 +632,50 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   const answering = new Set<string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
 
+  /** 짧은 TTL + 동시 요청 병합(in-flight) herdr 스냅샷 캐시. 상태 변경 직후 무효화한다. */
+  let snapCache: { at: number; snap: HerdrSnapshot } | undefined;
+  let snapInflight: Promise<HerdrSnapshot> | undefined;
+  const invalidateSnapCache = (): void => {
+    snapCache = undefined;
+  };
+  const readSnap = async (freshOnly = false): Promise<{ snap: HerdrSnapshot; fromCache: boolean }> => {
+    const now = Date.now();
+    if (!freshOnly && snapCache && now - snapCache.at < SNAP_CACHE_TTL_MS) {
+      return { snap: snapCache.snap, fromCache: true };
+    }
+    if (!freshOnly && snapInflight) {
+      return { snap: await snapInflight, fromCache: false };
+    }
+    const p = herdrSnapshot()
+      .then((snap) => {
+        snapCache = { at: Date.now(), snap };
+        return snap;
+      })
+      .finally(() => {
+        if (snapInflight === p) snapInflight = undefined;
+      });
+    snapInflight = p;
+    return { snap: await p, fromCache: false };
+  };
+
+  const hasTarget = (snap: HerdrSnapshot, kind: Kind, id: string): boolean =>
+    kind === "workspace"
+      ? snap.workspaces.some((w) => w.workspace_id === id)
+      : kind === "tab"
+        ? snap.tabs.some((t) => t.tab_id === id)
+        : kind === "agent"
+          ? snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && Boolean(world.shellAgent?.(id)))
+          : snap.panes.some((p) => p.pane_id === id);
+
   const needSnap = async (kind: Kind, id: string): Promise<HerdrSnapshot> => {
     if (!id) throw new Reject(L("지금 herdr 에 없는 대상입니다: (비어 있음)", "No longer in herdr: (empty)"), 404);
-    const snap = await herdrSnapshot();
-    const ok =
-      kind === "workspace"
-        ? snap.workspaces.some((w) => w.workspace_id === id)
-        : kind === "tab"
-          ? snap.tabs.some((t) => t.tab_id === id)
-          : kind === "agent"
-            ? snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && Boolean(world.shellAgent?.(id)))
-            : snap.panes.some((p) => p.pane_id === id);
-    if (!ok) throw new Reject(L(`지금 herdr 에 없는 대상입니다: ${id}`, `No longer in herdr: ${id}`), 404);
-    return snap;
+    const { snap, fromCache } = await readSnap();
+    if (hasTarget(snap, kind, id)) return snap;
+    if (fromCache) {
+      const freshSnap = (await readSnap(true)).snap;
+      if (hasTarget(freshSnap, kind, id)) return freshSnap;
+    }
+    throw new Reject(L(`지금 herdr 에 없는 대상입니다: ${id}`, `No longer in herdr: ${id}`), 404);
   };
 
   const need = async (kind: Kind, id: string): Promise<string> => {
@@ -580,7 +684,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   };
 
   /** 바꾸는 요청 하나. 본문을 읽고, 실패를 구분할 수 있는 모양으로 돌려준다. */
-  const mutate = (run: (body: Body) => Promise<unknown>, after: () => void = refresh): Record<string, Handler> => ({
+  const mutate = (run: (body: Body) => Promise<unknown>, after: () => void = refresh, keepSnap = false): Record<string, Handler> => ({
     POST: guarded(async (req) => {
       const lang = langOf(req);
       if (readonly) return json({ error: say(READONLY_TEXT, lang), code: "readonly" }, 403);
@@ -594,6 +698,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const work = async (): Promise<{ body: unknown; status: number }> => {
         try {
           const result = await run(body);
+          if (!keepSnap) invalidateSnapCache();
           after();
           return { body: { ok: true, ...(typeof result === "object" && result !== null ? result : {}) }, status: 200 };
         } catch (e) {
@@ -919,8 +1024,12 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         const paneId = new URL(req.url).searchParams.get("pane") ?? "";
         try {
           if (!paneId) return json({ error: say(NO_PANE, langOf(req)) }, 404);
-          const snap = await herdrSnapshot();
-          if (!snap.panes.some((p) => p.pane_id === paneId)) return json({ error: say(NO_PANE, langOf(req)) }, 404);
+          let { snap, fromCache } = await readSnap();
+          if (!snap.panes.some((p) => p.pane_id === paneId)) {
+            if (!fromCache) return json({ error: say(NO_PANE, langOf(req)) }, 404);
+            snap = (await readSnap(true)).snap;
+            if (!snap.panes.some((p) => p.pane_id === paneId)) return json({ error: say(NO_PANE, langOf(req)) }, 404);
+          }
           const visible = (await herdrTerm(paneId, "visible")).split(/\r?\n/).length;
           const recent = (await herdrTerm(paneId, "recent", visible + 1)).split(/\r?\n/).length;
           // 셸처럼 화면이 덜 찬 pane 도 스크롤백이 없을 수 있다 — 넘김 키는 에이전트에게만 보낸다.
@@ -1135,6 +1244,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         clearTimeout(keysRefresh);
         keysRefresh = setTimeout(refresh, KEYS_REFRESH_MS);
       },
+      true,
     ),
     // 마우스 올리기 — 전체 화면에서 포인터가 칸을 옮길 때마다 SGR 움직임(버튼 없음, 35)을 보낸다. 실제 터미널(herdr 클라이언트)도
     // 마우스 추적을 켠 앱(Claude Code: ?1003h)에는 움직일 때마다 이것을 넘긴다 — desk-look 질문 카드의 선택지 미리보기와 줄 강조가
@@ -1152,22 +1262,27 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         wake(paneId);
       },
       () => {},
+      true,
     ),
     // 위로 넘겨 둔 앱 화면(스크롤백 없는 에이전트)을 맨 아래로. Claude Code(ctrlEnd)는 Ctrl+End 를 보내고,
     // agy 는 화면의 "↓ N lines" 가 사라질 때까지 내린다(agyscroll.ts). 그 밖은 넘긴 쪽 수(pages)보다 조금 더 PageDown 을 보낸다.
-    "/api/term/bottom": mutate(async (body) => {
-      const paneId = text(body, "paneId");
-      const snap = watched(paneId) ? undefined : await needSnap("pane", paneId);
-      if (body.ctrlEnd === true) await herdrRaw(paneId, CTRL_END);
-      else {
-        const agent = (snap ?? (await herdrSnapshot())).agents.find((p) => p.pane_id === paneId)?.agent ?? "";
-        const pages = Math.min(MAX_PAGES, Math.max(0, Math.floor(Number(body.pages) || 0)));
-        if (agy.matches(agent)) await agyToBottom(paneId);
-        else if (body.wheel === true) await herdrRaw(paneId, CTRL_END);
-        else if (pages > 0) await herdrRaw(paneId, PAGE_DOWN.repeat(pages + 2));
-      }
-      poke(paneId);
-    }),
+    "/api/term/bottom": mutate(
+      async (body) => {
+        const paneId = text(body, "paneId");
+        const snap = watched(paneId) ? undefined : await needSnap("pane", paneId);
+        if (body.ctrlEnd === true) await herdrRaw(paneId, CTRL_END);
+        else {
+          const agent = (snap ?? (await readSnap()).snap).agents.find((p) => p.pane_id === paneId)?.agent ?? "";
+          const pages = Math.min(MAX_PAGES, Math.max(0, Math.floor(Number(body.pages) || 0)));
+          if (agy.matches(agent)) await agyToBottom(paneId);
+          else if (body.wheel === true) await herdrRaw(paneId, CTRL_END);
+          else if (pages > 0) await herdrRaw(paneId, PAGE_DOWN.repeat(pages + 2));
+        }
+        poke(paneId);
+      },
+      refresh,
+      true,
+    ),
     // 하던 일 멈추기. 키 단추의 Esc 와 달리 지금 일하는 중일 때만 보낸다 — 질문이 떠 있으면 Esc 는 그 질문을 거절한다.
     // Esc 는 세 하네스(Claude·Codex·agy) 모두 지금 턴을 끊는다. 그래도 일하는 중으로 남는 경우가 둘 있다(Claude 2.1.328 실측):
     //   - 일하는 중에 보내 줄 선 지시가 있으면, 끊는 즉시 그 지시로 새 턴을 시작한다 → Esc 를 한 번 더 눌러 그것도 끊는다.
@@ -1302,16 +1417,24 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (!answers) throw new Reject(L("답하지 않은 질문이 있거나 답의 모양이 맞지 않습니다.", "A question is unanswered or an answer has the wrong shape."), 400, "bad_answer");
       return sendAnswers(paneId, card, answers, asked.questions[0]!.question);
     }),
-    "/api/seen": mutate(async (body) => {
-      const paneId = await need("pane", text(body, "paneId"));
-      return { seen: world.markSeen(paneId, body.undo === true) };
-    }),
-    "/api/card/close": mutate(async (body) => {
-      const paneId = await need("pane", text(body, "paneId"));
-      const card = text(body, "card");
-      if (card !== "review" && card !== "doc" && card !== "artifact") throw new Reject(L("닫을 수 없는 카드입니다.", "That card cannot be closed."), 400);
-      return { closed: world.closeCard(paneId, card, body.undo === true) };
-    }),
+    "/api/seen": mutate(
+      async (body) => {
+        const paneId = await need("pane", text(body, "paneId"));
+        return { seen: world.markSeen(paneId, body.undo === true) };
+      },
+      refresh,
+      true,
+    ),
+    "/api/card/close": mutate(
+      async (body) => {
+        const paneId = await need("pane", text(body, "paneId"));
+        const card = text(body, "card");
+        if (card !== "review" && card !== "doc" && card !== "artifact") throw new Reject(L("닫을 수 없는 카드입니다.", "That card cannot be closed."), 400);
+        return { closed: world.closeCard(paneId, card, body.undo === true) };
+      },
+      refresh,
+      true,
+    ),
 
     // ── 만들기 ───────────────────────────────────────────────────────────────────────────────────
     "/api/workspace": mutate(async (body) => herdrCreateWorkspace(await directory(text(body, "cwd", 4096)), text(body, "label").trim() || undefined)),
@@ -1509,7 +1632,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           // 아직 아무것도 치지 않았으면 지금 쓰고 있는 폴더들을 권한다.
           const seen = new Set<string>();
           try {
-            const snap = await herdrSnapshot();
+            const { snap } = await readSnap();
             for (const ws of snap.workspaces) if (ws.worktree) seen.add(ws.worktree.repo_root ?? "");
             for (const pane of snap.panes) if (pane.cwd) seen.add(pane.cwd);
           } catch {

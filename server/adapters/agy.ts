@@ -23,6 +23,8 @@ const TITLE_TTL_MS = 30_000;
 const ROWS_CACHE_MAX = 500;
 const TYPED_CACHE_MAX = 200;
 const DISCOVER_CONCURRENCY = 16;
+/** 오래된 비활성 대화 전수 재스캔 주기. 새 대화는 brain/ mtime 변경으로 즉시 감지한다. */
+const FULL_DISCOVER_MS = 5 * 60_000;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -143,8 +145,13 @@ const modelKey = (model: string): string =>
     .replace(/^-+|-+$/g, "")
     .replace(/-(low|medium|high|xhigh|max)$/, "");
 
+interface SessionWindowEntry {
+  modelKey: string | undefined;
+  size: number;
+}
+
 const seenWindows = new Map<string, number>();
-const seenSessionWindows = new Map<string, number>();
+const seenSessionWindows = new Map<string, SessionWindowEntry>();
 const WINDOW_PAYLOAD_REFRESH_MS = 15_000;
 let windowPayloadCheckedAt = 0;
 
@@ -154,10 +161,27 @@ export function resetAgyWindowCacheForTest(): void {
   windowPayloadCheckedAt = 0;
 }
 
+function resolveCachedWindow(sessionId: string, reqKey: string | undefined): number | undefined {
+  const sessionEntry = sessionId ? seenSessionWindows.get(sessionId) : undefined;
+  // 1) 세션 캐시가 요청 모델과 정확히 일치(또는 모델 미지정)하면 우선 사용한다.
+  if (sessionEntry && (!reqKey || !sessionEntry.modelKey || sessionEntry.modelKey === reqKey)) {
+    return sessionEntry.size;
+  }
+  // 2) 모델이 전환돼 세션 캐시의 modelKey 가 다르면 모델별 창 크기 캐시로 폴백한다.
+  if (reqKey) {
+    const byModel = seenWindows.get(reqKey);
+    if (byModel !== undefined) return byModel;
+  }
+  // 3) Orchestrator 세션은 statusLine 모델명("Orchestrator (...)")과 로그의 페이즈 모델명이 구조적으로 다르므로 세션 캐시를 유지한다.
+  if (sessionEntry?.modelKey?.includes("orchestrator")) {
+    return sessionEntry.size;
+  }
+  return undefined;
+}
+
 async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
-  const cachedBySession = sessionId ? seenSessionWindows.get(sessionId) : undefined;
-  const cachedByModel = model ? seenWindows.get(modelKey(model)) : undefined;
-  const known = cachedBySession ?? cachedByModel;
+  const reqKey = model ? modelKey(model) : undefined;
+  const known = resolveCachedWindow(sessionId, reqKey);
   const now = Date.now();
   // 이미 알고 있는 세션·모델의 창 크기는 매초 payload 파일을 다시 읽지 않고 15초 주기로만 갱신한다.
   if (known !== undefined && now - windowPayloadCheckedAt < WINDOW_PAYLOAD_REFRESH_MS) {
@@ -171,17 +195,17 @@ async function contextWindow(sessionId: string, model: string | undefined): Prom
     const ctx = got.body.context_window;
     const size = isRecord(ctx) ? num(ctx.context_window_size) : undefined;
     if (size && Number.isSafeInteger(size) && size > 0) {
-      if (id) setBounded(seenWindows, modelKey(id), size, ROWS_CACHE_MAX);
+      const mKey = id ? modelKey(id) : undefined;
+      if (mKey) setBounded(seenWindows, mKey, size, ROWS_CACHE_MAX);
+      const entry: SessionWindowEntry = { modelKey: mKey, size };
       const sid = str(got.body.session_id);
       const cid = str(got.body.conversation_id);
-      if (sid) setBounded(seenSessionWindows, sid, size, ROWS_CACHE_MAX);
-      if (cid) setBounded(seenSessionWindows, cid, size, ROWS_CACHE_MAX);
+      if (sid) setBounded(seenSessionWindows, sid, entry, ROWS_CACHE_MAX);
+      if (cid) setBounded(seenSessionWindows, cid, entry, ROWS_CACHE_MAX);
     }
   }
-  const bySession = sessionId ? seenSessionWindows.get(sessionId) : undefined;
-  if (bySession !== undefined) return bySession;
-  const byModel = model ? seenWindows.get(modelKey(model)) : undefined;
-  if (byModel !== undefined) return byModel;
+  const resolved = resolveCachedWindow(sessionId, reqKey);
+  if (resolved !== undefined) return resolved;
   if (SESSION_ID.test(sessionId) && (await readConversationOrchestrator(sessionId)) === true) {
     const sizes = new Set<number>();
     for (const [key, value] of seenWindows) {
@@ -835,6 +859,22 @@ function mainOf(sessionId: string): string | null {
   return id;
 }
 
+interface AgyDiscoverCache {
+  brainDir: string;
+  lastSinceMs: number;
+  fullScannedAt: number;
+  brainMtimeMs: number;
+  knownIds: Set<string>;
+  hotIds: Set<string>;
+}
+
+let agyDiscoverCache: AgyDiscoverCache | undefined;
+
+/** 테스트에서 discover 캐시를 초기화한다. */
+export function resetAgyDiscoverCacheForTest(): void {
+  agyDiscoverCache = undefined;
+}
+
 export const agy: Harness = {
   vendor: "agy",
   matches: (agent) => agent === "agy" || /^agy[-.]/.test(agent) || agent.startsWith("antigravity"),
@@ -856,20 +896,91 @@ export const agy: Harness = {
   typed: typedFor,
   artifactDir: (sessionId) => (SESSION_ID.test(sessionId) ? join(root(), "brain", sessionId) : undefined),
   async discover(sinceMs) {
-    let ids: string[];
+    const brainDir = join(root(), "brain");
+    const now = Date.now();
+    let brainMtimeMs: number;
     try {
-      ids = await readdir(join(root(), "brain"));
+      brainMtimeMs = (await stat(brainDir)).mtimeMs;
     } catch {
+      agyDiscoverCache = undefined;
       return [];
     }
+
+    const needFull =
+      !agyDiscoverCache ||
+      agyDiscoverCache.brainDir !== brainDir ||
+      sinceMs < agyDiscoverCache.lastSinceMs ||
+      now - agyDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
+
     const found: LogFile[] = [];
-    const validIds = ids.filter((id) => SESSION_ID.test(id));
-    await mapLimited(validIds, DISCOVER_CONCURRENCY, async (sessionId) => {
-      // 로그가 아직 없는 대화는 null 이다.
+    if (needFull) {
+      let ids: string[];
+      try {
+        ids = await readdir(brainDir);
+      } catch {
+        agyDiscoverCache = undefined;
+        return [];
+      }
+      const validIds = ids.filter((id) => SESSION_ID.test(id));
+      const knownIds = new Set(validIds);
+      const hotIds = new Set<string>();
+      await mapLimited(validIds, DISCOVER_CONCURRENCY, async (sessionId) => {
+        // 로그가 아직 없는 대화는 null 이다.
+        const log = await findLog(sessionId);
+        if (log && log.mtimeMs >= sinceMs) {
+          hotIds.add(sessionId);
+          // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
+          if (!readRow(sessionId)?.parent) found.push({ sessionId, ...log });
+        } else if (!log) {
+          const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
+          if (dirSt && dirSt.mtimeMs >= sinceMs) hotIds.add(sessionId);
+        }
+      });
+      agyDiscoverCache = { brainDir, lastSinceMs: sinceMs, fullScannedAt: now, brainMtimeMs, knownIds, hotIds };
+      return found;
+    }
+
+    const cache = agyDiscoverCache!;
+    // brain/ 디렉터리 mtime 이 바뀌면 새로 생성된 세션 ID 만 즉시 hotIds 에 편입한다.
+    if (cache.brainMtimeMs !== brainMtimeMs) {
+      let ids: string[];
+      try {
+        ids = await readdir(brainDir);
+      } catch {
+        agyDiscoverCache = undefined;
+        return [];
+      }
+      const validSet = new Set(ids.filter((id) => SESSION_ID.test(id)));
+      for (const old of [...cache.knownIds]) {
+        if (!validSet.has(old)) {
+          cache.knownIds.delete(old);
+          cache.hotIds.delete(old);
+        }
+      }
+      for (const id of validSet) {
+        if (!cache.knownIds.has(id)) {
+          cache.knownIds.add(id);
+          cache.hotIds.add(id);
+        }
+      }
+      cache.brainMtimeMs = brainMtimeMs;
+    }
+
+    await mapLimited([...cache.hotIds], DISCOVER_CONCURRENCY, async (sessionId) => {
       const log = await findLog(sessionId);
-      // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
-      if (log && log.mtimeMs >= sinceMs && !readRow(sessionId)?.parent) found.push({ sessionId, ...log });
+      if (log) {
+        if (log.mtimeMs >= sinceMs) {
+          if (!readRow(sessionId)?.parent) found.push({ sessionId, ...log });
+        } else {
+          cache.hotIds.delete(sessionId);
+        }
+        return;
+      }
+      const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
+      if (!dirSt || dirSt.mtimeMs < sinceMs) cache.hotIds.delete(sessionId);
     });
+
+    cache.lastSinceMs = sinceMs;
     return found;
   },
 };

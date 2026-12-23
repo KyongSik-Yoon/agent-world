@@ -1291,7 +1291,7 @@ export class DiffReader {
     if (this.awake[0] === u) return;
     const near: FileUi[] = [];
     const room = this.main.clientHeight * 2;
-    for (let i = this.page.indexOf(u), above = 0; i >= 0 && above < room; i -= 1) {
+    for (let i = this.page.indexOf(u), above = 0; i >= 0 && (near.length === 0 || above < room); i -= 1) {
       const f = this.page[i]!;
       near.push(f);
       if (!f.folded && !f.drawn) this.draw(f);
@@ -1794,11 +1794,11 @@ export class DiffReader {
       this.show("about");
       return this.desc.show(note);
     }
+    this.show("code");
     if (!this.rowOf.get(note)?.isConnected) this.whole();
     const u = this.files.find((x) => x.f.path === note.path);
     if (u?.folded) this.setFolded(u, false);
     if (u) this.wake(u);
-    this.show("code");
     const el = this.rowOf.get(note);
     if (el?.isConnected) this.main.scrollTop += el.getBoundingClientRect().top - (this.main.getBoundingClientRect().top + this.main.clientHeight * 0.4);
   }

@@ -17,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { agyPresetLabel, defaultModel, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
+const { agyPresetLabel, defaultModel, expireConfigCacheForTest, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -204,7 +204,7 @@ describe("sakana 모델", () => {
     }
   });
 
-  test("sakanaDefault 와 codexDefault 는 TOML 파싱 결과를 캐시하고 파일 변경 시 즉시 반영한다", async () => {
+  test("sakanaDefault 와 codexDefault 는 TOML 파싱 결과를 2.5초 쿨다운 캐시하고 만료 후 변경을 반영한다", async () => {
     const sakanaDir = await mkdtemp(join(tmpdir(), "agent-world-sakana-toml-"));
     const codexDir = await mkdtemp(join(tmpdir(), "agent-world-codex-toml-"));
     const prevSakana = process.env.SAKANA_HOME;
@@ -217,6 +217,9 @@ describe("sakana 모델", () => {
       expect(await defaultModel("sakana")).toEqual({ model: "sakana-namazu", effort: "xhigh" });
       await Bun.sleep(15);
       await writeFile(join(sakanaDir, "config.toml"), 'model = "fugu-max"\neffort = "high"\n', "utf8");
+      // 쿨다운 내에는 stat 을 생략해 기존 캐시를 돌려주고, 쿨다운 만료 후 새 값을 읽는다.
+      expect(await defaultModel("sakana")).toEqual({ model: "sakana-namazu", effort: "xhigh" });
+      expireConfigCacheForTest();
       expect(await defaultModel("sakana")).toEqual({ model: "fugu-max", effort: "high" });
 
       await writeFile(join(codexDir, "config.toml"), 'model = "gpt-5.4"\nmodel_reasoning_effort = "high"\n[profiles.fast]\nmodel = "ignored"\n', "utf8");
@@ -224,6 +227,8 @@ describe("sakana 모델", () => {
       expect(await defaultModel("codex")).toEqual({ model: "gpt-5.4", effort: "high" });
       await Bun.sleep(15);
       await writeFile(join(codexDir, "config.toml"), 'model = "gpt-5.5"\nmodel_reasoning_effort = "medium"\n', "utf8");
+      expect(await defaultModel("codex")).toEqual({ model: "gpt-5.4", effort: "high" });
+      expireConfigCacheForTest();
       expect(await defaultModel("codex")).toEqual({ model: "gpt-5.5", effort: "medium" });
     } finally {
       if (prevSakana === undefined) delete process.env.SAKANA_HOME;
@@ -232,6 +237,70 @@ describe("sakana 모델", () => {
       else process.env.CODEX_HOME = prevCodex;
       await rm(sakanaDir, { recursive: true, force: true });
       await rm(codexDir, { recursive: true, force: true });
+    }
+  });
+
+  test("codexModels 와 sakanaModelsRaw 는 비원자적 쓰기 도중 일시 JSON 파싱 실패 시 기존 정상 캐시를 유지한다", async () => {
+    const codexDir = await mkdtemp(join(tmpdir(), "agent-world-codex-corrupt-"));
+    const sakanaDir = await mkdtemp(join(tmpdir(), "agent-world-sakana-corrupt-"));
+    const prevCodex = process.env.CODEX_HOME;
+    const prevSakana = process.env.SAKANA_HOME;
+    process.env.CODEX_HOME = codexDir;
+    process.env.SAKANA_HOME = sakanaDir;
+    try {
+      const codexPath = join(codexDir, "models_cache.json");
+      await writeFile(
+        codexPath,
+        JSON.stringify({
+          models: [{ slug: "gpt-5.4", display_name: "GPT 5.4", visibility: "list", supported_reasoning_levels: [{ effort: "high" }] }],
+        }),
+        "utf8",
+      );
+      expect((await modelCatalog("codex"))?.models.map((m) => m.id)).toEqual(["gpt-5.4"]);
+
+      // 반쯤 쓰여 깨진 JSON -> 빈 배열로 가리지 않고 기존 캐시 유지.
+      await Bun.sleep(15);
+      await writeFile(codexPath, '{"models": [{"slug": "gpt-5.5"', "utf8");
+      expect((await modelCatalog("codex"))?.models.map((m) => m.id)).toEqual(["gpt-5.4"]);
+
+      // 쓰기 완료 -> 새 모델 목록 즉시 반영.
+      await Bun.sleep(15);
+      await writeFile(
+        codexPath,
+        JSON.stringify({
+          models: [{ slug: "gpt-5.5", display_name: "GPT 5.5", visibility: "list", supported_reasoning_levels: [{ effort: "medium" }] }],
+        }),
+        "utf8",
+      );
+      expect((await modelCatalog("codex"))?.models.map((m) => m.id)).toEqual(["gpt-5.5"]);
+
+      const sakanaPath = join(sakanaDir, "models.json");
+      await writeFile(
+        sakanaPath,
+        JSON.stringify({ providers: [{ models: [{ id: "fugu-max", is_preferred: true }] }] }),
+        "utf8",
+      );
+      expect((await modelCatalog("sakana"))?.models.map((m) => m.id)).toEqual(["fugu-max"]);
+
+      await Bun.sleep(15);
+      await writeFile(sakanaPath, '{"providers": [{"models": [', "utf8");
+      expect((await modelCatalog("sakana"))?.models.map((m) => m.id)).toEqual(["fugu-max"]);
+      expect(await defaultModel("sakana")).toEqual({ model: "fugu-max", effort: "high" });
+
+      await Bun.sleep(15);
+      await writeFile(
+        sakanaPath,
+        JSON.stringify({ providers: [{ models: [{ id: "sakana-namazu", is_preferred: true }] }] }),
+        "utf8",
+      );
+      expect((await modelCatalog("sakana"))?.models.map((m) => m.id)).toEqual(["sakana-namazu"]);
+    } finally {
+      if (prevCodex === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodex;
+      if (prevSakana === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevSakana;
+      await rm(codexDir, { recursive: true, force: true });
+      await rm(sakanaDir, { recursive: true, force: true });
     }
   });
 });
