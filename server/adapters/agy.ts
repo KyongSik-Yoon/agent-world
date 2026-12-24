@@ -7,11 +7,13 @@
 // 꼬리만 읽고 이어서 읽으므로 파일이 두 배 커도 읽는 비용은 거의 같다(갱신 한 번 0.16ms 안팎으로 같았다).
 // 제목과 서브에이전트의 부모 대화는 로그에 없어서 `conversation_summaries.db` 에서 읽는다.
 import { Database } from "bun:sqlite";
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { agyQuestions } from "../agyask.ts";
+import { stateDir, writePrivate } from "../key.ts";
+import { agyModelAlias } from "../models.ts";
 import { type LogReader, TailedLog } from "../tail.ts";
 import { beginRow, clip, emptySummary, isRecord, markLastToolError, num, pendingRequest, pushActivity, setPrompt, setReply, str, summarizeToolInput, type LogSummary } from "../summary.ts";
 import { agyStatusPayload } from "../usage.ts";
@@ -140,16 +142,28 @@ function withoutModeMark(text: string): string {
 // 창 크기는 대화가 아니라 모델에 딸려서, 읽을 때마다 모델별로 기억해 두고 로그의 모델이 같은 대화에 쓴다(1.5.14 에서
 // Gemini 4 Neon 이 1048576). 대화가 시작되기 전의 입력은 크기가 0 이라 버린다.
 
-/** 같은 모델을 로그는 `gemini-4-neon-high`, statusLine 은 `Gemini 4 Neon (High)` 로 적는다. 사고 수준은 창 크기와 상관없어 뗀다. */
+/** 같은 모델을 로그는 `gemini-4-neon-high`, statusLine 은 `Gemini Neon (High)`(1.6+) 또는 `Gemini 4 Neon (High)`(1.5)로 적는다. 사고 수준은 창 크기와 상관없어 뗀다. */
 const modelKey = (model: string): string =>
   model
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .replace(/-(low|medium|high|xhigh|max)$/, "");
+    .replace(/-(low|medium|high|xhigh|max)$/, "")
+    .replace(/-tiered$/, "");
+
+/** AGY 1.6+ 는 Gemini 원소 모델 표시명에서 세대 숫자(`4`)를 뺀다(`gemini-4-neon` ↔ `Gemini Neon`). 카탈로그 로드 전 첫 틱에서도 맞도록 보조 키를 둔다. */
+const GEMINI_CODENAME = /^gemini-\d+-(hydrogen|helium|argon|neon|carbon)(?=-|$)/;
+
+function altModelKey(key: string): string | undefined {
+  const byCatalog = agyModelAlias(key);
+  if (byCatalog && byCatalog !== key) return byCatalog;
+  if (GEMINI_CODENAME.test(key)) return key.replace(GEMINI_CODENAME, "gemini-$1");
+  return undefined;
+}
 
 interface SessionWindowEntry {
   modelKey: string | undefined;
+  altKey: string | undefined;
   size: number;
 }
 
@@ -157,34 +171,89 @@ const seenWindows = new Map<string, number>();
 const seenSessionWindows = new Map<string, SessionWindowEntry>();
 const WINDOW_PAYLOAD_REFRESH_MS = 15_000;
 let windowPayloadCheckedAt = 0;
+let windowsLoadedPath: string | undefined;
+let windowsLoading: Promise<void> | undefined;
+
+/** 테스트 환경(`AGY_HOME`·`AGENT_WORLD_AGY_PAYLOAD`)에서는 실제 사용자 상태 파일을 건드리지 않는다. */
+function agyWindowsFile(): string | undefined {
+  if (process.env.AGENT_WORLD_AGY_WINDOWS) return process.env.AGENT_WORLD_AGY_WINDOWS;
+  if (process.env.AGENT_WORLD_AGY_PAYLOAD || process.env.AGY_HOME) return undefined;
+  return join(stateDir(), "agy-windows.json");
+}
+
+async function ensureWindowsLoaded(path: string): Promise<void> {
+  if (windowsLoadedPath === path) return;
+  windowsLoading ??= readFile(path, "utf8")
+    .then((raw) => {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) return;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && !seenWindows.has(k)) {
+          setBounded(seenWindows, k, v, ROWS_CACHE_MAX);
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      windowsLoadedPath = path;
+      windowsLoading = undefined;
+    });
+  await windowsLoading;
+}
+
+function recordSeenWindow(key: string, size: number): boolean {
+  const changed = seenWindows.get(key) !== size;
+  setBounded(seenWindows, key, size, ROWS_CACHE_MAX);
+  return changed;
+}
+
+function persistSeenWindows(): void {
+  const path = agyWindowsFile();
+  if (!path) return;
+  const body: Record<string, number> = {};
+  for (const [k, v] of seenWindows) body[k] = v;
+  void writePrivate(path, `${JSON.stringify(body)}\n`).catch(() => {});
+}
 
 export function resetAgyWindowCacheForTest(): void {
   seenWindows.clear();
   seenSessionWindows.clear();
   windowPayloadCheckedAt = 0;
+  windowsLoadedPath = undefined;
+  windowsLoading = undefined;
 }
 
-function resolveCachedWindow(sessionId: string, reqKey: string | undefined): number | undefined {
+function sameSessionModel(entry: SessionWindowEntry, reqKey: string, reqAlt: string | undefined): boolean {
+  if (!entry.modelKey) return true;
+  if (entry.modelKey === reqKey || (entry.altKey !== undefined && entry.altKey === reqKey)) return true;
+  if (reqAlt !== undefined && (entry.modelKey === reqAlt || entry.altKey === reqAlt)) return true;
+  return false;
+}
+
+function resolveCachedWindow(sessionId: string, reqKey: string | undefined, reqAlt: string | undefined): number | undefined {
   const sessionEntry = sessionId ? seenSessionWindows.get(sessionId) : undefined;
-  // 1) 세션 캐시가 요청 모델과 정확히 일치(또는 모델 미지정)하면 우선 사용한다.
-  if (sessionEntry && (!reqKey || !sessionEntry.modelKey || sessionEntry.modelKey === reqKey)) {
+  // 1) 세션 캐시가 요청 모델(또는 카탈로그·코드네임 별칭)과 일치하면 우선 사용한다.
+  if (sessionEntry && (!reqKey || sameSessionModel(sessionEntry, reqKey, reqAlt))) {
     return sessionEntry.size;
   }
   // 2) 모델이 전환돼 세션 캐시의 modelKey 가 다르면 모델별 창 크기 캐시로 폴백한다.
   if (reqKey) {
-    const byModel = seenWindows.get(reqKey);
+    const byModel = seenWindows.get(reqKey) ?? (reqAlt !== undefined ? seenWindows.get(reqAlt) : undefined);
     if (byModel !== undefined) return byModel;
   }
   // 3) Orchestrator 세션은 statusLine 모델명("Orchestrator (...)")과 로그의 페이즈 모델명이 구조적으로 다르므로 세션 캐시를 유지한다.
-  if (sessionEntry?.modelKey?.includes("orchestrator")) {
+  if (sessionEntry?.modelKey?.includes("orchestrator") || sessionEntry?.altKey?.includes("orchestrator")) {
     return sessionEntry.size;
   }
   return undefined;
 }
 
 async function contextWindow(sessionId: string, model: string | undefined): Promise<number | undefined> {
+  const wFile = agyWindowsFile();
+  if (wFile && windowsLoadedPath !== wFile) await ensureWindowsLoaded(wFile);
   const reqKey = model ? modelKey(model) : undefined;
-  const known = resolveCachedWindow(sessionId, reqKey);
+  const reqAlt = reqKey ? altModelKey(reqKey) : undefined;
+  const known = resolveCachedWindow(sessionId, reqKey, reqAlt);
   const now = Date.now();
   // 이미 알고 있는 세션·모델의 창 크기는 매초 payload 파일을 다시 읽지 않고 15초 주기로만 갱신한다.
   if (known !== undefined && now - windowPayloadCheckedAt < WINDOW_PAYLOAD_REFRESH_MS) {
@@ -199,15 +268,19 @@ async function contextWindow(sessionId: string, model: string | undefined): Prom
     const size = isRecord(ctx) ? num(ctx.context_window_size) : undefined;
     if (size && Number.isSafeInteger(size) && size > 0) {
       const mKey = id ? modelKey(id) : undefined;
-      if (mKey) setBounded(seenWindows, mKey, size, ROWS_CACHE_MAX);
-      const entry: SessionWindowEntry = { modelKey: mKey, size };
+      const mAlt = mKey ? altModelKey(mKey) : undefined;
+      let changed = false;
+      if (mKey && recordSeenWindow(mKey, size)) changed = true;
+      if (mAlt && recordSeenWindow(mAlt, size)) changed = true;
+      if (changed) persistSeenWindows();
+      const entry: SessionWindowEntry = { modelKey: mKey, altKey: mAlt, size };
       const sid = str(got.body.session_id);
       const cid = str(got.body.conversation_id);
       if (sid) setBounded(seenSessionWindows, sid, entry, ROWS_CACHE_MAX);
       if (cid) setBounded(seenSessionWindows, cid, entry, ROWS_CACHE_MAX);
     }
   }
-  const resolved = resolveCachedWindow(sessionId, reqKey);
+  const resolved = resolveCachedWindow(sessionId, reqKey, reqAlt);
   if (resolved !== undefined) return resolved;
   if (SESSION_ID.test(sessionId) && (await readConversationOrchestrator(sessionId)) === true) {
     const sizes = new Set<number>();

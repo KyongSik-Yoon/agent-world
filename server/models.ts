@@ -122,11 +122,14 @@ const AGY_TIMEOUT_MS = 20_000;
 let agyCache: { at: number; ttl: number; models: ModelChoice[] } | undefined;
 let agyLoading: Promise<ModelChoice[]> | undefined;
 let agyKeptRead: Promise<void> | undefined;
+let agyAliasSource: ModelChoice[] | undefined;
+let agyAliasMap = new Map<string, string>();
 
 /** 시험끼리 모델 목록이 새지 않게 비운다. 묻는 중이면 그 답이 뒤늦게 들어오지 않도록 끝난 뒤에 비운다. */
 export async function resetAgyModelsForTest(): Promise<void> {
   await agyLoading;
-  agyCache = agyKeptRead = undefined;
+  agyCache = agyKeptRead = agyAliasSource = undefined;
+  agyAliasMap.clear();
 }
 
 function agyKeptFile(): string {
@@ -355,6 +358,37 @@ async function agyModels(): Promise<ModelChoice[]> {
 }
 
 const AGY_LEVELS: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" };
+
+const agyNormKey = (model: string): string =>
+  model
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-(low|medium|high|xhigh|max)$/, "");
+
+/**
+ * `agy models` 카탈로그에 담긴 `id` ↔ `label` 의 정규화 키 짝을 돌려준다(`gemini-4-neon` ↔ `gemini-neon`).
+ * statusLine 은 표시명(`Gemini Neon (High)`), 로그는 내부 id(`gemini-4-neon-high`)를 적어 키가 다를 때 문맥 창 크기 매칭에 쓴다.
+ */
+export function agyModelAlias(key: string): string | undefined {
+  const models = agyCache?.models;
+  if (!models || models.length === 0) return undefined;
+  if (models !== agyAliasSource) {
+    agyAliasSource = models;
+    const map = new Map<string, string>();
+    for (const m of models) {
+      if (m.id.includes(":")) continue;
+      const idKey = agyNormKey(m.id);
+      const labelKey = agyNormKey(m.label);
+      if (idKey && labelKey && idKey !== labelKey) {
+        if (!map.has(idKey)) map.set(idKey, labelKey);
+        if (!map.has(labelKey)) map.set(labelKey, idKey);
+      }
+    }
+    agyAliasMap = map;
+  }
+  return agyAliasMap.get(key);
+}
 
 /** 모델 이름(`gemini-4-neon-high`)을 agy 가 settings.json 과 화면에 적는 이름(`Gemini Neon (High)`)으로. 목록에 없거나 수준이 빠졌으면 undefined. */
 export function agyLabel(slug: string): string | undefined {

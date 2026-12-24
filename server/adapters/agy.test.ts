@@ -505,6 +505,107 @@ describe("agy contextWindow (Orchestrator)", () => {
       else process.env.AGY_HOME = prevHome;
     }
   });
+
+  test("AGY 1.6+ statusLine 표시명(Gemini Neon/Carbon/Hydrogen)과 로그 모델명(gemini-4-*)이 달라도 본인·다른 세션 모두 창 크기를 매칭한다", async () => {
+    resetAgyWindowCacheForTest();
+    const prevPayload = process.env.AGENT_WORLD_AGY_PAYLOAD;
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-16-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const sidA = "11111111-aaaa-bbbb-cccc-000000000001";
+      const sidB = "11111111-aaaa-bbbb-cccc-000000000002";
+
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidA,
+        conversation_id: sidA,
+        model: { id: "Gemini Neon (XHigh)", display_name: "Gemini Neon (XHigh)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      // 본인 세션과 다른 세션 모두 gemini-4-neon-* 으로 창 크기를 얻는다.
+      expect(await agy.contextWindow!(sidA, "gemini-4-neon-xhigh")).toBe(1_048_576);
+      expect(await agy.contextWindow!(sidB, "gemini-4-neon-high")).toBe(1_048_576);
+
+      // Carbon · Hydrogen 역시 세대 숫자(4)가 빠진 표시명과 매칭된다.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidB,
+        model: { id: "Gemini Carbon (High)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      expect(await agy.contextWindow!(sidB, "gemini-4-carbon-high")).toBe(1_048_576);
+      expect(await agy.contextWindow!(sidA, "gemini-4-carbon-medium")).toBe(1_048_576);
+
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidB,
+        model: { id: "Gemini Hydrogen (High)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      expect(await agy.contextWindow!(sidB, "gemini-4-hydrogen-high")).toBe(1_048_576);
+      expect(await agy.contextWindow!(sidA, "gemini-4-hydrogen-tiered-high")).toBe(1_048_576);
+
+      // Claude 200k 에서 gemini-4-neon 으로 전환해도 이전 세션 캐시를 덮어쓰지 않고 1M 을 돌려준다.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidA,
+        model: { id: "Claude Opus 5.5 (High)" },
+        context_window: { context_window_size: 200_000 },
+      });
+      expect(await agy.contextWindow!(sidA, "claude-opus-5-5-high")).toBe(200_000);
+      expect(await agy.contextWindow!(sidA, "gemini-4-neon-high")).toBe(1_048_576);
+    } finally {
+      resetAgyWindowCacheForTest();
+      if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
+      else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("관측된 모델별 창 크기는 상태 파일에 남아 재시작 후에도 다른 모델 페이로드에 가려지지 않고 복원된다", async () => {
+    resetAgyWindowCacheForTest();
+    const prevPayload = process.env.AGENT_WORLD_AGY_PAYLOAD;
+    const prevHome = process.env.AGY_HOME;
+    const prevWin = process.env.AGENT_WORLD_AGY_WINDOWS;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-winpersist-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    const winFile = join(home, "agy-windows.json");
+    process.env.AGENT_WORLD_AGY_WINDOWS = winFile;
+    try {
+      const sidA = "22222222-aaaa-bbbb-cccc-000000000001";
+      const sidB = "22222222-aaaa-bbbb-cccc-000000000002";
+
+      // 첫 실행: Gemini Neon (1M) 관측 후 디스크 저장 완료 대기.
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidA,
+        model: { id: "Gemini Neon (High)" },
+        context_window: { context_window_size: 1_048_576 },
+      });
+      expect(await agy.contextWindow!(sidA, "gemini-4-neon-high")).toBe(1_048_576);
+      for (let i = 0; i < 40; i += 1) {
+        if (await Bun.file(winFile).exists()) break;
+        await Bun.sleep(25);
+      }
+
+      // 서버 재시작 시뮬레이션: 인메모리 캐시를 비우고 last-payload.json 이 다른 모델(Claude 200k)로 덮여도 Neon 1M 을 복원한다.
+      resetAgyWindowCacheForTest();
+      process.env.AGENT_WORLD_AGY_PAYLOAD = await writePayload({
+        session_id: sidB,
+        model: { id: "Claude Opus 5.5 (High)" },
+        context_window: { context_window_size: 200_000 },
+      });
+      expect(await agy.contextWindow!(sidA, "gemini-4-neon-high")).toBe(1_048_576);
+      expect(await agy.contextWindow!(sidB, "claude-opus-5-5-high")).toBe(200_000);
+    } finally {
+      resetAgyWindowCacheForTest();
+      if (prevPayload === undefined) delete process.env.AGENT_WORLD_AGY_PAYLOAD;
+      else process.env.AGENT_WORLD_AGY_PAYLOAD = prevPayload;
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+      if (prevWin === undefined) delete process.env.AGENT_WORLD_AGY_WINDOWS;
+      else process.env.AGENT_WORLD_AGY_WINDOWS = prevWin;
+    }
+  });
 });
 
 describe("agy.discover 증분 캐시", () => {

@@ -17,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { agyPresetLabel, defaultModel, expireConfigCacheForTest, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
+const { agyModelAlias, agyPresetLabel, defaultModel, expireConfigCacheForTest, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -303,4 +303,40 @@ describe("sakana 모델", () => {
       await rm(sakanaDir, { recursive: true, force: true });
     }
   });
+});
+
+test("agyModelAlias 는 agy 카탈로그의 id·label 불일치 짝을 양방향 정규화 키로 돌려주고 프리셋은 제외한다", async () => {
+  await resetAgyModelsForTest();
+  const prevState = process.env.XDG_STATE_HOME;
+  const tmpState = await mkdtemp(join(tmpdir(), "aw-agy-alias-"));
+  process.env.XDG_STATE_HOME = tmpState;
+  try {
+    await Bun.$`mkdir -p ${join(tmpState, "agent-world")}`.quiet();
+    await writeFile(
+      join(tmpState, "agent-world", "agy-models.json"),
+      JSON.stringify({
+        models: [
+          { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["high"] },
+          { id: "gemini-5-krypton", label: "Gemini Krypton", efforts: ["high"] },
+          { id: "gemini-helium", label: "Gemini Helium", efforts: ["high"] },
+          { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+        ],
+      }),
+      "utf8",
+    );
+    await modelCatalog("agy");
+    expect(agyModelAlias("gemini-4-neon")).toBe("gemini-neon");
+    expect(agyModelAlias("gemini-neon")).toBe("gemini-4-neon");
+    expect(agyModelAlias("gemini-5-krypton")).toBe("gemini-krypton");
+    expect(agyModelAlias("gemini-krypton")).toBe("gemini-5-krypton");
+    expect(agyModelAlias("gemini-helium")).toBeUndefined();
+    expect(agyModelAlias("gemini-pro-orchestrator-neon")).toBe("orchestrator-neon");
+    expect(agyModelAlias("orchestrator-neon")).toBe("gemini-pro-orchestrator-neon");
+    expect(agyModelAlias("orchestrator-neon-high-helium-high")).toBeUndefined();
+  } finally {
+    await resetAgyModelsForTest();
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevState;
+    await rm(tmpState, { recursive: true, force: true });
+  }
 });
