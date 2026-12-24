@@ -369,6 +369,7 @@ export class DetailPanel {
     tab?: unknown;
     houseRefs?: readonly unknown[];
     inRepo: boolean;
+    projects: WorldSnapshot["projects"];
     control: boolean;
     staged: boolean;
     covered: boolean;
@@ -1244,6 +1245,7 @@ export class DetailPanel {
       prev.covered === this.covered &&
       prev.asleep === this.asleep &&
       prev.stopping === stopping &&
+      prev.projects === snapshot.projects &&
       ((agent !== undefined && prev.agent === agent && prev.inRepo === agentRepo) ||
         (pane !== undefined && prev.pane === pane && prev.ws === paneWs && prev.tab === paneTab) ||
         (ws !== undefined && prev.ws === ws && prev.houseRefs !== undefined && houseRefs !== undefined && prev.houseRefs.length === houseRefs.length && prev.houseRefs.every((r, i) => r === houseRefs[i])))
@@ -1338,6 +1340,7 @@ export class DetailPanel {
       tab: paneTab,
       houseRefs,
       inRepo: agentRepo,
+      projects: snapshot.projects,
       control: snapshot.control,
       staged: this.staged,
       covered: this.covered,
@@ -1827,7 +1830,13 @@ export class DetailPanel {
       if (avail.length === 1) {
         const target = avail[0]!;
         const addBtn = h("button", { class: "d-proj-add", type: "button" }, icon("plus"), h("span", {}, t("{name} 마을에 합류", { name: target.name })));
-        addBtn.addEventListener("click", () => this.callbacks.act({ type: "attach-project", projectId: target.id, paneIds: [paneId] }));
+        addBtn.addEventListener("click", () => {
+          addBtn.disabled = true;
+          setTimeout(() => {
+            addBtn.disabled = false;
+          }, 1500);
+          this.callbacks.act({ type: "attach-project", projectId: target.id, paneIds: [paneId] });
+        });
         wrap.append(addBtn);
       } else {
         const sel = h("select", { class: "d-proj-sel", "aria-label": t("마을에 합류") }, h("option", { value: "" }, t("마을에 합류…")));

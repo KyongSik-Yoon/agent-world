@@ -19,7 +19,7 @@ import { DiffReader } from "./diff.ts";
 import { PlanReader } from "./plan.ts";
 import { FilePreviewModal, retryReplies } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
-import { ProjectsModal, projectAttentionCount } from "./projects.ts";
+import { ProjectsModal } from "./projects.ts";
 import { ReviewReader } from "./review.ts";
 import { resolveGlobalShortcut } from "./shortcuts.ts";
 import { TermOverlay, loadTermTheme } from "./term.ts";
@@ -799,11 +799,9 @@ function applyVisual(snapshot: WorldSnapshot): void {
   buildBtn.hidden = !snapshot.herdr || !snapshot.control;
   const projectList = snapshot.projects ?? [];
   projectsBtn.hidden = !snapshot.herdr && projectList.length === 0;
-  let projAttention = 0;
-  for (let i = 0; i < projectList.length; i += 1) projAttention += projectAttentionCount(projectList[i]!, snapshot.agents);
-  const projCountText = String(projAttention);
+  const projCountText = String(projectList.length);
   if (projCountEl.textContent !== projCountText) projCountEl.textContent = projCountText;
-  projCountEl.hidden = projAttention === 0;
+  projCountEl.hidden = projectList.length === 0;
 }
 
 function show(snapshot: WorldSnapshot): void {

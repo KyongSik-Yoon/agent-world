@@ -7630,12 +7630,12 @@ dialog.dlg .warn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 17px;
+  min-width: 18px;
+  height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--soft-2);
+  color: var(--ink-2);
   font-size: 11px;
   font-weight: 700;
 }
@@ -7647,9 +7647,10 @@ dialog.dlg .warn {
 /* 로스터 상단 프로젝트 필터 칩 — 프로젝트가 없으면 hidden */
 .project-bar {
   display: flex;
+  flex: none;
   flex-wrap: nowrap;
-  gap: 5px;
-  padding: 0 10px 8px;
+  gap: 6px;
+  padding: 2px 10px 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -7666,14 +7667,16 @@ dialog.dlg .warn {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 5px;
-  max-width: 140px;
-  padding: 3px 9px;
+  gap: 6px;
+  max-width: 240px;
+  min-height: 28px;
+  padding: 4px 11px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--soft);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 1.25;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -7684,12 +7687,18 @@ dialog.dlg .warn {
 }
 
 .project-bar .pchip b {
-  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: 999px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 10px;
-  line-height: 1.4;
+  background: var(--soft-2);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .project-bar .pchip[aria-pressed="true"] {
@@ -7697,6 +7706,11 @@ dialog.dlg .warn {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--ink);
   font-weight: 600;
+}
+
+.project-bar .pchip[aria-pressed="true"] b {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
 }
 
 /* 로스터 행의 코디네이터 정적 표시(애니메이션 없음) */
@@ -7713,52 +7727,83 @@ dialog.dlg .warn {
   color: var(--accent);
 }
 
-/* 상태 창(detail)의 프로젝트 배지·원클릭 편입 줄 */
+/* 상태 창(detail)의 마을 배지·원클릭 합류 줄 */
 .d-proj {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  margin: 0 0 10px;
 }
 
 .d-proj-chip,
 .d-proj-add {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--soft);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 1.2;
   cursor: pointer;
 }
 
+.d-proj-chip > .ico,
+.d-proj-add > .ico {
+  flex: none;
+}
+
 .d-proj-chip.coord {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   color: var(--ink);
 }
 
 .d-proj-chip b {
+  min-width: 0;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .d-proj-chip span {
-  color: var(--ink-3);
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--soft-2);
+  color: var(--ink-2);
   font-size: 11px;
+  font-weight: 600;
+}
+
+.d-proj-chip.coord span {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .d-proj-sel {
-  max-width: 210px;
-  padding: 3px 8px;
+  max-width: 220px;
+  min-height: 28px;
+  padding: 4px 9px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--soft);
   color: var(--ink-2);
-  font: 11.5px var(--font);
+  font: 12px var(--font);
   cursor: pointer;
+}
+
+.actions .d-proj-sel {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12.5px;
 }
 
 /* 프로젝트 커맨드 센터 모달(plan-dlg 상속 — 휴대폰에서 뒤의 3D 장면·로고 박자 정지) */
@@ -7917,6 +7962,12 @@ dialog.dlg.plan-dlg.proj-dlg {
   gap: 6px;
 }
 
+.proj-dlg .btn.sm {
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
 .btn.sm {
   padding: 4px 9px;
   font-size: 12px;
@@ -7928,21 +7979,43 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-coord-info {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.proj-coord-text {
-  flex: 1;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
-.proj-coord-title,
+.proj-person-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.proj-person-head > .proj-status {
+  margin-left: auto;
+  flex: none;
+}
+
+.proj-person-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .proj-worker-title {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.proj-worker-title b {
+  min-width: 0;
+  word-break: break-word;
 }
 
 .proj-status {
@@ -8091,7 +8164,8 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-compose-in {
   flex: 1;
-  min-height: 44px;
+  min-width: 0;
+  min-height: 38px;
   max-height: 160px;
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -8157,32 +8231,40 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-worker-btns {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
+  flex-wrap: nowrap;
   justify-content: flex-end;
   gap: 5px;
 }
 
 .proj-offline-dot {
   flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   background: var(--soft-2);
 }
 
 .proj-member-edit {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.proj-member-fields,
+.proj-member-actions {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--line);
 }
 
 .proj-member-edit input,
 .proj-member-edit select {
   flex: 1;
-  min-width: 140px;
+  min-width: 130px;
   padding: 5px 8px;
   border: 1px solid var(--line);
   border-radius: 7px;
@@ -8268,10 +8350,15 @@ dialog.dlg.plan-dlg.proj-dlg {
   gap: 8px;
 }
 
-.proj-form {
+.proj-dlg form.proj-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 0;
+}
+
+.proj-dlg form.proj-subpanel {
+  padding: 12px;
 }
 
 .proj-form h3 {
@@ -8320,8 +8407,12 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-repo-add {
   display: grid;
-  grid-template-columns: 1fr 140px auto;
+  grid-template-columns: 1fr auto 140px;
   gap: 6px;
+}
+
+.proj-repo-add .dir-combo {
+  min-width: 0;
 }
 
 .proj-repo-add input {
@@ -8332,12 +8423,18 @@ dialog.dlg.plan-dlg.proj-dlg {
   color: var(--ink);
 }
 
+.proj-chips-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
 .proj-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  margin-top: 4px;
+  gap: 6px;
 }
 
 .proj-chips-label {
@@ -8346,17 +8443,44 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-chip {
-  max-width: 100%;
-  padding: 2px 8px;
+  flex: none;
+  max-width: 220px;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--soft);
   color: var(--ink-2);
-  font: 11.5px var(--mono);
+  font: 12px var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.proj-chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.proj-more {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+}
+
+.proj-more summary {
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.proj-more textarea {
+  width: 100%;
+  margin-top: 8px;
 }
 
 .proj-doc-wrap {
@@ -8364,7 +8488,7 @@ dialog.dlg.plan-dlg.proj-dlg {
   flex-direction: column;
   gap: 10px;
   height: 100%;
-  min-height: 360px;
+  min-height: 0;
 }
 
 .proj-doc-head {
@@ -8376,15 +8500,18 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-doc-title {
   display: flex;
+  flex: 1;
   flex-direction: column;
   margin-right: auto;
   min-width: 0;
 }
 
 .proj-doc-title .mono {
+  overflow: hidden;
   color: var(--ink-3);
   font: 11px var(--mono);
-  word-break: break-all;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .proj-counter {
@@ -8415,12 +8542,44 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-settings-foot {
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 8px;
+}
+
+@media (pointer: coarse) {
+  .project-bar .pchip {
+    min-height: 32px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+  }
+
+  .d-proj-chip,
+  .d-proj-add,
+  .d-proj-sel {
+    min-height: 32px;
+  }
+
+  .proj-chip {
+    min-height: 30px;
+    padding: 5px 11px;
+  }
 }
 
 @media (max-width: 760px) {
-  .proj-body {
-    padding: 12px 12px 18px;
+  /* 모바일에서는 다른 plan-dlg 와 똑같이 화면 전체 폭(100vw)을 써 오른쪽 빈 여백을 없앤다. */
+  dialog.dlg.plan-dlg.proj-dlg {
+    width: 100vw;
+    max-width: 100vw;
+    height: 94dvh;
+    max-height: 94dvh;
+    margin: auto 0 0;
+    border-radius: 16px 16px 0 0;
+  }
+
+  .proj-dlg .proj-head {
+    padding: 10px 12px;
+    gap: 6px;
   }
 
   .proj-head-main b:not([data-solo]) {
@@ -8429,11 +8588,61 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-select {
     flex: 1;
+    min-width: 0;
     max-width: none;
   }
 
+  .proj-new-btn {
+    padding: 6px 9px;
+  }
+
+  .proj-new-btn span {
+    display: none;
+  }
+
+  .proj-tabs {
+    padding: 2px 8px 0;
+    gap: 0;
+  }
+
+  .proj-tab {
+    flex: 1;
+    padding: 8px 4px 9px;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .proj-body {
+    padding: 10px 10px calc(18px + env(safe-area-inset-bottom));
+  }
+
+  .proj-live {
+    gap: 10px;
+  }
+
+  .proj-card {
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+  }
+
+  .proj-worker {
+    gap: 6px;
+    padding: 9px 10px;
+  }
+
+  .proj-dlg .btn.sm {
+    min-height: 31px;
+    padding: 4px 10px;
+  }
+
   .proj-worker-main {
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .proj-worker-info {
+    width: 100%;
   }
 
   .proj-worker-btns {
@@ -8441,14 +8650,31 @@ dialog.dlg.plan-dlg.proj-dlg {
     justify-content: flex-start;
   }
 
-  .field-triple,
+  .proj-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .proj-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .field-triple {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .proj-repo-add {
-    grid-template-columns: 1fr;
+    grid-template-columns: 1fr auto;
+  }
+
+  .proj-repo-add .proj-alias-in {
+    grid-column: 1 / -1;
   }
 
   .proj-compose {
-    flex-direction: column;
-    align-items: stretch;
+    gap: 6px;
   }
 
   .proj-role-in {

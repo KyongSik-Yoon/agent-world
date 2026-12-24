@@ -494,11 +494,10 @@ export class Hud {
     for (let i = 0; i < projects.length; i += 1) {
       const p = projects[i]!;
       let n = 0;
-      const coord = p.coordinatorPaneId ? byId.get(p.coordinatorPaneId) : undefined;
-      if (coord && needsAttention(coord.status)) n += 1;
+      if (p.coordinatorPaneId && byId.has(p.coordinatorPaneId)) n += 1;
       for (let j = 0; j < p.members.length; j += 1) {
-        const a = byId.get(p.members[j]!.paneId);
-        if (a && needsAttention(a.status)) n += 1;
+        const pid = p.members[j]!.paneId;
+        if (pid !== p.coordinatorPaneId && byId.has(pid)) n += 1;
       }
       counts.set(p.id, n);
       sig += `\x01${p.id}:${p.name}:${n}`;
