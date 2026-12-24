@@ -3385,6 +3385,19 @@ interface FlowFastState {
   renderedCount: number;
 }
 
+/** pool 에서 key 가 일치하고 아직 이번 프레임에 쓰이지 않은 Row 하나를 꺼내 used 에 기록한다. */
+function takeFromPool(pool: Map<string, Row[]>, key: string, used?: Set<Row>): Row | undefined {
+  const bucket = pool.get(key);
+  if (!bucket) return undefined;
+  while (bucket.length > 0) {
+    const cand = bucket.pop()!;
+    if (cand.key !== key || used?.has(cand)) continue;
+    used?.add(cand);
+    return cand;
+  }
+  return undefined;
+}
+
 /** pane 하나의 화면을 받아 그리는 요소. start 하면 서버의 흐름에 붙고, stop 하면 끊는다. */
 export class TermScreen {
   readonly el = document.createElement("div");
@@ -3401,6 +3414,8 @@ export class TermScreen {
   /** 받아 둔 화면의 줄들(SGR 포함). 서버는 처음에 통째로, 그 뒤로는 달라진 줄만 보낸다. */
   private raw: string[] | undefined;
   private rows: Row[] = [];
+  /** reline·mascot 이 만든 파생 줄(표·상자·펼친 상태줄). 본문 prevRows 와 섞어 patchLine 대상이 되지 않게 따로 둔다. */
+  private extraRows: Row[] = [];
   /** 전체 화면에서 스크롤로 화면 밖으로 밀려난 Row 를 보관하는 LRU 캐시(왕복 스크롤 시 DOM 재생성 방지). */
   private readonly rowCache = new RowCache();
   private frame = 0;
@@ -3567,6 +3582,7 @@ export class TermScreen {
       this.el.classList.remove("has-grid");
     }
     this.rows = [];
+    this.extraRows = [];
     this.rowCache.clear();
     this.domNodes = [];
     this.flowFast = undefined;
@@ -3922,6 +3938,7 @@ export class TermScreen {
     this.domNodes = [];
     this.flowFast = undefined;
     this.rows = [];
+    this.extraRows = [];
     this.rowCache.clear();
     this.rawRows = 0;
     this.rawCols = 0;
@@ -3945,6 +3962,7 @@ export class TermScreen {
   private resetMessage(message: string): void {
     this.images.clearOverlays();
     this.rows = [];
+    this.extraRows = [];
     this.rowCache.clear();
     this.domNodes = [];
     this.flowFast = undefined;
@@ -4009,7 +4027,7 @@ export class TermScreen {
    * 줄여 한 줄에 넣으면 컨텍스트 비율처럼 뒤쪽 값이 잘린다. 줄마다 접으면 여러 줄짜리 로고가 흩어지므로, 로고가 걸친 줄들은
    * 한 덩이로 묶어 로고 칸을 왼쪽에 그대로 세우고 글만 그 오른쪽에서 접는다.
    */
-  private unfoldFooter(footer: Row[], pool: Map<string, Row[]>, forceUnfold = false): Row[] | null {
+  private unfoldFooter(footer: Row[], pool: Map<string, Row[]>, used: Set<Row>, forceUnfold = false): Row[] | null {
     const width = (this.lastWidth || this.el.clientWidth) - 24;
     // 넘치는지는 이 pane·이 폭에서 본 가장 넓은 상태줄로 가린다. 그때그때의 폭으로 가리면 경계에 걸린 상태줄이 숫자 한 자리
     // (컨텍스트 3% ↔ 13%)에 한 줄로 줄였다 펴서 접었다를 오가며 높이가 바뀐다.
@@ -4021,7 +4039,7 @@ export class TermScreen {
     // 그림이 화면 밖으로 나간 컷(로고 칸이 통째로 빈다)에서도 같은 자리에 묶어, 글이 한 컷 동안 넓어졌다 돌아오지 않게 한다.
     const seen = this.footerSeen.cut;
     if (from < 0 && seen > 0) from = footer.findIndex((r) => r.text.trim() !== "" && splitColumns(r.text, seen)[0].trim() === "");
-    if (from < 0) return footer.map((row) => this.unfolded(row, 0, pool)).filter((r) => r.text.trim() !== "");
+    if (from < 0) return footer.map((row) => this.unfolded(row, 0, pool, used)).filter((r) => r.text.trim() !== "");
     let to = from + 1;
     let cut = Math.max(...logos) || seen;
     // 로고가 걸친 줄들: 로고 줄에 붙어 있고, 로고 칸이 비었거나(글만 있는 줄) 그림이 든 줄(팔을 붙인 컷).
@@ -4047,15 +4065,15 @@ export class TermScreen {
     if (start !== Infinity) cut = Math.max(cut, start);
     this.footerSeen.cut = cut;
     const out: Row[] = [];
-    for (let i = 0; i < from; i += 1) out.push(this.unfolded(footer[i]!, 0, pool));
-    out.push(this.mascot(footer.slice(from, to), cut, pool));
-    for (let i = to; i < footer.length; i += 1) out.push(this.unfolded(footer[i]!, 0, pool));
+    for (let i = 0; i < from; i += 1) out.push(this.unfolded(footer[i]!, 0, pool, used));
+    out.push(this.mascot(footer.slice(from, to), cut, pool, used));
+    for (let i = to; i < footer.length; i += 1) out.push(this.unfolded(footer[i]!, 0, pool, used));
     return out.filter((r) => r.text.trim() !== "");
   }
 
-  private unfolded(row: Row, cut: number, pool: Map<string, Row[]>): Row {
+  private unfolded(row: Row, cut: number, pool: Map<string, Row[]>, used: Set<Row>): Row {
     if (row.unfold?.cut !== cut) row.unfold = { cut, line: unfoldLine(row.line, cut) };
-    return this.reline(row, row.unfold.line, pool);
+    return this.reline(row, row.unfold.line, pool, used);
   }
 
   /**
@@ -4064,10 +4082,10 @@ export class TermScreen {
    * 묶음의 요소는 하나를 계속 쓰고, 그 안에서 바뀐 줄만 간다. 로고는 초에도 몇 번씩 동작 컷이 바뀌는데, 그때마다 묶음을 통째로
    * 새로 만들면 그대로인 글 줄까지 다시 칠해져 휴대폰의 전체 화면에서 화면 아래가 깜빡였다.
    */
-  private mascot(band: Row[], cut: number, pool: Map<string, Row[]>): Row {
+  private mascot(band: Row[], cut: number, pool: Map<string, Row[]>, used: Set<Row>): Row {
     const key = `${MASCOT_KEY}${cut}\n${band.map((r) => r.key).join("\n")}`;
     const last = band[band.length - 1]!;
-    let row = pool.get(key)?.pop();
+    let row = takeFromPool(pool, key, used);
     if (!row) {
       const held = (this.band ??= mascotBand());
       const arts = new Map<string, HTMLElement[]>();
@@ -4097,16 +4115,20 @@ export class TermScreen {
       syncChildren(held.art, artNodes);
       syncChildren(held.side, textNodes);
       row = { key, node: held.node, text: band.map((r) => r.text).join("\n"), bgLogo: false, end: last.end, line: last.line, start: band[0]!.start };
+      used.add(row);
     }
-    this.rows.push(row);
+    this.extraRows.push(row);
     return row;
   }
 
-  /** 고쳐 쓴 줄을 그린다. 그려 둔 같은 줄이 있으면 그 요소를 쓰고, 새로 그린 줄은 다음 그리기에서 쓰도록 rows 에 넣는다. */
-  private reline(row: Row, line: string, pool: Map<string, Row[]>, panel = false): Row {
+  /** 고쳐 쓴 줄을 그린다. 그려 둔 같은 줄이 있으면 그 요소를 쓰고, 새로 그린 줄은 다음 그리기에서 쓰도록 extraRows 에 넣는다. */
+  private reline(row: Row, line: string, pool: Map<string, Row[]>, used: Set<Row>, panel = false): Row {
     const key = (panel ? PANEL_KEY : "") + styleKey(row.start) + line;
-    const next = key === row.key ? row : (pool.get(key)?.pop() ?? (panel ? renderPanel(line, row.start) : renderLine(line, row.start, true, this.back === 0)));
-    if (next !== row) this.rows.push(next);
+    const next = key === row.key ? row : (takeFromPool(pool, key, used) ?? (panel ? renderPanel(line, row.start) : renderLine(line, row.start, true, this.back === 0)));
+    if (next !== row) {
+      used.add(next);
+      this.extraRows.push(next);
+    }
     return next;
   }
 
@@ -4216,12 +4238,16 @@ export class TermScreen {
     // pool 을 실제로 쓰는 분기에서만 만든다.
     const buildPool = (): Map<string, Row[]> => {
       const p = new Map<string, Row[]>();
-      for (let i = this.rows.length - 1; i >= 0; i -= 1) {
-        const row = this.rows[i]!;
-        const same = p.get(row.key);
-        if (same) same.push(row);
-        else p.set(row.key, [row]);
-      }
+      const add = (list: readonly Row[]) => {
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const row = list[i]!;
+          const same = p.get(row.key);
+          if (same) same.push(row);
+          else p.set(row.key, [row]);
+        }
+      };
+      add(this.extraRows);
+      add(this.rows);
       return p;
     };
 
@@ -4336,6 +4362,7 @@ export class TermScreen {
       view.leftRows = leftRows;
       view.rightRows = rightRows;
       this.rows = [...topRows, ...bottomRows];
+      this.extraRows = [];
       const leftChanged = !leftSame && syncChildren(view.left, leftRows.map((r) => r.node));
       const rightChanged = !rightSame && syncChildren(view.right, rightRows.map((r) => r.node));
       const nodes: Node[] = [];
@@ -4368,6 +4395,7 @@ export class TermScreen {
       raw = this.decorateInput(raw);
       const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
+      this.extraRows = [];
       const changed = (!m.same || wasSplit) && syncChildren(this.el, m.rows.map((r) => r.node));
       this.images.sync(this.paneId, raw, m.rows, () => {
         this.dirtyLines = undefined;
@@ -4380,6 +4408,7 @@ export class TermScreen {
     this.flowFast = undefined;
     const prevRows = this.rows;
     const pool = buildPool();
+    this.extraRows = [];
     const used = new Set<Row>();
     let patched = false;
     let patchHeightChanged = false;
@@ -4450,9 +4479,8 @@ export class TermScreen {
         const line = reflow ? trimTrailing(full) : full;
         const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
         const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
-        const row = pool.get(key)?.pop();
+        const row = takeFromPool(pool, key, used);
         if (row) {
-          used.add(row);
           style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
           rows[i - offset] = row;
           whole[i] = row;
@@ -4492,9 +4520,8 @@ export class TermScreen {
         const line = reflow ? trimTrailing(full) : full;
         const cardBg = reflow && line.length < full.length ? trailingCardBg(line, full.slice(line.length), style) : undefined;
         const key = (cardBg ? `${CARD_KEY}${cardBg}\n` : "") + styleKey(style) + line;
-        const row = pool.get(key)?.pop();
+        const row = takeFromPool(pool, key, used);
         if (row) {
-          used.add(row);
           style = line === full ? row.end : tailStyle(row.end, full.slice(line.length));
           rows[i] = row;
         } else {
@@ -4551,7 +4578,7 @@ export class TermScreen {
     /** 앞줄에 이어 붙여 그리지 않을 줄. */
     let gone: Set<number> | undefined;
     if (reflow && footerAt >= 0 && footerAt < rows.length) {
-      const open = this.unfoldFooter(rows.slice(footerAt), pool, forceUnfoldFooter);
+      const open = this.unfoldFooter(rows.slice(footerAt), pool, used, forceUnfoldFooter);
       if (open) {
         rows = [...rows.slice(0, footerAt), ...open];
         if (origins) origins = [...origins.slice(0, footerAt), ...open.map(() => ({ row: 0, col: 0 }))];
@@ -4623,7 +4650,7 @@ export class TermScreen {
           if (line === null) {
             (gone ??= new Set()).add(at);
           } else {
-            rows[at] = this.reline(row, line!, pool, !fits);
+            rows[at] = this.reline(row, line!, pool, used, !fits);
             if (!fits && form.rawCols > 0) panelCols[at] = form.rawCols;
             if (origins) {
               const base = origins[at]!;

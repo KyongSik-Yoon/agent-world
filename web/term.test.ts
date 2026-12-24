@@ -1419,6 +1419,75 @@ describe("TermScreen SSE shift · dirtyLines 빠른 경로 · has-grid 토글 (#
       expect(Array.from(full.el.children).some((c) => c.classList.contains("term-split"))).toBe(false);
       expect(Array.from(full.el.children).map((c) => c.textContent)).toEqual(["top line 0", "bottom line 0"]);
       full.clear();
+
+      // 7) blankColumns 가 적용된 표를 그린 뒤 tailLimit 이 늘어나도(예: #detail.wide·무대 높이 확장)
+      //    reline 파생 줄이 prevRows 의 patchLine 대상이 되거나 pool 에서 변조·중복 재사용되지 않아야 한다.
+      const stage = new TermScreen({ tail: 16 });
+      stage.fitFooter = true;
+      const stageEl = stage.el as unknown as {
+        isConnected: boolean;
+        clientWidth: number;
+        clientHeight: number;
+        scrollHeight: number;
+        scrollTop: number;
+      };
+      stageEl.isConnected = false;
+      stageEl.clientWidth = 1000;
+      stageEl.clientHeight = 200;
+      stageEl.scrollHeight = 200;
+      stageEl.scrollTop = 0;
+      (stage as unknown as { untuned: boolean }).untuned = false;
+      (stage as unknown as { lastWidth: number }).lastWidth = 1000;
+      (stage as unknown as { innerWidth: number }).innerWidth = 976;
+      (stage as unknown as { lastHeight: number }).lastHeight = 200; // tailLimit = 16
+
+      stage.start("pane-table-grow", 0);
+      const esTable = FakeEventSource.latest!;
+      const wideTable = [
+        "앞선 문장 1",
+        "╭" + "─".repeat(50) + "╮",
+        "│ 이전 표 첫 줄" + " ".repeat(36) + "│",
+        "│" + "─".repeat(50) + "│",
+        "│ 이전 표 값" + " ".repeat(39) + "│",
+        "╰" + "─".repeat(50) + "╯",
+        "",
+        "안내 문장",
+        "",
+        "╭" + "─".repeat(50) + "╮",
+        "│ 실패한 스크립트" + " ".repeat(18) + "이유" + " ".repeat(11) + "│",
+        "│" + "─".repeat(50) + "│",
+        "│  22-profile.sh" + " ".repeat(19) + "결함입니다." + " ".repeat(4) + "│",
+        "│" + "┈".repeat(50) + "│",
+        "│  115-backup.sh" + " ".repeat(19) + "단일 전용" + " ".repeat(6) + "│",
+        "│" + " ".repeat(35) + "실패합니다." + " ".repeat(4) + "│",
+        "╰" + "─".repeat(50) + "╯",
+        "",
+        "후속 문장 1",
+        "후속 문장 2",
+        "─".repeat(40),
+        "❯ 입력",
+        "─".repeat(40),
+      ];
+      esTable.emit("screen", { text: wideTable.join("\n") });
+      flushRaf();
+
+      // 높이가 커져 tailLimit 이 16 -> 32 로 확장되면, 직전 프레임의 reline 파생 줄들이 새 본문 줄과 겹치더라도
+      // 표의 모든 행이 누락·치환·중복 없이 정확히 그려져야 한다.
+      (stage as unknown as { lastHeight: number }).lastHeight = 420;
+      (stage as unknown as { draw: (s: readonly string[]) => boolean }).draw(wideTable);
+
+      const rendered = Array.from(stage.el.children).map((c) => c.textContent ?? "");
+      expect(rendered.length).toBe(wideTable.length);
+      expect(new Set(Array.from(stage.el.children)).size).toBe(wideTable.length);
+      const secondTop = rendered.indexOf(rendered.find((t, i) => i > 6 && t.startsWith("╭")) ?? "");
+      expect(secondTop).toBe(9);
+      expect(rendered[10]).toContain("실패한 스크립트");
+      expect(rendered[11]).toMatch(/^│─+│$/);
+      expect(rendered[12]).toContain("22-profile.sh");
+      expect(rendered[14]).toContain("115-backup.sh");
+      expect(rendered[15]).toContain("실패합니다.");
+      expect(rendered[16]).toMatch(/^╰─+╯$/);
+      stage.clear();
     } finally {
       docRec.body = origBody;
       document.createElement = origCreateElement;
