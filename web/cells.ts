@@ -96,7 +96,7 @@ const WIDTH = [0, 1, 2, 3];
 
 const C = 0.5;
 
-/** 점선(가는·굵은, 가로·세로, 세 토막·네 토막·두 토막), 둥근 모서리, 대각선 — 마스크 그림으로 그린다. 칸은 0–1 로 본다. */
+/** 점선(가는·굵은, 가로·세로, 세 토막·네 토막·두 토막), 대각선 — 마스크 그림으로 그린다. 칸은 0–1 로 본다. */
 function dashes(n: number, vertical: boolean): string {
   // 토막과 틈을 2:1 로, 칸 경계를 가운데로 하는 틈 반쪽씩을 양 끝에 둔다(이웃 칸의 점선과 같은 간격으로 이어진다).
   const step = 1 / n;
@@ -123,20 +123,48 @@ const SPECIAL: Record<number, { d: string; w: number; cap?: string }> = {
   0x254d: { d: dashes(2, false), w: 2, cap: "butt" },
   0x254e: { d: dashes(2, true), w: 1, cap: "butt" },
   0x254f: { d: dashes(2, true), w: 2, cap: "butt" },
-  // 둥근 모서리: 가운데에서 두 변의 가운데로 이어지는 사분원(칸이 길쭉해 타원이 된다).
-  0x256d: { d: `M1 ${C}A${C} ${C} 0 0 0 ${C} 1`, w: 1, cap: "butt" },
-  0x256e: { d: `M0 ${C}A${C} ${C} 0 0 1 ${C} 1`, w: 1, cap: "butt" },
-  0x256f: { d: `M${C} 0A${C} ${C} 0 0 1 0 ${C}`, w: 1, cap: "butt" },
-  0x2570: { d: `M${C} 0A${C} ${C} 0 0 0 1 ${C}`, w: 1, cap: "butt" },
   0x2571: { d: "M1 0L0 1", w: 1 },
   0x2572: { d: "M0 0L1 1", w: 1 },
   0x2573: { d: "M1 0L0 1M0 0L1 1", w: 1 },
 };
 
+/**
+ * 둥근 모서리(╭╮╯╰): SVG 마스크로 길쭉한 칸(1:2.2) 전체에 호를 늘리면 세로로 찌그러진 타원이 되고
+ * non-scaling-stroke 래스터화 오차로 세로선(│)과 1px 단차·이음매 돌기가 생긴다. border: 1px 역시
+ * 배율 1.5 에서 1 기기 픽셀로 내림 스냅되어 linear-gradient(1.5 기기 픽셀)와 굵기가 달라진다.
+ * 그래서 lineRule 과 같은 background 그라디언트(정원 radial-gradient + 0.5px 겹침 직선 토막)로 그려
+ * 모든 배율(1x·1.5x·2x)에서 ─·│ 와 굵기·중심선이 오차 없이 이어지게 한다.
+ */
+const ROUNDED: Record<number, readonly [at: string, hSide: "left" | "right", vSide: "top" | "bottom"]> = {
+  0x256d: ["100% 100%", "right", "top"],   // ╭
+  0x256e: ["0 100%",    "left",  "top"],   // ╮
+  0x256f: ["0 0",       "left",  "bottom"], // ╯
+  0x2570: ["100% 0",    "right", "bottom"], // ╰
+};
+
+function roundedRule(sel: string, [at, hSide, vSide]: readonly [string, "left" | "right", "top" | "bottom"]): string {
+  const r = "var(--cell,1ch)*0.5";
+  const box = `calc(${r} + 1px)`;
+  const half = "calc(var(--term-line,1.22)*0.5em - 0.5px)";
+  const line = "linear-gradient(currentColor,currentColor)";
+  // 선 중심 반지름 R, 굵기 1px([R-0.5, R+0.5])에 전이 0.4px 을 둬 1x·1.5x·2x 모두 선명하고 부드럽게 잇는다.
+  const stops = `transparent calc(${r} - 0.7px),currentColor calc(${r} - 0.3px),currentColor calc(${r} + 0.3px),transparent calc(${r} + 0.7px)`;
+  const hPos = hSide === "right" ? "100% 50%" : "0 50%";
+  const vPos = vSide === "top" ? "50% 100%" : "50% 0";
+  // 직선 토막을 사분원 끝에서 0.5px 겹쳐 고배율(2x) 경계의 1px 실금을 막는다.
+  const vLen = `calc(50% - ${r} + 0.5px)`;
+  return (
+    `.term .${sel}{background:` +
+    `radial-gradient(circle at ${at},${stops}) ${hSide} 0.5px ${vSide} ${half}/${box} ${box} no-repeat,` +
+    `${line} ${hPos}/1px 1px no-repeat,` +
+    `${line} ${vPos}/1px ${vLen} no-repeat}`
+  );
+}
+
 const SVG_HEAD = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1' preserveAspectRatio='none'>";
 const STROKE = "fill='none' stroke='#000' vector-effect='non-scaling-stroke'";
 
-/** 점선·둥근 모서리·대각선 하나의 마스크 규칙. 칸에 맞춰 늘어나도 선 굵기는 그대로다(non-scaling-stroke). */
+/** 점선·대각선 하나의 마스크 규칙. 칸에 맞춰 늘어나도 선 굵기는 그대로다(non-scaling-stroke). */
 function specialRule(special: { d: string; w: number; cap?: string }): string {
   const svg = `${SVG_HEAD}<path d='${special.d}' ${STROKE} stroke-width='${special.w}' stroke-linecap='${special.cap ?? "square"}'/></svg>`;
   const url = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
@@ -308,9 +336,16 @@ for (const [ch, spec] of Object.entries(BLOCKS)) {
 }
 for (let code = 0x2500; code <= 0x257f; code += 1) {
   const sel = `b${code.toString(16)}`;
+  const rounded = ROUNDED[code];
   const special = SPECIAL[code];
   const arms = ARMS.split(" ")[code - 0x2500];
-  const rule = special ? `.term .${sel}{${specialRule(special)}}` : arms && arms !== "-" ? lineRule(sel, arms) : undefined;
+  const rule = rounded
+    ? roundedRule(sel, rounded)
+    : special
+      ? `.term .${sel}{${specialRule(special)}}`
+      : arms && arms !== "-"
+        ? lineRule(sel, arms)
+        : undefined;
   if (!rule) continue;
   classes.set(String.fromCharCode(code), `blk ${sel}`);
   sheet.push(rule);
@@ -327,6 +362,9 @@ export function drawnClass(cell: string): string | undefined {
   return classes.get(cell);
 }
 
+/** 생성된 칸 그리기 CSS 전체(테스트 검증용). */
+export const CELL_SHEET_CSS = sheet.join("\n");
+
 const style = document.createElement("style");
-style.textContent = sheet.join("\n");
+style.textContent = CELL_SHEET_CSS;
 document.head.append(style);
