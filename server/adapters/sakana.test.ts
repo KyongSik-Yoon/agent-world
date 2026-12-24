@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -282,6 +282,30 @@ describe("sakanaReader", () => {
       db2.close();
       fakeNow += 5_000;
       expect(await sakana.title!(sessionId)).toBe("복구 이름");
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test("빈 sessions.db 로 db.query 예외가 반복되어도 파일 디스크립터가 누수되지 않는다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-fd-"));
+    dirs.push(home);
+    process.env.SAKANA_HOME = home;
+    await writeFile(join(home, "sessions.db"), "");
+
+    const origNow = Date.now;
+    let fakeNow = 1_850_000_000_000;
+    Date.now = () => fakeNow;
+    try {
+      const before = process.platform === "linux" ? (await readdir("/proc/self/fd")).length : 0;
+      for (let i = 0; i < 20; i += 1) {
+        fakeNow += 3_000;
+        expect(await sakana.title!(`missing-${i}`)).toBeUndefined();
+      }
+      if (process.platform === "linux") {
+        const after = (await readdir("/proc/self/fd")).length;
+        expect(after - before).toBeLessThan(4);
+      }
     } finally {
       Date.now = origNow;
     }

@@ -194,12 +194,21 @@ function openDb(dbPath: string): DbHandle {
     if (oldest !== undefined) closeDb(oldest);
   }
   const db = new Database(dbPath, { readonly: true });
-  const byId = db.query("select project, name, title, model, reasoning_effort from sessions where id = ?");
-  const recent = db.query("select id, project, updated_at from sessions where updated_at >= ? order by updated_at desc limit ?");
-  const byProject = db.query("select id from sessions where project = ? and updated_at >= ? order by updated_at asc limit 16");
-  const handle = { db, byId, recent, byProject };
-  dbs.set(dbPath, handle);
-  return handle;
+  try {
+    const byId = db.query("select project, name, title, model, reasoning_effort from sessions where id = ?");
+    const recent = db.query("select id, project, updated_at from sessions where updated_at >= ? order by updated_at desc limit ?");
+    const byProject = db.query("select id from sessions where project = ? and updated_at >= ? order by updated_at asc limit 16");
+    const handle = { db, byId, recent, byProject };
+    dbs.set(dbPath, handle);
+    return handle;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // 닫기 실패는 무시한다.
+    }
+    throw err;
+  }
 }
 
 function dbPath(): string {

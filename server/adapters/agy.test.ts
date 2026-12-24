@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -725,6 +725,30 @@ describe("AGY 부모 DB 캐시 · 아티팩트 메타 캐시 · contextWindow �
       // 2초 미만(1초)에는 캐시 유지, 2초 경과 시 30초를 기다리지 않고 즉시 DB 에서 다시 읽는다.
       expect(await readSummaryRowForTest(sid, t0 + 1_000)).toBeUndefined();
       expect(await readSummaryRowForTest(sid, t0 + 2_500)).toEqual({ title: "복구된 제목", parent: undefined });
+    } finally {
+      resetAgyRowCacheForTest();
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("빈 conversation_summaries.db 로 db.query 예외가 반복되어도 파일 디스크립터가 누수되지 않는다", async () => {
+    resetAgyRowCacheForTest();
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-fd-"));
+    dirs.push(dir);
+    await writeFile(join(dir, "conversation_summaries.db"), "");
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      const t0 = 1_860_000_000_000;
+      const before = process.platform === "linux" ? (await readdir("/proc/self/fd")).length : 0;
+      for (let i = 0; i < 20; i += 1) {
+        expect(await readSummaryRowForTest(`missing-${i}`, t0 + i * 3_000)).toBeUndefined();
+      }
+      if (process.platform === "linux") {
+        const after = (await readdir("/proc/self/fd")).length;
+        expect(after - before).toBeLessThan(4);
+      }
     } finally {
       resetAgyRowCacheForTest();
       if (prevHome === undefined) delete process.env.AGY_HOME;

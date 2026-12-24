@@ -632,10 +632,19 @@ function openSummaryDb(dbPath: string): SummaryDbHandle {
     if (oldest !== undefined) closeSummaryDb(oldest);
   }
   const db = new Database(dbPath, { readonly: true });
-  const stmt = db.query("select title, parent_conversation_id as parent from conversation_summaries where conversation_id = ?");
-  const handle = { db, stmt };
-  summaryDbs.set(dbPath, handle);
-  return handle;
+  try {
+    const stmt = db.query("select title, parent_conversation_id as parent from conversation_summaries where conversation_id = ?");
+    const handle = { db, stmt };
+    summaryDbs.set(dbPath, handle);
+    return handle;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // 닫기 실패는 무시한다.
+    }
+    throw err;
+  }
 }
 
 function readVarint(buf: Uint8Array, offset: number): { value: number; next: number } | null {
