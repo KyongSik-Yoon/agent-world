@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { suppressedWorkerDone } from "./push.ts";
+import type { AgentStatus, AgentView, WorldSnapshot } from "../shared/types.ts";
+import { Pusher, suppressedWorkerDone } from "./push.ts";
 import {
   PROJECT_INSTRUCTIONS_MAX,
   PROJECT_MEMORY_MAX,
@@ -244,6 +244,73 @@ describe("ProjectReporter", () => {
       reporter.dispose();
     }
   });
+
+  test("autoReport 대상이 없으면 prevStatus 를 적재하지 않고, 나중에 켠 직후 기존 done 오보고 없이 이후 전이만 보고한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "지연 활성화", repos: [repoA], autoReport: false });
+    await store.assignCoordinator(p.id, "coord-1");
+    await store.addMembers(p.id, [{ paneId: "w-1", role: "워커" }]);
+
+    const sent: Array<{ paneId: string; text: string }> = [];
+    const reporter = new ProjectReporter(
+      store,
+      async (paneId, text) => {
+        sent.push({ paneId, text });
+      },
+      { batchMs: 25 },
+    );
+    const internal = reporter as unknown as {
+      prevStatus: Map<string, AgentStatus>;
+      latestSnapshot: WorldSnapshot | undefined;
+      primed: boolean;
+    };
+
+    try {
+      // 1) autoReport 꺼짐: 조기 반환하며 prevStatus·latestSnapshot 미적재
+      reporter.observe(makeSnapshot([makeAgent("coord-1", "idle"), makeAgent("w-1", "working"), makeAgent("outsider", "working")]));
+      expect(internal.prevStatus.size).toBe(0);
+      expect(internal.latestSnapshot).toBeUndefined();
+      expect(internal.primed).toBe(false);
+
+      // 2) autoReport 켠 직후 첫 틱에 w-1 이 이미 done 이어도 priming 단계라 오보고하지 않으며, 비소속 outsider 는 prevStatus 에 쌓이지 않는다.
+      await store.update(p.id, { autoReport: true });
+      reporter.observe(
+        makeSnapshot([
+          makeAgent("coord-1", "idle"),
+          makeAgent("w-1", "done", { lastReply: "이미 끝난 작업" }),
+          makeAgent("outsider", "working"),
+        ]),
+      );
+      await Bun.sleep(50);
+      expect(sent.length).toBe(0);
+      expect(internal.primed).toBe(true);
+      expect([...internal.prevStatus.keys()]).toEqual(["w-1"]);
+
+      // 3) 그다음 working → done 전이는 정상 보고된다.
+      reporter.observe(makeSnapshot([makeAgent("coord-1", "idle"), makeAgent("w-1", "working"), makeAgent("outsider", "done")]));
+      reporter.observe(
+        makeSnapshot([
+          makeAgent("coord-1", "idle"),
+          makeAgent("w-1", "done", { lastReply: "새 작업 완료" }),
+          makeAgent("outsider", "done"),
+        ]),
+      );
+      await Bun.sleep(60);
+      expect(sent.length).toBe(1);
+      expect(sent[0]?.paneId).toBe("coord-1");
+      expect(sent[0]?.text).toContain("새 작업 완료");
+
+      // 4) 다시 autoReport 를 끄면 prevStatus·latestSnapshot·primed 가 즉시 정리된다.
+      await store.update(p.id, { autoReport: false });
+      reporter.observe(makeSnapshot([makeAgent("coord-1", "idle"), makeAgent("w-1", "working")]));
+      expect(internal.prevStatus.size).toBe(0);
+      expect(internal.latestSnapshot).toBeUndefined();
+      expect(internal.primed).toBe(false);
+    } finally {
+      reporter.dispose();
+      expect(internal.latestSnapshot).toBeUndefined();
+    }
+  });
 });
 
 describe("projectRoutes 스코프 보안", () => {
@@ -315,6 +382,66 @@ describe("projectRoutes 스코프 보안", () => {
     );
     expect(badRead.status).toBe(403);
   });
+
+  test("스폰 시 waitAgentReady 는 경량 world.has 로 대기하고(예외 재시도 포함) 준비 시점에 fresh 를 1회만 호출한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "스폰 대기", repos: [repoA] });
+
+    const sentPrompts: Array<{ paneId: string; prompt: string }> = [];
+    const bridge: ControlBridge = {
+      sendPrompt: async (paneId, prompt) => {
+        sentPrompts.push({ paneId, prompt });
+      },
+      stopAgent: async () => {},
+      spawnAgent: async () => ({ workspaceId: "ws-2", paneId: "w-spawned", name: "claude-2" }),
+    };
+
+    const snap = makeSnapshot([makeAgent("w-spawned", "idle")]);
+    let hasCalls = 0;
+    let freshCalls = 0;
+    const worldStub = {
+      has: async (kind: string, id: string) => {
+        if (kind !== "agent" || id !== "w-spawned") return false;
+        hasCalls += 1;
+        if (hasCalls === 1) throw new Error("transient herdr error");
+        if (hasCalls === 2) return false;
+        return true;
+      },
+      snapshot: async () => snap,
+      replyText: async () => undefined,
+      diffView: async () => undefined,
+      planText: async () => undefined,
+    } as unknown as World;
+
+    const routes = projectRoutes({
+      store,
+      world: worldStub,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+      refresh: () => {},
+      fresh: async () => {
+        freshCalls += 1;
+        return snap;
+      },
+    });
+
+    const res = await routes["/api/projects/ctl/spawn"]!.POST!(
+      new Request("http://127.0.0.1/api/projects/ctl/spawn", {
+        method: "POST",
+        body: JSON.stringify({ project: p.id, repo: repoA, role: "백엔드", prompt: "구현해 줘" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { briefed: boolean; spawned: { paneId: string } };
+    expect(body.briefed).toBe(true);
+    expect(body.spawned.paneId).toBe("w-spawned");
+    expect(hasCalls).toBe(3);
+    expect(freshCalls).toBe(1);
+    expect(sentPrompts.length).toBe(1);
+    expect(sentPrompts[0]?.paneId).toBe("w-spawned");
+  });
 });
 
 describe("푸시 집계(suppressedWorkerDone) 및 Claude MCP 자동 주입", () => {
@@ -370,6 +497,93 @@ describe("푸시 집계(suppressedWorkerDone) 및 Claude MCP 자동 주입", () 
     // 프로젝트가 없으면 할당 없이 null 반환
     const empty = makeSnapshot([makeAgent("a", "done")]);
     expect(suppressedWorkerDone(empty)).toBeNull();
+  });
+
+  test("Pusher.observe 는 done 전이가 없는 틱에서 억제 집합을 계산하지 않고, 실제 done 전이 시에만 지연 계산해 정확히 억제한다", async () => {
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = join(workDir, "push-state");
+    try {
+      const pusher = new Pusher(false);
+      const sent: Array<{ id: string; title: string }> = [];
+      (pusher as unknown as { send: (_t: unknown, payload: { id: string; title: string }) => Promise<void> }).send = async (
+        _t,
+        payload,
+      ) => {
+        sent.push(payload);
+      };
+
+      const point = Buffer.alloc(65);
+      point[0] = 4;
+      await pusher.add({
+        endpoint: "https://push.example.test/lazy-suppress",
+        p256dh: point.toString("base64url"),
+        auth: Buffer.alloc(16, 3).toString("base64url"),
+        lang: "ko",
+      });
+
+      const projects: NonNullable<WorldSnapshot["projects"]> = [
+        {
+          id: "p-auto",
+          name: "자동 보고 마을",
+          repos: [{ path: repoA }],
+          coordinatorPaneId: "coord-ok",
+          members: [{ paneId: "w-quiet", joinedAt: 1 }],
+          autoReport: true,
+          quietWorkerPush: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ];
+
+      let projectReads = 0;
+      const makeTrackedSnap = (agents: AgentView[]): WorldSnapshot => {
+        const snap = makeSnapshot(agents);
+        Object.defineProperty(snap, "projects", {
+          enumerable: true,
+          get() {
+            projectReads += 1;
+            return projects;
+          },
+        });
+        return snap;
+      };
+
+      // 1) 초기 priming 틱 및 유휴 틱: done 전이 없음 → projects 조회 0회
+      pusher.observe(makeTrackedSnap([makeAgent("coord-ok", "idle"), makeAgent("w-quiet", "working"), makeAgent("w-solo", "working")]));
+      pusher.observe(makeTrackedSnap([makeAgent("coord-ok", "idle"), makeAgent("w-quiet", "working"), makeAgent("w-solo", "working")]));
+      expect(projectReads).toBe(0);
+
+      // 2) blocked 전이 틱: done 이 아니므로 억제 계산 없이 푸시 발송 → projects 조회 여전히 0회
+      pusher.observe(
+        makeTrackedSnap([
+          makeAgent("coord-ok", "idle"),
+          makeAgent("w-quiet", "blocked", { pending: { tool: "Bash", detail: "승인", asksUser: false, at: "" } }),
+          makeAgent("w-solo", "working"),
+        ]),
+      );
+      await Bun.sleep(20);
+      expect(projectReads).toBe(0);
+      expect(sent.map((s) => s.id)).toEqual(["w-quiet"]);
+
+      // 3) working 복귀 후 w-quiet·w-solo 동시 done 전이: 억제 집합을 1회만 계산하고 w-quiet 은 억제, w-solo 만 발송
+      sent.length = 0;
+      pusher.observe(makeTrackedSnap([makeAgent("coord-ok", "idle"), makeAgent("w-quiet", "working"), makeAgent("w-solo", "working")]));
+      expect(projectReads).toBe(0);
+
+      pusher.observe(
+        makeTrackedSnap([
+          makeAgent("coord-ok", "idle"),
+          makeAgent("w-quiet", "done", { lastReply: "조용히 완료" }),
+          makeAgent("w-solo", "done", { lastReply: "단독 완료" }),
+        ]),
+      );
+      await Bun.sleep(20);
+      expect(projectReads).toBe(1);
+      expect(sent.map((s) => s.id)).toEqual(["w-solo"]);
+    } finally {
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+    }
   });
 
   test("Claude 신규 코디네이터용 mcp.json 을 프로젝트 폴더에 생성하고 stdio MCP 서버가 initialize·tools/list 에 응답한다", async () => {

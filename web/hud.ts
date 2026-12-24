@@ -195,6 +195,9 @@ export class Hud {
   private statusFilter: AgentStatus | null = null;
   private projectFilter: string | null = null;
   private projectBarSig = "";
+  private projectBarCache: { projects: WorldSnapshot["projects"]; filter: string | null; agentsKey: string } | undefined;
+  private lastProjects: WorldSnapshot["projects"];
+  private projectFilterIds: Set<string> | null = null;
   private coordinatorIds = new Set<string>();
   private query = "";
   private queryTokens: string[] = [];
@@ -296,17 +299,23 @@ export class Hud {
   update(snapshot: WorldSnapshot): void {
     this.snapshot = snapshot;
     this.usage.update(snapshot.usage ?? EMPTY_USAGE);
-    const projects = snapshot.projects ?? [];
-    if (this.projectFilter && !projects.some((p) => p.id === this.projectFilter)) {
-      this.projectFilter = null;
-      this.applyFilter();
+    if (snapshot.projects !== this.lastProjects) {
+      this.lastProjects = snapshot.projects;
+      const projects = snapshot.projects ?? [];
+      if (this.projectFilter && !projects.some((p) => p.id === this.projectFilter)) {
+        this.projectFilter = null;
+        this.syncProjectFilterIds();
+        this.applyFilter();
+      } else {
+        this.syncProjectFilterIds();
+      }
+      const nextCoords = new Set<string>();
+      for (let i = 0; i < projects.length; i += 1) {
+        const cid = projects[i]!.coordinatorPaneId;
+        if (cid) nextCoords.add(cid);
+      }
+      this.coordinatorIds = nextCoords;
     }
-    const nextCoords = new Set<string>();
-    for (let i = 0; i < projects.length; i += 1) {
-      const cid = projects[i]!.coordinatorPaneId;
-      if (cid) nextCoords.add(cid);
-    }
-    this.coordinatorIds = nextCoords;
     const id = this.selectedId;
     const alive = id === null || snapshot.agents.some((a) => a.id === id) || snapshot.panes.some((p) => p.id === id) || snapshot.workspaces.some((w) => workspaceKey(w.id) === id);
     // 고른 것이 사라졌으면 고르기를 푼다 — 장면과 메인도 함께 알도록 바깥을 거친다.
@@ -317,6 +326,7 @@ export class Hud {
   setProjectFilter(projectId: string | null): void {
     if (this.projectFilter === projectId) return;
     this.projectFilter = projectId;
+    this.syncProjectFilterIds();
     this.applyFilter();
     if (this.snapshot) this.render();
   }
@@ -355,15 +365,25 @@ export class Hud {
     return ok;
   }
 
-  private passProject(a: AgentView): boolean {
-    if (!this.projectFilter) return true;
-    const project = this.snapshot?.projects?.find((p) => p.id === this.projectFilter);
-    if (!project) return true;
-    if (project.coordinatorPaneId === a.id) return true;
-    for (let i = 0; i < project.members.length; i += 1) {
-      if (project.members[i]!.paneId === a.id) return true;
+  private syncProjectFilterIds(): void {
+    if (!this.projectFilter) {
+      this.projectFilterIds = null;
+      return;
     }
-    return false;
+    const project = this.snapshot?.projects?.find((p) => p.id === this.projectFilter);
+    if (!project) {
+      this.projectFilterIds = null;
+      return;
+    }
+    const ids = new Set<string>();
+    if (project.coordinatorPaneId) ids.add(project.coordinatorPaneId);
+    for (let i = 0; i < project.members.length; i += 1) ids.add(project.members[i]!.paneId);
+    this.projectFilterIds = ids;
+  }
+
+  private passProject(a: AgentView): boolean {
+    if (!this.projectFilterIds) return true;
+    return this.projectFilterIds.has(a.id);
   }
 
   private pass(a: AgentView): boolean {
@@ -478,6 +498,7 @@ export class Hud {
     if (!bar || !this.snapshot) return;
     const projects = this.snapshot.projects ?? [];
     if (projects.length === 0) {
+      this.projectBarCache = undefined;
       if (!bar.hidden) {
         bar.hidden = true;
         bar.replaceChildren();
@@ -487,6 +508,18 @@ export class Hud {
     }
     bar.hidden = false;
     const agents = this.snapshot.agents;
+    let agentsKey = "";
+    for (let i = 0; i < agents.length; i += 1) agentsKey += `${agents[i]!.id}\0`;
+    if (
+      this.projectBarCache &&
+      this.projectBarCache.projects === this.snapshot.projects &&
+      this.projectBarCache.filter === this.projectFilter &&
+      this.projectBarCache.agentsKey === agentsKey
+    ) {
+      return;
+    }
+    this.projectBarCache = { projects: this.snapshot.projects, filter: this.projectFilter, agentsKey };
+
     const byId = new Map<string, AgentView>();
     for (let i = 0; i < agents.length; i += 1) byId.set(agents[i]!.id, agents[i]!);
     let sig = `${this.projectFilter ?? ""}`;

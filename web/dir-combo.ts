@@ -9,6 +9,7 @@ export interface DirCombo {
   box: HTMLElement;
   list: HTMLElement;
   attach(dlg: HTMLDialogElement): void;
+  detach(): void;
 }
 
 let comboSeq = 0;
@@ -35,6 +36,7 @@ export function dirCombo(opts?: { required?: boolean; placeholder?: string; onCh
   let active = -1;
   let seq = 0;
   let fetchedOnce = false;
+  let stop: AbortController | undefined;
 
   const isOpen = () => list.matches(":popover-open");
   const mark = () => {
@@ -140,26 +142,34 @@ export function dirCombo(opts?: { required?: boolean; placeholder?: string; onCh
     }
   });
 
+  const detach = () => {
+    close();
+    stop?.abort();
+    stop = undefined;
+  };
+
   return {
     input,
     box,
     list,
     attach(dlg) {
-      const stop = new AbortController();
+      if (stop) detach();
+      const ctrl = new AbortController();
+      stop = ctrl;
       const follow = () => {
         if (isOpen()) place();
       };
-      addEventListener("resize", follow, { signal: stop.signal });
-      dlg.addEventListener("scroll", follow, { signal: stop.signal, capture: true });
-      visualViewport?.addEventListener("resize", follow, { signal: stop.signal });
+      addEventListener("resize", follow, { signal: ctrl.signal });
+      dlg.addEventListener("scroll", follow, { signal: ctrl.signal, capture: true });
+      visualViewport?.addEventListener("resize", follow, { signal: ctrl.signal });
       dlg.addEventListener(
         "close",
         () => {
-          close();
-          stop.abort();
+          if (stop === ctrl) detach();
         },
-        { once: true },
+        { once: true, signal: ctrl.signal },
       );
     },
+    detach,
   };
 }

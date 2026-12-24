@@ -1009,17 +1009,17 @@ const STAGE_MIN_HEIGHT = 680;
 /** 큰 읽기 대화상자(플랜·아티팩트·문서·리뷰·변경 읽기)가 열려 있는지. */
 let dialogOpen = false;
 
-// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 전체 화면, 휴대폰에서 화면 전체를 쓰는 상태 창,
+// 장면이 통째로 가려진 동안에는 그리지 않는다: 터미널 전체 화면, 휴대폰에서 화면 전체를 쓰는 상태 창·큰 읽기 대화상자,
 // 그리고 데스크톱에서 가운데까지 가로로 끝까지 늘인 상태 창.
 // 상태 창은 가장 오래 보는 화면인데, 그 뒤에서 장면이 초당 30장(창을 만질 때마다 2.5초씩 60장)을 그리고 있었다.
-// 휴대폰에서 그 위에 큰 읽기 창(변경 읽기·응답 등)이 덮이면 상태 창 안의 로고 박자(solo)도 함께 멈춘다.
+// 휴대폰에서 그 위에 큰 읽기 창(변경 읽기·응답·마을 등)이 덮이면 상태 창 안의 로고 박자(solo)도 함께 멈춘다.
 function syncCovered(): void {
   const detailEl = document.getElementById("detail")!;
   const open = !detailEl.hidden && !terminal.isOpen;
   const sheet = phoneLayout.matches && open;
   const wide = !phoneLayout.matches && open && detailEl.classList.contains("wide");
-  const covered = terminal.isOpen || sheet || wide;
   const dialogCovered = dialogOpen && phoneLayout.matches;
+  const covered = terminal.isOpen || sheet || wide || dialogCovered;
   document.body.toggleAttribute("data-detail-wide", wide);
   scene.setCovered(covered);
   setSolo((sheet && !dialogCovered) || wide, covered);

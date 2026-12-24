@@ -457,7 +457,7 @@ export class Pusher {
     }
     const now = new Map<string, AgentStatus>();
     const compactions = new Map<string, string | undefined>();
-    const suppressed = suppressedWorkerDone(snapshot);
+    let suppressed: Set<string> | null | undefined;
     const at = Date.now();
     let to: PushTarget[] | undefined;
     for (const a of snapshot.agents) {
@@ -473,7 +473,10 @@ export class Pusher {
       }
       if (before === a.status || (a.status !== "blocked" && a.status !== "done") || a.compacted) continue;
       // 코디네이터가 온라인으로 자동 보고를 받고 있는 워커의 일반 완료 푸시는 억제해 폰·워치 깨어남을 줄인다(blocked 는 예외).
-      if (a.status === "done" && suppressed?.has(a.id)) continue;
+      if (a.status === "done") {
+        if (suppressed === undefined) suppressed = suppressedWorkerDone(snapshot);
+        if (suppressed?.has(a.id)) continue;
+      }
       to ??= this.recipients(at);
       this.sendNotice(a, to);
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });

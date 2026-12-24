@@ -667,4 +667,48 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       env.restore();
     }
   });
+
+  test("대상 전환(!sameTarget) 및 패널 닫힘(selectedId === null) 시 projectCache 가 초기화되어 Detached DOM 이 남지 않는다", async () => {
+    const env = setupDetailEnv();
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const snap: WorldSnapshot = {
+        ...makeSnapshot(),
+        projects: [
+          {
+            id: "p-1",
+            name: "결제 개편",
+            repos: [{ path: "/tmp/repo" }],
+            coordinatorPaneId: "a1",
+            members: [{ paneId: "a2", joinedAt: 1 }],
+            autoReport: true,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      };
+
+      const internal = panel as unknown as {
+        projectCache: { sig: string; el: unknown } | undefined;
+      };
+
+      panel.render(snap, "a1");
+      expect(internal.projectCache).toBeDefined();
+      const cachedA1 = internal.projectCache;
+
+      // 대상 전환(a1 -> a2): 이전 a1 캐시가 초기화되고 a2 용 새 캐시로 교체된다.
+      panel.render(snap, "a2");
+      expect(internal.projectCache).toBeDefined();
+      expect(internal.projectCache).not.toBe(cachedA1);
+
+      // 패널 닫힘(selectedId === null): projectCache 가 undefined 로 비워진다.
+      panel.render(snap, null);
+      expect(internal.projectCache).toBeUndefined();
+    } finally {
+      env.restore();
+    }
+  });
 });

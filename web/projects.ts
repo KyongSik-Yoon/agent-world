@@ -7,9 +7,9 @@
 // - INSTRUCTIONS.md·MEMORY.md 본문은 창을 열거나 프로젝트를 바꿀 때만 /api/projects/detail 로 온디맨드 조회한다.
 import type { AgentStatus, AgentView, ModelCatalog, ProjectRepo, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, post, uploadFile } from "./api.ts";
-import { brandFor, brandTile, shortModelLabel } from "./brands.ts";
-import { dirCombo } from "./dir-combo.ts";
-import { STATUS_VAR, growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
+import { type DirCombo, dirCombo } from "./dir-combo.ts";
+import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
 
@@ -113,6 +113,39 @@ export function projectAttentionCount(project: ProjectSummary, agents: readonly 
   return count;
 }
 
+/**
+ * 부모의 자식 목록을 desired 순서에 맞춘다.
+ * 이미 들어 있는 노드는 제거·재삽입하지 않아 입력창 초점·커서·펼친 응답 스크롤 위치를 유지한다.
+ */
+function syncChildren(parent: HTMLElement, desired: readonly HTMLElement[]): void {
+  const cur = parent.childNodes;
+  if (cur.length === desired.length) {
+    let same = true;
+    for (let i = 0; i < desired.length; i += 1) {
+      if (cur[i] !== desired[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
+  const keep = new Set<Node>(desired);
+  for (let node = parent.firstChild; node; ) {
+    const next = node.nextSibling;
+    if (!keep.has(node)) node.remove();
+    node = next;
+  }
+  let cursor: ChildNode | null = parent.firstChild;
+  for (let i = 0; i < desired.length; i += 1) {
+    const want = desired[i]!;
+    if (cursor === want) {
+      cursor = cursor.nextSibling;
+      continue;
+    }
+    parent.insertBefore(want, cursor);
+  }
+}
+
 export class ProjectsModal {
   private dlg: HTMLDialogElement | undefined;
   private selectedProjectId: string | null = stored(LAST_PROJECT_KEY);
@@ -136,18 +169,84 @@ export class ProjectsModal {
   private tabBar: HTMLElement | undefined;
   private contentEl: HTMLElement | undefined;
   private overviewLiveEl: HTMLElement | undefined;
-  private overviewSig = "";
+  private metaSlot: HTMLElement | undefined;
+  private coordSlot: HTMLElement | undefined;
+  private workersSlot: HTMLElement | undefined;
+  private metaSig = "";
+  private coordHeadSig = "";
+  private coordHeadEl: HTMLElement | undefined;
+  private coordInfoSig = "";
+  private coordAlertEl: HTMLElement | undefined;
+  private coordInfoEl: HTMLElement | undefined;
+  private coordOfflineEl: HTMLElement | undefined;
+  private coordPromoteEl: HTMLElement | undefined;
+  private coordProseCache: { key: string; el: HTMLElement } | undefined;
+  private coordFilesSig = "";
+  private coordFilesEl: HTMLElement | undefined;
+  private composeKey = "";
+  private coordComposeEl: HTMLElement | undefined;
+  private subFormSig = "";
+  private subFormEl: HTMLElement | undefined;
+  private workersHeadSig = "";
+  private workersHeadEl: HTMLElement | undefined;
+  private workersListEl: HTMLElement | undefined;
+  private workersEmptyEl: HTMLElement | undefined;
+  private workerRows = new Map<string, { sig: string; el: HTMLElement }>();
+  private workerOrder: string[] = [];
   private composePaneId: string | undefined;
   private composeInput: HTMLTextAreaElement | undefined;
   private composeSendBtn: HTMLButtonElement | undefined;
   private coordReplyExpanded = false;
   private pendingFiles: PendingAttachment[] = [];
+  private activeCombos: DirCombo[] = [];
   private docsDraft = new Map<string, { instructions?: string; memory?: string }>();
 
   constructor(private readonly deps: ProjectsCallbacks) {}
 
   get isOpen(): boolean {
     return this.dlg !== undefined && this.dlg.open;
+  }
+
+  private clearCombos(): void {
+    for (const c of this.activeCombos) c.detach();
+    this.activeCombos = [];
+  }
+
+  private resetOverviewCaches(): void {
+    this.overviewLiveEl = undefined;
+    this.metaSlot = undefined;
+    this.coordSlot = undefined;
+    this.workersSlot = undefined;
+    this.metaSig = "";
+    this.coordHeadSig = "";
+    this.coordHeadEl = undefined;
+    this.coordInfoSig = "";
+    this.coordAlertEl = undefined;
+    this.coordInfoEl = undefined;
+    this.coordOfflineEl = undefined;
+    this.coordPromoteEl = undefined;
+    this.coordProseCache = undefined;
+    this.coordFilesSig = "";
+    this.coordFilesEl = undefined;
+    this.composeKey = "";
+    this.coordComposeEl = undefined;
+    this.subFormSig = "";
+    this.subFormEl = undefined;
+    this.workersHeadSig = "";
+    this.workersHeadEl = undefined;
+    this.workersListEl = undefined;
+    this.workersEmptyEl = undefined;
+    this.workerRows.clear();
+    this.workerOrder = [];
+    this.composeInput = undefined;
+    this.composeSendBtn = undefined;
+    this.composePaneId = undefined;
+  }
+
+  private refreshOverview(): void {
+    const snap = this.deps.snapshot();
+    const project = this.currentProject(snap);
+    if (snap && project && this.overviewLiveEl) this.renderOverviewLive(project, snap);
   }
 
   private clearPendingFiles(): void {
@@ -195,7 +294,6 @@ export class ProjectsModal {
     this.editingMemberPane = null;
     this.coordReplyExpanded = false;
     this.clearPendingFiles();
-    this.overviewSig = "";
 
     if (this.dlg) {
       this.renderAll();
@@ -211,7 +309,6 @@ export class ProjectsModal {
       this.creating = false;
       this.subMode = null;
       this.editingMemberPane = null;
-      this.overviewSig = "";
       this.renderAll();
       void this.ensureDetail(false);
     });
@@ -221,7 +318,6 @@ export class ProjectsModal {
       this.creating = !this.creating || (this.deps.snapshot()?.projects?.length ?? 0) === 0;
       this.subMode = null;
       this.editingMemberPane = null;
-      this.overviewSig = "";
       this.renderAll();
     });
 
@@ -247,6 +343,8 @@ export class ProjectsModal {
       if (e.target === dlg) this.close();
     });
     dlg.addEventListener("close", () => {
+      this.clearCombos();
+      this.resetOverviewCaches();
       dlg.remove();
       this.clearPendingFiles();
       this.coordReplyExpanded = false;
@@ -256,11 +354,6 @@ export class ProjectsModal {
       this.newBtn = undefined;
       this.tabBar = undefined;
       this.contentEl = undefined;
-      this.overviewLiveEl = undefined;
-      this.composeInput = undefined;
-      this.composeSendBtn = undefined;
-      this.composePaneId = undefined;
-      this.overviewSig = "";
     });
 
     this.dlg = dlg;
@@ -291,7 +384,6 @@ export class ProjectsModal {
       this.creating = projects.length === 0;
       this.subMode = null;
       this.editingMemberPane = null;
-      this.overviewSig = "";
       this.renderAll();
       return;
     }
@@ -423,7 +515,6 @@ export class ProjectsModal {
           this.tab = item.key;
           this.subMode = null;
           this.editingMemberPane = null;
-          this.overviewSig = "";
           this.renderTabs();
           this.renderBody();
           if (item.key === "instructions" || item.key === "memory" || item.key === "settings") void this.ensureDetail(false);
@@ -436,10 +527,8 @@ export class ProjectsModal {
   private renderBody(): void {
     const body = this.contentEl;
     if (!body) return;
-    this.overviewLiveEl = undefined;
-    this.composeInput = undefined;
-    this.composeSendBtn = undefined;
-    this.composePaneId = undefined;
+    this.clearCombos();
+    this.resetOverviewCaches();
 
     const snap = this.deps.snapshot();
     if (this.creating || !this.currentProject(snap)) {
@@ -449,9 +538,14 @@ export class ProjectsModal {
     const project = this.currentProject(snap)!;
     switch (this.tab) {
       case "overview": {
-        const live = h("div", { class: "proj-live" });
+        const metaSlot = h("div", { class: "proj-meta" });
+        const coordSlot = h("section", { class: "proj-card proj-coord" });
+        const workersSlot = h("section", { class: "proj-card proj-workers" });
+        const live = h("div", { class: "proj-live" }, metaSlot, coordSlot, workersSlot);
         this.overviewLiveEl = live;
-        this.overviewSig = "";
+        this.metaSlot = metaSlot;
+        this.coordSlot = coordSlot;
+        this.workersSlot = workersSlot;
         body.replaceChildren(live);
         if (snap) this.renderOverviewLive(project, snap);
         break;
@@ -486,7 +580,10 @@ export class ProjectsModal {
     const repoRows: Array<{ path: string; label: string; defaultBase: string }> = [];
     const repoListEl = h("div", { class: "proj-repo-list" });
     const repoCombo = dirCombo({ required: false, placeholder: "~/dev/…" });
-    if (this.dlg) repoCombo.attach(this.dlg);
+    if (this.dlg) {
+      repoCombo.attach(this.dlg);
+      this.activeCombos.push(repoCombo);
+    }
     const repoPathInput = repoCombo.input;
     const repoLabelInput = h("input", { type: "text", class: "proj-alias-in", maxlength: "40", placeholder: t("별칭 (선택, 예: backend)") });
     const addRepoBtn = h("button", { class: "btn", type: "button" }, icon("plus"), h("span", {}, t("추가")));
@@ -658,399 +755,485 @@ export class ProjectsModal {
 
   // ── 개요 & 코디네이터 탭 ───────────────────────────────────────────────────────────────────────
 
-  private computeOverviewSig(project: ProjectSummary, snap: WorldSnapshot): string {
-    const byId = new Map(snap.agents.map((a) => [a.id, a]));
-    const agentPart = (id: string | undefined): string => {
-      if (!id) return "-";
-      const a = byId.get(id);
-      if (!a) return `${id}:offline`;
-      return `${a.id}:${a.status}:${a.title}:${a.model ?? ""}:${a.branch ?? ""}:${a.activity?.text ?? ""}:${(a.lastReply ?? "").length}:${(a.lastReply ?? "").slice(-40)}:${a.pending?.detail ?? ""}:${a.plan ?? 0}`;
-    };
-    const membersPart = project.members.map((m) => `${m.paneId}:${m.role ?? ""}:${m.briefedAt ?? 0}:${agentPart(m.paneId)}`).join("|");
-    // 편입·승격 폼이 열려 있으면 후보 에이전트 목록 변화도 시그니처에 넣는다.
-    const candidatesPart = this.subMode ? snap.agents.map((a) => `${a.id}:${a.title}:${a.workspaceLabel}`).join(",") : "";
-    const filesPart = this.pendingFiles.map((f) => `${f.name}:${f.size}`).join(",");
-    return `${project.id}\0${project.updatedAt}\0${project.autoReport ? 1 : 0}\0${project.quietWorkerPush !== false ? 1 : 0}\0${this.subMode ?? ""}\0${this.editingMemberPane ?? ""}\0${this.coordReplyExpanded ? 1 : 0}\0${filesPart}\0${snap.control ? 1 : 0}\0${agentPart(project.coordinatorPaneId)}\0${membersPart}\0${candidatesPart}`;
+  private renderOverviewLive(project: ProjectSummary, snap: WorldSnapshot): void {
+    if (!this.overviewLiveEl || !this.metaSlot || !this.coordSlot || !this.workersSlot) return;
+
+    const byId = new Map<string, AgentView>();
+    for (let i = 0; i < snap.agents.length; i += 1) byId.set(snap.agents[i]!.id, snap.agents[i]!);
+    const control = this.canControl();
+    const reposSig = project.repos.map((r) => `${r.path}\0${r.label ?? ""}`).join("\x01");
+    const coord = project.coordinatorPaneId ? byId.get(project.coordinatorPaneId) : undefined;
+
+    this.updateMetaSlot(project, reposSig);
+    this.updateSubForm(project, coord, snap, control, reposSig);
+    this.updateCoordSlot(project, coord, snap, control);
+    this.updateWorkersSlot(project, byId, snap, control);
   }
 
-  private renderOverviewLive(project: ProjectSummary, snap: WorldSnapshot): void {
-    const root = this.overviewLiveEl;
-    if (!root) return;
-    const sig = this.computeOverviewSig(project, snap);
-    if (sig === this.overviewSig) return;
-    this.overviewSig = sig;
+  private updateMetaSlot(project: ProjectSummary, reposSig: string): void {
+    const slot = this.metaSlot;
+    if (!slot) return;
+    const metaSig = `${project.id}\0${project.description ?? ""}\0${reposSig}\0${project.autoReport ? 1 : 0}`;
+    if (metaSig === this.metaSig) return;
+    this.metaSig = metaSig;
 
-    // 코디네이터 빠른 지시 입력란에 치고 있던 글과 초점은 리렌더 사이에 보존한다.
-    const savedDraft = this.composePaneId === project.coordinatorPaneId ? (this.composeInput?.value ?? "") : "";
-    const hadFocus = this.composeInput !== undefined && document.activeElement === this.composeInput;
-
-    const byId = new Map(snap.agents.map((a) => [a.id, a]));
-    const control = this.canControl();
-    const sections: HTMLElement[] = [];
-
-    // 상단 메타 요약(연결 저장소 칩 + 자동 보고 상태)
     const repoChips = project.repos.map((r) => h("span", { class: "proj-repo-badge", title: r.path }, repoDisplay(r)));
     const autoBadge = h(
       "span",
       { class: `proj-flag ${project.autoReport ? "on" : ""}` },
       project.autoReport ? t("자동 보고 켜짐") : t("자동 보고 꺼짐"),
     );
-    sections.push(
-      h(
-        "div",
-        { class: "proj-meta" },
-        project.description ? h("p", { class: "proj-desc" }, project.description) : null,
-        h("div", { class: "proj-meta-row" }, ...repoChips, autoBadge),
-      ),
-    );
+    const children: HTMLElement[] = [];
+    if (project.description) children.push(h("p", { class: "proj-desc" }, project.description));
+    children.push(h("div", { class: "proj-meta-row" }, ...repoChips, autoBadge));
+    slot.replaceChildren(...children);
+  }
 
-    // 1. 코디네이터 섹션
-    sections.push(this.buildCoordinatorSection(project, byId, snap, control, savedDraft, hadFocus));
-
-    // 2. 소속 워커 Overview 섹션
-    sections.push(this.buildWorkersSection(project, byId, snap, control));
-
-    root.replaceChildren(...sections);
-    if (hadFocus && this.composeInput) {
-      this.composeInput.focus();
-      const end = this.composeInput.value.length;
-      this.composeInput.setSelectionRange(end, end);
+  private updateSubForm(
+    project: ProjectSummary,
+    coord: AgentView | undefined,
+    snap: WorldSnapshot,
+    control: boolean,
+    reposSig: string,
+  ): void {
+    if (!control || !this.subMode || (this.subMode === "spawn-coord" && coord)) {
+      this.subFormSig = "";
+      this.subFormEl = undefined;
+      return;
+    }
+    if (this.subMode === "attach") {
+      const memberIds = new Set(project.members.map((m) => m.paneId));
+      const candidates = snap.agents.filter((a) => Boolean(a.paneId) && a.id !== project.coordinatorPaneId && !memberIds.has(a.id));
+      const candSig = candidates.map((a) => `${a.id}\0${a.title}\0${a.workspaceLabel}\0${a.branch ?? ""}`).join("\x01");
+      const nextSig = `attach\0${project.id}\0${candSig}`;
+      if (nextSig !== this.subFormSig || !this.subFormEl) {
+        this.subFormSig = nextSig;
+        this.subFormEl = this.buildAttachForm(project, candidates);
+      }
+      return;
+    }
+    const nextSig = `${this.subMode}\0${project.id}\0${reposSig}`;
+    if (nextSig !== this.subFormSig || !this.subFormEl) {
+      this.subFormSig = nextSig;
+      this.subFormEl = this.buildSpawnForm(project, this.subMode === "spawn-coord");
     }
   }
 
-  private buildCoordinatorSection(
+  private updateCoordSlot(
     project: ProjectSummary,
-    byId: ReadonlyMap<string, AgentView>,
+    coord: AgentView | undefined,
     snap: WorldSnapshot,
     control: boolean,
-    savedDraft: string,
-    _hadFocus: boolean,
-  ): HTMLElement {
-    const coord = project.coordinatorPaneId ? byId.get(project.coordinatorPaneId) : undefined;
-    const section = h("section", { class: "proj-card proj-coord" });
+  ): void {
+    const slot = this.coordSlot;
+    if (!slot) return;
 
-    const headActions = h("div", { class: "proj-actions" });
-    if (control) {
-      if (coord) {
-        const openBtn = h("button", { class: "btn sm", type: "button" }, t("열기"));
-        openBtn.addEventListener("click", () => {
-          this.close();
-          this.deps.selectAgent(coord.id);
-        });
-        const termBtn = coord.paneId ? h("button", { class: "btn sm", type: "button" }, t("터미널")) : null;
-        termBtn?.addEventListener("click", () => {
-          if (!coord.paneId) return;
-          this.close();
-          this.deps.openTerminal(coord.paneId);
-        });
-        const briefBtn = h("button", { class: "btn sm", type: "button", title: t("반장에게 마을 규칙·수첩·CLI 안내를 다시 보냅니다") }, t("안내"));
-        briefBtn.addEventListener("click", () => void this.sendBrief(project.id, coord.id, coord.title));
-        const clearBtn = h("button", { class: "btn sm ghost", type: "button" }, t("해제"));
-        clearBtn.addEventListener("click", () => void this.assignCoordinator(project.id, null, false));
-        headActions.append(openBtn, ...(termBtn ? [termBtn] : []), briefBtn, clearBtn);
-      } else {
-        const spawnBtn = h("button", { class: "btn sm primary", type: "button" }, icon("plus"), h("span", {}, t("새 반장")));
-        spawnBtn.addEventListener("click", () => {
-          this.subMode = this.subMode === "spawn-coord" ? null : "spawn-coord";
-          this.overviewSig = "";
-          this.renderOverviewLive(project, snap);
-        });
-        headActions.append(spawnBtn);
+    const headSig = `${project.id}\0${coord ? `${coord.id}\0${coord.paneId ?? ""}\0${coord.title}` : ""}\0${control ? 1 : 0}`;
+    if (headSig !== this.coordHeadSig || !this.coordHeadEl) {
+      this.coordHeadSig = headSig;
+      const headActions = h("div", { class: "proj-actions" });
+      if (control) {
+        if (coord) {
+          const coordId = coord.id;
+          const coordPaneId = coord.paneId;
+          const coordTitle = coord.title;
+          const openBtn = h("button", { class: "btn sm", type: "button" }, t("열기"));
+          openBtn.addEventListener("click", () => {
+            this.close();
+            this.deps.selectAgent(coordId);
+          });
+          const termBtn = coordPaneId ? h("button", { class: "btn sm", type: "button" }, t("터미널")) : null;
+          termBtn?.addEventListener("click", () => {
+            if (!coordPaneId) return;
+            this.close();
+            this.deps.openTerminal(coordPaneId);
+          });
+          const briefBtn = h("button", { class: "btn sm", type: "button", title: t("반장에게 마을 규칙·수첩·CLI 안내를 다시 보냅니다") }, t("안내"));
+          briefBtn.addEventListener("click", () => void this.sendBrief(project.id, coordId, coordTitle));
+          const clearBtn = h("button", { class: "btn sm ghost", type: "button" }, t("해제"));
+          clearBtn.addEventListener("click", () => void this.assignCoordinator(project.id, null, false));
+          headActions.append(openBtn, ...(termBtn ? [termBtn] : []), briefBtn, clearBtn);
+        } else {
+          const spawnBtn = h("button", { class: "btn sm primary", type: "button" }, icon("plus"), h("span", {}, t("새 반장")));
+          spawnBtn.addEventListener("click", () => {
+            this.subMode = this.subMode === "spawn-coord" ? null : "spawn-coord";
+            this.refreshOverview();
+          });
+          headActions.append(spawnBtn);
+        }
       }
-    }
-
-    section.append(
-      h(
+      this.coordHeadEl = h(
         "div",
         { class: "proj-sec-head" },
         h("h4", {}, icon("compass"), h("span", {}, t("반장"))),
         headActions,
-      ),
-    );
+      );
+    }
 
     if (coord) {
-      const tile = brandTile(coord.vendor, 28, false, coord);
-      const statusBadge = h("span", { class: "proj-status" }, STATUS_LABEL[coord.status]);
-      statusBadge.style.setProperty("--c", STATUS_VAR[coord.status]);
-      const metaParts = [
-        coord.workspaceLabel,
-        coord.model ? shortModelLabel(coord.vendor, coord.model) : brandFor(coord.vendor).name,
-        coord.branch,
-        statusAge(coord),
-      ].filter(Boolean);
+      this.coordOfflineEl = undefined;
+      this.coordPromoteEl = undefined;
+
       const hasFullReply = Boolean(coord.lastReply && coord.lastReply.trim().length > 0);
       const preview =
         coord.status === "working" || coord.status === "blocked"
           ? bubbleText(coord) ?? coord.lastReply?.slice(0, 260) ?? ""
           : coord.lastReply?.slice(0, 320) ?? "";
-
-      // 코디네이터가 플랜·아티팩트·질문/권한 대기 중이면 모달 안에서 바로 처리할 수 있는 배너를 띄운다.
-      if (coord.status === "blocked" || coord.plan || (coord.artifact && !coord.artifactAnswered)) {
-        const alertActions = h("div", { class: "proj-actions" });
-        if (coord.plan && this.deps.openPlan) {
-          const btn = h("button", { class: "btn sm primary", type: "button" }, t("플랜 읽기"));
-          btn.addEventListener("click", () => this.deps.openPlan?.(coord));
-          alertActions.append(btn);
-        } else if (coord.artifact && !coord.artifactAnswered && this.deps.openArtifact) {
-          const btn = h("button", { class: "btn sm primary", type: "button" }, t("아티팩트 읽기"));
-          btn.addEventListener("click", () => this.deps.openArtifact?.(coord));
-          alertActions.append(btn);
-        }
-        if (coord.status === "blocked") {
-          const ansBtn = h("button", { class: "btn sm primary", type: "button" }, t("질문·권한 답하기"));
-          ansBtn.addEventListener("click", () => {
-            this.close();
-            this.deps.selectAgent(coord.id);
-          });
-          alertActions.append(ansBtn);
-        }
-        const alertMsg =
-          coord.status === "blocked"
-            ? bubbleText(coord) ?? t("반장이 확인을 기다리고 있습니다.")
-            : coord.plan
-              ? t("반장이 플랜 승인을 기다리고 있습니다.")
-              : t("반장이 새 아티팩트를 남겼습니다.");
-        section.append(h("div", { class: "proj-alert" }, icon("info"), h("span", {}, alertMsg), alertActions));
+      const showAlert = coord.status === "blocked" || Boolean(coord.plan) || Boolean(coord.artifact && !coord.artifactAnswered);
+      const alertMsg = showAlert
+        ? coord.status === "blocked"
+          ? bubbleText(coord) ?? t("반장이 확인을 기다리고 있습니다.")
+          : coord.plan
+            ? t("반장이 플랜 승인을 기다리고 있습니다.")
+            : t("반장이 새 아티팩트를 남겼습니다.")
+        : "";
+      const age = statusAge(coord);
+      const look = tileLook(coord);
+      const replyKey = coord.lastReply ? `${coord.id}\0${coord.lastReply}` : "";
+      if (this.coordProseCache && this.coordProseCache.key !== replyKey) {
+        this.coordProseCache = undefined;
       }
 
-      const replyControls = hasFullReply
-        ? h(
-            "div",
-            { class: "proj-reply-bar" },
-            (() => {
-              const toggle = h("button", { class: "btn sm ghost", type: "button" }, this.coordReplyExpanded ? t("응답 접기") : t("응답 전문 펼치기"));
-              toggle.addEventListener("click", () => {
-                this.coordReplyExpanded = !this.coordReplyExpanded;
-                this.overviewSig = "";
-                this.renderOverviewLive(project, snap);
-              });
-              return toggle;
-            })(),
-            this.deps.openReply
-              ? (() => {
-                  const big = h("button", { class: "btn sm ghost", type: "button" }, t("큰 창에서 읽기"));
-                  big.addEventListener("click", () => this.deps.openReply?.(coord));
-                  return big;
-                })()
-              : null,
-          )
-        : null;
+      const infoSig = [
+        "online",
+        project.id,
+        coord.id,
+        coord.status,
+        coord.title,
+        coord.vendor,
+        look,
+        coord.workspaceLabel,
+        coord.model ?? "",
+        coord.branch ?? "",
+        age,
+        showAlert ? "1" : "0",
+        alertMsg,
+        coord.plan ? "1" : "0",
+        coord.artifact && !coord.artifactAnswered ? "1" : "0",
+        hasFullReply ? "1" : "0",
+        this.coordReplyExpanded ? "1" : "0",
+        this.coordReplyExpanded ? replyKey : preview,
+      ].join("\0");
 
-      section.append(
-        h(
-          "div",
-          { class: "proj-coord-info" },
-          h(
-            "div",
-            { class: "proj-person-head" },
-            tile,
-            h("b", { class: "proj-person-name" }, coord.title),
-            statusBadge,
-          ),
+      if (infoSig !== this.coordInfoSig || !this.coordInfoEl) {
+        this.coordInfoSig = infoSig;
+        const coordId = coord.id;
+
+        if (showAlert) {
+          const alertActions = h("div", { class: "proj-actions" });
+          if (coord.plan && this.deps.openPlan) {
+            const btn = h("button", { class: "btn sm primary", type: "button" }, t("플랜 읽기"));
+            btn.addEventListener("click", () => {
+              const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
+              this.deps.openPlan?.(live);
+            });
+            alertActions.append(btn);
+          } else if (coord.artifact && !coord.artifactAnswered && this.deps.openArtifact) {
+            const btn = h("button", { class: "btn sm primary", type: "button" }, t("아티팩트 읽기"));
+            btn.addEventListener("click", () => {
+              const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
+              this.deps.openArtifact?.(live);
+            });
+            alertActions.append(btn);
+          }
+          if (coord.status === "blocked") {
+            const ansBtn = h("button", { class: "btn sm primary", type: "button" }, t("질문·권한 답하기"));
+            ansBtn.addEventListener("click", () => {
+              this.close();
+              this.deps.selectAgent(coordId);
+            });
+            alertActions.append(ansBtn);
+          }
+          this.coordAlertEl = h("div", { class: "proj-alert" }, icon("info"), h("span", {}, alertMsg), alertActions);
+        } else {
+          this.coordAlertEl = undefined;
+        }
+
+        const tile = brandTile(coord.vendor, 28, false, coord);
+        const statusBadge = h("span", { class: "proj-status" }, STATUS_LABEL[coord.status]);
+        statusBadge.style.setProperty("--c", STATUS_VAR[coord.status]);
+        const metaParts = [
+          coord.workspaceLabel,
+          coord.model ? shortModelLabel(coord.vendor, coord.model) : brandFor(coord.vendor).name,
+          coord.branch,
+          age,
+        ].filter(Boolean);
+
+        const infoChildren: HTMLElement[] = [
+          h("div", { class: "proj-person-head" }, tile, h("b", { class: "proj-person-name" }, coord.title), statusBadge),
           h("div", { class: "proj-sub" }, metaParts.join(" · ")),
-          !this.coordReplyExpanded && preview ? h("p", { class: "proj-preview" }, preview) : null,
-          this.coordReplyExpanded && coord.lastReply ? h("div", { class: "prose proj-reply-full" }, prose(coord.lastReply)) : null,
-          replyControls,
-        ),
-      );
+        ];
+        if (!this.coordReplyExpanded && preview) {
+          infoChildren.push(h("p", { class: "proj-preview" }, preview));
+        }
+        if (this.coordReplyExpanded && coord.lastReply) {
+          let proseEl: HTMLElement;
+          if (this.coordProseCache?.key === replyKey) {
+            proseEl = this.coordProseCache.el;
+          } else {
+            proseEl = h("div", { class: "prose proj-reply-full" }, prose(coord.lastReply));
+            this.coordProseCache = { key: replyKey, el: proseEl };
+          }
+          infoChildren.push(proseEl);
+        }
+        if (hasFullReply) {
+          const toggle = h("button", { class: "btn sm ghost", type: "button" }, this.coordReplyExpanded ? t("응답 접기") : t("응답 전문 펼치기"));
+          toggle.addEventListener("click", () => {
+            this.coordReplyExpanded = !this.coordReplyExpanded;
+            this.refreshOverview();
+          });
+          const big = this.deps.openReply
+            ? (() => {
+                const btn = h("button", { class: "btn sm ghost", type: "button" }, t("큰 창에서 읽기"));
+                btn.addEventListener("click", () => {
+                  const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
+                  this.deps.openReply?.(live);
+                });
+                return btn;
+              })()
+            : null;
+          infoChildren.push(h("div", { class: "proj-reply-bar" }, toggle, big));
+        }
+        this.coordInfoEl ??= h("div", { class: "proj-coord-info" });
+        syncChildren(this.coordInfoEl, infoChildren);
+      }
 
       if (control && coord.paneId) {
-        const fileInput = h("input", { type: "file", multiple: "", hidden: "" });
-        const attachBtn = h("button", { class: "btn icon sm", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
-        attachBtn.addEventListener("click", () => fileInput.click());
-        fileInput.addEventListener("change", () => {
-          if (fileInput.files && this.addPendingFiles(fileInput.files)) {
-            this.overviewSig = "";
-            this.renderOverviewLive(project, snap);
+        const filesSig = this.pendingFiles.map((f) => `${f.name}\0${f.size}\0${f.url ?? ""}`).join("\x01");
+        if (filesSig !== this.coordFilesSig) {
+          this.coordFilesSig = filesSig;
+          if (this.pendingFiles.length > 0) {
+            this.coordFilesEl = h(
+              "div",
+              { class: "proj-files" },
+              ...this.pendingFiles.map((item, idx) => {
+                const del = h("button", { class: "btn icon sm", type: "button", title: t("제거"), "aria-label": t("제거") }, icon("close"));
+                del.addEventListener("click", () => {
+                  const removed = this.pendingFiles.splice(idx, 1)[0];
+                  if (removed?.url) URL.revokeObjectURL(removed.url);
+                  this.refreshOverview();
+                });
+                return h(
+                  "span",
+                  { class: "proj-file-chip" },
+                  item.url ? h("img", { src: item.url, alt: item.name, class: "proj-file-thumb" }) : icon("file"),
+                  h("span", {}, `${item.name} (${fileSize(item.size)})`),
+                  del,
+                );
+              }),
+            );
+          } else {
+            this.coordFilesEl = undefined;
           }
-          fileInput.value = "";
-        });
-
-        const input = h("textarea", {
-          class: "proj-compose-in",
-          rows: "2",
-          placeholder: touchFirst.matches
-            ? t("반장에게 조언을 구하거나 목표를 지시하세요…")
-            : t("반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)"),
-        });
-        input.value = savedDraft;
-        const sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
-        const doSend = async () => {
-          const text = input.value.trim();
-          if ((!text && this.pendingFiles.length === 0) || !coord.paneId || sendBtn.disabled) return;
-          sendBtn.disabled = true;
-          try {
-            const uploadedIds: string[] = [];
-            for (const item of this.pendingFiles) {
-              const savedId = await uploadFile(coord.paneId, item.file, item.name);
-              uploadedIds.push(savedId);
-            }
-            await post("/api/prompt", { paneId: coord.paneId, text, ...(uploadedIds.length > 0 ? { files: uploadedIds } : {}) });
-            input.value = "";
-            growCompose(input);
-            if (this.pendingFiles.length > 0) {
-              this.clearPendingFiles();
-              this.overviewSig = "";
-              this.renderOverviewLive(project, snap);
-            }
-            this.deps.toast(t("반장에게 보냈습니다"), coord.title, "var(--accent)");
-          } catch (e) {
-            this.deps.toast(t("지시를 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
-          } finally {
-            sendBtn.disabled = false;
-          }
-        };
-        sendBtn.addEventListener("click", () => void doSend());
-        input.addEventListener("input", () => growCompose(input));
-        input.addEventListener("paste", (e) => {
-          const files = [...(e.clipboardData?.files ?? [])];
-          if (files.length === 0) return;
-          e.preventDefault();
-          if (this.addPendingFiles(files)) {
-            this.overviewSig = "";
-            this.renderOverviewLive(project, snap);
-          }
-        });
-        input.addEventListener("dragover", (e) => {
-          if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
-        });
-        input.addEventListener("drop", (e) => {
-          const files = [...(e.dataTransfer?.files ?? [])];
-          if (files.length === 0) return;
-          e.preventDefault();
-          if (this.addPendingFiles(files)) {
-            this.overviewSig = "";
-            this.renderOverviewLive(project, snap);
-          }
-        });
-        input.addEventListener("keydown", (e) => {
-          if (e.isComposing) return;
-          if (e.key === "Enter" && !e.shiftKey && !touchFirst.matches) {
-            e.preventDefault();
-            void doSend();
-          }
-        });
-        this.composePaneId = coord.id;
-        this.composeInput = input;
-        this.composeSendBtn = sendBtn;
-
-        if (this.pendingFiles.length > 0) {
-          const strip = h(
-            "div",
-            { class: "proj-files" },
-            ...this.pendingFiles.map((item, idx) => {
-              const del = h("button", { class: "btn icon sm", type: "button", title: t("제거"), "aria-label": t("제거") }, icon("close"));
-              del.addEventListener("click", () => {
-                const removed = this.pendingFiles.splice(idx, 1)[0];
-                if (removed?.url) URL.revokeObjectURL(removed.url);
-                this.overviewSig = "";
-                this.renderOverviewLive(project, snap);
-              });
-              return h(
-                "span",
-                { class: "proj-file-chip" },
-                item.url ? h("img", { src: item.url, alt: item.name, class: "proj-file-thumb" }) : icon("file"),
-                h("span", {}, `${item.name} (${fileSize(item.size)})`),
-                del,
-              );
-            }),
-          );
-          section.append(strip);
         }
-        section.append(h("div", { class: "proj-compose" }, fileInput, attachBtn, input, sendBtn));
+
+        const nextComposeKey = `${project.id}\0${coord.paneId}\0${control ? 1 : 0}`;
+        if (nextComposeKey !== this.composeKey || !this.coordComposeEl) {
+          this.composeKey = nextComposeKey;
+          const fileInput = h("input", { type: "file", multiple: "", hidden: "" });
+          const attachBtn = h("button", { class: "btn icon sm", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
+          attachBtn.addEventListener("click", () => fileInput.click());
+          fileInput.addEventListener("change", () => {
+            if (fileInput.files && this.addPendingFiles(fileInput.files)) this.refreshOverview();
+            fileInput.value = "";
+          });
+
+          const input = h("textarea", {
+            class: "proj-compose-in",
+            rows: "2",
+            placeholder: touchFirst.matches
+              ? t("반장에게 조언을 구하거나 목표를 지시하세요…")
+              : t("반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)"),
+          });
+          growCompose(input);
+          const sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
+          const doSend = async () => {
+            const text = input.value.trim();
+            const curProject = this.currentProject();
+            const curSnap = this.deps.snapshot();
+            const curCoord = curProject?.coordinatorPaneId
+              ? curSnap?.agents.find((a) => a.id === curProject.coordinatorPaneId)
+              : undefined;
+            const targetPaneId = curCoord?.paneId ?? curProject?.coordinatorPaneId;
+            if ((!text && this.pendingFiles.length === 0) || !targetPaneId || sendBtn.disabled) return;
+            sendBtn.disabled = true;
+            try {
+              const uploadedIds: string[] = [];
+              for (const item of this.pendingFiles) {
+                const savedId = await uploadFile(targetPaneId, item.file, item.name);
+                uploadedIds.push(savedId);
+              }
+              await post("/api/prompt", { paneId: targetPaneId, text, ...(uploadedIds.length > 0 ? { files: uploadedIds } : {}) });
+              input.value = "";
+              fitCompose(input);
+              if (this.pendingFiles.length > 0) {
+                this.clearPendingFiles();
+                this.refreshOverview();
+              }
+              this.deps.toast(t("반장에게 보냈습니다"), curCoord?.title ?? targetPaneId, "var(--accent)");
+            } catch (e) {
+              this.deps.toast(t("지시를 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
+            } finally {
+              sendBtn.disabled = false;
+            }
+          };
+          sendBtn.addEventListener("click", () => void doSend());
+          input.addEventListener("paste", (e) => {
+            const files = [...(e.clipboardData?.files ?? [])];
+            if (files.length === 0) return;
+            e.preventDefault();
+            if (this.addPendingFiles(files)) this.refreshOverview();
+          });
+          input.addEventListener("dragover", (e) => {
+            if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+          });
+          input.addEventListener("drop", (e) => {
+            const files = [...(e.dataTransfer?.files ?? [])];
+            if (files.length === 0) return;
+            e.preventDefault();
+            if (this.addPendingFiles(files)) this.refreshOverview();
+          });
+          input.addEventListener("keydown", (e) => {
+            if (e.isComposing) return;
+            if (e.key === "Enter" && !e.shiftKey && !touchFirst.matches) {
+              e.preventDefault();
+              void doSend();
+            }
+          });
+          this.composePaneId = coord.id;
+          this.composeInput = input;
+          this.composeSendBtn = sendBtn;
+          this.coordComposeEl = h("div", { class: "proj-compose" }, fileInput, attachBtn, input, sendBtn);
+        }
+      } else {
+        this.coordFilesSig = "";
+        this.coordFilesEl = undefined;
+        this.composeKey = "";
+        this.coordComposeEl = undefined;
+        this.composePaneId = undefined;
+        this.composeInput = undefined;
+        this.composeSendBtn = undefined;
       }
-    } else {
-      const offlineNote = project.coordinatorPaneId
+
+      const coordChildren: HTMLElement[] = [this.coordHeadEl];
+      if (this.coordAlertEl) coordChildren.push(this.coordAlertEl);
+      if (this.coordInfoEl) coordChildren.push(this.coordInfoEl);
+      if (this.coordFilesEl) coordChildren.push(this.coordFilesEl);
+      if (this.coordComposeEl) coordChildren.push(this.coordComposeEl);
+      syncChildren(slot, coordChildren);
+      return;
+    }
+
+    this.coordAlertEl = undefined;
+    this.coordInfoEl = undefined;
+    this.coordProseCache = undefined;
+    this.coordFilesSig = "";
+    this.coordFilesEl = undefined;
+    this.composeKey = "";
+    this.coordComposeEl = undefined;
+    this.composePaneId = undefined;
+    this.composeInput = undefined;
+    this.composeSendBtn = undefined;
+
+    const candidates = control ? snap.agents.filter((a) => Boolean(a.paneId)) : [];
+    const promoteSig = candidates.map((a) => `${a.paneId}\0${a.title}\0${a.workspaceLabel}\0${a.vendor}`).join("\x01");
+    const offlineSig = `offline\0${project.id}\0${project.coordinatorPaneId ?? ""}\0${control ? 1 : 0}\0${promoteSig}`;
+    if (offlineSig !== this.coordInfoSig || !this.coordOfflineEl) {
+      this.coordInfoSig = offlineSig;
+      this.coordOfflineEl = project.coordinatorPaneId
         ? h("p", { class: "proj-hint" }, t("지정된 반장({pane})이 현재 실행 중이 아닙니다. 아래에서 다른 주민을 반장으로 세우거나 새 반장을 띄워 주세요.", { pane: project.coordinatorPaneId }))
         : h("p", { class: "proj-hint" }, t("아직 반장이 없습니다. 이미 있는 주민을 반장으로 세우거나 새 반장을 띄우면, 한 창에서 조언과 병렬 지시를 주고받을 수 있습니다."));
-      section.append(offlineNote);
-
-      if (control) {
-        // 기존 세션 즉시 승격 폼
-        const candidates = snap.agents.filter((a) => Boolean(a.paneId));
-        if (candidates.length > 0) {
-          const sel = h("select", { class: "proj-inline-select" });
-          for (const a of candidates) {
-            sel.append(h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`));
-          }
-          const briefCheck = h("input", { type: "checkbox" });
-          briefCheck.checked = true;
-          const promoteBtn = h("button", { class: "btn", type: "button" }, t("반장으로 세우기"));
-          promoteBtn.addEventListener("click", () => {
-            if (!sel.value) return;
-            void this.assignCoordinator(project.id, sel.value, briefCheck.checked);
-          });
-          section.append(
-            h(
-              "div",
-              { class: "proj-promote-row" },
-              sel,
-              h("label", { class: "check inline" }, briefCheck, h("span", {}, t("안내 보내기"))),
-              promoteBtn,
-            ),
-          );
+      if (control && candidates.length > 0) {
+        const sel = h("select", { class: "proj-inline-select" });
+        for (const a of candidates) {
+          sel.append(h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`));
         }
-        if (this.subMode === "spawn-coord") {
-          section.append(this.buildSpawnForm(project, true));
-        }
+        const briefCheck = h("input", { type: "checkbox" });
+        briefCheck.checked = true;
+        const promoteBtn = h("button", { class: "btn", type: "button" }, t("반장으로 세우기"));
+        promoteBtn.addEventListener("click", () => {
+          if (!sel.value) return;
+          void this.assignCoordinator(project.id, sel.value, briefCheck.checked);
+        });
+        this.coordPromoteEl = h(
+          "div",
+          { class: "proj-promote-row" },
+          sel,
+          h("label", { class: "check inline" }, briefCheck, h("span", {}, t("안내 보내기"))),
+          promoteBtn,
+        );
+      } else {
+        this.coordPromoteEl = undefined;
       }
     }
 
-    return section;
+    const coordChildren: HTMLElement[] = [this.coordHeadEl, this.coordOfflineEl];
+    if (this.coordPromoteEl) coordChildren.push(this.coordPromoteEl);
+    if (control && this.subMode === "spawn-coord" && this.subFormEl) coordChildren.push(this.subFormEl);
+    syncChildren(slot, coordChildren);
   }
 
-  private buildWorkersSection(
+  private updateWorkersSlot(
     project: ProjectSummary,
     byId: ReadonlyMap<string, AgentView>,
     snap: WorldSnapshot,
     control: boolean,
-  ): HTMLElement {
-    const section = h("section", { class: "proj-card proj-workers" });
-    const offlineCount = project.members.filter((m) => !byId.has(m.paneId)).length;
+  ): void {
+    const slot = this.workersSlot;
+    if (!slot) return;
 
-    const actions = h("div", { class: "proj-actions" });
-    if (control) {
-      const attachBtn = h("button", { class: "btn sm", type: "button", title: t("기존 주민을 이 마을에 합류시킵니다") }, icon("plus"), h("span", {}, t("합류")));
-      attachBtn.addEventListener("click", () => {
-        this.subMode = this.subMode === "attach" ? null : "attach";
-        this.overviewSig = "";
-        this.renderOverviewLive(project, snap);
-      });
-      const spawnBtn = h("button", { class: "btn sm primary", type: "button", title: t("이 마을에 새 주민을 띄웁니다") }, icon("plus"), h("span", {}, t("새 주민")));
-      spawnBtn.addEventListener("click", () => {
-        this.subMode = this.subMode === "spawn-worker" ? null : "spawn-worker";
-        this.overviewSig = "";
-        this.renderOverviewLive(project, snap);
-      });
-      actions.append(attachBtn, spawnBtn);
-      if (offlineCount > 0) {
-        const pruneBtn = h("button", { class: "btn sm ghost", type: "button" }, t("종료된 주민 정리 ({n})", { n: offlineCount }));
-        pruneBtn.addEventListener("click", () => void this.pruneOffline(project.id));
-        actions.append(pruneBtn);
-      }
+    let offlineCount = 0;
+    for (let i = 0; i < project.members.length; i += 1) {
+      if (!byId.has(project.members[i]!.paneId)) offlineCount += 1;
     }
 
-    section.append(
-      h(
+    const headSig = `${project.id}\0${project.members.length}\0${offlineCount}\0${control ? 1 : 0}`;
+    if (headSig !== this.workersHeadSig || !this.workersHeadEl) {
+      this.workersHeadSig = headSig;
+      const actions = h("div", { class: "proj-actions" });
+      if (control) {
+        const attachBtn = h("button", { class: "btn sm", type: "button", title: t("기존 주민을 이 마을에 합류시킵니다") }, icon("plus"), h("span", {}, t("합류")));
+        attachBtn.addEventListener("click", () => {
+          this.subMode = this.subMode === "attach" ? null : "attach";
+          this.refreshOverview();
+        });
+        const spawnBtn = h("button", { class: "btn sm primary", type: "button", title: t("이 마을에 새 주민을 띄웁니다") }, icon("plus"), h("span", {}, t("새 주민")));
+        spawnBtn.addEventListener("click", () => {
+          this.subMode = this.subMode === "spawn-worker" ? null : "spawn-worker";
+          this.refreshOverview();
+        });
+        actions.append(attachBtn, spawnBtn);
+        if (offlineCount > 0) {
+          const pruneBtn = h("button", { class: "btn sm ghost", type: "button" }, t("종료된 주민 정리 ({n})", { n: offlineCount }));
+          pruneBtn.addEventListener("click", () => void this.pruneOffline(project.id));
+          actions.append(pruneBtn);
+        }
+      }
+      this.workersHeadEl = h(
         "div",
         { class: "proj-sec-head" },
         h("h4", {}, icon("people"), h("span", {}, t("마을 주민 ({n})", { n: project.members.length }))),
         actions,
-      ),
-    );
+      );
+    }
 
-    if (control && this.subMode === "attach") {
-      section.append(this.buildAttachForm(project, snap));
-    } else if (control && this.subMode === "spawn-worker") {
-      section.append(this.buildSpawnForm(project, false));
+    const workerChildren: HTMLElement[] = [this.workersHeadEl];
+    if (control && (this.subMode === "attach" || this.subMode === "spawn-worker") && this.subFormEl) {
+      workerChildren.push(this.subFormEl);
     }
 
     if (project.members.length === 0) {
-      section.append(
-        h("p", { class: "proj-hint" }, t("아직 합류한 주민이 없습니다. 이미 열려 있는 집의 주민을 합류시키거나 새 주민을 추가해 보세요.")),
-      );
-      return section;
+      this.workerRows.clear();
+      this.workerOrder = [];
+      this.workersListEl = undefined;
+      this.workersEmptyEl ??= h("p", { class: "proj-hint" }, t("아직 합류한 주민이 없습니다. 이미 열려 있는 집의 주민을 합류시키거나 새 주민을 추가해 보세요."));
+      workerChildren.push(this.workersEmptyEl);
+      syncChildren(slot, workerChildren);
+      return;
     }
+
+    this.workersEmptyEl = undefined;
+    this.workersListEl ??= h("div", { class: "proj-worker-list" });
 
     const sorted = [...project.members].sort((a, b) => {
       const sa = byId.get(a.paneId)?.status ?? "offline";
@@ -1058,133 +1241,199 @@ export class ProjectsModal {
       return WORKER_STATUS_RANK[sa] - WORKER_STATUS_RANK[sb] || a.joinedAt - b.joinedAt;
     });
 
-    const list = h("div", { class: "proj-worker-list" });
     const otherProjects = (snap.projects ?? []).filter((p) => p.id !== project.id);
+    const otherProjectsSig = otherProjects.map((p) => `${p.id}\0${p.name}`).join("\x01");
+    const aliveIds = new Set<string>();
+    const desiredRows: HTMLElement[] = [];
+    const nextOrder: string[] = [];
+    let rowsMutated = false;
 
     for (const member of sorted) {
+      aliveIds.add(member.paneId);
+      nextOrder.push(member.paneId);
       const agent = byId.get(member.paneId);
       const status: AgentStatus | "offline" = agent?.status ?? "offline";
-      const row = h("div", { class: `proj-worker ${status === "offline" ? "offline" : ""}` });
-
-      const statusBadge = h("span", { class: "proj-status" }, status === "offline" ? t("종료됨") : STATUS_LABEL[status]);
-      statusBadge.style.setProperty("--c", status === "offline" ? "var(--idle)" : STATUS_VAR[status]);
-
-      const tile = agent ? brandTile(agent.vendor, 20, false, agent) : h("span", { class: "proj-offline-dot" });
-      const titleLine = h(
-        "div",
-        { class: "proj-person-head" },
-        tile,
-        h(
-          "div",
-          { class: "proj-worker-title" },
-          h("b", {}, agent?.title ?? member.paneId),
-          member.role ? h("span", { class: "proj-role" }, member.role) : null,
-        ),
-        statusBadge,
-      );
-
-      const metaParts = agent
-        ? [
-            agent.workspaceLabel,
-            agent.branch,
-            agent.model ? shortModelLabel(agent.vendor, agent.model) : brandFor(agent.vendor).name,
-            statusAge(agent),
-          ].filter(Boolean)
-        : [t("현재 실행 중이 아닌 주민")];
+      const hasRepo = agent ? inRepo(agent, snap) : false;
+      const managing = control && this.editingMemberPane === member.paneId;
       const doing =
         agent && (agent.status === "working" || agent.status === "blocked")
-          ? bubbleText(agent)
-          : agent?.lastReply?.replace(/\s+/g, " ").trim().slice(0, 140);
+          ? bubbleText(agent) ?? ""
+          : agent?.lastReply?.replace(/\s+/g, " ").trim().slice(0, 140) ?? "";
+      const age = agent ? statusAge(agent) : "";
+      const look = agent ? tileLook(agent) : "";
+      const rowSig = [
+        project.id,
+        member.paneId,
+        member.role ?? "",
+        status,
+        agent?.title ?? "",
+        agent?.vendor ?? "",
+        look,
+        agent?.workspaceLabel ?? "",
+        agent?.branch ?? "",
+        agent?.model ?? "",
+        age,
+        doing,
+        hasRepo ? "1" : "0",
+        control ? "1" : "0",
+        managing ? "1" : "0",
+        managing ? otherProjectsSig : "",
+        agent?.paneId ?? "",
+      ].join("\0");
 
-      const rowBtns = h("div", { class: "proj-worker-btns" });
-      if (agent) {
-        const openBtn = h("button", { class: "btn sm", type: "button" }, t("열기"));
-        openBtn.addEventListener("click", () => {
+      const cached = this.workerRows.get(member.paneId);
+      if (cached && cached.sig === rowSig) {
+        desiredRows.push(cached.el);
+      } else {
+        const el = this.buildWorkerRow(project, member, agent, hasRepo, doing, age, control, managing, otherProjects);
+        this.workerRows.set(member.paneId, { sig: rowSig, el });
+        desiredRows.push(el);
+        rowsMutated = true;
+      }
+    }
+
+    for (const id of this.workerRows.keys()) {
+      if (!aliveIds.has(id)) {
+        this.workerRows.delete(id);
+        rowsMutated = true;
+      }
+    }
+
+    const sameOrder =
+      !rowsMutated &&
+      nextOrder.length === this.workerOrder.length &&
+      nextOrder.every((id, i) => id === this.workerOrder[i]);
+    if (!sameOrder) {
+      this.workerOrder = nextOrder;
+      syncChildren(this.workersListEl, desiredRows);
+    }
+
+    workerChildren.push(this.workersListEl);
+    syncChildren(slot, workerChildren);
+  }
+
+  private buildWorkerRow(
+    project: ProjectSummary,
+    member: ProjectSummary["members"][number],
+    agent: AgentView | undefined,
+    hasRepo: boolean,
+    doing: string,
+    age: string,
+    control: boolean,
+    managing: boolean,
+    otherProjects: readonly ProjectSummary[],
+  ): HTMLElement {
+    const status: AgentStatus | "offline" = agent?.status ?? "offline";
+    const row = h("div", { class: `proj-worker ${status === "offline" ? "offline" : ""}` });
+
+    const statusBadge = h("span", { class: "proj-status" }, status === "offline" ? t("종료됨") : STATUS_LABEL[status]);
+    statusBadge.style.setProperty("--c", status === "offline" ? "var(--idle)" : STATUS_VAR[status]);
+
+    const tile = agent ? brandTile(agent.vendor, 20, false, agent) : h("span", { class: "proj-offline-dot" });
+    const titleLine = h(
+      "div",
+      { class: "proj-person-head" },
+      tile,
+      h(
+        "div",
+        { class: "proj-worker-title" },
+        h("b", {}, agent?.title ?? member.paneId),
+        member.role ? h("span", { class: "proj-role" }, member.role) : null,
+      ),
+      statusBadge,
+    );
+
+    const metaParts = agent
+      ? [
+          agent.workspaceLabel,
+          agent.branch,
+          agent.model ? shortModelLabel(agent.vendor, agent.model) : brandFor(agent.vendor).name,
+          age,
+        ].filter(Boolean)
+      : [t("현재 실행 중이 아닌 주민")];
+
+    const rowBtns = h("div", { class: "proj-worker-btns" });
+    if (agent) {
+      const agentId = agent.id;
+      const openBtn = h("button", { class: "btn sm", type: "button" }, t("열기"));
+      openBtn.addEventListener("click", () => {
+        this.close();
+        this.deps.selectAgent(agentId);
+      });
+      rowBtns.append(openBtn);
+
+      if (hasRepo) {
+        const diffBtn = h("button", { class: "btn sm", type: "button", title: t("변경 읽기 (G)") }, t("변경"));
+        diffBtn.addEventListener("click", () => {
+          const live = this.deps.snapshot()?.agents.find((a) => a.id === agentId) ?? agent;
           this.close();
-          this.deps.selectAgent(agent.id);
+          this.deps.openDiff(live);
         });
-        rowBtns.append(openBtn);
-
-        if (inRepo(agent, snap)) {
-          const diffBtn = h("button", { class: "btn sm", type: "button", title: t("변경 읽기 (G)") }, t("변경"));
-          diffBtn.addEventListener("click", () => {
-            this.close();
-            this.deps.openDiff(agent);
-          });
-          rowBtns.append(diffBtn);
-        }
+        rowBtns.append(diffBtn);
       }
+    }
 
-      const managing = control && this.editingMemberPane === member.paneId;
-      if (control) {
-        const editBtn = h(
-          "button",
-          { class: "btn sm ghost", type: "button", "aria-expanded": String(managing) },
-          managing ? t("닫기") : t("관리"),
-        );
-        editBtn.addEventListener("click", () => {
-          this.editingMemberPane = managing ? null : member.paneId;
-          this.overviewSig = "";
-          this.renderOverviewLive(project, snap);
-        });
-        rowBtns.append(editBtn);
+    if (control) {
+      const editBtn = h(
+        "button",
+        { class: "btn sm ghost", type: "button", "aria-expanded": String(managing) },
+        managing ? t("닫기") : t("관리"),
+      );
+      editBtn.addEventListener("click", () => {
+        this.editingMemberPane = managing ? null : member.paneId;
+        this.refreshOverview();
+      });
+      rowBtns.append(editBtn);
+    }
+
+    row.append(
+      h(
+        "div",
+        { class: "proj-worker-main" },
+        h("div", { class: "proj-worker-info" }, titleLine, h("div", { class: "proj-sub" }, metaParts.join(" · ")), doing ? h("div", { class: "proj-doing" }, doing) : null),
+        rowBtns,
+      ),
+    );
+
+    // 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기)
+    if (managing) {
+      const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 리뷰어)") });
+      roleInput.value = member.role ?? "";
+      const moveSelect = otherProjects.length > 0 ? h("select", {}) : null;
+      if (moveSelect) {
+        moveSelect.append(h("option", { value: "" }, t("현재 마을 유지")));
+        for (const p of otherProjects) moveSelect.append(h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name })));
       }
-
+      const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
+      saveBtn.addEventListener("click", () =>
+        void this.updateMember(project.id, member.paneId, roleInput.value, moveSelect?.value || undefined),
+      );
+      const briefBtn = agent?.paneId
+        ? h("button", { class: "btn sm", type: "button", title: t("마을 규칙과 수첩 내용을 이 주민에게 1회 보냅니다") }, t("규칙·수첩 전달"))
+        : null;
+      briefBtn?.addEventListener("click", () => {
+        if (agent?.paneId) void this.sendBrief(project.id, agent.paneId, agent.title);
+      });
+      const promoteBtn = agent?.paneId ? h("button", { class: "btn sm", type: "button" }, t("반장으로 세우기")) : null;
+      promoteBtn?.addEventListener("click", () => void this.assignCoordinator(project.id, member.paneId, true));
+      const removeBtn = h("button", { class: "btn sm ghost", type: "button", title: t("주민은 끄지 않고 마을 목록에서만 뺍니다") }, t("마을에서 빼기"));
+      removeBtn.addEventListener("click", () => void this.removeMember(project.id, member.paneId));
       row.append(
         h(
           "div",
-          { class: "proj-worker-main" },
-          h("div", { class: "proj-worker-info" }, titleLine, h("div", { class: "proj-sub" }, metaParts.join(" · ")), doing ? h("div", { class: "proj-doing" }, doing) : null),
-          rowBtns,
+          { class: "proj-member-edit" },
+          h("div", { class: "proj-member-fields" }, roleInput, moveSelect, saveBtn),
+          h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn),
         ),
       );
-
-      // 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기)
-      if (managing) {
-        const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 리뷰어)") });
-        roleInput.value = member.role ?? "";
-        const moveSelect = otherProjects.length > 0 ? h("select", {}) : null;
-        if (moveSelect) {
-          moveSelect.append(h("option", { value: "" }, t("현재 마을 유지")));
-          for (const p of otherProjects) moveSelect.append(h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name })));
-        }
-        const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
-        saveBtn.addEventListener("click", () =>
-          void this.updateMember(project.id, member.paneId, roleInput.value, moveSelect?.value || undefined),
-        );
-        const briefBtn = agent?.paneId
-          ? h("button", { class: "btn sm", type: "button", title: t("마을 규칙과 수첩 내용을 이 주민에게 1회 보냅니다") }, t("규칙·수첩 전달"))
-          : null;
-        briefBtn?.addEventListener("click", () => {
-          if (agent?.paneId) void this.sendBrief(project.id, agent.paneId, agent.title);
-        });
-        const promoteBtn = agent?.paneId ? h("button", { class: "btn sm", type: "button" }, t("반장으로 세우기")) : null;
-        promoteBtn?.addEventListener("click", () => void this.assignCoordinator(project.id, member.paneId, true));
-        const removeBtn = h("button", { class: "btn sm ghost", type: "button", title: t("주민은 끄지 않고 마을 목록에서만 뺍니다") }, t("마을에서 빼기"));
-        removeBtn.addEventListener("click", () => void this.removeMember(project.id, member.paneId));
-        row.append(
-          h(
-            "div",
-            { class: "proj-member-edit" },
-            h("div", { class: "proj-member-fields" }, roleInput, moveSelect, saveBtn),
-            h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn),
-          ),
-        );
-      }
-
-      list.append(row);
     }
 
-    section.append(list);
-    return section;
+    return row;
   }
 
   // ── 기존 세션 일괄 편입 폼 ─────────────────────────────────────────────────────────────────────
 
-  private buildAttachForm(project: ProjectSummary, snap: WorldSnapshot): HTMLElement {
-    const memberIds = new Set(project.members.map((m) => m.paneId));
-    const candidates = snap.agents.filter((a) => Boolean(a.paneId) && a.id !== project.coordinatorPaneId && !memberIds.has(a.id));
-
+  private buildAttachForm(project: ProjectSummary, candidates: readonly AgentView[]): HTMLElement {
     if (candidates.length === 0) {
       return h("div", { class: "proj-subpanel" }, h("p", { class: "proj-hint" }, t("합류할 수 있는 다른 주민이 없습니다.")));
     }
@@ -1251,8 +1500,7 @@ export class ProjectsModal {
     const cancelBtn = h("button", { class: "btn sm", type: "button" }, t("닫기"));
     cancelBtn.addEventListener("click", () => {
       this.subMode = null;
-      this.overviewSig = "";
-      this.renderOverviewLive(project, snap);
+      this.refreshOverview();
     });
 
     submitBtn.addEventListener("click", async () => {
@@ -1270,7 +1518,7 @@ export class ProjectsModal {
       try {
         await post("/api/projects/members/add", { id: project.id, members, sendBrief: briefCheck.checked });
         this.subMode = null;
-        this.overviewSig = "";
+        this.refreshOverview();
         this.deps.toast(t("마을에 합류했습니다"), t("주민 {n}명이 마을에 합류했습니다.", { n: members.length }), "var(--accent)");
       } catch (e) {
         this.deps.toast(t("합류시키지 못했습니다"), (e as Error).message, "var(--blocked)");
@@ -1346,9 +1594,7 @@ export class ProjectsModal {
     const cancelBtn = h("button", { class: "btn sm", type: "button" }, t("닫기"));
     cancelBtn.addEventListener("click", () => {
       this.subMode = null;
-      this.overviewSig = "";
-      const snap = this.deps.snapshot();
-      if (snap) this.renderOverviewLive(project, snap);
+      this.refreshOverview();
     });
 
     const form = h(
@@ -1396,7 +1642,7 @@ export class ProjectsModal {
           sendBrief: true,
         });
         this.subMode = null;
-        this.overviewSig = "";
+        this.refreshOverview();
         const label = res.spawned?.name ?? (asCoordinator ? t("반장") : t("주민"));
         if (res.briefError) {
           this.deps.toast(t("{name} 을 띄웠습니다 (안내 미전송)", { name: label }), res.briefError, "var(--working)");
@@ -1558,7 +1804,10 @@ export class ProjectsModal {
     renderRepos();
 
     const settingsCombo = dirCombo({ required: false, placeholder: "~/dev/…" });
-    if (this.dlg) settingsCombo.attach(this.dlg);
+    if (this.dlg && control) {
+      settingsCombo.attach(this.dlg);
+      this.activeCombos.push(settingsCombo);
+    }
     const pathInput = settingsCombo.input;
     const labelInput = h("input", { type: "text", class: "proj-alias-in", maxlength: "40", placeholder: t("별칭 (선택)") });
     const addBtn = h("button", { class: "btn", type: "button" }, icon("plus"), h("span", {}, t("추가")));
@@ -1717,7 +1966,7 @@ export class ProjectsModal {
     try {
       const res = await post<{ briefed?: boolean; briefError?: string }>("/api/projects/coordinator", { id: projectId, paneId, sendBrief });
       this.editingMemberPane = null;
-      this.overviewSig = "";
+      this.refreshOverview();
       if (paneId === null) {
         this.deps.toast(t("반장 지정을 해제했습니다"), "", "var(--idle)");
       } else if (res.briefError) {
@@ -1734,7 +1983,7 @@ export class ProjectsModal {
     try {
       await post("/api/projects/members/update", { id: projectId, paneId, role, ...(moveToProjectId ? { moveToProjectId } : {}) });
       this.editingMemberPane = null;
-      this.overviewSig = "";
+      this.refreshOverview();
       this.deps.toast(t("주민 정보를 수정했습니다"), role || t("저장됨"), "var(--accent)");
     } catch (e) {
       this.deps.toast(t("주민 정보를 수정하지 못했습니다"), (e as Error).message, "var(--blocked)");
@@ -1745,7 +1994,7 @@ export class ProjectsModal {
     try {
       await post("/api/projects/members/remove", { id: projectId, paneId });
       this.editingMemberPane = null;
-      this.overviewSig = "";
+      this.refreshOverview();
       this.deps.toast(t("마을에서 뺐습니다"), t("실제 주민은 그대로 유지됩니다."), "var(--idle)");
     } catch (e) {
       this.deps.toast(t("빼지 못했습니다"), (e as Error).message, "var(--blocked)");
@@ -1765,7 +2014,7 @@ export class ProjectsModal {
   private async pruneOffline(projectId: string): Promise<void> {
     try {
       const res = await post<{ removed?: number }>("/api/projects/members/prune", { id: projectId });
-      this.overviewSig = "";
+      this.refreshOverview();
       this.deps.toast(t("종료된 주민을 정리했습니다"), t("{n}건 정리", { n: res.removed ?? 0 }), "var(--idle)");
     } catch (e) {
       this.deps.toast(t("정리하지 못했습니다"), (e as Error).message, "var(--blocked)");

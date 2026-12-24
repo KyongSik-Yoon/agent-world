@@ -31,6 +31,8 @@ const BRIEF_INLINE_MEMORY = 4_000;
 const REPORT_BATCH_MS = 3_000;
 /** 코디네이터 스폰 시 새 에이전트가 스냅샷에 올라오길 기다리는 시간(ms). */
 const SPAWN_READY_MS = 25_000;
+/** 코디네이터 스폰 시 경량 `world.has("agent", paneId)` 확인 간격(ms). */
+const SPAWN_POLL_MS = 600;
 
 export class ProjectError extends Error {
   readonly text: Text;
@@ -707,14 +709,31 @@ interface PendingReportItem {
   summary: string;
 }
 
+interface WatchedWorkerTarget {
+  projectId: string;
+  coordinatorPaneId: string;
+  role?: string;
+}
+
+function findAgentById(agents: readonly AgentView[], id: string): AgentView | undefined {
+  for (let i = 0; i < agents.length; i += 1) {
+    if (agents[i]!.id === id) return agents[i];
+  }
+  return undefined;
+}
+
 /**
  * 프로젝트 소속 워커가 working → done / blocked 로 바뀔 때 코디네이터에게 3초 배치로 자동 보고한다.
- * autoReport 가 켜진 프로젝트가 없으면 O(1) 으로 빠져나가 CPU 부담이 없다.
+ * autoReport 가 켜진 프로젝트가 없으면 O(1) 무할당으로 즉시 반환하고,
+ * 켜져 있어도 `store.list()` 불변 참조가 바뀔 때만 감시 인덱스를 갱신해 매 틱 할당을 없앤다.
  */
 export class ProjectReporter {
   private readonly prevStatus = new Map<string, AgentStatus>();
   private readonly queued = new Map<string, Map<string, PendingReportItem>>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly workerTargets = new Map<string, WatchedWorkerTarget[]>();
+  private readonly seenWorkers = new Set<string>();
+  private cachedProjectsRef: readonly ProjectSummary[] | undefined;
   private primed = false;
   private latestSnapshot: WorldSnapshot | undefined;
   private readonly batchMs: number;
@@ -730,50 +749,74 @@ export class ProjectReporter {
 
   private readonly ctlPath: string;
 
-  observe(snapshot: WorldSnapshot): void {
-    this.latestSnapshot = snapshot;
-    const projects = this.store.list();
-    let hasAuto = false;
+  /** `ProjectStore.list()` 불변 참조가 바뀐 틱에만 autoReport 감시 대상 워커 인덱스를 재계산한다. */
+  private syncWatchedIndex(projects: readonly ProjectSummary[]): void {
+    if (this.cachedProjectsRef === projects) return;
+    this.cachedProjectsRef = projects;
+    this.workerTargets.clear();
     for (let i = 0; i < projects.length; i += 1) {
       const p = projects[i]!;
-      if (p.autoReport && p.coordinatorPaneId && p.members.length > 0) {
-        hasAuto = true;
-        break;
-      }
-    }
-
-    const byId = new Map<string, AgentView>();
-    for (const a of snapshot.agents) byId.set(a.id, a);
-
-    if (this.primed && hasAuto) {
-      for (const project of projects) {
-        if (!project.autoReport || !project.coordinatorPaneId || project.members.length === 0) continue;
-        const coord = byId.get(project.coordinatorPaneId);
-        if (!coord || !coord.paneId) continue;
-        for (const member of project.members) {
-          const agent = byId.get(member.paneId);
-          if (!agent) continue;
-          const prev = this.prevStatus.get(agent.id);
-          if (prev !== "working") continue;
-          if (agent.status !== "done" && agent.status !== "blocked") continue;
-          if (agent.status === "done" && agent.compacted) continue;
-          const summary =
-            agent.status === "blocked"
-              ? agent.pending?.detail || agent.activity?.text || "확인 필요"
-              : (agent.lastReply ?? agent.activity?.text ?? "작업 완료").replace(/\s+/g, " ").trim().slice(0, 180);
-          this.enqueue(project.id, {
-            paneId: member.paneId,
-            title: agent.title,
-            role: member.role,
-            status: agent.status,
-            summary,
-          });
+      if (!p.autoReport || !p.coordinatorPaneId || p.members.length === 0) continue;
+      for (let j = 0; j < p.members.length; j += 1) {
+        const m = p.members[j]!;
+        let list = this.workerTargets.get(m.paneId);
+        if (!list) {
+          list = [];
+          this.workerTargets.set(m.paneId, list);
         }
+        list.push({ projectId: p.id, coordinatorPaneId: p.coordinatorPaneId, role: m.role });
+      }
+    }
+  }
+
+  observe(snapshot: WorldSnapshot): void {
+    this.syncWatchedIndex(this.store.list());
+    if (this.workerTargets.size === 0) {
+      if (this.primed) {
+        this.prevStatus.clear();
+        this.seenWorkers.clear();
+        this.primed = false;
+      }
+      this.latestSnapshot = undefined;
+      return;
+    }
+
+    this.latestSnapshot = snapshot;
+    this.seenWorkers.clear();
+    const agents = snapshot.agents;
+
+    for (let i = 0; i < agents.length; i += 1) {
+      const agent = agents[i]!;
+      const targets = this.workerTargets.get(agent.id);
+      if (!targets) continue;
+      this.seenWorkers.add(agent.id);
+      const prev = this.prevStatus.get(agent.id);
+      this.prevStatus.set(agent.id, agent.status);
+      if (!this.primed || prev !== "working") continue;
+      if (agent.status !== "done" && agent.status !== "blocked") continue;
+      if (agent.status === "done" && agent.compacted) continue;
+
+      const summary =
+        agent.status === "blocked"
+          ? agent.pending?.detail || agent.activity?.text || "확인 필요"
+          : (agent.lastReply ?? agent.activity?.text ?? "작업 완료").replace(/\s+/g, " ").trim().slice(0, 180);
+      for (let j = 0; j < targets.length; j += 1) {
+        const target = targets[j]!;
+        const coord = findAgentById(agents, target.coordinatorPaneId);
+        if (!coord || !coord.paneId) continue;
+        this.enqueue(target.projectId, {
+          paneId: agent.id,
+          title: agent.title,
+          role: target.role,
+          status: agent.status,
+          summary,
+        });
       }
     }
 
-    for (const a of snapshot.agents) this.prevStatus.set(a.id, a.status);
-    for (const id of this.prevStatus.keys()) if (!byId.has(id)) this.prevStatus.delete(id);
+    for (const id of this.prevStatus.keys()) {
+      if (!this.seenWorkers.has(id)) this.prevStatus.delete(id);
+    }
     this.primed = true;
   }
 
@@ -819,6 +862,12 @@ export class ProjectReporter {
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
     this.queued.clear();
+    this.prevStatus.clear();
+    this.seenWorkers.clear();
+    this.workerTargets.clear();
+    this.cachedProjectsRef = undefined;
+    this.primed = false;
+    this.latestSnapshot = undefined;
   }
 }
 
@@ -879,11 +928,23 @@ function isProjectAgent(project: ProjectSummary, paneId: string): boolean {
   return project.coordinatorPaneId === paneId || project.members.some((m) => m.paneId === paneId);
 }
 
-/** 방금 띄운 에이전트가 스냅샷에 나타나 지시를 받을 준비가 될 때까지 짧게 기다린다. */
-async function waitAgentReady(fresh: () => Promise<WorldSnapshot | undefined>, paneId: string): Promise<boolean> {
-  for (const until = Date.now() + SPAWN_READY_MS; Date.now() < until; await Bun.sleep(400)) {
-    const snap = await fresh();
-    if (snap?.agents.some((a) => a.paneId === paneId)) return true;
+/** 방금 띄운 에이전트가 herdr 에 나타나 지시를 받을 준비가 될 때까지 경량 has() 로 기다린 뒤 스냅샷을 1회 갱신한다. */
+async function waitAgentReady(
+  world: Pick<World, "has">,
+  fresh: () => Promise<WorldSnapshot | undefined>,
+  paneId: string,
+): Promise<boolean> {
+  for (const until = Date.now() + SPAWN_READY_MS; Date.now() < until; await Bun.sleep(SPAWN_POLL_MS)) {
+    let ready = false;
+    try {
+      ready = await world.has("agent", paneId);
+    } catch {
+      // herdr 일시 오류는 조용히 재시도한다.
+    }
+    if (ready) {
+      await fresh();
+      return true;
+    }
   }
   return false;
 }
@@ -1014,7 +1075,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
     let briefed = false;
     let briefError: string | undefined;
     if (body.sendBrief !== false) {
-      const ready = await waitAgentReady(fresh, spawned.paneId);
+      const ready = await waitAgentReady(world, fresh, spawned.paneId);
       if (ready) {
         try {
           await bridge.sendPrompt(spawned.paneId, brief);

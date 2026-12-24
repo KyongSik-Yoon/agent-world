@@ -1285,7 +1285,8 @@ export class DetailPanel {
       this.logAutoPaused = false;
       this.logDetailHeight = 0;
       this.logWindow = null;
-      this.statusCache =
+      this.projectCache =
+        this.statusCache =
         this.nowCache =
         this.factsCache =
         this.actionsCache =
@@ -1317,6 +1318,7 @@ export class DetailPanel {
       this.root.hidden = true;
       this.lastRender = null;
       this.pendingScroll = null;
+      this.projectCache = undefined;
       cancelReplyAwait(this);
       if (this.headTile) setLogoActive(this.headTile, false);
       this.headKey = "";

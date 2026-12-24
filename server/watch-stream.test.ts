@@ -323,4 +323,76 @@ describe("전체 SSE 스트림 증분 추적(FullStreamTracker · diffSnapshotRe
     expect(second.changed).toBe(true);
     expect(second.patch.workspaces?.[0]?.label).toBe("mutated");
   });
+
+  test("diffSnapshotRest 는 불변 projects 참조를 복제 없이 유지해 유휴 틱에서 O(1) 통과하고 교체 시 패치를 만든다", () => {
+    const projects: NonNullable<WorldSnapshot["projects"]> = [
+      {
+        id: "p1",
+        name: "마을 A",
+        repos: [{ path: "/tmp/repo-a", label: "a" }],
+        coordinatorPaneId: "w1:p0",
+        members: [{ paneId: "w1:p1", role: "백엔드", joinedAt: 1 }],
+        autoReport: true,
+        quietWorkerPush: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const first = diffSnapshotRest(undefined, {
+      herdr: true,
+      control: true,
+      workspaces: [],
+      tabs: [],
+      panes: [],
+      usage: [],
+      projects,
+    });
+    expect(first.changed).toBe(true);
+    expect(first.stored.projects).toBe(projects);
+
+    // 같은 불변 projects 참조로 유휴 틱 호출 → 참조 유지 + changed=false
+    const idle = diffSnapshotRest(first.stored, {
+      herdr: true,
+      control: true,
+      workspaces: [],
+      tabs: [],
+      panes: [],
+      usage: [],
+      projects,
+    });
+    expect(idle.changed).toBe(false);
+    expect(idle.patch).toEqual({});
+    expect(idle.stored.projects).toBe(projects);
+
+    // 새 불변 projects 배열로 교체 → changed=true 및 패치 생성 + 새 참조 저장
+    const nextProjects: NonNullable<WorldSnapshot["projects"]> = [
+      { ...projects[0]!, name: "마을 A (수정)", updatedAt: 2 },
+    ];
+    const updated = diffSnapshotRest(idle.stored, {
+      herdr: true,
+      control: true,
+      workspaces: [],
+      tabs: [],
+      panes: [],
+      usage: [],
+      projects: nextProjects,
+    });
+    expect(updated.changed).toBe(true);
+    expect(updated.patch.projects).toBe(nextProjects);
+    expect(updated.stored.projects).toBe(nextProjects);
+
+    // 교체 후 같은 새 참조로 재호출 → 다시 유휴 통과
+    const settled = diffSnapshotRest(updated.stored, {
+      herdr: true,
+      control: true,
+      workspaces: [],
+      tabs: [],
+      panes: [],
+      usage: [],
+      projects: nextProjects,
+    });
+    expect(settled.changed).toBe(false);
+    expect(settled.stored.projects).toBe(nextProjects);
+  });
 });

@@ -22,6 +22,13 @@ function cloneAgentForCache(agent: AgentView): AgentView {
   };
 }
 
+/** 변경 시에만 새 불변 참조를 발급하는 최상위 스냅샷 필드(캐시 보관 시 깊은 복제 생략 → 유휴 틱 O(1) 참조 비교). */
+const IMMUTABLE_REST_KEYS = new Set(["projects"]);
+
+function storeRestValue(key: string, val: unknown): unknown {
+  return IMMUTABLE_REST_KEYS.has(key) ? val : cloneValue(val);
+}
+
 /**
  * 직전 `rest`(agents·at 제외 최상위 필드)와 새 `rest`를 최상위 필드별로 비교해 달라진 필드만 패치에 담는다.
  * 이전에 값이 있던 선택 필드(`herdrError`, `session` 등)가 `undefined` 로 사라지면 `null` 로 내려
@@ -34,7 +41,12 @@ export function diffSnapshotRest(
   const prevRec = prev as unknown as Record<string, unknown> | undefined;
   const nextRec = next as unknown as Record<string, unknown>;
   if (!prevRec) {
-    return { changed: true, patch: next, stored: cloneValue(next) };
+    const stored: Record<string, unknown> = {};
+    for (const key of Object.keys(nextRec)) {
+      const val = nextRec[key];
+      if (val !== undefined) stored[key] = storeRestValue(key, val);
+    }
+    return { changed: true, patch: next, stored: stored as unknown as SnapshotRest };
   }
   const stored: Record<string, unknown> = {};
   const patch: Record<string, unknown> = {};
@@ -44,13 +56,13 @@ export function diffSnapshotRest(
     const prevVal = prevRec[key];
     const nextVal = nextRec[key];
     if (sameValue(prevVal, nextVal)) {
-      if (prevVal !== undefined) stored[key] = prevVal;
+      if (prevVal !== undefined) stored[key] = IMMUTABLE_REST_KEYS.has(key) ? nextVal : prevVal;
     } else {
       changed = true;
       if (nextVal === undefined) {
         patch[key] = null;
       } else {
-        stored[key] = cloneValue(nextVal);
+        stored[key] = storeRestValue(key, nextVal);
         patch[key] = nextVal;
       }
     }
