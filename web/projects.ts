@@ -103,7 +103,9 @@ export class ProjectsModal {
   private readonly catalogs = new Map<string, Promise<ModelCatalog | null>>();
 
   // DOM 앵커(열려 있는 동안만 유지)
+  private headTitle: HTMLElement | undefined;
   private projectSelect: HTMLSelectElement | undefined;
+  private newBtn: HTMLButtonElement | undefined;
   private tabBar: HTMLElement | undefined;
   private contentEl: HTMLElement | undefined;
   private overviewLiveEl: HTMLElement | undefined;
@@ -165,11 +167,12 @@ export class ProjectsModal {
     const closeBtn = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
     closeBtn.addEventListener("click", () => this.close());
 
+    const headTitle = h("b", {}, t("프로젝트"));
     const head = h(
       "header",
       { class: "proj-head" },
       icon("compass"),
-      h("div", { class: "proj-head-main" }, h("b", {}, t("프로젝트")), select),
+      h("div", { class: "proj-head-main" }, headTitle, select),
       newBtn,
       closeBtn,
     );
@@ -185,7 +188,9 @@ export class ProjectsModal {
     dlg.addEventListener("close", () => {
       dlg.remove();
       this.dlg = undefined;
+      this.headTitle = undefined;
       this.projectSelect = undefined;
+      this.newBtn = undefined;
       this.tabBar = undefined;
       this.contentEl = undefined;
       this.overviewLiveEl = undefined;
@@ -196,7 +201,9 @@ export class ProjectsModal {
     });
 
     this.dlg = dlg;
+    this.headTitle = headTitle;
     this.projectSelect = select;
+    this.newBtn = newBtn;
     this.tabBar = tabBar;
     this.contentEl = contentEl;
     document.body.append(dlg);
@@ -298,16 +305,20 @@ export class ProjectsModal {
 
   private syncSelect(projects: readonly ProjectSummary[]): void {
     const sel = this.projectSelect;
-    if (!sel) return;
-    sel.hidden = projects.length === 0;
-    const sig = projects.map((p) => `${p.id}:${p.name}`).join("\n");
-    if (sel.dataset.sig !== sig) {
-      sel.dataset.sig = sig;
-      sel.replaceChildren(...projects.map((p) => h("option", { value: p.id }, p.name)));
+    const hideSelect = projects.length === 0 || this.creating;
+    if (sel) {
+      sel.hidden = hideSelect;
+      const sig = projects.map((p) => `${p.id}:${p.name}`).join("\n");
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
+        sel.replaceChildren(...projects.map((p) => h("option", { value: p.id }, p.name)));
+      }
+      if (this.selectedProjectId && sel.value !== this.selectedProjectId) {
+        sel.value = this.selectedProjectId;
+      }
     }
-    if (this.selectedProjectId && sel.value !== this.selectedProjectId) {
-      sel.value = this.selectedProjectId;
-    }
+    if (this.headTitle) this.headTitle.toggleAttribute("data-solo", hideSelect);
+    if (this.newBtn) this.newBtn.hidden = this.creating || !this.canControl();
   }
 
   private renderAll(): void {

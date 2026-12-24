@@ -8201,12 +8201,16 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-chip {
+  max-width: 100%;
   padding: 2px 8px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--soft);
   color: var(--ink-2);
   font: 11.5px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -8274,7 +8278,7 @@ dialog.dlg.plan-dlg.proj-dlg {
     padding: 12px 12px 18px;
   }
 
-  .proj-head-main b {
+  .proj-head-main b:not([data-solo]) {
     display: none;
   }
 
