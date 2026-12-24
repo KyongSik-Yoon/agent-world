@@ -225,6 +225,7 @@ export class ProjectStore {
           ...(typeof entry.coordinatorPaneId === "string" && entry.coordinatorPaneId.trim() ? { coordinatorPaneId: entry.coordinatorPaneId.trim() } : {}),
           members,
           autoReport: entry.autoReport === true,
+          quietWorkerPush: entry.quietWorkerPush !== false,
           ...(typeof entry.instructionsUpdatedAt === "number" ? { instructionsUpdatedAt: entry.instructionsUpdatedAt } : {}),
           ...(typeof entry.memoryUpdatedAt === "number" ? { memoryUpdatedAt: entry.memoryUpdatedAt } : {}),
           createdAt: entry.createdAt,
@@ -293,6 +294,7 @@ export class ProjectStore {
     description?: string;
     repos: unknown;
     autoReport?: boolean;
+    quietWorkerPush?: boolean;
     instructions?: string;
     memory?: string;
   }): Promise<ProjectSummary> {
@@ -334,6 +336,7 @@ export class ProjectStore {
       repos,
       members: [],
       autoReport: input.autoReport !== false,
+      quietWorkerPush: input.quietWorkerPush !== false,
       ...(instructionsUpdatedAt ? { instructionsUpdatedAt } : {}),
       ...(memoryUpdatedAt ? { memoryUpdatedAt } : {}),
       createdAt: now,
@@ -346,7 +349,7 @@ export class ProjectStore {
 
   async update(
     id: string,
-    patch: { name?: string; description?: string; repos?: unknown; autoReport?: boolean },
+    patch: { name?: string; description?: string; repos?: unknown; autoReport?: boolean; quietWorkerPush?: boolean },
   ): Promise<ProjectSummary> {
     await this.load();
     const cur = this.need(id);
@@ -355,11 +358,13 @@ export class ProjectStore {
     const description = patch.description !== undefined ? cleanLabel(patch.description, 300) : cur.description;
     const repos = patch.repos !== undefined ? await this.normalizeRepos(patch.repos) : cur.repos;
     const autoReport = patch.autoReport !== undefined ? patch.autoReport === true : cur.autoReport;
+    const quietWorkerPush = patch.quietWorkerPush !== undefined ? patch.quietWorkerPush === true : cur.quietWorkerPush !== false;
     const next: ProjectSummary = {
       ...cur,
       name,
       repos,
       autoReport,
+      quietWorkerPush,
       updatedAt: Date.now(),
     };
     if (description) next.description = description;
@@ -590,6 +595,26 @@ export function ctlScriptPath(): string {
   return resolve(import.meta.dir, "..", "scripts", "project-ctl.ts");
 }
 
+export function mcpScriptPath(): string {
+  return resolve(import.meta.dir, "..", "scripts", "project-mcp.ts");
+}
+
+/** Claude Code 신규 코디네이터에만 세션 전용 `--mcp-config` 로 넘길 JSON 파일을 프로젝트 폴더에 생성한다(전역 설정 무침투). */
+export async function writeClaudeMcpConfig(store: ProjectStore, projectId: string): Promise<string> {
+  const path = join(store.docsDir(projectId), "mcp.json");
+  const payload = {
+    mcpServers: {
+      "agent-world-project": {
+        command: process.execPath,
+        args: [mcpScriptPath()],
+        env: { AGENT_WORLD_PROJECT_ID: projectId },
+      },
+    },
+  };
+  await writePrivate(path, `${JSON.stringify(payload, null, 2)}\n`);
+  return path;
+}
+
 function repoLine(repo: ProjectRepo): string {
   const name = repo.label || basename(repo.path);
   return `- ${name}: \`${repo.path}\`${repo.defaultBase ? ` (base: ${repo.defaultBase})` : ""}`;
@@ -606,7 +631,7 @@ function excerpt(text: string, limit: number, path: string): string {
 export function buildCoordinatorBrief(
   project: ProjectSummary,
   docs: ProjectDocs,
-  opts?: { ctlPath?: string; initialGoal?: string },
+  opts?: { ctlPath?: string; initialGoal?: string; hasMcp?: boolean },
 ): string {
   const ctl = opts?.ctlPath ?? ctlScriptPath();
   const lines: string[] = [
@@ -618,6 +643,13 @@ export function buildCoordinatorBrief(
   if (project.repos.length > 0) {
     lines.push("", "## 연결된 로컬 저장소", ...project.repos.map(repoLine));
     lines.push("각 워커는 자기 저장소의 로컬 워크트리에서 실행되므로, 저장소별 설정(.claude/settings.json, AGENTS.md, GEMINI.md, 훅, 로컬 도구)이 그대로 유지됩니다.");
+  }
+  if (opts?.hasMcp) {
+    lines.push(
+      "",
+      "## 코디네이터 전용 MCP 도구 (세션 전용 자동 연결됨)",
+      "- `project_overview` · `worker_read` · `worker_spawn` · `worker_send` · `worker_stop` · `memory_read` · `memory_append` 도구를 바로 호출할 수 있습니다.",
+    );
   }
   lines.push(
     "",
@@ -941,6 +973,14 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
     const task = str(body, "prompt", 120_000);
     const worktree = body.worktree === true;
     const reuseWorkspace = body.reuseWorkspace !== false && !worktree;
+    const extraArgs = Array.isArray(body.args) ? (body.args.filter((x): x is string => typeof x === "string") as string[]) : [];
+    // Claude Code 신규 코디네이터에만 전역 설정을 건드리지 않는 세션 전용 `--mcp-config` 를 자동 주입한다.
+    let hasMcp = false;
+    if (opts.asCoordinator && kind === "claude" && body.attachMcp !== false && !extraArgs.some((a) => a === "--mcp-config" || a.startsWith("--mcp-config="))) {
+      const mcpConfigPath = await writeClaudeMcpConfig(store, project.id);
+      extraArgs.push("--mcp-config", mcpConfigPath);
+      hasMcp = true;
+    }
     const spawned = await bridge.spawnAgent({
       repoPath: repo.path,
       label: str(body, "label", 80).trim() || undefined,
@@ -956,7 +996,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       codeMode: body.codeMode === true,
       twin: body.twin === true,
       yolo: body.yolo === true,
-      args: Array.isArray(body.args) ? (body.args.filter((x): x is string => typeof x === "string") as string[]) : undefined,
+      args: extraArgs.length > 0 ? extraArgs : undefined,
     });
 
     let updated: ProjectSummary;
@@ -968,7 +1008,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
 
     const docs = await store.readDocs(project.id);
     const brief = opts.asCoordinator
-      ? buildCoordinatorBrief(updated, docs, { initialGoal: task })
+      ? buildCoordinatorBrief(updated, docs, { initialGoal: task, hasMcp })
       : buildWorkerBrief(updated, docs, { role, task });
 
     let briefed = false;
@@ -1008,6 +1048,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
           description: str(body, "description", 300),
           repos: body.repos ?? [],
           autoReport: body.autoReport !== false,
+          quietWorkerPush: body.quietWorkerPush !== false,
           instructions: str(body, "instructions", PROJECT_INSTRUCTIONS_MAX),
           memory: str(body, "memory", PROJECT_MEMORY_MAX),
         });
@@ -1022,7 +1063,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
           await store.load();
           const project = store.need(id);
           const docs = await store.readDocs(id);
-          return json({ project, ...docs, ctlPath: ctlScriptPath() });
+          return json({ project, ...docs, ctlPath: ctlScriptPath(), mcpPath: mcpScriptPath(), bunPath: process.execPath });
         } catch (e) {
           return fail(e, lang);
         }
@@ -1035,6 +1076,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
         ...(body.description !== undefined ? { description: str(body, "description", 300) } : {}),
         ...(body.repos !== undefined ? { repos: body.repos } : {}),
         ...(body.autoReport !== undefined ? { autoReport: body.autoReport === true } : {}),
+        ...(body.quietWorkerPush !== undefined ? { quietWorkerPush: body.quietWorkerPush === true } : {}),
       });
       return { project };
     }),

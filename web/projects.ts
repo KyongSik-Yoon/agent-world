@@ -6,10 +6,11 @@
 // - 열려 있는 동안에도 개요 시그니처가 직전과 같으면 DOM 을 건드리지 않으며, 지침·메모리·빠른 지시 입력란은 스냅샷에 쓸려 가지 않게 분리한다.
 // - INSTRUCTIONS.md·MEMORY.md 본문은 창을 열거나 프로젝트를 바꿀 때만 /api/projects/detail 로 온디맨드 조회한다.
 import type { AgentStatus, AgentView, ModelCatalog, ProjectRepo, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
-import { ApiError, get, post } from "./api.ts";
+import { ApiError, get, post, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel } from "./brands.ts";
+import { dirCombo } from "./dir-combo.ts";
 import { STATUS_VAR, growCompose, h, icon, prose, store, stored } from "./dom.ts";
-import { STATUS_LABEL, bubbleText, inRepo, shortPath, statusAge } from "./format.ts";
+import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
 
 export interface ProjectsCallbacks {
@@ -17,6 +18,9 @@ export interface ProjectsCallbacks {
   selectAgent(id: string): void;
   openTerminal(paneId: string): void;
   openDiff(agent: AgentView): void;
+  openPlan?(agent: AgentView): void;
+  openArtifact?(agent: AgentView): void;
+  openReply?(agent: AgentView): void;
   toast(title: string, text: string, color: string): void;
   onActiveProjectChange?(projectId: string | null): void;
 }
@@ -30,7 +34,22 @@ interface ProjectDetailPayload {
   instructionsUpdatedAt?: number;
   memoryUpdatedAt?: number;
   ctlPath: string;
+  mcpPath?: string;
+  bunPath?: string;
 }
+
+interface PendingAttachment {
+  file: File;
+  name: string;
+  size: number;
+  image: boolean;
+  url?: string;
+}
+
+const MAX_ATTACH_FILES = 8;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 interface KindInfo {
   kind: string;
@@ -113,6 +132,8 @@ export class ProjectsModal {
   private composePaneId: string | undefined;
   private composeInput: HTMLTextAreaElement | undefined;
   private composeSendBtn: HTMLButtonElement | undefined;
+  private coordReplyExpanded = false;
+  private pendingFiles: PendingAttachment[] = [];
   private docsDraft = new Map<string, { instructions?: string; memory?: string }>();
 
   constructor(private readonly deps: ProjectsCallbacks) {}
@@ -121,7 +142,37 @@ export class ProjectsModal {
     return this.dlg !== undefined && this.dlg.open;
   }
 
-  open(projectId?: string): void {
+  private clearPendingFiles(): void {
+    for (const f of this.pendingFiles) if (f.url) URL.revokeObjectURL(f.url);
+    this.pendingFiles = [];
+  }
+
+  private addPendingFiles(list: Iterable<File>): boolean {
+    let added = false;
+    for (const file of list) {
+      if (this.pendingFiles.length >= MAX_ATTACH_FILES) {
+        this.deps.toast(t("파일 첨부 한도"), t("한 번에 최대 {n}개까지 붙일 수 있습니다.", { n: MAX_ATTACH_FILES }), "var(--working)");
+        break;
+      }
+      const image = IMAGE_MIME.has(file.type);
+      const limit = image ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+      if (file.size === 0 || file.size > limit) {
+        this.deps.toast(t("파일을 붙이지 못했습니다"), `${file.name} (${fileSize(file.size)})`, "var(--blocked)");
+        continue;
+      }
+      this.pendingFiles.push({
+        file,
+        name: file.name || (image ? "image.png" : "file"),
+        size: file.size,
+        image,
+        ...(image ? { url: URL.createObjectURL(file) } : {}),
+      });
+      added = true;
+    }
+    return added;
+  }
+
+  open(projectId?: string, opts?: { subMode?: SubMode }): void {
     const snap = this.deps.snapshot();
     const projects = snap?.projects ?? [];
     if (projectId && projects.some((p) => p.id === projectId)) {
@@ -132,8 +183,10 @@ export class ProjectsModal {
     }
     this.creating = projects.length === 0;
     this.tab = "overview";
-    this.subMode = null;
+    this.subMode = opts?.subMode ?? null;
     this.editingMemberPane = null;
+    this.coordReplyExpanded = false;
+    this.clearPendingFiles();
     this.overviewSig = "";
 
     if (this.dlg) {
@@ -187,6 +240,8 @@ export class ProjectsModal {
     });
     dlg.addEventListener("close", () => {
       dlg.remove();
+      this.clearPendingFiles();
+      this.coordReplyExpanded = false;
       this.dlg = undefined;
       this.headTitle = undefined;
       this.projectSelect = undefined;
@@ -274,7 +329,7 @@ export class ProjectsModal {
     try {
       const detail = await get<ProjectDetailPayload>(`/api/projects/detail?id=${encodeURIComponent(project.id)}`);
       this.detailCache.set(project.id, detail);
-      if (this.isOpen && !this.creating && (this.tab === "instructions" || this.tab === "memory")) {
+      if (this.isOpen && !this.creating && (this.tab === "instructions" || this.tab === "memory" || this.tab === "settings")) {
         this.renderBody();
       }
       return detail;
@@ -363,7 +418,7 @@ export class ProjectsModal {
           this.overviewSig = "";
           this.renderTabs();
           this.renderBody();
-          if (item.key === "instructions" || item.key === "memory") void this.ensureDetail(false);
+          if (item.key === "instructions" || item.key === "memory" || item.key === "settings") void this.ensureDetail(false);
         });
         return btn;
       }),
@@ -412,6 +467,8 @@ export class ProjectsModal {
     const descInput = h("input", { type: "text", maxlength: "300", placeholder: t("프로젝트 목표나 범위 한 줄 요약 (선택)") });
     const autoCheck = h("input", { type: "checkbox" });
     autoCheck.checked = true;
+    const quietCheck = h("input", { type: "checkbox" });
+    quietCheck.checked = true;
     const insInput = h("textarea", {
       rows: "5",
       maxlength: String(INSTRUCTIONS_MAX),
@@ -420,7 +477,9 @@ export class ProjectsModal {
 
     const repoRows: Array<{ path: string; label: string; defaultBase: string }> = [];
     const repoListEl = h("div", { class: "proj-repo-list" });
-    const repoPathInput = h("input", { type: "text", placeholder: "~/dev/…", autocomplete: "off", spellcheck: "false" });
+    const repoCombo = dirCombo({ required: false, placeholder: "~/dev/…" });
+    if (this.dlg) repoCombo.attach(this.dlg);
+    const repoPathInput = repoCombo.input;
     const repoLabelInput = h("input", { type: "text", maxlength: "40", placeholder: t("별칭 (선택, 예: backend)") });
     const addRepoBtn = h("button", { class: "btn", type: "button" }, icon("plus"), h("span", {}, t("추가")));
 
@@ -509,10 +568,12 @@ export class ProjectsModal {
         { class: "field" },
         h("span", {}, t("연결 저장소 (1~N개)")),
         repoListEl,
-        h("div", { class: "proj-repo-add" }, repoPathInput, repoLabelInput, addRepoBtn),
+        h("div", { class: "proj-repo-add" }, repoCombo.box, repoLabelInput, addRepoBtn),
+        repoCombo.list,
         chipBox,
       ),
       h("label", { class: "check" }, autoCheck, h("span", {}, t("워커가 완료되거나 확인 필요로 바뀌면 코디네이터에게 자동 보고"))),
+      h("label", { class: "check" }, quietCheck, h("span", {}, t("코디네이터가 온라인이면 소속 워커의 일반 완료 푸시 알림 억제 (폰·워치 배터리 절약)"))),
       h("label", { class: "field" }, h("span", {}, t("초기 프로젝트 지침 (INSTRUCTIONS.md)")), insInput),
       errEl,
       h("div", { class: "dlg-actions" }, cancelBtn, submitBtn),
@@ -536,6 +597,7 @@ export class ProjectsModal {
           description: descInput.value.trim(),
           repos: repoRows,
           autoReport: autoCheck.checked,
+          quietWorkerPush: quietCheck.checked,
           instructions: insInput.value,
         });
         this.pendingProject = res.project;
@@ -571,7 +633,8 @@ export class ProjectsModal {
     const membersPart = project.members.map((m) => `${m.paneId}:${m.role ?? ""}:${m.briefedAt ?? 0}:${agentPart(m.paneId)}`).join("|");
     // 편입·승격 폼이 열려 있으면 후보 에이전트 목록 변화도 시그니처에 넣는다.
     const candidatesPart = this.subMode ? snap.agents.map((a) => `${a.id}:${a.title}:${a.workspaceLabel}`).join(",") : "";
-    return `${project.id}\0${project.updatedAt}\0${project.autoReport ? 1 : 0}\0${this.subMode ?? ""}\0${this.editingMemberPane ?? ""}\0${snap.control ? 1 : 0}\0${agentPart(project.coordinatorPaneId)}\0${membersPart}\0${candidatesPart}`;
+    const filesPart = this.pendingFiles.map((f) => `${f.name}:${f.size}`).join(",");
+    return `${project.id}\0${project.updatedAt}\0${project.autoReport ? 1 : 0}\0${project.quietWorkerPush !== false ? 1 : 0}\0${this.subMode ?? ""}\0${this.editingMemberPane ?? ""}\0${this.coordReplyExpanded ? 1 : 0}\0${filesPart}\0${snap.control ? 1 : 0}\0${agentPart(project.coordinatorPaneId)}\0${membersPart}\0${candidatesPart}`;
   }
 
   private renderOverviewLive(project: ProjectSummary, snap: WorldSnapshot): void {
@@ -679,10 +742,63 @@ export class ProjectsModal {
         coord.branch,
         statusAge(coord),
       ].filter(Boolean);
+      const hasFullReply = Boolean(coord.lastReply && coord.lastReply.trim().length > 0);
       const preview =
         coord.status === "working" || coord.status === "blocked"
           ? bubbleText(coord) ?? coord.lastReply?.slice(0, 260) ?? ""
           : coord.lastReply?.slice(0, 320) ?? "";
+
+      // 코디네이터가 플랜·아티팩트·질문/권한 대기 중이면 모달 안에서 바로 처리할 수 있는 배너를 띄운다.
+      if (coord.status === "blocked" || coord.plan || (coord.artifact && !coord.artifactAnswered)) {
+        const alertActions = h("div", { class: "proj-actions" });
+        if (coord.plan && this.deps.openPlan) {
+          const btn = h("button", { class: "btn sm primary", type: "button" }, t("플랜 읽기"));
+          btn.addEventListener("click", () => this.deps.openPlan?.(coord));
+          alertActions.append(btn);
+        } else if (coord.artifact && !coord.artifactAnswered && this.deps.openArtifact) {
+          const btn = h("button", { class: "btn sm primary", type: "button" }, t("아티팩트 읽기"));
+          btn.addEventListener("click", () => this.deps.openArtifact?.(coord));
+          alertActions.append(btn);
+        }
+        if (coord.status === "blocked") {
+          const ansBtn = h("button", { class: "btn sm primary", type: "button" }, t("질문·권한 답하기"));
+          ansBtn.addEventListener("click", () => {
+            this.close();
+            this.deps.selectAgent(coord.id);
+          });
+          alertActions.append(ansBtn);
+        }
+        const alertMsg =
+          coord.status === "blocked"
+            ? bubbleText(coord) ?? t("코디네이터가 확인을 기다리고 있습니다.")
+            : coord.plan
+              ? t("코디네이터가 플랜 승인을 기다리고 있습니다.")
+              : t("코디네이터가 새 아티팩트를 남겼습니다.");
+        section.append(h("div", { class: "proj-alert" }, icon("info"), h("span", {}, alertMsg), alertActions));
+      }
+
+      const replyControls = hasFullReply
+        ? h(
+            "div",
+            { class: "proj-reply-bar" },
+            (() => {
+              const toggle = h("button", { class: "btn sm ghost", type: "button" }, this.coordReplyExpanded ? t("응답 접기") : t("응답 전문 펼치기"));
+              toggle.addEventListener("click", () => {
+                this.coordReplyExpanded = !this.coordReplyExpanded;
+                this.overviewSig = "";
+                this.renderOverviewLive(project, snap);
+              });
+              return toggle;
+            })(),
+            this.deps.openReply
+              ? (() => {
+                  const big = h("button", { class: "btn sm ghost", type: "button" }, t("큰 창에서 읽기"));
+                  big.addEventListener("click", () => this.deps.openReply?.(coord));
+                  return big;
+                })()
+              : null,
+          )
+        : null;
 
       section.append(
         h(
@@ -694,12 +810,25 @@ export class ProjectsModal {
             { class: "proj-coord-text" },
             h("div", { class: "proj-coord-title" }, h("b", {}, coord.title), statusBadge),
             h("div", { class: "proj-sub" }, metaParts.join(" · ")),
-            preview ? h("p", { class: "proj-preview" }, preview) : null,
+            !this.coordReplyExpanded && preview ? h("p", { class: "proj-preview" }, preview) : null,
+            this.coordReplyExpanded && coord.lastReply ? h("div", { class: "prose proj-reply-full" }, prose(coord.lastReply)) : null,
+            replyControls,
           ),
         ),
       );
 
       if (control && coord.paneId) {
+        const fileInput = h("input", { type: "file", multiple: "", hidden: "" });
+        const attachBtn = h("button", { class: "btn icon sm", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
+        attachBtn.addEventListener("click", () => fileInput.click());
+        fileInput.addEventListener("change", () => {
+          if (fileInput.files && this.addPendingFiles(fileInput.files)) {
+            this.overviewSig = "";
+            this.renderOverviewLive(project, snap);
+          }
+          fileInput.value = "";
+        });
+
         const input = h("textarea", {
           class: "proj-compose-in",
           rows: "2",
@@ -711,12 +840,22 @@ export class ProjectsModal {
         const sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
         const doSend = async () => {
           const text = input.value.trim();
-          if (!text || !coord.paneId || sendBtn.disabled) return;
+          if ((!text && this.pendingFiles.length === 0) || !coord.paneId || sendBtn.disabled) return;
           sendBtn.disabled = true;
           try {
-            await post("/api/prompt", { paneId: coord.paneId, text });
+            const uploadedIds: string[] = [];
+            for (const item of this.pendingFiles) {
+              const savedId = await uploadFile(coord.paneId, item.file, item.name);
+              uploadedIds.push(savedId);
+            }
+            await post("/api/prompt", { paneId: coord.paneId, text, ...(uploadedIds.length > 0 ? { files: uploadedIds } : {}) });
             input.value = "";
             growCompose(input);
+            if (this.pendingFiles.length > 0) {
+              this.clearPendingFiles();
+              this.overviewSig = "";
+              this.renderOverviewLive(project, snap);
+            }
             this.deps.toast(t("코디네이터에게 보냈습니다"), coord.title, "var(--accent)");
           } catch (e) {
             this.deps.toast(t("지시를 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
@@ -726,6 +865,27 @@ export class ProjectsModal {
         };
         sendBtn.addEventListener("click", () => void doSend());
         input.addEventListener("input", () => growCompose(input));
+        input.addEventListener("paste", (e) => {
+          const files = [...(e.clipboardData?.files ?? [])];
+          if (files.length === 0) return;
+          e.preventDefault();
+          if (this.addPendingFiles(files)) {
+            this.overviewSig = "";
+            this.renderOverviewLive(project, snap);
+          }
+        });
+        input.addEventListener("dragover", (e) => {
+          if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+        });
+        input.addEventListener("drop", (e) => {
+          const files = [...(e.dataTransfer?.files ?? [])];
+          if (files.length === 0) return;
+          e.preventDefault();
+          if (this.addPendingFiles(files)) {
+            this.overviewSig = "";
+            this.renderOverviewLive(project, snap);
+          }
+        });
         input.addEventListener("keydown", (e) => {
           if (e.isComposing) return;
           if (e.key === "Enter" && !e.shiftKey && !touchFirst.matches) {
@@ -736,7 +896,31 @@ export class ProjectsModal {
         this.composePaneId = coord.id;
         this.composeInput = input;
         this.composeSendBtn = sendBtn;
-        section.append(h("div", { class: "proj-compose" }, input, sendBtn));
+
+        if (this.pendingFiles.length > 0) {
+          const strip = h(
+            "div",
+            { class: "proj-files" },
+            ...this.pendingFiles.map((item, idx) => {
+              const del = h("button", { class: "btn icon sm", type: "button", title: t("제거"), "aria-label": t("제거") }, icon("close"));
+              del.addEventListener("click", () => {
+                const removed = this.pendingFiles.splice(idx, 1)[0];
+                if (removed?.url) URL.revokeObjectURL(removed.url);
+                this.overviewSig = "";
+                this.renderOverviewLive(project, snap);
+              });
+              return h(
+                "span",
+                { class: "proj-file-chip" },
+                item.url ? h("img", { src: item.url, alt: item.name, class: "proj-file-thumb" }) : icon("file"),
+                h("span", {}, `${item.name} (${fileSize(item.size)})`),
+                del,
+              );
+            }),
+          );
+          section.append(strip);
+        }
+        section.append(h("div", { class: "proj-compose" }, fileInput, attachBtn, input, sendBtn));
       }
     } else {
       const offlineNote = project.coordinatorPaneId
@@ -961,12 +1145,16 @@ export class ProjectsModal {
       return h("div", { class: "proj-subpanel" }, h("p", { class: "proj-hint" }, t("편입할 수 있는 다른 실행 중 세션이 없습니다.")));
     }
 
-    const picks = new Map<string, { checked: boolean; roleInput: HTMLInputElement }>();
+    const picks = new Map<string, { checked: boolean; check: HTMLInputElement; roleInput: HTMLInputElement; workspaceId: string }>();
+    const byHouse = new Map<string, { label: string; panes: string[] }>();
     const list = h("div", { class: "proj-pick-list" });
     for (const a of candidates) {
       const check = h("input", { type: "checkbox" });
       const roleInput = h("input", { type: "text", class: "proj-role-in", maxlength: "80", placeholder: t("역할 (선택)") });
-      picks.set(a.paneId!, { checked: false, roleInput });
+      picks.set(a.paneId!, { checked: false, check, roleInput, workspaceId: a.workspaceId });
+      const house = byHouse.get(a.workspaceId) ?? { label: a.workspaceLabel, panes: [] };
+      house.panes.push(a.paneId!);
+      byHouse.set(a.workspaceId, house);
       check.addEventListener("change", () => {
         const p = picks.get(a.paneId!);
         if (p) p.checked = check.checked;
@@ -980,6 +1168,29 @@ export class ProjectsModal {
       );
       list.append(h("div", { class: "proj-pick-item" }, label, roleInput));
     }
+
+    // 집(워크스페이스) 단위 원클릭 일괄 선택 칩
+    const houseChips =
+      byHouse.size > 0
+        ? h(
+            "div",
+            { class: "proj-chips" },
+            h("span", { class: "proj-chips-label" }, t("집 단위로 고르기:")),
+            ...[...byHouse.values()].map((house) => {
+              const btn = h("button", { class: "proj-chip", type: "button" }, t("{name} ({n}명)", { name: house.label, n: house.panes.length }));
+              btn.addEventListener("click", () => {
+                const allSelected = house.panes.every((id) => picks.get(id)?.checked);
+                for (const id of house.panes) {
+                  const p = picks.get(id);
+                  if (!p) continue;
+                  p.checked = !allSelected;
+                  p.check.checked = !allSelected;
+                }
+              });
+              return btn;
+            }),
+          )
+        : null;
 
     const briefCheck = h("input", { type: "checkbox" });
     briefCheck.checked = false;
@@ -1019,6 +1230,7 @@ export class ProjectsModal {
       "div",
       { class: "proj-subpanel" },
       h("h5", {}, t("기존 세션 편입")),
+      houseChips,
       list,
       h("label", { class: "check" }, briefCheck, h("span", {}, t("편입하면서 프로젝트 지침·메모리 브리프를 바로 보내기"))),
       h("div", { class: "dlg-actions" }, cancelBtn, submitBtn),
@@ -1253,6 +1465,9 @@ export class ProjectsModal {
     const autoCheck = h("input", { type: "checkbox" });
     autoCheck.checked = project.autoReport;
     autoCheck.disabled = !control;
+    const quietCheck = h("input", { type: "checkbox" });
+    quietCheck.checked = project.quietWorkerPush !== false;
+    quietCheck.disabled = !control;
 
     const repos: Array<{ path: string; label: string; defaultBase: string }> = project.repos.map((r) => ({
       path: r.path,
@@ -1284,7 +1499,9 @@ export class ProjectsModal {
     };
     renderRepos();
 
-    const pathInput = h("input", { type: "text", placeholder: "~/dev/…", autocomplete: "off", spellcheck: "false" });
+    const settingsCombo = dirCombo({ required: false, placeholder: "~/dev/…" });
+    if (this.dlg) settingsCombo.attach(this.dlg);
+    const pathInput = settingsCombo.input;
     const labelInput = h("input", { type: "text", maxlength: "40", placeholder: t("별칭 (선택)") });
     const addBtn = h("button", { class: "btn", type: "button" }, icon("plus"), h("span", {}, t("추가")));
     const pushRepo = (p: string, l = "") => {
@@ -1298,6 +1515,32 @@ export class ProjectsModal {
       pathInput.value = "";
       labelInput.value = "";
     });
+
+    const detail = this.detailCache.get(project.id);
+    const mcpBox = detail?.mcpPath
+      ? (() => {
+          const bunBin = detail.bunPath || "bun";
+          const codexCmd = `codex mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
+          const agyCmd = `agy mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
+          const copyCmd = (label: string, cmd: string) => {
+            const btn = h("button", { class: "btn sm", type: "button" }, icon("copy"), h("span", {}, label));
+            btn.addEventListener("click", () => {
+              void navigator.clipboard.writeText(cmd).then(
+                () => this.deps.toast(t("복사했습니다"), label, "var(--accent)"),
+                () => this.deps.toast(t("복사하지 못했습니다"), label, "var(--blocked)"),
+              );
+            });
+            return btn;
+          };
+          return h(
+            "details",
+            { class: "proj-mcp-details" },
+            h("summary", {}, t("코디네이터 MCP 연결 안내 (선택)")),
+            h("p", { class: "proj-hint" }, t("Claude Code 신규 코디네이터는 전역 설정을 건드리지 않고 세션 전용 --mcp-config 로 자동 연결됩니다. Codex·Antigravity 도 원하시면 아래 명령으로 MCP 를 등록하거나, 등록 없이 기본 CLI 를 그대로 쓰실 수 있습니다.")),
+            h("div", { class: "proj-actions" }, copyCmd(t("Codex 등록 명령 복사"), codexCmd), copyCmd(t("AGY 등록 명령 복사"), agyCmd)),
+          );
+        })()
+      : null;
 
     const suggestions = suggestedFolders(snap).filter((d) => !repos.some((r) => r.path === d));
     const chips =
@@ -1349,14 +1592,17 @@ export class ProjectsModal {
       h("label", { class: "field" }, h("span", {}, t("프로젝트 이름")), nameInput),
       h("label", { class: "field" }, h("span", {}, t("설명")), descInput),
       h("label", { class: "check" }, autoCheck, h("span", {}, t("워커가 완료되거나 확인 필요로 바뀌면 코디네이터에게 자동 보고"))),
+      h("label", { class: "check" }, quietCheck, h("span", {}, t("코디네이터가 온라인이면 소속 워커의 일반 완료 푸시 알림 억제 (폰·워치 배터리 절약)"))),
       h(
         "div",
         { class: "field" },
         h("span", {}, t("연결 저장소")),
         listEl,
-        control ? h("div", { class: "proj-repo-add" }, pathInput, labelInput, addBtn) : null,
+        control ? h("div", { class: "proj-repo-add" }, settingsCombo.box, labelInput, addBtn) : null,
+        control ? settingsCombo.list : null,
         chips,
       ),
+      mcpBox,
       errEl,
       h("div", { class: "dlg-actions proj-settings-foot" }, deleteBtn, saveBtn),
     );
@@ -1378,6 +1624,7 @@ export class ProjectsModal {
           description: descInput.value.trim(),
           repos,
           autoReport: autoCheck.checked,
+          quietWorkerPush: quietCheck.checked,
         });
         this.deps.toast(t("프로젝트 설정을 저장했습니다"), nameInput.value.trim(), "var(--accent)");
       } catch (err) {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
+import { suppressedWorkerDone } from "./push.ts";
 import {
   PROJECT_INSTRUCTIONS_MAX,
   PROJECT_MEMORY_MAX,
@@ -13,6 +14,7 @@ import {
   buildCoordinatorBrief,
   buildWorkerBrief,
   projectRoutes,
+  writeClaudeMcpConfig,
   type ControlBridge,
 } from "./projects.ts";
 import type { World } from "./world.ts";
@@ -312,5 +314,94 @@ describe("projectRoutes 스코프 보안", () => {
       new Request(`http://127.0.0.1/api/projects/ctl/read?project=${p.id}&pane=w-out`),
     );
     expect(badRead.status).toBe(403);
+  });
+});
+
+describe("푸시 집계(suppressedWorkerDone) 및 Claude MCP 자동 주입", () => {
+  test("코디네이터가 온라인·비차단이고 autoReport+quietWorkerPush 가 켜진 프로젝트 워커만 done 푸시 억제 대상이 된다", () => {
+    const snap = makeSnapshot([
+      makeAgent("coord-ok", "idle"),
+      makeAgent("w-quiet", "done"),
+      makeAgent("coord-blocked", "blocked"),
+      makeAgent("w-loud", "done"),
+      makeAgent("w-offline-coord", "done"),
+    ]);
+    snap.projects = [
+      {
+        id: "p-ok",
+        name: "정상",
+        repos: [{ path: repoA }],
+        coordinatorPaneId: "coord-ok",
+        members: [{ paneId: "w-quiet", joinedAt: 1 }],
+        autoReport: true,
+        quietWorkerPush: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "p-blocked",
+        name: "코디 막힘",
+        repos: [{ path: repoA }],
+        coordinatorPaneId: "coord-blocked",
+        members: [{ paneId: "w-loud", joinedAt: 1 }],
+        autoReport: true,
+        quietWorkerPush: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "p-offline",
+        name: "코디 오프라인",
+        repos: [{ path: repoA }],
+        coordinatorPaneId: "coord-gone",
+        members: [{ paneId: "w-offline-coord", joinedAt: 1 }],
+        autoReport: true,
+        quietWorkerPush: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const suppressed = suppressedWorkerDone(snap);
+    expect(suppressed?.has("w-quiet")).toBe(true);
+    expect(suppressed?.has("coord-ok")).toBe(false);
+    expect(suppressed?.has("w-loud")).toBe(false);
+    expect(suppressed?.has("w-offline-coord")).toBe(false);
+
+    // 프로젝트가 없으면 할당 없이 null 반환
+    const empty = makeSnapshot([makeAgent("a", "done")]);
+    expect(suppressedWorkerDone(empty)).toBeNull();
+  });
+
+  test("Claude 신규 코디네이터용 mcp.json 을 프로젝트 폴더에 생성하고 stdio MCP 서버가 initialize·tools/list 에 응답한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "MCP 테스트", repos: [repoA] });
+    const cfgPath = await writeClaudeMcpConfig(store, p.id);
+    const cfg = (await Bun.file(cfgPath).json()) as {
+      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
+    };
+    const srv = cfg.mcpServers["agent-world-project"];
+    expect(srv?.env.AGENT_WORLD_PROJECT_ID).toBe(p.id);
+    expect(srv?.args[0]).toContain("scripts/project-mcp.ts");
+
+    // stdio MCP 서버 기동 및 initialize / tools/list 프로토콜 실동작 검증
+    const proc = Bun.spawn([process.execPath, srv!.args[0]!], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, AGENT_WORLD_PROJECT_ID: p.id },
+    });
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } })}\n`);
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    proc.stdin.end();
+    const out = await new Response(proc.stdout).text();
+    const lines = out
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { id: number; result?: { tools?: Array<{ name: string }>; serverInfo?: { name: string } } });
+    expect(lines.find((l) => l.id === 1)?.result?.serverInfo?.name).toBe("agent-world-project");
+    const toolNames = lines.find((l) => l.id === 2)?.result?.tools?.map((t) => t.name) ?? [];
+    expect(toolNames).toContain("project_overview");
+    expect(toolNames).toContain("worker_spawn");
+    expect(toolNames).toContain("memory_append");
   });
 });

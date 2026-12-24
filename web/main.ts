@@ -80,6 +80,18 @@ const projectsModal = new ProjectsModal({
   selectAgent: (id) => select(id),
   openTerminal: (paneId) => openTerminal(paneId),
   openDiff: (agent) => diffReader.open(agent),
+  openPlan: (agent) => {
+    projectsModal.close();
+    planReader.open(agent, "plan");
+  },
+  openArtifact: (agent) => {
+    projectsModal.close();
+    planReader.open(agent, "artifact");
+  },
+  openReply: (agent) => {
+    projectsModal.close();
+    planReader.open(agent, "reply");
+  },
   toast: (title, text, color) => hud.toast(title, text, color),
   onActiveProjectChange: (id) => hud.setProjectFilter(id),
 });
@@ -433,6 +445,21 @@ function act(action: Action): void {
       if (a) markSeen(a, action.undo);
       break;
     }
+    case "open-project":
+      projectsModal.open(action.projectId, action.subMode ? { subMode: action.subMode } : undefined);
+      break;
+    case "attach-project":
+      void post("/api/projects/members/add", {
+        id: action.projectId,
+        members: action.paneIds.map((paneId) => ({ paneId })),
+        sendBrief: false,
+      })
+        .then(() => {
+          const name = hud.latest?.projects?.find((p) => p.id === action.projectId)?.name ?? "";
+          hud.toast(t("세션을 편입했습니다"), name ? `${name} · ${t("{n}개 세션이 프로젝트에 합류했습니다.", { n: action.paneIds.length })}` : t("{n}개 세션이 프로젝트에 합류했습니다.", { n: action.paneIds.length }), "var(--accent)");
+        })
+        .catch((e: Error) => hud.toast(t("세션을 편입하지 못했습니다"), e.message, "var(--blocked)"));
+      break;
   }
 }
 

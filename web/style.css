@@ -7707,6 +7707,60 @@ dialog.dlg .warn {
   font-size: 11px;
 }
 
+/* 3D 이름표의 코디네이터 정적 표시(드로우콜 0 증가, transition·animation 없음) */
+.tag[data-coord="1"] .plate .name::after {
+  content: " ★";
+  color: var(--accent);
+}
+
+/* 상태 창(detail)의 프로젝트 배지·원클릭 편입 줄 */
+.d-proj {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.d-proj-chip,
+.d-proj-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.d-proj-chip.coord {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--ink);
+}
+
+.d-proj-chip b {
+  font-weight: 600;
+}
+
+.d-proj-chip span {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.d-proj-sel {
+  max-width: 210px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--ink-2);
+  font: 11.5px var(--font);
+  cursor: pointer;
+}
+
 /* 프로젝트 커맨드 센터 모달(plan-dlg 상속 — 휴대폰에서 뒤의 3D 장면·로고 박자 정지) */
 dialog.dlg.plan-dlg.proj-dlg {
   width: min(920px, 95vw);
@@ -7936,6 +7990,97 @@ dialog.dlg.plan-dlg.proj-dlg {
 .proj-doing {
   -webkit-line-clamp: 2;
   margin-top: 4px;
+}
+
+.proj-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--blocked) 45%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--blocked) 10%, var(--panel-solid));
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.proj-alert > .ico {
+  flex: none;
+  color: var(--blocked);
+}
+
+.proj-alert > span {
+  flex: 1;
+  min-width: 140px;
+}
+
+.proj-reply-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.proj-reply-full {
+  margin-top: 8px;
+  max-height: 360px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-solid);
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.55;
+  user-select: text;
+}
+
+.proj-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.proj-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 3px 6px 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-solid);
+  font-size: 11.5px;
+}
+
+.proj-file-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-file-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  object-fit: cover;
+}
+
+.proj-mcp-details {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--soft);
+  font-size: 12px;
+}
+
+.proj-mcp-details summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.proj-mcp-details p {
+  margin: 8px 0;
 }
 
 .proj-compose {

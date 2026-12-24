@@ -57,6 +57,8 @@ export type Action =
   | { type: "close"; kind: "workspace" | "tab" | "pane"; id: string }
   | { type: "seen"; paneId: string; undo: boolean }
   | { type: "close-card"; agent: AgentView; card: "review" | "doc" | "artifact" }
+  | { type: "open-project"; projectId?: string; subMode?: "attach" }
+  | { type: "attach-project"; projectId: string; paneIds: string[] }
   | { type: "roster" };
 
 export interface DetailCallbacks {
@@ -343,6 +345,8 @@ export class DetailPanel {
   /** 마지막 응답은 읽으려고 여는 것이라 펼쳐 두고, 필요할 때 접는다. 지시와 터미널 미리보기는 접어 둔다. */
   private readonly open = { prompt: false, reply: true, screen: false };
   private readonly sectionOf: { prompt?: TextSectionCache; reply?: TextSectionCache } = {};
+  /** 지어 둔 프로젝트 소속/편입 줄(projectBarEl). 프로젝트가 없거나 변화 없으면 DOM 을 건드리지 않는다. */
+  private projectCache: { sig: string; el: HTMLElement | null } | undefined;
   /** 바뀌지 않은 에이전트 구획을 스냅샷마다 새로 짓지 않기 위한 캐시. */
   private statusCache: { sig: string; el: HTMLElement; age: HTMLElement } | undefined;
   private nowCache: { sig: string; el: HTMLElement } | undefined;
@@ -1729,6 +1733,7 @@ export class DetailPanel {
     // 열쇠(data-k)는 다시 지은 본문에서 보던 덩어리를 다시 찾는 데 쓴다(pinPoint).
     const keyed: Array<[string, HTMLElement | null]> = [
       ["status", statusLine],
+      ["project", this.projectBarEl(a)],
       ["ask", blocked ? this.askCard(a) : null],
       ["review", a.review && !blocked ? this.reviewCard(a) : null],
       ["artifact", a.artifact && !blocked ? this.artifactCard(a) : null],
@@ -1776,6 +1781,67 @@ export class DetailPanel {
     if (a.status === "working" && a.paneId && this.snapshot?.control) statusLine.append(this.stopButton(a, a.paneId));
     this.statusCache = { sig, el: statusLine, age };
     return statusLine;
+  }
+
+  private projectBarEl(a: AgentView): HTMLElement | null {
+    const projects = this.snapshot?.projects;
+    if (!projects || projects.length === 0) {
+      this.projectCache = undefined;
+      return null;
+    }
+    const control = Boolean(this.snapshot?.control && this.snapshot?.herdr && a.paneId);
+    const belongs: Array<{ id: string; name: string; coord: boolean; role?: string }> = [];
+    const avail: Array<{ id: string; name: string }> = [];
+    for (let i = 0; i < projects.length; i += 1) {
+      const p = projects[i]!;
+      if (p.coordinatorPaneId === a.id) {
+        belongs.push({ id: p.id, name: p.name, coord: true });
+      } else {
+        const m = p.members.find((x) => x.paneId === a.id);
+        if (m) belongs.push({ id: p.id, name: p.name, coord: false, role: m.role });
+        else avail.push({ id: p.id, name: p.name });
+      }
+    }
+    if (belongs.length === 0 && !control) {
+      this.projectCache = undefined;
+      return null;
+    }
+    const sig = `${a.id}|${control ? 1 : 0}|${belongs.map((b) => `${b.id}:${b.name}:${b.coord ? 1 : 0}:${b.role ?? ""}`).join(",")}|${avail.map((p) => `${p.id}:${p.name}`).join(",")}`;
+    if (this.projectCache?.sig === sig) return this.projectCache.el;
+
+    const wrap = h("div", { class: "d-proj" });
+    for (const b of belongs) {
+      const tag = b.coord ? t("코디네이터") : b.role || t("워커");
+      const btn = h(
+        "button",
+        { class: `d-proj-chip ${b.coord ? "coord" : ""}`, type: "button", title: t("{name} 프로젝트 열기", { name: b.name }) },
+        icon("compass"),
+        h("b", {}, b.name),
+        h("span", {}, tag),
+      );
+      btn.addEventListener("click", () => this.callbacks.act({ type: "open-project", projectId: b.id }));
+      wrap.append(btn);
+    }
+    if (control && avail.length > 0 && a.paneId) {
+      const paneId = a.paneId;
+      if (avail.length === 1) {
+        const target = avail[0]!;
+        const addBtn = h("button", { class: "d-proj-add", type: "button" }, icon("plus"), h("span", {}, t("{name}에 편입", { name: target.name })));
+        addBtn.addEventListener("click", () => this.callbacks.act({ type: "attach-project", projectId: target.id, paneIds: [paneId] }));
+        wrap.append(addBtn);
+      } else {
+        const sel = h("select", { class: "d-proj-sel", "aria-label": t("프로젝트에 편입") }, h("option", { value: "" }, t("프로젝트에 편입…")));
+        for (const p of avail) sel.append(h("option", { value: p.id }, p.name));
+        sel.addEventListener("change", () => {
+          const pid = sel.value;
+          sel.value = "";
+          if (pid) this.callbacks.act({ type: "attach-project", projectId: pid, paneIds: [paneId] });
+        });
+        wrap.append(sel);
+      }
+    }
+    this.projectCache = { sig, el: wrap };
+    return wrap;
   }
 
   private nowEl(a: AgentView): HTMLElement | null {
@@ -3268,6 +3334,7 @@ export class DetailPanel {
       ws.worktree?.path ?? "",
       repoKey ?? "",
       snap.control ? "1" : "0",
+      ...(snap.projects?.map((p) => `pr:${p.id}\x02${p.name}\x02${p.coordinatorPaneId ?? ""}\x02${p.members.map((m) => m.paneId).join(",")}`) ?? []),
     ];
     for (const w of kin) {
       sigParts.push(`k:${w.id}\x02${w.number}\x02${w.label}\x02${w.worktree?.linked ? 1 : 0}\x02${w.worktree?.path ?? ""}`);
@@ -3303,6 +3370,42 @@ export class DetailPanel {
       parts.push(factCard([{ label: t("체크아웃"), value: shortPath(ws.worktree.path), mono: true }]));
     }
     if (ws.managed && snap.control) {
+      const housePaneIds = agents.map((a) => a.paneId).filter((id): id is string => Boolean(id));
+      const projectList = snap.projects ?? [];
+      const houseProjEl =
+        projectList.length > 0 && housePaneIds.length > 0
+          ? (() => {
+              if (projectList.length === 1) {
+                const p = projectList[0]!;
+                const unattached = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));
+                if (unattached.length === 0) return null;
+                return this.button(
+                  t("{name}에 일괄 편입 ({n})", { name: p.name, n: unattached.length }),
+                  () => this.callbacks.act({ type: "attach-project", projectId: p.id, paneIds: unattached }),
+                  { icon: "compass", title: t("이 집의 실행 중인 주민들을 프로젝트에 한꺼번에 편입합니다") },
+                );
+              }
+              const sel = h("select", { class: "d-proj-sel", "aria-label": t("이 집 주민 프로젝트에 편입") }, h("option", { value: "" }, t("프로젝트에 일괄 편입…")));
+              let anyOption = false;
+              for (const p of projectList) {
+                const unattached = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));
+                if (unattached.length === 0) continue;
+                anyOption = true;
+                sel.append(h("option", { value: p.id }, t("{name} ({n}명)", { name: p.name, n: unattached.length })));
+              }
+              if (!anyOption) return null;
+              sel.addEventListener("change", () => {
+                const pid = sel.value;
+                sel.value = "";
+                if (!pid) return;
+                const p = this.snapshot?.projects?.find((x) => x.id === pid);
+                if (!p) return;
+                const targets = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));
+                if (targets.length > 0) this.callbacks.act({ type: "attach-project", projectId: pid, paneIds: targets });
+              });
+              return sel;
+            })()
+          : null;
       parts.push(
         h(
           "div",
@@ -3315,6 +3418,7 @@ export class DetailPanel {
             ...(ws.worktree?.repoKey || ws.inRepo
               ? [this.button(t("워크트리 추가"), () => this.callbacks.act({ type: "new-worktree", workspace: this.snapshot?.workspaces.find((w) => w.id === ws.id) ?? ws }), { icon: "plus", title: t("이 저장소에 새 브랜치를 따로 체크아웃해 별채로 짓습니다") })]
               : []),
+            houseProjEl,
           ),
           h(
             "div",

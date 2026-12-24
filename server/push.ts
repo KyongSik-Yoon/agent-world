@@ -298,6 +298,27 @@ function compactMessage(a: AgentView, lang: Lang): { id: string; title: string; 
   return { id: a.id, title: `${say(COMPACTED, lang)} · ${a.title}`, body: where };
 }
 
+/**
+ * 코디네이터가 온라인(비차단) 상태로 자동 보고를 받고 있는 프로젝트의 소속 워커 중,
+ * 일반 완료(done) Web Push 를 억제할 paneId 집합을 돌려준다.
+ * 프로젝트가 없거나 해당 조건이 없으면 null 을 돌려줘 평소 틱에 추가 할당을 만들지 않는다.
+ */
+export function suppressedWorkerDone(snapshot: WorldSnapshot): Set<string> | null {
+  const projects = snapshot.projects;
+  if (!projects || projects.length === 0) return null;
+  let suppressed: Set<string> | null = null;
+  for (let i = 0; i < projects.length; i += 1) {
+    const p = projects[i]!;
+    if (!p.autoReport || p.quietWorkerPush === false || !p.coordinatorPaneId || p.members.length === 0) continue;
+    const coord = snapshot.agents.find((a) => a.id === p.coordinatorPaneId);
+    // 코디네이터가 꺼져 있거나 질문·권한 대기(blocked) 중이면 워커 완료 알림을 놓치지 않게 억제하지 않는다.
+    if (!coord || coord.status === "blocked") continue;
+    suppressed ??= new Set<string>();
+    for (let j = 0; j < p.members.length; j += 1) suppressed.add(p.members[j]!.paneId);
+  }
+  return suppressed;
+}
+
 export class Pusher {
   private targets = new Map<string, PushTarget>();
   private loaded: Promise<void> | undefined;
@@ -436,6 +457,7 @@ export class Pusher {
     }
     const now = new Map<string, AgentStatus>();
     const compactions = new Map<string, string | undefined>();
+    const suppressed = suppressedWorkerDone(snapshot);
     const at = Date.now();
     let to: PushTarget[] | undefined;
     for (const a of snapshot.agents) {
@@ -450,6 +472,8 @@ export class Pusher {
         for (const target of to) void this.send(target, compactMessage(a, target.lang));
       }
       if (before === a.status || (a.status !== "blocked" && a.status !== "done") || a.compacted) continue;
+      // 코디네이터가 온라인으로 자동 보고를 받고 있는 워커의 일반 완료 푸시는 억제해 폰·워치 깨어남을 줄인다(blocked 는 예외).
+      if (a.status === "done" && suppressed?.has(a.id)) continue;
       to ??= this.recipients(at);
       this.sendNotice(a, to);
       if (to.length < this.targets.size) this.held.set(a.id, { status: a.status, agent: a, sentTo: new Set(to.map((t) => t.endpoint)), at });

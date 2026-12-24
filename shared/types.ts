@@ -323,6 +323,11 @@ export interface ProjectSummary {
   members: ProjectMember[];
   /** 워커가 done·blocked 로 바뀔 때 코디네이터에게 자동 보고할지. */
   autoReport: boolean;
+  /**
+   * autoReport 가 켜져 있고 코디네이터가 온라인·비차단 상태일 때 소속 워커의 일반 완료(done) Web Push 를 억제해
+   * 모바일·워치 깨어남과 배터리 소모를 줄일지(기본 true). blocked(질문·승인)와 코디네이터 알림은 항상 전송된다.
+   */
+  quietWorkerPush?: boolean;
   /** INSTRUCTIONS.md 마지막 수정 시각(ms). */
   instructionsUpdatedAt?: number;
   /** MEMORY.md 마지막 수정 시각(ms). */

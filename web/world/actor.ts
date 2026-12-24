@@ -152,6 +152,8 @@ export class Actor {
   private inTransit = false;
   private isMoving = false;
   private isShadowActive = false;
+  /** 프로젝트 코디네이터 여부 — 바뀔 때만 이름표 dataset 을 갱신해 드로우콜·DOM 비용을 0 으로 유지한다. */
+  private isCoordinator = false;
   /** 직전 프레임의 목표 자리 캐시 — 배치·상태·순번이 같으면 매 프레임 문자열·Vector3 를 새로 잡지 않는다. */
   private goalLayout: Layout | undefined;
   private goalWorkspaceId = "";
@@ -262,6 +264,15 @@ export class Actor {
     });
 
     this.apply(view);
+  }
+
+  /** 프로젝트 코디네이터 정적 표식을 갱신한다(드로우콜 0 증가, 변화 없으면 DOM 무접촉). */
+  setCoordinator(on: boolean): boolean {
+    if (this.isCoordinator === on) return false;
+    this.isCoordinator = on;
+    if (on) this.tag.dataset.coord = "1";
+    else delete this.tag.dataset.coord;
+    return true;
   }
 
   /** 새 스냅샷의 값을 반영한다. 이름표의 모습·크기·차례가 달라졌으면 true. */

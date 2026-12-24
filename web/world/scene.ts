@@ -149,6 +149,7 @@ export class WorldScene {
   private readonly shells = new Map<string, THREE.Group>();
   private shellKey = "";
   private placeKey = "";
+  private coordKey = "";
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
   /**
@@ -469,6 +470,21 @@ export class WorldScene {
     }
 
     if (this.syncShells(snapshot)) labelsChanged = true;
+    const projects = snapshot.projects;
+    let nextCoordKey = "";
+    if (projects && projects.length > 0) {
+      for (let i = 0; i < projects.length; i += 1) {
+        const cid = projects[i]!.coordinatorPaneId;
+        if (cid) nextCoordKey += `${cid}\n`;
+      }
+    }
+    if (nextCoordKey !== this.coordKey || actorsChanged) {
+      this.coordKey = nextCoordKey;
+      const coordSet = nextCoordKey ? new Set(nextCoordKey.slice(0, -1).split("\n")) : null;
+      for (const [id, actor] of this.actors) {
+        if (actor.setCoordinator(Boolean(coordSet?.has(id)))) labelsChanged = true;
+      }
+    }
     this.place(snapshot.agents);
     if (labelsChanged) this.labelsDirty = 3;
     const blocked = snapshot.agents.filter((a) => a.status === "blocked").length;
