@@ -3,7 +3,8 @@ import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agySkills, claudeSkills, resetSkillsCacheForTest, sakanaSkills } from "./skills.ts";
+import { claudeCwdSlug } from "./adapters/claude.ts";
+import { agySkills, claudeSkills, projectSlug, resetSkillsCacheForTest, sakanaSkills } from "./skills.ts";
 
 async function writeSkill(root: string, dir: string, body: string): Promise<void> {
   const full = join(root, "skills", dir);
@@ -187,6 +188,14 @@ describe("claudeSkills 바이트 스캔·증분·in-flight·머리말 캐시", (
 
     const list = await claudeSkills(undefined, cwd, "ko");
     expect(list.find((s) => s.name === "borrowed-skill")?.description).toBe("빌려 온 스킬");
+
+    // 끝 슬래시가 붙은 cwd 도 claudeCwdSlug 와 동일하게 정규화돼 같은 프로젝트 로그를 빌려 온다.
+    expect(projectSlug("/home/sam/repo/")).toBe(claudeCwdSlug("/home/sam/repo/"));
+    expect(projectSlug("/home/sam/repo///")).toBe(claudeCwdSlug("/home/sam/repo///"));
+    expect(projectSlug("/")).toBe(claudeCwdSlug("/"));
+    resetSkillsCacheForTest();
+    const listTrailing = await claudeSkills(undefined, `${cwd}/`, "ko");
+    expect(listTrailing.find((s) => s.name === "borrowed-skill")?.description).toBe("빌려 온 스킬");
   });
 
   test("SKILL.md 는 긴 본문에서도 앞머리 머리말만 정확히 읽고 mtimeMs·size 변경 시 캐시를 갱신한다", async () => {

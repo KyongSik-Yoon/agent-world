@@ -177,6 +177,8 @@ function activitySig(a: Activity): string {
 
 /** 키워드 검색 입력 디바운스 간격(ms) — 타이핑마다 DOM·서버 스캔을 반복하지 않는다. */
 const LOG_SEARCH_DEBOUNCE_MS = 200;
+/** 대화창 초안 localStorage 저장 디바운스 간격(ms). */
+const COMPOSE_DRAFT_DEBOUNCE_MS = 300;
 
 interface LogCache {
   sig: string;
@@ -249,6 +251,42 @@ export function workspaceKey(id: string): string {
   return `ws:${id}`;
 }
 
+/**
+ * 세로로 단조 증가하는 활동 로그 `<li>` 목록에서 `data-k` 가 있고 `top >= viewTop` 인 첫 행을 이진 탐색(O(log N))으로 찾는다.
+ * - `top < viewBottom` 이면 `{ key, top }` 반환.
+ * - 첫 후보가 `viewBottom` 아래에 있으면 `null`(pin 없음, 호출자 즉시 종료) 반환.
+ * - 목록 끝까지 `viewTop` 이상인 `data-k` 행이 없으면 `undefined`(다음 섹션 계속 탐색) 반환.
+ */
+export function findPinnedLogRow(
+  children: ArrayLike<Element>,
+  viewTop: number,
+  viewBottom: number,
+): { key: string; top: number } | null | undefined {
+  const n = children.length;
+  if (n === 0) return undefined;
+  let lo = 0;
+  let hi = n;
+  let hiTop = Number.NaN;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const top = children[mid]!.getBoundingClientRect().top;
+    if (top < viewTop) lo = mid + 1;
+    else {
+      hi = mid;
+      hiTop = top;
+    }
+  }
+  // topSpacer · li.log-detail · botSpacer 처럼 data-k 가 없는 보조 항목은 건너뛴다.
+  for (let i = lo; i < n; i += 1) {
+    const el = children[i]!;
+    const k = (el as HTMLElement).dataset?.k;
+    if (!k) continue;
+    const top = i === lo && !Number.isNaN(hiTop) ? hiTop : el.getBoundingClientRect().top;
+    return top < viewBottom ? { key: k, top } : null;
+  }
+  return undefined;
+}
+
 export class DetailPanel {
   private readonly head = h("div", { class: "d-head" });
   private readonly body = h("div", { class: "d-body" });
@@ -286,6 +324,9 @@ export class DetailPanel {
   private readonly askDrafts = new Map<string, AskDraft>();
   /** 세션(paneId)별 대화창 작성 초안 — 다른 세션을 다녀오거나 새로고침해도 복원된다. */
   private readonly composeDrafts = new ComposeDraftStore();
+  /** 대화창 초안 저장 디바운스 타이머와 미저장 변경 여부. */
+  private draftTimer: ReturnType<typeof setTimeout> | undefined;
+  private draftDirty = false;
   /** 지어 둔 질문 양식. 카드의 다른 것이 바뀌어 카드를 다시 지어도 글 칸의 초점과 커서를 잃지 않게 그대로 옮겨 붙인다. */
   private askFormed: { key: string; el: HTMLElement } | undefined;
   /** 지어 둔 터미널 화면 칸(screenSection). */
@@ -546,10 +587,15 @@ export class DetailPanel {
     }
     document.addEventListener("visibilitychange", () => {
       this.asleep = document.hidden;
-      if (this.asleep) this.stageMouse?.pageHide();
-      if (this.asleep) this.preview.stop();
-      else this.rerender();
+      if (this.asleep) {
+        this.flushComposeDraft();
+        this.stageMouse?.pageHide();
+        this.preview.stop();
+      } else {
+        this.rerender();
+      }
     });
+    addEventListener("pagehide", () => this.flushComposeDraft());
     // 키 단추는 한 묶음으로 남는 폭을 나눠 쓰고, 터미널 단추는 그 옆에 제 폭으로 선다.
     const keys = h("div", { class: "keys" });
     for (const key of QUICK_KEYS) {
@@ -607,14 +653,14 @@ export class DetailPanel {
           return;
         }
       }
-      this.saveComposeDraft();
+      this.scheduleComposeDraft();
       this.noteTyping();
       this.skills.update();
     });
     this.input.addEventListener("compositionstart", () => this.noteTyping());
     this.input.addEventListener("compositionupdate", () => this.noteTyping());
     this.input.addEventListener("blur", () => {
-      this.saveComposeDraft();
+      this.flushComposeDraft();
       this.endTyping();
       this.skills.close();
     });
@@ -921,22 +967,46 @@ export class DetailPanel {
 
   /** 그 pane 의 입력 초안을 적어 두고, 지금 열려 있으면 입력창에도 반영한다. */
   setDraft(paneId: string, text: string): void {
+    if (this.docked?.paneId === paneId) this.cancelComposeDraft();
     this.composeDrafts.set(paneId, text);
     if (this.docked?.paneId === paneId) this.setInput(text, false);
   }
 
-  /** 현재 도크의 입력창 내용을 초안 저장소에 반영한다. 비었거나 공백뿐이면 지운다. */
-  private saveComposeDraft(): void {
+  /** 현재 도크의 입력창 초안 저장을 300ms 디바운스한다. */
+  private scheduleComposeDraft(): void {
     if (!this.docked) return;
+    this.draftDirty = true;
+    clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => {
+      this.draftTimer = undefined;
+      this.flushComposeDraft();
+    }, COMPOSE_DRAFT_DEBOUNCE_MS);
+  }
+
+  /** 대기 중인 초안 저장 타이머를 취소한다. */
+  private cancelComposeDraft(): void {
+    if (this.draftTimer !== undefined) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = undefined;
+    }
+    this.draftDirty = false;
+  }
+
+  /** 대기 중인 초안 저장 타이머를 취소하고 즉시 동기 저장한다. */
+  private flushComposeDraft(force = false): void {
+    const pending = this.draftDirty || this.draftTimer !== undefined;
+    this.cancelComposeDraft();
+    if (!this.docked || (!pending && !force)) return;
     this.composeDrafts.set(this.docked.paneId, this.input.value);
   }
 
-  /** 입력창 글을 바꾸고 높이를 글에 맞춘다. persist 가 true 면 현재 도크의 초안도 갱신한다. */
+  /** 입력창 글을 바꾸고 높이를 글에 맞춘다. persist 가 true 면 현재 도크의 초안도 즉시 갱신한다. */
   private setInput(text: string, persist = true): void {
     this.input.value = text;
     fitCompose(this.input, true);
     this.capInput();
-    if (persist) this.saveComposeDraft();
+    if (persist) this.flushComposeDraft(true);
+    else this.cancelComposeDraft();
   }
 
   /**
@@ -952,7 +1022,10 @@ export class DetailPanel {
     const folded = parseFloat(body.paddingTop) + parseFloat(body.paddingBottom);
     const room = this.root.clientHeight - this.head.offsetHeight - folded - rest;
     const cap = `${Math.max(MIN_INPUT_PX, Math.min(MAX_INPUT_PX, room))}px`;
-    if (this.input.style.maxHeight !== cap) this.input.style.maxHeight = cap;
+    if (this.input.style.maxHeight !== cap) {
+      this.input.style.maxHeight = cap;
+      fitCompose(this.input, true);
+    }
   }
 
   /** 무대를 놓을 자리가 생겼거나 없어졌다. */
@@ -1238,6 +1311,15 @@ export class DetailPanel {
       this.root.hidden = true;
       this.lastRender = null;
       this.pendingScroll = null;
+      cancelReplyAwait(this);
+      if (this.headTile) setLogoActive(this.headTile, false);
+      this.headKey = "";
+      this.headTile = undefined;
+      this.headTitle = undefined;
+      this.headSub = undefined;
+      if (this.head.hasChildNodes()) this.head.replaceChildren();
+      if (this.body.hasChildNodes()) this.body.replaceChildren();
+      this.sectionOf.prompt = this.sectionOf.reply = undefined;
       this.setDock(null);
       this.preview.clear();
       this.syncStage(false);
@@ -1314,7 +1396,10 @@ export class DetailPanel {
   private setDock(target: { paneId: string; agent: boolean } | null): void {
     const prev = this.docked;
     const same = target?.paneId === prev?.paneId && target?.agent === prev?.agent;
-    if (!same && prev) this.composeDrafts.set(prev.paneId, this.input.value);
+    if (!same) {
+      if (prev) this.flushComposeDraft(true);
+      else this.cancelComposeDraft();
+    }
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
@@ -1460,6 +1545,7 @@ export class DetailPanel {
       this.setNote(t("파일을 올리는 중입니다. 잠시 뒤에 다시 보내 주세요."), "wait");
       return;
     }
+    this.flushComposeDraft();
     this.busy = true;
     this.sendBtn.disabled = true;
     // 보내는 동안 새 스냅샷이 오면 화면을 다시 그리면서 docked 가 새 객체로 바뀐다. 같은 대상인지는 값으로 견준다 —
@@ -1554,6 +1640,7 @@ export class DetailPanel {
       if (this.headSub.textContent !== sub) this.headSub.textContent = this.headSub.title = sub;
       return this.headTile;
     }
+    if (this.headTile) setLogoActive(this.headTile, false);
     const tile = makeTile();
     const close = h("button", { class: "btn icon close", type: "button", title: t("닫기 (Esc)"), "aria-label": t("닫기 (Esc)") }, icon("close"));
     close.addEventListener("click", () => this.callbacks.act({ type: "select", id: null }));
@@ -2904,11 +2991,8 @@ export class DetailPanel {
       const rect = child.getBoundingClientRect();
       if (rect.top >= view.top) return rect.top < view.bottom ? { key: k, top: rect.top } : undefined;
       if (k === "log" && rect.bottom > view.top && this.logCache?.list.isConnected) {
-        for (const row of this.logCache.list.children) {
-          if (!(row instanceof HTMLElement) || !row.dataset.k) continue;
-          const rowTop = row.getBoundingClientRect().top;
-          if (rowTop >= view.top) return rowTop < view.bottom ? { key: row.dataset.k, top: rowTop } : undefined;
-        }
+        const hit = findPinnedLogRow(this.logCache.list.children, view.top, view.bottom);
+        if (hit !== undefined) return hit ?? undefined;
       }
     }
     return undefined;

@@ -176,4 +176,35 @@ describe("ComposeDraftStore", () => {
     store.consumeSent("pane-c", "보낸 글");
     expect(store.get("pane-c")).toBeNull();
   });
+
+  test("동일한 storage 문자열에서는 JSON.parse 를 재사용하고 외부 수정·삭제 시 즉시 무효화한다", () => {
+    const storage = new MemoryStorage();
+    let now = 10_000;
+    const store = new ComposeDraftStore({ storage, now: () => now });
+    store.set("pane-a", "초안 1");
+
+    const origParse = JSON.parse;
+    let parseCount = 0;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parseCount += 1;
+      return origParse(...args);
+    }) as typeof JSON.parse;
+    try {
+      // 동일 raw 문자열 반복 조회 시 JSON.parse 를 호출하지 않는다.
+      expect(store.get("pane-a")).toBe("초안 1");
+      expect(store.get("pane-a")).toBe("초안 1");
+      expect(parseCount).toBe(0);
+
+      // 다른 탭이나 테스트가 storage 를 직접 수정하면 즉시 재파싱해 반영한다.
+      storage.data.set(COMPOSE_DRAFTS_KEY, JSON.stringify({ "pane-a": { text: "외부 수정", at: now } }));
+      expect(store.get("pane-a")).toBe("외부 수정");
+      expect(parseCount).toBe(1);
+
+      // 외부에서 키가 삭제되면 null 을 반환한다.
+      storage.data.delete(COMPOSE_DRAFTS_KEY);
+      expect(store.get("pane-a")).toBeNull();
+    } finally {
+      JSON.parse = origParse;
+    }
+  });
 });

@@ -361,6 +361,40 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
     }
   });
 
+  test("글 길이가 늘거나 같더라도 개행 수가 줄어들면 .tall 빠른 경로를 건너뛰고 높이를 재측정한다", async () => {
+    const prevGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    (globalThis as Record<string, unknown>).getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
+    try {
+      const { fitCompose } = await import("./dom.ts");
+      const fx = makeComposeFixture();
+      // 3줄(\n 2개)로 .tall 상태 + 높이 102px 고정
+      fx.input.value = "a\nb\nc";
+      fx.setHeights(100, 100, 102);
+      fitCompose(fx.input);
+      expect(fx.classes.has("tall")).toBe(true);
+      expect(fx.style.height).toBe("102px");
+
+      // 개행을 공백 여러 칸으로 바꿔 전체 길이는 늘었지만(5 -> 11) 개행 수가 2 -> 1로 줄어든 경우 재측정한다.
+      fx.input.value = "a     b\nc";
+      fx.setHeights(60, 60, 62);
+      fx.resetReads();
+      fitCompose(fx.input);
+      expect(fx.scrollReads).toBeGreaterThan(0);
+      expect(fx.style.height).toBe("62px");
+
+      // 마지막 개행마저 공백으로 치환해 길이는 더 길지만 개행 수가 1 -> 0으로 줄어들면 1줄 배치로 복귀한다.
+      fx.input.value = "a     b     c";
+      fx.setHeights(40, 40, 42);
+      fx.resetReads();
+      fitCompose(fx.input);
+      expect(fx.scrollReads).toBeGreaterThan(0);
+      expect(fx.classes.has("tall")).toBe(false);
+      expect(fx.style.height).toBe("42px");
+    } finally {
+      (globalThis as Record<string, unknown>).getComputedStyle = prevGcs;
+    }
+  });
+
   test("growCompose 는 폭이 넓어지면 maxed 글을 재측정하고, 좁아지거나 상한 줄 수를 넘기면 스킵한다", async () => {
     const g = globalThis as Record<string, unknown>;
     const prevRO = g.ResizeObserver;

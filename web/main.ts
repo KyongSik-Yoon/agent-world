@@ -1195,7 +1195,8 @@ void hasAccess().then((ok) => {
   }
   void loadTermTheme();
   void serverBuild().then((build) => (loadedBuild = build));
-  connect();
+  if (document.visibilityState === "hidden" && (!notify || pushed)) parked = true;
+  else connect();
 });
 
 // ── 단추와 단축키 ────────────────────────────────────────────────────────────────────────────

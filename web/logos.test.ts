@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 class MockNode {
   tagName: string;
   className = "";
+  hidden = false;
   attrs: Record<string, string> = {};
   dataset: Record<string, string> = {};
   style: Record<string, string> = {};
@@ -20,6 +21,14 @@ class MockNode {
     let p: MockNode | null = this;
     while (p) {
       if (p.tagName === "body") return true;
+      p = p.parentNode;
+    }
+    return false;
+  }
+  contains(node: MockNode | null): boolean {
+    let p: MockNode | null = node;
+    while (p) {
+      if (p === this) return true;
       p = p.parentNode;
     }
     return false;
@@ -78,9 +87,11 @@ describe("web/logos 정지 SVG 경량화 및 활성 띠 분리", () => {
     URL: g.URL,
   };
   let body: MockNode;
+  let elementsById: Record<string, MockNode>;
 
   beforeEach(() => {
     body = new MockNode("body");
+    elementsById = {};
     g.HTMLElement = MockNode;
     g.matchMedia = () => ({ matches: false });
     g.Image = class {
@@ -93,7 +104,7 @@ describe("web/logos 정지 SVG 경량화 및 활성 띠 분리", () => {
     };
     g.document = {
       body,
-      getElementById: () => null,
+      getElementById: (id: string) => elementsById[id] ?? null,
       createElement: (tag: string) => {
         if (tag === "canvas") {
           return {
@@ -163,5 +174,60 @@ describe("web/logos 정지 SVG 경량화 및 활성 띠 분리", () => {
     const tile2 = logoTile("claude", 26, true) as unknown as MockNode;
     expect(tile2.querySelector(".logo-strip")).not.toBeNull();
     expect(tile2.querySelector("svg")).toBeNull();
+  });
+
+  test("목록 서랍을 열면(setRosterVisible(true)) 활성 로고가 있을 때 solo 기상 콜백을 호출한다", async () => {
+    const roster = new MockNode("aside");
+    const detail = new MockNode("section");
+    detail.hidden = false;
+    body.append(roster, detail);
+    elementsById = { roster, detail };
+
+    const { logoTile, onDetailStrip, setRosterVisible, hasDetailStrip } = await import(`./logos.ts?wake=${Date.now()}`);
+    let woke = 0;
+    onDetailStrip(() => {
+      woke += 1;
+    });
+
+    // 모바일에서 서랍을 닫아 둔 채 목록 안에만 활성 로고 띠가 있다.
+    setRosterVisible(false);
+    const tile = logoTile("claude", 26, true) as unknown as MockNode;
+    roster.append(tile);
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(hasDetailStrip()).toBe(false);
+    expect(woke).toBe(0);
+
+    // 서랍을 열면 hasDetailStrip() 이 true 가 되고 onDetailWake 가 즉시 호출된다.
+    setRosterVisible(true);
+    expect(hasDetailStrip()).toBe(true);
+    expect(woke).toBe(1);
+  });
+
+  test("#detail 이 hidden 상태이면 그 안의 로고 띠는 hasDetailStrip 과 stepLogos 에서 건너뛴다", async () => {
+    const roster = new MockNode("aside");
+    const detail = new MockNode("section");
+    detail.hidden = true;
+    body.append(roster, detail);
+    elementsById = { roster, detail };
+
+    const { logoTile, hasDetailStrip, stepLogos } = await import(`./logos.ts?hiddenDetail=${Date.now()}`);
+    const detailTile = logoTile("claude", 26, true) as unknown as MockNode;
+    detail.append(detailTile);
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+
+    const strip = detailTile.querySelector(".logo-strip")!;
+    expect(strip).not.toBeNull();
+    const before = strip.style.transform;
+
+    // rosterVisible 은 기본 true 지만, 숨겨진 #detail 안의 띠만 있을 때는 false 를 돌려주고 transform 도 건드리지 않는다.
+    expect(hasDetailStrip()).toBe(false);
+    stepLogos();
+    expect(strip.style.transform).toBe(before);
+
+    // #detail 이 다시 보이면 정상적으로 감지되고 한 칸 넘어간다.
+    detail.hidden = false;
+    expect(hasDetailStrip()).toBe(true);
+    stepLogos();
+    expect(strip.style.transform).not.toBe(before);
   });
 });

@@ -193,4 +193,50 @@ describe("createRelay (server/all.ts)", () => {
     await Promise.all([q1.close(), q2.close()]);
     expect(relay.watching()).toBe(0);
   });
+
+  test("이미 abort 된 signal 로 stream 을 열면 즉시 닫히고 watching 이 늘지 않으며, cancel 시 abort 리스너를 해제한다", async () => {
+    const relay = createRelay("원격=https://remote.example:4780")!;
+    relay.update(makeSnapshot());
+
+    // 1) 이미 중단된 signal: 뷰어를 등록하지 않고 스트림을 즉시 닫는다.
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    let addCallsOnAborted = 0;
+    const origAbortedAdd = abortedAc.signal.addEventListener.bind(abortedAc.signal);
+    abortedAc.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+      addCallsOnAborted += 1;
+      return origAbortedAdd(...args);
+    }) as AbortSignal["addEventListener"];
+
+    const resAborted = relay.stream({}, abortedAc.signal);
+    expect(relay.watching()).toBe(0);
+    expect(addCallsOnAborted).toBe(0);
+    const rAborted = resAborted.body!.getReader();
+    expect((await rAborted.read()).done).toBe(true);
+
+    // 2) 정상 연결 후 cancel 시 { once: true } 로 등록된 abort 리스너가 removeEventListener 로 해제된다.
+    const liveAc = new AbortController();
+    const added: Array<{ type: string; listener: EventListenerOrEventListenerObject; once?: boolean }> = [];
+    const removed: Array<{ type: string; listener: EventListenerOrEventListenerObject }> = [];
+    const origAdd = liveAc.signal.addEventListener.bind(liveAc.signal);
+    const origRemove = liveAc.signal.removeEventListener.bind(liveAc.signal);
+    liveAc.signal.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      added.push({ type, listener, once: typeof options === "object" ? options?.once : undefined });
+      return origAdd(type, listener, options);
+    }) as AbortSignal["addEventListener"];
+    liveAc.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+      removed.push({ type, listener });
+      return origRemove(type, listener, options);
+    }) as AbortSignal["removeEventListener"];
+
+    const resLive = relay.stream({}, liveAc.signal);
+    expect(relay.watching()).toBe(1);
+    expect(added).toHaveLength(1);
+    expect(added[0]?.type).toBe("abort");
+    expect(added[0]?.once).toBe(true);
+
+    await resLive.body!.cancel();
+    expect(relay.watching()).toBe(0);
+    expect(removed.some((r) => r.type === "abort" && r.listener === added[0]!.listener)).toBe(true);
+  });
 });

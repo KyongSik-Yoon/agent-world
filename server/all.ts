@@ -348,6 +348,10 @@ class Viewer {
     }
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -386,8 +390,20 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
     watching: () => viewers.size,
     stream(keys, signal) {
       let viewer: Viewer | undefined;
+      const onAbort = () => {
+        signal.removeEventListener("abort", onAbort);
+        viewer?.close();
+      };
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
+          if (signal.aborted) {
+            try {
+              controller.close();
+            } catch {
+              // 이미 닫힌 스트림.
+            }
+            return;
+          }
           const sources: Array<Source | Target> = [local];
           for (const target of targets) {
             const key = keys[target.id];
@@ -400,14 +416,18 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
             if (!remote) remotes.set(id, (remote = new Remote(target, key, () => remotes.delete(id))));
             sources.push(remote);
           }
-          viewer = new Viewer(controller, sources, (v) => viewers.delete(v));
-          viewers.add(viewer);
+          signal.addEventListener("abort", onAbort, { once: true });
+          viewer = new Viewer(controller, sources, (v) => {
+            viewers.delete(v);
+            signal.removeEventListener("abort", onAbort);
+          });
+          if (!viewer.isClosed) viewers.add(viewer);
         },
         cancel() {
+          signal.removeEventListener("abort", onAbort);
           viewer?.close();
         },
       });
-      signal.addEventListener("abort", () => viewer?.close());
       return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" } });
     },
   };

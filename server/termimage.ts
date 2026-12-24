@@ -25,6 +25,8 @@ interface SessionIndex {
 
 const MAX_SESSIONS = 64;
 const CHUNK_BYTES = 1024 * 1024;
+/** 개행 없는 비정상 초대형 JSONL 줄이 메모리를 무한 점유하지 않도록 하는 누적 버퍼 상한(32MB). */
+export const MAX_CARRY_BYTES = 32 * 1024 * 1024;
 const IMAGE_TAG_NEEDLE = Buffer.from("[Image #");
 const IMAGE_TYPE_NEEDLE = Buffer.from('"image"');
 const IMAGE_NUM_RE = /\[Image #(\d+)\]/g;
@@ -79,13 +81,20 @@ function extractRowImages(parsed: unknown): { nums: number[]; images: Array<{ me
 }
 
 /** `from` 이후에 추가된 JSONL 줄들을 증분 스캔해 `entries`에 `[Image #N]` 오프셋을 채운다. */
-async function scanAppended(path: string, from: number, size: number, entries: Map<number, ImageEntry>): Promise<number> {
+async function scanAppended(
+  path: string,
+  from: number,
+  size: number,
+  entries: Map<number, ImageEntry>,
+  maxCarryBytes = MAX_CARRY_BYTES,
+): Promise<number> {
   if (size <= from) return from;
   const fh = await open(path, "r");
   try {
     let pos = from;
     const carryParts: Buffer[] = [];
     let carryLen = 0;
+    let discardLine = false;
     let lineStart = from;
     const buf = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(4096, size - from)));
 
@@ -115,15 +124,38 @@ async function scanAppended(path: string, from: number, size: number, entries: M
       while (cursor < bytesRead) {
         const nl = chunk.indexOf(0x0a, cursor);
         if (nl < 0) {
-          const tail = chunk.subarray(cursor);
-          if (tail.length > 0) {
-            // buf 는 다음 read 에서 재사용되므로 복사해 보관하되, O(N²) concat 없이 배열에 누적한다.
-            carryParts.push(Buffer.from(tail));
-            carryLen += tail.length;
+          if (!discardLine) {
+            const tail = chunk.subarray(cursor);
+            if (tail.length > 0) {
+              if (carryLen + tail.length > maxCarryBytes) {
+                carryParts.length = 0;
+                carryLen = 0;
+                discardLine = true;
+              } else {
+                // buf 는 다음 read 에서 재사용되므로 복사해 보관하되, O(N²) concat 없이 배열에 누적한다.
+                carryParts.push(Buffer.from(tail));
+                carryLen += tail.length;
+              }
+            }
           }
           break;
         }
+        if (discardLine) {
+          discardLine = false;
+          carryParts.length = 0;
+          carryLen = 0;
+          lineStart = pos + nl + 1;
+          cursor = nl + 1;
+          continue;
+        }
         const piece = chunk.subarray(cursor, nl);
+        if (carryLen + piece.length > maxCarryBytes) {
+          carryParts.length = 0;
+          carryLen = 0;
+          lineStart = pos + nl + 1;
+          cursor = nl + 1;
+          continue;
+        }
         let lineBuf: Buffer;
         if (carryLen > 0) {
           if (piece.length > 0) carryParts.push(piece);
@@ -140,6 +172,7 @@ async function scanAppended(path: string, from: number, size: number, entries: M
       pos += bytesRead;
     }
 
+    if (discardLine) return pos;
     // 마지막 줄에 개행이 없는 채로 끝난 경우 — 불완전한 쓰기일 수 있으므로 다음 스캔은 lineStart 부터 다시 본다.
     if (carryLen > 0) {
       const tailBuf = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts, carryLen);

@@ -155,14 +155,17 @@ export class Isle {
 
   private put(d: Agent, moving: boolean): void {
     let actor = this.actors.get(d.id);
+    const vendor = d.v === "claude" || d.v === "agy" ? d.v : "bot";
     if (!actor) {
       const el = document.createElement("i");
       el.className = "a";
-      el.dataset.v = d.v === "claude" || d.v === "agy" ? d.v : "bot";
+      el.dataset.v = vendor;
       actor = { d, el, x: 0, y: 0, slot: "" };
       this.actors.set(d.id, actor);
       this.actorsEl.append(el);
       moving = false;
+    } else if (actor.el.dataset.v !== vendor) {
+      actor.el.dataset.v = vendor;
     }
     actor.d = d;
     const plot = this.geo.plots.get(d.ws);

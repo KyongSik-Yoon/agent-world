@@ -207,9 +207,11 @@ async function scan(socket: string, readers: Map<string, number>, caches: ScanCa
   const checkIsFifo = async (fifo: string): Promise<boolean> => {
     if (checkTtl <= 0) return isFifo(fifo);
     const hit = caches.isFifo.get(fifo);
-    if (hit && now - hit.at < checkTtl) return hit.ok;
+    if (hit && hit.ok && now - hit.at < checkTtl) return true;
     const ok = await isFifo(fifo);
-    setBounded(caches.isFifo, fifo, { at: now, ok }, ASKING_CACHE_MAX);
+    // 일시 틈새로 FIFO 가 아직 생성 전일 수 있으므로 성공 결과만 캐싱한다.
+    if (ok) setBounded(caches.isFifo, fifo, { at: now, ok }, ASKING_CACHE_MAX);
+    else caches.isFifo.delete(fifo);
     return ok;
   };
 
@@ -217,9 +219,11 @@ async function scan(socket: string, readers: Map<string, number>, caches: ScanCa
     if (checkTtl <= 0) return fifoReaderAlive(pid, fifo);
     const key = `${pid}\0${fifo}`;
     const hit = caches.readerAlive.get(key);
-    if (hit && now - hit.at < checkTtl) return hit.alive;
+    if (hit && hit.alive !== false && now - hit.at < checkTtl) return hit.alive;
     const alive = await fifoReaderAlive(pid, fifo);
-    setBounded(caches.readerAlive, key, { at: now, alive }, ASKING_CACHE_MAX);
+    // cat 재시작 등 일시 부재(false)는 캐싱하지 않아 복구 시 즉시 감지한다.
+    if (alive !== false) setBounded(caches.readerAlive, key, { at: now, alive }, ASKING_CACHE_MAX);
+    else caches.readerAlive.delete(key);
     return alive;
   };
 
@@ -274,19 +278,19 @@ async function scan(socket: string, readers: Map<string, number>, caches: ScanCa
             const m = parsed.marker;
             if (!m || typeof m.pane !== "string" || typeof m.socket !== "string" || typeof m.fifo !== "string" || typeof m.pid !== "number") return;
             const fifo = resolve(m.fifo);
-            if (resolve(m.socket) !== socket || !(await checkHoldsPane(m.pid, m.pane)) || !(await checkIsFifo(fifo))) {
+            // 소켓 불일치·프로세스 미보유는 영구 무효 조건이므로 5초 부정 캐시를 적용한다.
+            if (resolve(m.socket) !== socket || !(await checkHoldsPane(m.pid, m.pane))) {
               if (invalidTtl > 0) setBounded(caches.invalidMarkers, invalidKey, now, ASKING_CACHE_MAX);
               return;
             }
+            // FIFO 생성 직전·cat 재시작 틈새 등 일시적 조건은 5초 부정 캐시에 넣지 않는다.
+            if (!(await checkIsFifo(fifo))) return;
             const since = typeof m.since === "number" ? m.since : undefined;
             const live = await checkReaderAlive(m.pid, fifo);
             if (live === true) readers.set(fifo, now);
             else if (live === false) {
               const ref = readers.get(fifo) ?? since;
-              if (ref === undefined || now - ref >= graceMs) {
-                if (invalidTtl > 0) setBounded(caches.invalidMarkers, invalidKey, now, ASKING_CACHE_MAX);
-                return;
-              }
+              if (ref === undefined || now - ref >= graceMs) return;
             }
             const prev = found.get(m.pane);
             if (!prev || (since ?? 0) >= (prev.since ?? 0)) {

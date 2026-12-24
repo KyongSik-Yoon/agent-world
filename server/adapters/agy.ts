@@ -7,7 +7,6 @@
 // 꼬리만 읽고 이어서 읽으므로 파일이 두 배 커도 읽는 비용은 거의 같다(갱신 한 번 0.16ms 안팎으로 같았다).
 // 제목과 서브에이전트의 부모 대화는 로그에 없어서 `conversation_summaries.db` 에서 읽는다.
 import { Database } from "bun:sqlite";
-import { statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +24,10 @@ const TYPED_CACHE_MAX = 200;
 const DISCOVER_CONCURRENCY = 16;
 /** 오래된 비활성 대화 전수 재스캔 주기. 새 대화는 brain/ mtime 변경으로 즉시 감지한다. */
 const FULL_DISCOVER_MS = 5 * 60_000;
+/** 침묵 후 재개된 대화나 뒤늦은 로그 생성을 저빈도로 재확인하는 주기와 후보 범위·상한. */
+const DORMANT_RECHECK_MS = 25_000;
+const DORMANT_WINDOW_MS = 30 * 24 * 60 * 60_000;
+const DORMANT_MAX_IDS = 200;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -688,29 +691,19 @@ function parseParentCascadeId(data: Uint8Array): string | undefined {
 const PARENT_MISS_TTL_MS = 5_000;
 const parentRows = new Map<string, { at: number; stamp: string; parent: string | undefined }>();
 
-function tryStatSync(path: string): { mtimeMs: number; size: number } | null {
-  try {
-    const st = statSync(path);
-    return { mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    return null;
-  }
-}
-
-export function readConversationParent(
+export async function readConversationParent(
   sessionId: string,
   now = Date.now(),
   openDb: (path: string) => Database = (p) => new Database(p, { readonly: true }),
-): string | undefined {
+): Promise<string | undefined> {
   const dbPath = join(root(), "conversations", `${sessionId}.db`);
   const hit = parentRows.get(dbPath);
   if (hit && hit.stamp === "" && now - hit.at < PARENT_MISS_TTL_MS) return undefined;
-  const dbSt = tryStatSync(dbPath);
+  const [dbSt, walSt] = await Promise.all([stat(dbPath).catch(() => null), stat(`${dbPath}-wal`).catch(() => null)]);
   if (!dbSt) {
     setBounded(parentRows, dbPath, { at: now, stamp: "", parent: undefined }, ROWS_CACHE_MAX);
     return undefined;
   }
-  const walSt = tryStatSync(`${dbPath}-wal`);
   const stamp = `${dbSt.mtimeMs}:${dbSt.size}|${walSt ? `${walSt.mtimeMs}:${walSt.size}` : "-"}`;
   if (hit && hit.stamp === stamp) {
     hit.at = now;
@@ -812,9 +805,9 @@ export async function readConversationOrchestrator(
   return orchestrator;
 }
 
-function readRow(sessionId: string): SummaryRow | null | undefined {
+async function readRow(sessionId: string, now = Date.now()): Promise<SummaryRow | null | undefined> {
   const hit = rows.get(sessionId);
-  if (hit && Date.now() - hit.at < (hit.row === null ? MISSING_TTL_MS : TITLE_TTL_MS)) return hit.row;
+  if (hit && now - hit.at < (hit.row == null ? MISSING_TTL_MS : TITLE_TTL_MS)) return hit.row;
   const dbPath = join(root(), "conversation_summaries.db");
   let row: SummaryRow | null | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -832,11 +825,18 @@ function readRow(sessionId: string): SummaryRow | null | undefined {
   // `/btw` 같은 일회성 분기 대화는 `conversation_summaries.db` 에 행이 생기지 않는다.
   // 요약 DB 에 행이 없을 때만 대화 DB 의 `parent_references` 를 폴백으로 읽어 부모 대화를 찾는다.
   if (row === null || row === undefined) {
-    const parent = readConversationParent(sessionId);
+    const parent = await readConversationParent(sessionId, now);
     if (parent) row = { parent };
   }
-  setBounded(rows, sessionId, { at: Date.now(), row }, ROWS_CACHE_MAX);
+  setBounded(rows, sessionId, { at: now, row }, ROWS_CACHE_MAX);
   return row;
+}
+
+/** 테스트에서 요약 행 캐시를 검증·초기화한다. */
+export const readSummaryRowForTest = readRow;
+export function resetAgyRowCacheForTest(): void {
+  rows.clear();
+  for (const dbPath of [...summaryDbs.keys()]) closeSummaryDb(dbPath);
 }
 
 /** 서브에이전트가 몇 겹으로 부를 수 있는지의 상한. 행이 서로를 부모로 가리켜도 돌지 않게 한다. */
@@ -847,10 +847,10 @@ const MAX_NESTING = 8;
  * herdr 훅을 불러, herdr 가 pane 의 세션을 그 대화로 바꿔 적는다. 그대로 읽으면 서브에이전트들이 돌아가며 카드를 덮어쓴다.
  * DB 에 행이 아직 없으면 null — 서브에이전트인지 아직 알 수 없다.
  */
-function mainOf(sessionId: string): string | null {
+async function mainOf(sessionId: string): Promise<string | null> {
   let id = sessionId;
   for (let depth = 0; depth < MAX_NESTING; depth += 1) {
-    const row = readRow(id);
+    const row = await readRow(id);
     if (row === undefined) return id;
     if (row === null) return depth === 0 ? null : id;
     if (!row.parent) return id;
@@ -863,9 +863,12 @@ interface AgyDiscoverCache {
   brainDir: string;
   lastSinceMs: number;
   fullScannedAt: number;
+  dormantCheckedAt: number;
   brainMtimeMs: number;
+  summaryStamp: string;
   knownIds: Set<string>;
   hotIds: Set<string>;
+  dormantIds: Map<string, number>;
 }
 
 let agyDiscoverCache: AgyDiscoverCache | undefined;
@@ -873,6 +876,181 @@ let agyDiscoverCache: AgyDiscoverCache | undefined;
 /** 테스트에서 discover 캐시를 초기화한다. */
 export function resetAgyDiscoverCacheForTest(): void {
   agyDiscoverCache = undefined;
+}
+
+async function summaryDbStamp(baseRoot: string): Promise<string> {
+  const dbPath = join(baseRoot, "conversation_summaries.db");
+  const [dbSt, walSt] = await Promise.all([stat(dbPath).catch(() => null), stat(`${dbPath}-wal`).catch(() => null)]);
+  return `${dbSt ? `${dbSt.mtimeMs}:${dbSt.size}` : "-"}|${walSt ? `${walSt.mtimeMs}:${walSt.size}` : "-"}`;
+}
+
+function pruneAgyDormant(dormantIds: Map<string, number>, dormantSinceMs: number): void {
+  const kept: Array<[string, number]> = [];
+  for (const [id, mtimeMs] of dormantIds) {
+    if (mtimeMs < dormantSinceMs) dormantIds.delete(id);
+    else kept.push([id, mtimeMs]);
+  }
+  if (kept.length <= DORMANT_MAX_IDS) return;
+  kept.sort((a, b) => b[1] - a[1]);
+  for (let i = DORMANT_MAX_IDS; i < kept.length; i += 1) {
+    dormantIds.delete(kept[i]![0]);
+  }
+}
+
+export async function discoverAgy(sinceMs: number, now = Date.now()): Promise<LogFile[]> {
+  const baseRoot = root();
+  const brainDir = join(baseRoot, "brain");
+  const dormantSinceMs = now - DORMANT_WINDOW_MS;
+  let brainMtimeMs: number;
+  try {
+    brainMtimeMs = (await stat(brainDir)).mtimeMs;
+  } catch {
+    agyDiscoverCache = undefined;
+    return [];
+  }
+
+  const needFull =
+    !agyDiscoverCache ||
+    agyDiscoverCache.brainDir !== brainDir ||
+    sinceMs < agyDiscoverCache.lastSinceMs ||
+    now - agyDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
+
+  const found: LogFile[] = [];
+  if (needFull) {
+    let ids: string[];
+    try {
+      ids = await readdir(brainDir);
+    } catch {
+      agyDiscoverCache = undefined;
+      return [];
+    }
+    const summaryStamp = await summaryDbStamp(baseRoot);
+    const validIds = ids.filter((id) => SESSION_ID.test(id));
+    const knownIds = new Set(validIds);
+    const hotIds = new Set<string>();
+    const dormantIds = new Map<string, number>();
+    await mapLimited(validIds, DISCOVER_CONCURRENCY, async (sessionId) => {
+      // 로그가 아직 없는 대화는 null 이다.
+      const log = await findLog(sessionId);
+      if (log) {
+        if (log.mtimeMs >= sinceMs) {
+          hotIds.add(sessionId);
+          // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
+          if (!(await readRow(sessionId, now))?.parent) found.push({ sessionId, ...log });
+        } else if (log.mtimeMs >= dormantSinceMs) {
+          dormantIds.set(sessionId, log.mtimeMs);
+        }
+      } else {
+        const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
+        if (dirSt) {
+          if (dirSt.mtimeMs >= sinceMs) hotIds.add(sessionId);
+          else if (dirSt.mtimeMs >= dormantSinceMs) dormantIds.set(sessionId, dirSt.mtimeMs);
+        }
+      }
+    });
+    pruneAgyDormant(dormantIds, dormantSinceMs);
+    agyDiscoverCache = {
+      brainDir,
+      lastSinceMs: sinceMs,
+      fullScannedAt: now,
+      dormantCheckedAt: now,
+      brainMtimeMs,
+      summaryStamp,
+      knownIds,
+      hotIds,
+      dormantIds,
+    };
+    return found;
+  }
+
+  const cache = agyDiscoverCache!;
+  // brain/ 디렉터리 mtime 이 바뀌면 새로 생성된 세션 ID 만 즉시 hotIds 에 편입한다.
+  if (cache.brainMtimeMs !== brainMtimeMs) {
+    let ids: string[];
+    try {
+      ids = await readdir(brainDir);
+    } catch {
+      agyDiscoverCache = undefined;
+      return [];
+    }
+    const validSet = new Set(ids.filter((id) => SESSION_ID.test(id)));
+    for (const old of [...cache.knownIds]) {
+      if (!validSet.has(old)) {
+        cache.knownIds.delete(old);
+        cache.hotIds.delete(old);
+        cache.dormantIds.delete(old);
+      }
+    }
+    for (const id of validSet) {
+      if (!cache.knownIds.has(id)) {
+        cache.knownIds.add(id);
+        cache.hotIds.add(id);
+        cache.dormantIds.delete(id);
+      }
+    }
+    cache.brainMtimeMs = brainMtimeMs;
+  }
+
+  const checkedHot = new Set<string>();
+  await mapLimited([...cache.hotIds], DISCOVER_CONCURRENCY, async (sessionId) => {
+    checkedHot.add(sessionId);
+    const log = await findLog(sessionId);
+    if (log) {
+      if (log.mtimeMs >= sinceMs) {
+        if (!(await readRow(sessionId, now))?.parent) found.push({ sessionId, ...log });
+      } else {
+        cache.hotIds.delete(sessionId);
+        if (log.mtimeMs >= dormantSinceMs) cache.dormantIds.set(sessionId, log.mtimeMs);
+      }
+      return;
+    }
+    const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
+    if (!dirSt || dirSt.mtimeMs < sinceMs) {
+      cache.hotIds.delete(sessionId);
+      if (dirSt && dirSt.mtimeMs >= dormantSinceMs) cache.dormantIds.set(sessionId, dirSt.mtimeMs);
+    }
+  });
+
+  // conversation_summaries.db(-wal) 가 변했거나 25초 주기가 도달하면 최근 휴면 대화와 기존 brain/<id> 의 뒤늦은 로그 생성을 재확인한다.
+  const summaryStamp = await summaryDbStamp(baseRoot);
+  const summaryChanged = summaryStamp !== cache.summaryStamp;
+  if (summaryChanged || now - cache.dormantCheckedAt >= DORMANT_RECHECK_MS) {
+    cache.summaryStamp = summaryStamp;
+    cache.dormantCheckedAt = now;
+    pruneAgyDormant(cache.dormantIds, dormantSinceMs);
+    const candidates = [...cache.dormantIds.entries()]
+      .filter(([id]) => !checkedHot.has(id))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, DORMANT_MAX_IDS)
+      .map(([id]) => id);
+    await mapLimited(candidates, DISCOVER_CONCURRENCY, async (sessionId) => {
+      const log = await findLog(sessionId);
+      if (log) {
+        if (log.mtimeMs >= sinceMs) {
+          cache.dormantIds.delete(sessionId);
+          cache.hotIds.add(sessionId);
+          if (!(await readRow(sessionId, now))?.parent) found.push({ sessionId, ...log });
+        } else if (log.mtimeMs >= dormantSinceMs) {
+          cache.dormantIds.set(sessionId, log.mtimeMs);
+        } else {
+          cache.dormantIds.delete(sessionId);
+        }
+        return;
+      }
+      const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
+      if (!dirSt || dirSt.mtimeMs < dormantSinceMs) {
+        cache.dormantIds.delete(sessionId);
+      } else if (dirSt.mtimeMs >= sinceMs) {
+        cache.dormantIds.delete(sessionId);
+        cache.hotIds.add(sessionId);
+      } else {
+        cache.dormantIds.set(sessionId, dirSt.mtimeMs);
+      }
+    });
+  }
+
+  cache.lastSinceMs = sinceMs;
+  return found;
 }
 
 export const agy: Harness = {
@@ -888,99 +1066,14 @@ export const agy: Harness = {
     return SESSION_ID.test(sessionId) ? readConversationOrchestrator(sessionId) : undefined;
   },
   async title(sessionId) {
-    return SESSION_ID.test(sessionId) ? (readRow(sessionId)?.title ?? undefined) : undefined;
+    return SESSION_ID.test(sessionId) ? ((await readRow(sessionId))?.title ?? undefined) : undefined;
   },
   async mainSession(sessionId) {
     return SESSION_ID.test(sessionId) ? mainOf(sessionId) : sessionId;
   },
   typed: typedFor,
   artifactDir: (sessionId) => (SESSION_ID.test(sessionId) ? join(root(), "brain", sessionId) : undefined),
-  async discover(sinceMs) {
-    const brainDir = join(root(), "brain");
-    const now = Date.now();
-    let brainMtimeMs: number;
-    try {
-      brainMtimeMs = (await stat(brainDir)).mtimeMs;
-    } catch {
-      agyDiscoverCache = undefined;
-      return [];
-    }
-
-    const needFull =
-      !agyDiscoverCache ||
-      agyDiscoverCache.brainDir !== brainDir ||
-      sinceMs < agyDiscoverCache.lastSinceMs ||
-      now - agyDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
-
-    const found: LogFile[] = [];
-    if (needFull) {
-      let ids: string[];
-      try {
-        ids = await readdir(brainDir);
-      } catch {
-        agyDiscoverCache = undefined;
-        return [];
-      }
-      const validIds = ids.filter((id) => SESSION_ID.test(id));
-      const knownIds = new Set(validIds);
-      const hotIds = new Set<string>();
-      await mapLimited(validIds, DISCOVER_CONCURRENCY, async (sessionId) => {
-        // 로그가 아직 없는 대화는 null 이다.
-        const log = await findLog(sessionId);
-        if (log && log.mtimeMs >= sinceMs) {
-          hotIds.add(sessionId);
-          // 서브에이전트는 부른 대화의 일부다 — 따로 주민으로 세우지 않는다.
-          if (!readRow(sessionId)?.parent) found.push({ sessionId, ...log });
-        } else if (!log) {
-          const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
-          if (dirSt && dirSt.mtimeMs >= sinceMs) hotIds.add(sessionId);
-        }
-      });
-      agyDiscoverCache = { brainDir, lastSinceMs: sinceMs, fullScannedAt: now, brainMtimeMs, knownIds, hotIds };
-      return found;
-    }
-
-    const cache = agyDiscoverCache!;
-    // brain/ 디렉터리 mtime 이 바뀌면 새로 생성된 세션 ID 만 즉시 hotIds 에 편입한다.
-    if (cache.brainMtimeMs !== brainMtimeMs) {
-      let ids: string[];
-      try {
-        ids = await readdir(brainDir);
-      } catch {
-        agyDiscoverCache = undefined;
-        return [];
-      }
-      const validSet = new Set(ids.filter((id) => SESSION_ID.test(id)));
-      for (const old of [...cache.knownIds]) {
-        if (!validSet.has(old)) {
-          cache.knownIds.delete(old);
-          cache.hotIds.delete(old);
-        }
-      }
-      for (const id of validSet) {
-        if (!cache.knownIds.has(id)) {
-          cache.knownIds.add(id);
-          cache.hotIds.add(id);
-        }
-      }
-      cache.brainMtimeMs = brainMtimeMs;
-    }
-
-    await mapLimited([...cache.hotIds], DISCOVER_CONCURRENCY, async (sessionId) => {
-      const log = await findLog(sessionId);
-      if (log) {
-        if (log.mtimeMs >= sinceMs) {
-          if (!readRow(sessionId)?.parent) found.push({ sessionId, ...log });
-        } else {
-          cache.hotIds.delete(sessionId);
-        }
-        return;
-      }
-      const dirSt = await stat(join(brainDir, sessionId)).catch(() => null);
-      if (!dirSt || dirSt.mtimeMs < sinceMs) cache.hotIds.delete(sessionId);
-    });
-
-    cache.lastSinceMs = sinceMs;
-    return found;
+  discover(sinceMs) {
+    return discoverAgy(sinceMs);
   },
 };

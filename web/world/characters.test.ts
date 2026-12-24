@@ -72,4 +72,67 @@ describe("web/world/characters 드로우콜 병합 및 팔로워 경량화", () 
       lite.dispose();
     }
   });
+
+  test("Antigravity 는 수면·깜빡임 시 눈이 눈높이 피벗에서 제자리로 감기고 발밑으로 내려가지 않는다", () => {
+    const rig = createRig("agy", 0);
+    const root = rig.group.children[0]!;
+    // eyes 그룹은 arch 다음 자식으로 추가되며 2개 메시(흰자·동공)를 가진다.
+    const eyesGroup = root.children.find((c) => c instanceof THREE.Group && c.children.length === 2) as THREE.Group;
+    expect(eyesGroup).toBeDefined();
+
+    const expectedEyeY = (96 - 37) * (1.25 / 78);
+    expect(eyesGroup.position.y).toBeCloseTo(expectedEyeY, 4);
+
+    // 눈 뜬 상태와 깜빡임·수면 상태 모두 눈 메시가 발밑으로 내려가지 않고 눈높이 피벗에서 제자리로 감긴다.
+    rig.animate("idle", 1.0); // blink = 1, roll = 0
+    root.updateMatrixWorld(true);
+    const openBox = new THREE.Box3().setFromObject(eyesGroup);
+    const openCenterY = (openBox.min.y + openBox.max.y) / 2 - root.position.y;
+
+    rig.animate("idle", 0.05); // blink = 0.12, roll = 0
+    expect(eyesGroup.scale.y).toBeCloseTo(0.12, 4);
+    root.updateMatrixWorld(true);
+    const blinkBox = new THREE.Box3().setFromObject(eyesGroup);
+    const blinkCenterY = (blinkBox.min.y + blinkBox.max.y) / 2 - root.position.y;
+
+    rig.animate("sleep", 1.0); // eyes.scale.y = 0.12, roll = 0.16
+    expect(eyesGroup.scale.y).toBeCloseTo(0.12, 4);
+    root.updateMatrixWorld(true);
+    const sleepBox = new THREE.Box3().setFromObject(eyesGroup);
+    const sleepCenterY = (sleepBox.min.y + sleepBox.max.y) / 2 - root.position.y;
+
+    expect(openCenterY).toBeCloseTo(expectedEyeY, 3);
+    expect(blinkCenterY).toBeCloseTo(expectedEyeY, 3);
+    expect(sleepCenterY).toBeCloseTo(expectedEyeY * Math.cos(root.rotation.z), 3);
+    expect(blinkBox.max.y - blinkBox.min.y).toBeLessThan((openBox.max.y - openBox.min.y) * 0.25);
+    rig.dispose();
+  });
+
+  test("Sakana 몸통과 Antigravity 아치·쌍둥이 아치는 vertexMat 을 사용해 dim 시에도 mat.color 를 유지한다", () => {
+    const sakana = createRig("sakana", 0);
+    sakana.setDim(1);
+    const sakanaBody = collectMeshes(sakana.group)[0]!;
+    const sakanaMat = sakanaBody.material as THREE.MeshStandardMaterial;
+    expect(sakanaMat.vertexColors).toBe(true);
+    expect(sakanaMat.customProgramCacheKey()).toBe("vertex-dim");
+    expect(sakanaMat.color.getHexString()).toBe("ffffff");
+    expect(sakanaMat.emissiveIntensity).toBeCloseTo(0.12 * (1 - 0.7), 4);
+    sakana.dispose();
+
+    const agy = createRig("agy", 0);
+    agy.setLook?.({ vendor: "agy", model: "carbon", twin: true });
+    agy.setDim(1);
+    const agyMeshes = collectMeshes(agy.group);
+    const vertexMeshes = agyMeshes.filter((m) => (m.material as THREE.MeshStandardMaterial).vertexColors === true);
+    // arch + twinArch 최소 2개 이상이 vertexMat 이어야 한다.
+    expect(vertexMeshes.length).toBeGreaterThanOrEqual(2);
+    for (const m of vertexMeshes) {
+      const mat = m.material as THREE.MeshStandardMaterial;
+      expect(mat.customProgramCacheKey()).toBe("vertex-dim");
+      expect(mat.color.getHexString()).toBe("ffffff");
+    }
+    const archMat = agyMeshes[0]!.material as THREE.MeshStandardMaterial;
+    expect(archMat.emissiveIntensity).toBeCloseTo(0.35 * (1 - 0.7), 4);
+    agy.dispose();
+  });
 });

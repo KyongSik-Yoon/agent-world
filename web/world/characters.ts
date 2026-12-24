@@ -585,9 +585,10 @@ let agyPartGeosCache: AgyPartGeos | undefined;
 function agyPartGeos(): AgyPartGeos {
   if (agyPartGeosCache) return agyPartGeosCache;
   const xs = [49.5, 62.5];
+  // 눈은 y = 0 을 눈높이 피벗으로 생성해 eyes.scale.y 축소 시 제자리에서 감기게 한다.
   agyPartGeosCache = {
-    eyes: mergeOwned(xs.map((x) => { const at = agyPoint(x, 37, 11.2); return new THREE.SphereGeometry(0.062, 12, 10).translate(at.x, at.y, at.z); })),
-    pupils: mergeOwned(xs.map((x) => { const at = agyPoint(x, 37, 11.2); return new THREE.SphereGeometry(0.034, 10, 8).translate(at.x, at.y, at.z + 0.04); })),
+    eyes: mergeOwned(xs.map((x) => { const at = agyPoint(x, 37, 11.2); return new THREE.SphereGeometry(0.062, 12, 10).translate(at.x, 0, at.z); })),
+    pupils: mergeOwned(xs.map((x) => { const at = agyPoint(x, 37, 11.2); return new THREE.SphereGeometry(0.034, 10, 8).translate(at.x, 0, at.z + 0.04); })),
     mote: new THREE.SphereGeometry(0.045, 8, 6),
   };
   return agyPartGeosCache;
@@ -657,7 +658,7 @@ function antigravity(seed: number, lite = false): Rig {
   const root = new THREE.Group();
   group.add(root);
 
-  const archMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.34, metalness: 0.08 });
+  const archMat = paint.vertexMat({ flatShading: false, roughness: 0.34, metalness: 0.08 });
   const arch = new THREE.Mesh(agyGeometry("default"), archMat);
   arch.castShadow = !lite;
   root.add(arch);
@@ -665,6 +666,7 @@ function antigravity(seed: number, lite = false): Rig {
   const eyeMat = paint.mat("#FFFFFF", { roughness: 0.3, flatShading: false });
   const pupilMat = paint.mat("#16233F", { roughness: 0.3, flatShading: false });
   const eyes = new THREE.Group();
+  eyes.position.y = agyPoint(49.5, 37, 11.2).y;
   eyes.add(new THREE.Mesh(partGeos.eyes, eyeMat), new THREE.Mesh(partGeos.pupils, pupilMat));
   root.add(eyes);
 
@@ -728,8 +730,7 @@ function antigravity(seed: number, lite = false): Rig {
   let twinArch: THREE.Mesh | undefined;
   const twinOf = (): THREE.Mesh => {
     if (twinArch) return twinArch;
-    const twinMat = paint.mat("#FFFFFF", {
-      vertexColors: true,
+    const twinMat = paint.vertexMat({
       flatShading: false,
       roughness: 0.34,
       metalness: 0.08,
@@ -1310,7 +1311,7 @@ function sakana(seed: number, lite = false): Rig {
   const root = new THREE.Group();
   group.add(root);
 
-  const bodyMat = paint.mat("#FFFFFF", { vertexColors: true, flatShading: false, roughness: 0.32, metalness: 0.06, emissive: "#E10600", emissiveIntensity: 0.12 });
+  const bodyMat = paint.vertexMat({ flatShading: false, roughness: 0.32, metalness: 0.06, emissive: "#E10600", emissiveIntensity: 0.12 });
   const finMat = paint.mat("#FF756B", { flatShading: false, roughness: 0.34, metalness: 0.04, emissive: "#E10600", emissiveIntensity: 0.1 });
   const eyeMat = paint.vertexMat({ roughness: 0.18, flatShading: false });
 

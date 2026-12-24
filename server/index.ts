@@ -103,6 +103,8 @@ interface ClientState {
   keepaliveMs: number;
   /** 마지막으로 프레임 또는 keepalive 를 보낸 시각(ms). */
   lastSentAt: number;
+  /** 스트림이 종료·제거될 때 abort 리스너 등 외부 핸들을 정리한다. */
+  cleanup?: () => void;
 }
 /** 붙어 있는 화면들. */
 const clients = new Map<Client, ClientState>();
@@ -114,7 +116,10 @@ const fullTracker = new FullStreamTracker();
 const watchTracker = new WatchStreamTracker();
 
 function removeClient(client: Client): void {
-  if (!clients.delete(client)) return;
+  const state = clients.get(client);
+  if (!state) return;
+  clients.delete(client);
+  state.cleanup?.();
   let hasFull = false;
   let hasWatch = false;
   for (const state of clients.values()) {
@@ -619,8 +624,20 @@ const listen = (at: number) =>
         const keepaliveMs = parseKeepaliveMs(params.get("keepalive"));
         const mode = parseStreamMode(params.get("mode"));
         let self: ReadableStreamDefaultController<Uint8Array> | undefined;
+        const onAbort = () => {
+          req.signal.removeEventListener("abort", onAbort);
+          if (self) removeClient(self);
+        };
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
+            if (req.signal.aborted) {
+              try {
+                controller.close();
+              } catch {
+                // 이미 닫힌 스트림.
+              }
+              return;
+            }
             self = controller;
             const wasEmpty = clients.size === 0;
             const now = Date.now();
@@ -628,7 +645,14 @@ const listen = (at: number) =>
             // 전부 "방금 바뀐 것"으로 알린다. 신선할 때만 건네고, 아니면 바로 새로 만들어 전체를 보낸다.
             const hasBaseline = mode === "watch" ? watchTracker.hasBaseline : fullTracker.hasBaseline;
             const fresh = latest !== undefined && now - latest.at < FRESH_MS && (mode === "watch" || hasBaseline);
-            clients.set(controller, { primed: fresh, mode, keepaliveMs, lastSentAt: now });
+            req.signal.addEventListener("abort", onAbort, { once: true });
+            clients.set(controller, {
+              primed: fresh,
+              mode,
+              keepaliveMs,
+              lastSentAt: now,
+              cleanup: () => req.signal.removeEventListener("abort", onAbort),
+            });
             if (wasEmpty) world.wakeUsage();
             if (fresh) {
               const payload = mode === "watch" ? watchTracker.snapshot(latest!) : latest!;
@@ -637,11 +661,9 @@ const listen = (at: number) =>
             if (!fresh || wasEmpty) void tick(true);
           },
           cancel() {
+            req.signal.removeEventListener("abort", onAbort);
             if (self) removeClient(self);
           },
-        });
-        req.signal.addEventListener("abort", () => {
-          if (self) removeClient(self);
         });
         return new Response(stream, {
           headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" },

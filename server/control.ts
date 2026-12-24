@@ -632,11 +632,15 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   const answering = new Set<string>();
   let keysRefresh: ReturnType<typeof setTimeout> | undefined;
 
-  /** 짧은 TTL + 동시 요청 병합(in-flight) herdr 스냅샷 캐시. 상태 변경 직후 무효화한다. */
-  let snapCache: { at: number; snap: HerdrSnapshot } | undefined;
+  /** 짧은 TTL + 동시 요청 병합(in-flight) herdr 스냅샷 캐시. 상태 변경 직후 세대를 올려 무효화한다. */
+  let snapSeq = 0;
+  let snapReqSeq = 0;
+  let snapCache: { at: number; req: number; snap: HerdrSnapshot } | undefined;
   let snapInflight: Promise<HerdrSnapshot> | undefined;
   const invalidateSnapCache = (): void => {
+    snapSeq += 1;
     snapCache = undefined;
+    snapInflight = undefined;
   };
   const readSnap = async (freshOnly = false): Promise<{ snap: HerdrSnapshot; fromCache: boolean }> => {
     const now = Date.now();
@@ -646,9 +650,13 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     if (!freshOnly && snapInflight) {
       return { snap: await snapInflight, fromCache: false };
     }
+    const seq = snapSeq;
+    const req = ++snapReqSeq;
     const p = herdrSnapshot()
       .then((snap) => {
-        snapCache = { at: Date.now(), snap };
+        if (seq === snapSeq && (!snapCache || snapCache.req < req)) {
+          snapCache = { at: Date.now(), req, snap };
+        }
         return snap;
       })
       .finally(() => {
@@ -667,9 +675,9 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           ? snap.agents.some((p) => p.pane_id === id && p.agent) || (snap.panes.some((p) => p.pane_id === id) && Boolean(world.shellAgent?.(id)))
           : snap.panes.some((p) => p.pane_id === id);
 
-  const needSnap = async (kind: Kind, id: string): Promise<HerdrSnapshot> => {
+  const needSnap = async (kind: Kind, id: string, freshOnly = false): Promise<HerdrSnapshot> => {
     if (!id) throw new Reject(L("지금 herdr 에 없는 대상입니다: (비어 있음)", "No longer in herdr: (empty)"), 404);
-    const { snap, fromCache } = await readSnap();
+    const { snap, fromCache } = await readSnap(freshOnly);
     if (hasTarget(snap, kind, id)) return snap;
     if (fromCache) {
       const freshSnap = (await readSnap(true)).snap;
@@ -1100,7 +1108,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     },
     "/api/prompt": mutate(async (body) => {
       const paneId = text(body, "paneId");
-      const snap = await needSnap("agent", paneId);
+      const snap = await needSnap("agent", paneId, true);
       const pane = snap.agents.find((p) => p.pane_id === paneId);
       let prompt = text(body, "text", MAX_TEXT);
       const isTwin = pane?.agent === "agy" && world.isTwin(paneId);
@@ -1291,7 +1299,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     // 사람이 멈춘 것이라 그 뒤의 완료는 알리지 않는다(stopRequested). 멈추지 못했으면 그 표시를 거둔다.
     "/api/stop": mutate(async (body) => {
       const paneId = text(body, "paneId");
-      const snap = await needSnap("agent", paneId);
+      const snap = await needSnap("agent", paneId, true);
       await refuseIfAsking(paneId);
       const agent = async () => (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
       const now = snap.agents.find((p) => p.pane_id === paneId);
@@ -1472,7 +1480,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     }),
     "/api/agent/start": mutate(async (body) => {
       const paneId = text(body, "paneId");
-      const snap = await needSnap("pane", paneId);
+      const snap = await needSnap("pane", paneId, true);
       const kind = text(body, "kind", 40);
       let name = text(body, "name", 40);
       const autoName = body.autoName === true;
@@ -1561,7 +1569,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     }),
     "/api/model": mutate(async (body) => {
       const paneId = text(body, "paneId");
-      const snap = await needSnap("agent", paneId);
+      const snap = await needSnap("agent", paneId, true);
       const pane = snap.agents.find((p) => p.pane_id === paneId);
       // 일하는 중에 바꾸는 것은 하네스마다 어떻게 되는지 확인하지 않았다. 턴 사이에만 바꾼다.
       if (pane?.agent_status === "working") throw new Reject(L("일하는 중에는 모델을 바꾸지 않습니다. 이번 일이 끝난 뒤에 바꿔 주세요.", "The model is not switched mid-task. Switch it once this task is done."), 409, "agent_busy");
@@ -1581,7 +1589,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       if (kind === "agent" && label && !AGENT_NAME.test(label)) throw new Reject(L("에이전트 이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 쓸 수 있습니다.", "An agent name starts with a lowercase letter and may use lowercase letters, digits, - and _."), 400);
       if ((kind === "workspace" || kind === "tab") && !label) throw new Reject(L("이름이 비어 있습니다.", "The name is empty."), 400);
       const id = text(body, "id");
-      const snap = await needSnap(kind, id);
+      const snap = await needSnap(kind, id, kind === "agent");
       if (kind === "agent" && !snap.agents.some((p) => p.pane_id === id && p.agent) && world.shellAgent?.(id)) {
         world.renameShellAgent?.(id, label);
         await herdrRename("pane", id, label);

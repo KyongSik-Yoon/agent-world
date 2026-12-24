@@ -172,6 +172,10 @@ const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const RECENT_DAYS = 2;
 /** 오래된 날짜 폴더 및 비활성 파일을 전부 다시 살펴보는 간격. 그 사이에는 움직이던 로그와 mtime 이 바뀐 폴더만 본다. */
 const FULL_DISCOVER_MS = 5 * 60_000;
+/** 침묵 후 재개된 기존 rollout 파일(디렉터리 mtime 불변)을 저빈도로 재확인하는 주기와 후보 범위·상한. */
+const DORMANT_RECHECK_MS = 25_000;
+const DORMANT_WINDOW_MS = 30 * 24 * 60 * 60_000;
+const DORMANT_MAX_FILES = 200;
 const DISCOVER_CONCURRENCY = 16;
 
 async function mapLimited<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -206,19 +210,20 @@ async function dayDirs(base: string): Promise<string[]> {
   return out;
 }
 
-/** 그 로그가 sinceMs 뒤에 움직였으면 돌려준다. */
-async function active(path: string, sessionId: string, sinceMs: number): Promise<LogFile | undefined> {
-  try {
-    const info = await stat(path);
-    return info.mtimeMs >= sinceMs ? { sessionId, path, mtimeMs: info.mtimeMs } : undefined;
-  } catch {
-    // 사이에 지워진 파일.
-    return undefined;
-  }
+interface CodexDormantEntry {
+  sessionId: string;
+  mtimeMs: number;
+  dir: string;
 }
 
-async function activeIn(dir: string, sinceMs: number): Promise<LogFile[]> {
-  const found: LogFile[] = [];
+/** 폴더 안의 rollout 파일을 활성(>= sinceMs)과 최근 휴면(>= dormantSinceMs)으로 나눠 읽는다. */
+async function scanDir(
+  dir: string,
+  sinceMs: number,
+  dormantSinceMs: number,
+): Promise<{ active: LogFile[]; dormant: Array<{ path: string; entry: CodexDormantEntry }> }> {
+  const active: LogFile[] = [];
+  const dormant: Array<{ path: string; entry: CodexDormantEntry }> = [];
   const names = await list(dir);
   const candidates: Array<{ path: string; sessionId: string }> = [];
   for (const name of names) {
@@ -226,10 +231,15 @@ async function activeIn(dir: string, sinceMs: number): Promise<LogFile[]> {
     if (m) candidates.push({ path: join(dir, name), sessionId: m[1]! });
   }
   await mapLimited(candidates, DISCOVER_CONCURRENCY, async ({ path, sessionId }) => {
-    const hit = await active(path, sessionId, sinceMs);
-    if (hit) found.push(hit);
+    try {
+      const info = await stat(path);
+      if (info.mtimeMs >= sinceMs) active.push({ sessionId, path, mtimeMs: info.mtimeMs });
+      else if (info.mtimeMs >= dormantSinceMs) dormant.push({ path, entry: { sessionId, mtimeMs: info.mtimeMs, dir } });
+    } catch {
+      // 사이에 지워진 파일.
+    }
   });
-  return found;
+  return { active, dormant };
 }
 
 interface CodexDirState {
@@ -241,8 +251,10 @@ interface CodexDiscoverCache {
   base: string;
   lastSinceMs: number;
   fullScannedAt: number;
+  dormantCheckedAt: number;
   recentDirs: Map<string, CodexDirState>;
   oldActive: Map<string, string>;
+  dormantFiles: Map<string, CodexDormantEntry>;
 }
 
 let codexDiscoverCache: CodexDiscoverCache | undefined;
@@ -252,16 +264,29 @@ export function resetCodexDiscoverCacheForTest(): void {
   codexDiscoverCache = undefined;
 }
 
+function pruneCodexDormant(dormantFiles: Map<string, CodexDormantEntry>, dormantSinceMs: number): void {
+  const kept: Array<[string, number]> = [];
+  for (const [path, info] of dormantFiles) {
+    if (info.mtimeMs < dormantSinceMs) dormantFiles.delete(path);
+    else kept.push([path, info.mtimeMs]);
+  }
+  if (kept.length <= DORMANT_MAX_FILES) return;
+  kept.sort((a, b) => b[1] - a[1]);
+  for (let i = DORMANT_MAX_FILES; i < kept.length; i += 1) {
+    dormantFiles.delete(kept[i]![0]);
+  }
+}
+
 /**
  * 최근에 움직인 로그를 찾는다.
  *
  * 파일의 수정 시각을 보려면 하나하나 stat 해야 하는데, 여러 달 쓴 사람은 로그가 수천 개다. 10초마다 전부 보면
  * 그것만으로 스냅샷이 늦어진다. 최근 날짜 폴더는 디렉터리 mtime 변경 시 새 파일을 즉시 감지하고 평소엔 활성 파일만
- * 다시 확인하며, 오래된 폴더와 비활성 파일 전수 스캔은 5분 주기로 제한한다.
+ * 다시 확인하며, 침묵 후 재개된 기존 파일은 25초 주기로 최근 휴면 후보(최대 200개)만 재-stat 해 감지한다.
  */
-async function discover(sinceMs: number): Promise<LogFile[]> {
+export async function discoverCodex(sinceMs: number, now = Date.now()): Promise<LogFile[]> {
   const base = root();
-  const now = Date.now();
+  const dormantSinceMs = now - DORMANT_WINDOW_MS;
   const days = await dayDirs(base);
   const recentList = days.slice(0, RECENT_DAYS);
   const oldList = days.slice(RECENT_DAYS);
@@ -272,7 +297,7 @@ async function discover(sinceMs: number): Promise<LogFile[]> {
     now - codexDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
 
   const cache: CodexDiscoverCache = needFull
-    ? { base, lastSinceMs: sinceMs, fullScannedAt: now, recentDirs: new Map(), oldActive: new Map() }
+    ? { base, lastSinceMs: sinceMs, fullScannedAt: now, dormantCheckedAt: now, recentDirs: new Map(), oldActive: new Map(), dormantFiles: new Map() }
     : codexDiscoverCache!;
 
   const found: LogFile[] = [];
@@ -281,6 +306,7 @@ async function discover(sinceMs: number): Promise<LogFile[]> {
     if (!recentSet.has(key)) cache.recentDirs.delete(key);
   }
 
+  const rescannedDirs = new Set<string>();
   await mapLimited(recentList, DISCOVER_CONCURRENCY, async (dir) => {
     let dirMtimeMs: number;
     try {
@@ -291,43 +317,108 @@ async function discover(sinceMs: number): Promise<LogFile[]> {
     }
     const prev = cache.recentDirs.get(dir);
     if (needFull || !prev || prev.dirMtimeMs !== dirMtimeMs) {
-      const files = await activeIn(dir, sinceMs);
+      const scanned = await scanDir(dir, sinceMs, dormantSinceMs);
       const activeFiles = new Map<string, string>();
-      for (const f of files) {
+      for (const f of scanned.active) {
         activeFiles.set(f.path, f.sessionId);
+        cache.dormantFiles.delete(f.path);
         found.push(f);
       }
+      for (const [path, entry] of [...cache.dormantFiles.entries()]) {
+        if (entry.dir === dir) cache.dormantFiles.delete(path);
+      }
+      for (const { path, entry } of scanned.dormant) {
+        cache.dormantFiles.set(path, entry);
+      }
       cache.recentDirs.set(dir, { dirMtimeMs, activeFiles });
+      rescannedDirs.add(dir);
       return;
     }
     await mapLimited([...prev.activeFiles.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
-      const hit = await active(path, sessionId, sinceMs);
-      if (hit) found.push(hit);
-      else prev.activeFiles.delete(path);
+      try {
+        const info = await stat(path);
+        if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
+        else {
+          prev.activeFiles.delete(path);
+          if (info.mtimeMs >= dormantSinceMs) cache.dormantFiles.set(path, { sessionId, mtimeMs: info.mtimeMs, dir });
+        }
+      } catch {
+        prev.activeFiles.delete(path);
+      }
     });
   });
 
   if (needFull) {
     const next = new Map<string, string>();
     await mapLimited(oldList, DISCOVER_CONCURRENCY, async (dir) => {
-      for (const file of await activeIn(dir, sinceMs)) {
+      const scanned = await scanDir(dir, sinceMs, dormantSinceMs);
+      for (const file of scanned.active) {
         next.set(file.path, file.sessionId);
+        cache.dormantFiles.delete(file.path);
         found.push(file);
+      }
+      for (const { path, entry } of scanned.dormant) {
+        cache.dormantFiles.set(path, entry);
       }
     });
     cache.oldActive = next;
     cache.fullScannedAt = now;
+    cache.dormantCheckedAt = now;
+    pruneCodexDormant(cache.dormantFiles, dormantSinceMs);
   } else {
     await mapLimited([...cache.oldActive.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
-      const hit = await active(path, sessionId, sinceMs);
-      if (hit) found.push(hit);
-      else cache.oldActive.delete(path);
+      try {
+        const info = await stat(path);
+        if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
+        else {
+          cache.oldActive.delete(path);
+          if (info.mtimeMs >= dormantSinceMs) {
+            const dir = path.slice(0, path.lastIndexOf("/"));
+            cache.dormantFiles.set(path, { sessionId, mtimeMs: info.mtimeMs, dir });
+          }
+        }
+      } catch {
+        cache.oldActive.delete(path);
+      }
     });
+
+    if (now - cache.dormantCheckedAt >= DORMANT_RECHECK_MS) {
+      cache.dormantCheckedAt = now;
+      pruneCodexDormant(cache.dormantFiles, dormantSinceMs);
+      const candidates = [...cache.dormantFiles.entries()]
+        .filter(([, entry]) => !rescannedDirs.has(entry.dir))
+        .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs)
+        .slice(0, DORMANT_MAX_FILES);
+      await mapLimited(candidates, DISCOVER_CONCURRENCY, async ([path, entry]) => {
+        try {
+          const info = await stat(path);
+          if (info.mtimeMs >= sinceMs) {
+            cache.dormantFiles.delete(path);
+            const recent = cache.recentDirs.get(entry.dir);
+            if (recent) recent.activeFiles.set(path, entry.sessionId);
+            else cache.oldActive.set(path, entry.sessionId);
+            found.push({ sessionId: entry.sessionId, path, mtimeMs: info.mtimeMs });
+          } else if (info.mtimeMs >= dormantSinceMs) {
+            entry.mtimeMs = info.mtimeMs;
+          } else {
+            cache.dormantFiles.delete(path);
+          }
+        } catch {
+          cache.dormantFiles.delete(path);
+        }
+      });
+    } else if (rescannedDirs.size > 0) {
+      pruneCodexDormant(cache.dormantFiles, dormantSinceMs);
+    }
   }
 
   cache.lastSinceMs = sinceMs;
   codexDiscoverCache = cache;
   return found;
+}
+
+function discover(sinceMs: number): Promise<LogFile[]> {
+  return discoverCodex(sinceMs);
 }
 
 const CACHE_MAX = 500;

@@ -855,6 +855,35 @@ describe("제자리 줄 갱신(patchLine·matchRows)", () => {
     expect(second.rows[2]!.node).toBe(fixedB);
     expect(second.rows[1]!.node.textContent).toBe("진행 줄 · 1m 8s");
   });
+
+  test("patchLine 에서 Kitty 이미지 자리표시자의 chunk 가 같고 색(이미지 ID)만 바뀌어도 data-img-id 를 갱신한다", () => {
+    const origCreate = document.createElement;
+    document.createElement = ((tag: string) => {
+      const el = origCreate.call(document, tag) as HTMLElement & { _attrs?: Record<string, string> };
+      const attrs: Record<string, string> = {};
+      el.setAttribute = (k: string, v: string) => {
+        attrs[k] = v;
+      };
+      el.getAttribute = (k: string) => attrs[k] ?? null;
+      return el;
+    }) as typeof document.createElement;
+    try {
+      const cell = "\u{10EEEE}\u0305\u0305\u{10EEEE}\u0305";
+      const line1 = `\x1b[38;2;1;2;3m${cell}\x1b[0m`;
+      const line2 = `\x1b[38;2;4;5;6m${cell}\x1b[0m`;
+      const row = renderLine(line1, {}, false);
+      const spanBefore = row.node.childNodes[0] as HTMLElement;
+      const imgBefore = spanBefore.firstChild as HTMLElement;
+      expect(imgBefore.getAttribute("data-img-id")).toBe("rgb(1,2,3)");
+
+      const patched = patchLine(row, line2, {}, false);
+      expect(patched).toBe(row);
+      const imgAfter = (patched.node.childNodes[0] as HTMLElement).firstChild as HTMLElement;
+      expect(imgAfter.getAttribute("data-img-id")).toBe("rgb(4,5,6)");
+    } finally {
+      document.createElement = origCreate;
+    }
+  });
 });
 
 describe("클라이언트 성능 최적화 회귀 검증(term.ts)", () => {
@@ -1356,6 +1385,40 @@ describe("TermScreen SSE shift · dirtyLines 빠른 경로 · has-grid 토글 (#
       expect(screen.el.classList.contains("has-grid")).toBe(true);
       screen.clear();
       expect(screen.el.classList.contains("has-grid")).toBe(false);
+
+      // 6) 칸 지킴 모드 좌우 분할(splitView) 해제 시 matchRows 가 same=true 여도 splitView.node 가 DOM 에 잔류하지 않는다.
+      const full = new TermScreen({ live: true });
+      const fullEl = full.el as unknown as {
+        isConnected: boolean;
+        clientWidth: number;
+        clientHeight: number;
+        scrollHeight: number;
+        scrollTop: number;
+      };
+      fullEl.isConnected = false;
+      fullEl.clientWidth = 1200;
+      fullEl.clientHeight = 600;
+      fullEl.scrollHeight = 600;
+      fullEl.scrollTop = 0;
+      (full as unknown as { untuned: boolean }).untuned = false;
+      full.start("pane-split", 0);
+      const esFull = FakeEventSource.latest!;
+
+      const splitLines: string[] = ["top line 0"];
+      for (let i = 0; i < 12; i += 1) {
+        splitLines.push(`${`left text ${i}`.padEnd(28)}│\x1b[0m${` right panel ${i}`.padEnd(28)}\x1b[0m`);
+      }
+      splitLines.push("bottom line 0");
+      esFull.emit("screen", { text: splitLines.join("\n") });
+      flushRaf();
+      expect(Array.from(full.el.children).some((c) => c.classList.contains("term-split"))).toBe(true);
+
+      // 분할이 해제되고 top/bottom 과 동일한 줄(matchRows same === true)로 돌아오면 .term-split 이 즉시 제거되어야 한다.
+      esFull.emit("screen", { text: ["top line 0", "bottom line 0"].join("\n") });
+      flushRaf();
+      expect(Array.from(full.el.children).some((c) => c.classList.contains("term-split"))).toBe(false);
+      expect(Array.from(full.el.children).map((c) => c.textContent)).toEqual(["top line 0", "bottom line 0"]);
+      full.clear();
     } finally {
       docRec.body = origBody;
       document.createElement = origCreateElement;

@@ -392,9 +392,9 @@ export class LabelLayer {
         label.roomSince = 0;
         label.setLevel?.(target);
       } else if (target < label.level) {
-        // 다시 펴는 것은 자리가 한동안 이어진 뒤에. 고르거나 올려놓은 것은 기다리지 않는다.
+        // 다시 펴는 것은 자리가 한동안 이어진 뒤에. 고르거나 올려놓은 것, 또는 숨김·축소로 범위를 벗어난 단계는 기다리지 않는다.
         if (label.roomSince === 0) label.roomSince = now;
-        if (pinned || now - label.roomSince >= RESTORE_MS) {
+        if (pinned || label.level >= sizes.length || now - label.roomSince >= RESTORE_MS) {
           label.level = target;
           label.roomSince = 0;
           label.setLevel?.(target);

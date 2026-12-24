@@ -274,6 +274,7 @@ export class FilePreviewModal {
   private objectUrl: string | undefined;
   private loadSeq = 0;
   private loadAbort: AbortController | undefined;
+  private listAbort: AbortController | undefined;
   private waitTimer: ReturnType<typeof setTimeout> | undefined;
   private copyTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -311,6 +312,7 @@ export class FilePreviewModal {
   }
 
   close(): void {
+    this.abortList();
     this.dlg?.close();
   }
 
@@ -323,6 +325,7 @@ export class FilePreviewModal {
   private openShell(agent: AgentView, initialPath: string): void {
     this.dlg?.close();
     this.abortLoad();
+    this.abortList();
     this.agentId = agent.id;
     this.agentTitle = agent.title;
     this.files = [];
@@ -388,6 +391,7 @@ export class FilePreviewModal {
     });
     dlg.addEventListener("close", () => {
       this.abortLoad();
+      this.abortList();
       this.revokeObjectUrl();
       clearTimeout(this.waitTimer);
       clearTimeout(this.copyTimer);
@@ -422,6 +426,12 @@ export class FilePreviewModal {
     this.loadAbort = undefined;
   }
 
+  private abortList(): void {
+    if (!this.listAbort) return;
+    this.listAbort.abort();
+    this.listAbort = undefined;
+  }
+
   private revokeObjectUrl(): void {
     if (!this.objectUrl) return;
     URL.revokeObjectURL(this.objectUrl);
@@ -429,9 +439,29 @@ export class FilePreviewModal {
   }
 
   private async fetchList(agentId: string, openFirst: boolean, reply?: string): Promise<void> {
+    this.abortList();
+    const dlg = this.dlg;
+    if (!dlg) return;
+    const controller = new AbortController();
+    this.listAbort = controller;
     try {
-      const found = await get<ReplyFiles>(`/api/reply-files?agent=${encodeURIComponent(agentId)}`);
-      if (!this.dlg || this.agentId !== agentId) return;
+      let res: Response;
+      try {
+        res = await fetch(`/api/reply-files?agent=${encodeURIComponent(agentId)}`, {
+          headers: headers(),
+          signal: controller.signal,
+        });
+      } catch {
+        throw new ApiError(t("서버에 닿지 못했습니다."));
+      }
+      if (this.dlg !== dlg || controller.signal.aborted) return;
+      if (!res.ok) {
+        const err = await parseErrorBody(res);
+        throw new ApiError(err.message, err.code, res.status);
+      }
+      const found = (await res.json().catch(() => ({}))) as ReplyFiles;
+      if (this.dlg !== dlg || controller.signal.aborted) return;
+      if (this.listAbort === controller) this.listAbort = undefined;
       if (reply) rememberReplyFiles(agentId, reply, found);
       this.take(found);
       if (openFirst) {
@@ -442,7 +472,8 @@ export class FilePreviewModal {
         }
       }
     } catch (e) {
-      if (!this.dlg || this.agentId !== agentId) return;
+      if (this.listAbort === controller) this.listAbort = undefined;
+      if (this.dlg !== dlg || controller.signal.aborted) return;
       if (openFirst) this.renderMessage(e instanceof ApiError ? e.message : t("파일 목록을 읽지 못했습니다."));
     }
   }

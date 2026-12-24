@@ -22,7 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, h, icon, prose } from "./dom.ts";
-import { awaitFullReply, awaitReplyFiles, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
+import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
 import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
@@ -189,6 +189,7 @@ export class PlanReader {
 
   private openDialog(a: AgentView, kind: Kind, stamp: number | string, activity?: ActivityOpen): void {
     this.dlg?.close();
+    cancelReplyAwait(this);
     this.agentId = a.id;
     this.agentStatus = a.status;
     this.kind = kind;
@@ -381,6 +382,7 @@ export class PlanReader {
       ro.disconnect();
       dlg.remove();
       if (this.dlg !== dlg) return;
+      cancelReplyAwait(this);
       const key = this.draftKey();
       const d = this.drafts.get(key);
       // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다. 아무것도 적지 않은 빈 초안도 즉시 정리한다.

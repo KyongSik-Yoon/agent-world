@@ -1,0 +1,331 @@
+import { describe, expect, test } from "bun:test";
+import type { DiffView } from "../shared/diff.ts";
+import type { AgentView } from "../shared/types.ts";
+
+class MiniEl {
+  tagName: string;
+  className = "";
+  attrs: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  children: Array<MiniEl | string> = [];
+  parentNode: MiniEl | null = null;
+  style: Record<string, string> = {};
+  hidden = false;
+  disabled = false;
+  checked = false;
+  tabIndex = 0;
+  value = "";
+  scrollTop = 0;
+  clientHeight = 400;
+  top = 0;
+  listeners: Record<string, Array<(e?: unknown) => void>> = {};
+  classList = {
+    add: (...cs: string[]) => {
+      const set = new Set(this.className.split(" ").filter(Boolean));
+      for (const c of cs) set.add(c);
+      this.className = [...set].join(" ");
+    },
+    remove: (...cs: string[]) => {
+      const set = new Set(this.className.split(" ").filter(Boolean));
+      for (const c of cs) set.delete(c);
+      this.className = [...set].join(" ");
+    },
+    toggle: (c: string, force?: boolean) => {
+      const set = new Set(this.className.split(" ").filter(Boolean));
+      const on = force ?? !set.has(c);
+      if (on) set.add(c);
+      else set.delete(c);
+      this.className = [...set].join(" ");
+      return on;
+    },
+    contains: (c: string) => this.className.split(" ").includes(c),
+  };
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+  get isConnected(): boolean {
+    let cur: MiniEl | null = this;
+    while (cur) {
+      if (cur.tagName === "BODY") return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get nextElementSibling(): MiniEl | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    for (let i = idx + 1; i < this.parentNode.children.length; i += 1) {
+      const c = this.parentNode.children[i];
+      if (c instanceof MiniEl) return c;
+    }
+    return null;
+  }
+  get lastElementChild(): MiniEl | null {
+    for (let i = this.children.length - 1; i >= 0; i -= 1) {
+      const c = this.children[i];
+      if (c instanceof MiniEl) return c;
+    }
+    return null;
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs[k] = v;
+    if (k === "hidden") this.hidden = true;
+  }
+  toggleAttribute(k: string, force?: boolean): boolean {
+    const on = force ?? !(k in this.attrs);
+    if (on) this.attrs[k] = "";
+    else delete this.attrs[k];
+    return on;
+  }
+  append(...nodes: Array<MiniEl | string>): void {
+    for (const n of nodes) {
+      if (n instanceof MiniEl) {
+        if (n.tagName === "#FRAGMENT") {
+          for (const sub of [...n.children]) this.append(sub);
+          n.children = [];
+        } else {
+          n.remove();
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      } else {
+        this.children.push(n);
+      }
+    }
+  }
+  prepend(...nodes: Array<MiniEl | string>): void {
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const n = nodes[i]!;
+      if (n instanceof MiniEl) {
+        n.remove();
+        n.parentNode = this;
+      }
+      this.children.unshift(n);
+    }
+  }
+  before(...nodes: Array<MiniEl | string>): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx < 0) return;
+    for (const n of nodes) {
+      if (n instanceof MiniEl) {
+        n.remove();
+        n.parentNode = this.parentNode;
+      }
+    }
+    this.parentNode.children.splice(idx, 0, ...nodes);
+  }
+  after(...nodes: Array<MiniEl | string>): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx < 0) return;
+    for (const n of nodes) {
+      if (n instanceof MiniEl) {
+        n.remove();
+        n.parentNode = this.parentNode;
+      }
+    }
+    this.parentNode.children.splice(idx + 1, 0, ...nodes);
+  }
+  appendChild<T extends MiniEl | string>(node: T): T {
+    this.append(node);
+    return node;
+  }
+  replaceChildren(...nodes: Array<MiniEl | string>): void {
+    for (const c of this.children) if (c instanceof MiniEl) c.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  remove(): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  addEventListener(type: string, fn: (e?: unknown) => void): void {
+    (this.listeners[type] ??= []).push(fn);
+  }
+  focus(): void {}
+  showModal(): void {}
+  close(): void {
+    for (const fn of this.listeners.close ?? []) fn();
+  }
+  contains(node: unknown): boolean {
+    if (node === this) return true;
+    return this.children.some((c) => c instanceof MiniEl && c.contains(node));
+  }
+  getBoundingClientRect(): { top: number; bottom: number; left: number; right: number; width: number; height: number } {
+    return { top: this.top, bottom: this.top + 20, left: 0, right: 400, width: 400, height: 20 };
+  }
+  querySelector(sel: string): MiniEl | null {
+    const cls = sel.startsWith(".") ? sel.slice(1) : "";
+    for (const c of this.children) {
+      if (!(c instanceof MiniEl)) continue;
+      if ((cls && c.classList.contains(cls)) || (!cls && c.tagName === sel.toUpperCase())) return c;
+      const hit = c.querySelector(sel);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  querySelectorAll(sel: string): MiniEl[] {
+    const out: MiniEl[] = [];
+    const cls = sel.startsWith(".") ? sel.slice(1) : "";
+    for (const c of this.children) {
+      if (!(c instanceof MiniEl)) continue;
+      if ((cls && c.classList.contains(cls)) || (!cls && c.tagName === sel.toUpperCase())) out.push(c);
+      out.push(...c.querySelectorAll(sel));
+    }
+    return out;
+  }
+  get textContent(): string {
+    return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+  }
+  set textContent(text: string) {
+    this.children = [text];
+  }
+}
+
+describe("DiffReader 미렌더 파일 댓글 이동(nextNote · wake)", () => {
+  test("아직 그려지지 않은(!u.drawn) 파일의 댓글로 nextNote 이동 시 wake 이후 decorate 가 호출되어 댓글이 DOM 에 붙고 스크롤된다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      window: g.window,
+      localStorage: g.localStorage,
+      fetch: g.fetch,
+      location: g.location,
+      ResizeObserver: g.ResizeObserver,
+      matchMedia: g.matchMedia,
+      visualViewport: g.visualViewport,
+      hasVv: "visualViewport" in g,
+    };
+
+    const store = new Map<string, string>();
+    const body = new MiniEl("body");
+    g.document = {
+      documentElement: { lang: "ko" },
+      visibilityState: "visible",
+      hidden: false,
+      activeElement: null,
+      body,
+      createElement: (tag: string) => new MiniEl(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl("#fragment"),
+      createTextNode: (text: string) => text,
+    };
+    g.window = { getSelection: () => null, addEventListener: () => {} };
+    g.localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.ResizeObserver = class {
+      observe(): void {}
+      disconnect(): void {}
+    };
+    g.matchMedia = () => ({ matches: false });
+    g.visualViewport = undefined;
+
+    // 2개의 파일: 첫 번째 파일이 DRAW_ROWS(600)을 넘겨 두 번째 파일은 초기 drawSome 에서 미렌더(!drawn) 상태로 남는다.
+    const bigLines = Array.from({ length: 650 }, (_, i) => `+line ${i + 1}`);
+    const diffView: DiffView = {
+      sig: "sig-1",
+      base: "main",
+      branch: "feat/test",
+      files: [
+        {
+          path: "src/first.ts",
+          status: "modified",
+          add: 650,
+          del: 0,
+          hash: "h1",
+          sha1: "sha1-1",
+          sha256: "sha256-1",
+          hunks: [{ o: 1, n: 1, head: "", lines: bigLines }],
+        },
+        {
+          path: "src/second.ts",
+          status: "modified",
+          add: 2,
+          del: 0,
+          hash: "h2",
+          sha1: "sha1-2",
+          sha256: "sha256-2",
+          hunks: [{ o: 1, n: 1, head: "", lines: ["+const x = 1;", "+const y = 2;"] }],
+        },
+      ],
+    };
+
+    // 두 번째 파일(미렌더 상태가 될 파일)의 줄에 초안 댓글을 미리 저장한다.
+    store.set(
+      "agent-world.diff-drafts",
+      JSON.stringify({
+        "/tmp/repo\nfeat/test": {
+          at: Date.now(),
+          text: "",
+          notes: [{ path: "src/second.ts", rows: [{ k: "add", n: 1, t: "const x = 1;" }], body: "여기 확인 필요" }],
+          seen: {},
+        },
+      }),
+    );
+
+    g.fetch = (async (url: string) => {
+      if (String(url).includes("/api/diff/mr")) {
+        return new Response(JSON.stringify({ why: "none" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify(diffView), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+
+    try {
+      const { DiffReader } = await import("./diff.ts");
+      const reader = new DiffReader();
+      reader.canSend = () => true;
+      reader.onSend = async () => {};
+      const agent = { id: "a1", title: "테스트", vendor: "claude", status: "idle", cwd: "/tmp/repo", paneId: "p1" } as unknown as AgentView;
+      reader.open(agent);
+      for (let i = 0; i < 15; i += 1) await Promise.resolve();
+
+      const internal = reader as unknown as {
+        files: Array<{ f: { path: string }; drawn: boolean; folded: boolean }>;
+        rowOf: WeakMap<object, MiniEl>;
+        draft: () => { notes: object[] } | undefined;
+        main: MiniEl;
+        nextNote: () => void;
+        drawTimer: ReturnType<typeof setTimeout> | undefined;
+      };
+      // 백그라운드 drawSome 타이머가 돌기 전에 second.ts 가 미렌더(!drawn) 상태임을 확인한다.
+      clearTimeout(internal.drawTimer);
+      const second = internal.files.find((u) => u.f.path === "src/second.ts")!;
+      expect(second.drawn).toBe(false);
+      expect(second.folded).toBe(false);
+      const note = internal.draft()!.notes[0]!;
+      expect(internal.rowOf.get(note)?.isConnected).toBe(false);
+
+      // nextNote() 호출 → wake(second) 로 second.ts 가 그려지고 decorate() 로 댓글이 DOM 에 붙으며 스크롤된다.
+      internal.nextNote();
+      expect(second.drawn).toBe(true);
+      const noteEl = internal.rowOf.get(note);
+      expect(noteEl?.isConnected).toBe(true);
+      expect(noteEl?.textContent).toContain("여기 확인 필요");
+
+      // 스크롤 이동이 실제로 일어났는지(초기 0에서 보정됨) 확인한다.
+      noteEl!.top = 500;
+      internal.main.scrollTop = 0;
+      internal.nextNote();
+      expect(internal.main.scrollTop).toBeGreaterThan(0);
+
+      (reader as unknown as { dlg?: MiniEl }).dlg?.close();
+    } finally {
+      g.document = prev.document;
+      g.window = prev.window;
+      g.localStorage = prev.localStorage;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.ResizeObserver = prev.ResizeObserver;
+      g.matchMedia = prev.matchMedia;
+      if (prev.hasVv) g.visualViewport = prev.visualViewport;
+      else delete g.visualViewport;
+    }
+  });
+});

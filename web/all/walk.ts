@@ -49,6 +49,10 @@ export function settle(el: HTMLElement): void {
 }
 
 function frame(t: number): void {
+  if (walks.size === 0) {
+    running = false;
+    return;
+  }
   // 화면 박자가 더 빨라도 FPS 장만 그린다.
   if (t - last < 1000 / FPS - 3) {
     requestAnimationFrame(frame);

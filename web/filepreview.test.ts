@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplies } from "./filepreview.ts";
+import { FilePreviewModal, awaitFullReply, awaitReplyFiles, cancelReplyAwait, clearReplyCachesForTest, getCachedFullReply, getCachedReplyFiles, rememberFullReply, replyCacheKey, retryReplies } from "./filepreview.ts";
 
 describe("replyCacheKey", () => {
   it("keeps short replies exact and compresses long replies to a fixed-size fingerprint", () => {
@@ -247,5 +247,120 @@ describe("awaitReplyFiles · awaitFullReply", () => {
     alive = false;
     await pass(3_000);
     expect(page.watchers.size).toBe(0);
+  });
+});
+
+describe("FilePreviewModal fetchList 스테일 응답·abort 방지", () => {
+  class MiniEl {
+    tagName: string;
+    className = "";
+    attrs: Record<string, string> = {};
+    children: Array<MiniEl | string> = [];
+    hidden = false;
+    disabled = false;
+    scrollTop = 0;
+    isConnected = true;
+    listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    classList = {
+      toggle: () => false,
+    };
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    setAttribute(k: string, v: string): void {
+      this.attrs[k] = v;
+    }
+    append(...nodes: Array<MiniEl | string>): void {
+      for (const n of nodes) this.children.push(n);
+    }
+    replaceChildren(...nodes: Array<MiniEl | string>): void {
+      this.children = [...nodes];
+    }
+    addEventListener(type: string, fn: (e?: unknown) => void): void {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    remove(): void {
+      this.isConnected = false;
+    }
+    focus(): void {}
+    showModal(): void {}
+    close(): void {
+      for (const fn of this.listeners.close ?? []) fn();
+    }
+    querySelectorAll(): MiniEl[] {
+      return [];
+    }
+    get textContent(): string {
+      return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+    }
+    set textContent(text: string) {
+      this.children = [text];
+    }
+  }
+
+  it("모달을 다시 열거나 닫으면 이전 fetchList 요청이 abort 되고 늦게 도착한 응답·오류가 새 모달을 덮어쓰지 않는다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = { document: g.document, fetch: g.fetch, location: g.location, HTMLElement: g.HTMLElement };
+    const body = new MiniEl("body");
+    g.HTMLElement = MiniEl;
+    g.document = {
+      documentElement: { lang: "ko" },
+      activeElement: null,
+      body,
+      createElement: (tag: string) => new MiniEl(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl("#fragment"),
+      createTextNode: (text: string) => text,
+    };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+
+    const pending: Array<{ url: string; signal?: AbortSignal; resolve: (res: Response) => void; reject: (err: unknown) => void }> = [];
+    g.fetch = ((input: unknown, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        pending.push({ url: String(input), signal: init?.signal ?? undefined, resolve, reject });
+      })) as unknown as typeof fetch;
+
+    try {
+      clearReplyCachesForTest();
+      const modal = new FilePreviewModal();
+      const agent = { id: "a1", title: "에이전트", vendor: "claude", status: "done", cwd: "/tmp", lastReply: "first reply" } as unknown as import("../shared/types.ts").AgentView;
+
+      // 1) 첫 openList 호출 -> fetchList 요청 1 대기
+      modal.openList(agent);
+      expect(pending.length).toBe(1);
+      const req1 = pending[0]!;
+      expect(req1.url).toContain("/api/reply-files?agent=a1");
+      expect(req1.signal?.aborted).toBe(false);
+
+      // 2) 같은 에이전트로 새 모달을 다시 열면 이전 fetchList 가 abort 되고 새 요청 2가 발행된다.
+      modal.openList({ ...agent, lastReply: "second reply" });
+      expect(req1.signal?.aborted).toBe(true);
+      expect(pending.length).toBe(2);
+      const req2 = pending[1]!;
+      expect(req2.signal?.aborted).toBe(false);
+
+      // 3) 이전 요청 1이 늦게 성공 응답을 돌려줘도 새 모달의 상태·파일 목록을 덮어쓰지 않는다.
+      req1.resolve(
+        new Response(JSON.stringify({ files: [{ path: "stale.ts", name: "stale.ts", rel: "stale.ts", ext: "ts", kind: "text", size: 10, mtime: 1 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(pending.length).toBe(2); // stale.ts 에 대한 loadFile 이 호출되지 않음
+
+      // 4) 모달을 닫으면 진행 중인 요청 2도 abort 되고, 뒤늦은 오류가 나도 무시된다.
+      modal.close();
+      expect(req2.signal?.aborted).toBe(true);
+      req2.reject(new Error("aborted"));
+      await Promise.resolve();
+      expect(modal.isOpen).toBe(false);
+    } finally {
+      g.document = prev.document;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.HTMLElement = prev.HTMLElement;
+    }
   });
 });

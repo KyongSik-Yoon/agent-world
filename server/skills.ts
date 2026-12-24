@@ -358,9 +358,10 @@ const borrowed = new Map<string, { at: number; skills: Map<string, string> }>();
 const borrowedInflight = new Map<string, Promise<Map<string, string>>>();
 const headListingInflight = new Map<string, Promise<Map<string, string>>>();
 
-/** cwd 로 만든 Claude 의 프로젝트 폴더 이름 — 영숫자가 아닌 글자를 모두 `-` 로 바꾼다. */
-function projectSlug(cwd: string): string {
-  return cwd.replace(/[^A-Za-z0-9]/g, "-");
+/** cwd 로 만든 Claude 의 프로젝트 폴더 이름 — 끝 슬래시를 떼고 영숫자가 아닌 글자를 모두 `-` 로 바꾼다. */
+export function projectSlug(cwd: string): string {
+  const trimmed = cwd.length > 1 ? cwd.replace(/\/+$/, "") : cwd;
+  return trimmed.replace(/[^A-Za-z0-9]/g, "-");
 }
 
 async function scanHeadListing(path: string): Promise<Map<string, string>> {

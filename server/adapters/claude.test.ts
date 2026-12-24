@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { claude, claudeCwdSlug, claudeReader, countSubagents, resetClaudeDiscoverCacheForTest, resolveContextWindow } from "./claude.ts";
+import { claude, claudeCwdSlug, claudeReader, countSubagents, discoverClaude, resetClaudeDiscoverCacheForTest, resolveContextWindow } from "./claude.ts";
 import { shouldUseTypedCommand } from "../world.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
@@ -466,5 +466,37 @@ describe("Claude subagents 재활성화 및 resolve·discover 캐시", () => {
     await writeFile(join(projA, `${newId}.jsonl`), "{}\n", "utf8");
     const second = await claude.discover!(since);
     expect(second.map((f) => f.sessionId).sort()).toEqual([activeId, newId]);
+  });
+
+  test("claude.discover 는 30분 이상 침묵한 휴면 세션이 append 로 재개돼도 부모 디렉터리 mtime 불변 상태에서 25초 주기로 재감지한다", async () => {
+    const cfg = await mkdtemp(join(tmpdir(), "aw-claude-dormant-"));
+    dirs.push(cfg);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+
+    const projA = join(cfg, "projects", "-tmp-proj-dormant");
+    await mkdir(projA, { recursive: true });
+    const dormantId = "44444444-aaaa-bbbb-cccc-000000000004";
+    const dormantFile = join(projA, `${dormantId}.jsonl`);
+    await writeFile(dormantFile, "{}\n", "utf8");
+
+    const t0 = Date.now();
+    // 2시간 전 수정(30분 활성 창 밖, 30일 휴면 후보 안)
+    const oldTime = new Date(t0 - 2 * 60 * 60_000);
+    await utimes(dormantFile, oldTime, oldTime);
+
+    const since = t0 - 30 * 60_000;
+    const dirMtimeBefore = (await stat(projA)).mtimeMs;
+    expect(await discoverClaude(since, t0)).toEqual([]);
+
+    // 기존 파일에 append(부모 디렉터리 mtimeMs 불변)
+    await appendFile(dormantFile, '{"type":"assistant"}\n', "utf8");
+    const resumedTime = new Date(t0 + 5_000);
+    await utimes(dormantFile, resumedTime, resumedTime);
+    expect((await stat(projA)).mtimeMs).toBe(dirMtimeBefore);
+
+    // 25초 주기 전에는 재-stat 하지 않고, 25초 주기 도달 시 즉시 재감지한다.
+    expect(await discoverClaude(since, t0 + 10_000)).toEqual([]);
+    const resumed = await discoverClaude(since, t0 + 25_000);
+    expect(resumed.map((f) => f.sessionId)).toEqual([dormantId]);
   });
 });

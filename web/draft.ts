@@ -52,6 +52,10 @@ export class ComposeDraftStore {
   private readonly now: () => number;
   /** localStorage 를 못 쓸 때 쓰는 메모리 폴백. */
   private readonly fallback = new Map<string, ComposeDraftEntry>();
+  /** 마지막으로 storage 에서 읽거나 쓴 직렬화 원문과 파싱 결과 캐시 — 외부(다른 탭·테스트)에서 값이 바뀌면 즉시 무효화된다. */
+  private lastRaw: string | null | undefined = undefined;
+  private cachedEntries: Map<string, ComposeDraftEntry> | null = null;
+  private nextExpireAt = Infinity;
 
   constructor(opts: ComposeDraftOptions = {}) {
     this.storageKey = opts.storageKey ?? COMPOSE_DRAFTS_KEY;
@@ -116,9 +120,16 @@ export class ComposeDraftStore {
     return this.customStorage !== undefined ? this.customStorage : defaultStorage();
   }
 
+  private invalidateCache(): void {
+    this.lastRaw = undefined;
+    this.cachedEntries = null;
+    this.nextExpireAt = Infinity;
+  }
+
   private load(now: number): { entries: Map<string, ComposeDraftEntry>; storage: DraftStorage | null; dirty: boolean } {
     const storage = this.resolveStorage();
     if (!storage) {
+      this.invalidateCache();
       const entries = new Map(this.fallback);
       const dirty = this.pruneAndTrim(entries, now);
       if (dirty) this.syncFallback(entries);
@@ -128,6 +139,7 @@ export class ComposeDraftStore {
     try {
       raw = storage.getItem(this.storageKey);
     } catch {
+      this.invalidateCache();
       const entries = new Map(this.fallback);
       const dirty = this.pruneAndTrim(entries, now);
       if (dirty) this.syncFallback(entries);
@@ -136,7 +148,12 @@ export class ComposeDraftStore {
 
     const entries = new Map<string, ComposeDraftEntry>();
     let dirty = false;
-    if (raw) {
+    if (raw === this.lastRaw && this.cachedEntries !== null) {
+      if (now < this.nextExpireAt) {
+        return { entries: this.cachedEntries, storage, dirty: false };
+      }
+      for (const [k, v] of this.cachedEntries) entries.set(k, v);
+    } else if (raw) {
       try {
         const parsed = JSON.parse(raw) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -162,8 +179,23 @@ export class ComposeDraftStore {
 
     if (this.pruneAndTrim(entries, now)) dirty = true;
     this.syncFallback(entries);
-    if (dirty) this.persist(storage, entries);
+    if (dirty) {
+      this.persist(storage, entries);
+    } else {
+      this.rememberCache(raw, entries);
+    }
     return { entries, storage, dirty };
+  }
+
+  private rememberCache(raw: string | null, entries: Map<string, ComposeDraftEntry>): void {
+    this.lastRaw = raw;
+    this.cachedEntries = entries;
+    let next = Infinity;
+    for (const v of entries.values()) {
+      const exp = v.at + this.ttlMs;
+      if (exp < next) next = exp;
+    }
+    this.nextExpireAt = next;
   }
 
   private pruneAndTrim(entries: Map<string, ComposeDraftEntry>, now: number): boolean {
@@ -206,12 +238,17 @@ export class ComposeDraftStore {
     try {
       if (entries.size === 0) {
         storage.removeItem(this.storageKey);
+        this.rememberCache(null, new Map());
         return;
       }
       const list = [...entries.entries()].sort((a, b) => b[1].at - a[1].at);
       while (list.length > 0) {
         try {
-          storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(list)));
+          const json = JSON.stringify(Object.fromEntries(list));
+          storage.setItem(this.storageKey, json);
+          const kept = new Map(list);
+          this.syncFallback(kept);
+          this.rememberCache(json, kept);
           return;
         } catch {
           // 저장소 용량 부족이면 가장 오래된 항목부터 덜어 내어 다시 쓴다.
@@ -219,8 +256,11 @@ export class ComposeDraftStore {
         }
       }
       storage.removeItem(this.storageKey);
+      this.syncFallback(new Map());
+      this.rememberCache(null, new Map());
     } catch {
       // 저장소를 쓸 수 없는 환경에서는 메모리 폴백만 유지한다.
+      this.invalidateCache();
     }
   }
 }

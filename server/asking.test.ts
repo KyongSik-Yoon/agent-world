@@ -126,6 +126,63 @@ describe("AskingPanes 디렉터리·프로세스 캐시", () => {
     // 무효 캐시 히트 경로 재호출도 안전하게 빈 결과를 돌려준다.
     expect((await asking.check(socket)).size).toBe(0);
   });
+
+  test("일시 조건(FIFO 미생성·cat 미기동)은 5초 부정 캐시에 걸지 않아 조건이 복구되면 즉시 카드를 감지한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-asking-transient-"));
+    dirs.push(dir);
+    const waitingDir = join(dir, "waiting");
+    await mkdir(waitingDir, { recursive: true });
+    const fifo = join(dir, "answer");
+    const socket = join(dir, "herdr.sock");
+
+    // 1) 에이전트 프로세스는 살아 있지만 FIFO 도 없고 cat 도 아직 뜨지 않은 상태(유예 시간도 초과한 오래된 since).
+    const triggerFile = join(dir, "start-cat");
+    const agent = Bun.spawn(
+      ["sh", "-c", 'while [ ! -f "$2" ]; do sleep 0.02; done; cat "$1" >/dev/null & echo $!; wait', "_", fifo, triggerFile],
+      {
+        env: { ...process.env, HERDR_PANE_ID: "w1:p5" },
+        stdout: "pipe",
+        stderr: "ignore",
+      },
+    );
+    procs.push(agent);
+    await Bun.sleep(60);
+
+    await writeFile(
+      join(waitingDir, "transient.json"),
+      JSON.stringify({
+        v: 1,
+        kind: "plan",
+        sessionId: "transient-sess",
+        since: Date.now() - 20_000,
+        pane: "w1:p5",
+        socket,
+        fifo,
+        pid: agent.pid,
+      }),
+      "utf8",
+    );
+
+    const asking = new AskingPanes(5_000, () => [waitingDir]);
+    // FIFO 미존재 시 빈 결과
+    expect((await asking.check(socket)).size).toBe(0);
+
+    // 2) FIFO 생성 직후(5초 이내) — 여전히 cat 은 없지만 isFifo=false 가 캐싱되지 않았으므로 readerAlive 검사까지 진행.
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    expect((await asking.check(socket)).size).toBe(0);
+
+    // 3) cat 기동 직후(5초 이내) — readerAlive=false 역시 5초 부정 캐시에 걸리지 않아 즉시 카드를 감지해야 한다.
+    await writeFile(triggerFile, "go", "utf8");
+    const { value } = await agent.stdout.getReader().read();
+    const catPid = Number(new TextDecoder().decode(value).trim());
+    expect(catPid).toBeGreaterThan(0);
+    readers.push(catPid);
+    await Bun.sleep(80);
+
+    const recovered = await asking.check(socket);
+    expect(recovered.has("w1:p5")).toBe(true);
+    expect(recovered.get("w1:p5")?.sessionId).toBe("transient-sess");
+  });
 });
 
 describe("Claude subagents 디렉터리·파일 캐시", () => {

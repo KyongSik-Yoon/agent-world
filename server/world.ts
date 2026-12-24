@@ -1702,9 +1702,10 @@ export class World {
     const { root, rev, view } = read;
     const review = view.review?.shown ? view.review : undefined;
     // 줄까지 들고 있지는 않는다 — 어느 파일이 들었는지만 있으면 된다.
-    // 경량 모드에서 MR 원격 API 조회를 생략해 review 를 놓친 경우 기존 MR 슬롯을 덮어쓰지 않도록 own 만 갱신한다.
-    const kept = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
-    if (!opts?.light || !reading?.mark || review) {
+    // 경량 모드(`/api/reply-files`)는 해시·미언급 파일·원격 MR API 조회를 생략한 불완전 뷰일 수 있으므로
+    // `/api/diff/file`·`/api/reply-file` 이 신뢰하는 `this.diffs` 슬롯에 저장하지 않는다.
+    if (!opts?.light) {
+      const kept = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
       this.diffs.set(agentId, { ...this.diffs.get(agentId), [review ? "mr" : "own"]: kept });
     }
     return read;
@@ -1840,6 +1841,7 @@ export class World {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
     if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd, lang);
+    if (entry?.harness.vendor === "agy") return agySkills(entry.tail.state.cwd || this.replyFileContexts.get(agentId)?.cwd || undefined, lang);
     if (entry?.harness.vendor === "sakana") return sakanaSkills(entry.tail.state.cwd, lang);
     // 첫 지시 전에는 로그가 없다 — AGY 는 디스크에서, Claude 는 같은 폴더의 다른 로그나 디스크에서 목록을 얻으니 pane 의 폴더만 있으면 된다.
     const snap = await herdrSnapshot();

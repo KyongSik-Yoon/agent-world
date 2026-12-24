@@ -1,10 +1,21 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { agy, agyReader, readConversationOrchestrator, readConversationParent, resetAgyDiscoverCacheForTest, resetAgyWindowCacheForTest, scanOrchestratorPrefix } from "./agy.ts";
+import {
+  agy,
+  agyReader,
+  discoverAgy,
+  readConversationOrchestrator,
+  readConversationParent,
+  readSummaryRowForTest,
+  resetAgyDiscoverCacheForTest,
+  resetAgyRowCacheForTest,
+  resetAgyWindowCacheForTest,
+  scanOrchestratorPrefix,
+} from "./agy.ts";
 import { findArtifacts, resetArtifactCacheForTest } from "../artifact.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
@@ -535,6 +546,64 @@ describe("agy.discover 증분 캐시", () => {
       else process.env.AGY_HOME = prevHome;
     }
   });
+
+  test("휴면 대화 append 재개·기존 brain/<id> 내 뒤늦은 로그 생성·conversation_summaries.db(-wal) 변화를 25초 이내에 감지한다", async () => {
+    resetAgyDiscoverCacheForTest();
+    resetAgyRowCacheForTest();
+    const prevHome = process.env.AGY_HOME;
+    const home = await mkdtemp(join(tmpdir(), "agent-world-agy-dormant-"));
+    dirs.push(home);
+    process.env.AGY_HOME = home;
+    try {
+      const dormantId = "40000000-0000-0000-0000-000000000004";
+      const lateLogId = "50000000-0000-0000-0000-000000000005";
+      const dbTriggerId = "60000000-0000-0000-0000-000000000006";
+
+      const brainDir = join(home, "brain");
+      const dormantLogDir = join(brainDir, dormantId, ".system_generated", "logs");
+      const lateBrainDir = join(brainDir, lateLogId);
+      const dbTriggerLogDir = join(brainDir, dbTriggerId, ".system_generated", "logs");
+      await mkdir(dormantLogDir, { recursive: true });
+      await mkdir(lateBrainDir, { recursive: true });
+      await mkdir(dbTriggerLogDir, { recursive: true });
+
+      const t0 = Date.now();
+      const twoHoursAgo = new Date(t0 - 2 * 60 * 60_000);
+      const dormantLog = join(dormantLogDir, "transcript_full.jsonl");
+      const dbTriggerLog = join(dbTriggerLogDir, "transcript_full.jsonl");
+      await writeFile(dormantLog, `${JSON.stringify(userRow("old", "2026-12-10T01:00:00Z"))}\n`, "utf8");
+      await writeFile(dbTriggerLog, `${JSON.stringify(userRow("old2", "2026-12-10T01:00:00Z"))}\n`, "utf8");
+      await utimes(dormantLog, twoHoursAgo, twoHoursAgo);
+      await utimes(dbTriggerLog, twoHoursAgo, twoHoursAgo);
+      await utimes(lateBrainDir, twoHoursAgo, twoHoursAgo);
+
+      const since = t0 - 30 * 60_000;
+      const brainMtimeBefore = (await stat(brainDir)).mtimeMs;
+      expect(await discoverAgy(since, t0)).toEqual([]);
+
+      // 1) brain/ mtime 불변 상태에서 dormantLog 에 append + 기존 lateBrainDir 안에 로그 파일 뒤늦게 생성.
+      await appendFile(dormantLog, `${JSON.stringify(userRow("resumed", "2026-12-10T03:00:00Z"))}\n`, "utf8");
+      const lateLogDir = join(lateBrainDir, ".system_generated", "logs");
+      await mkdir(lateLogDir, { recursive: true });
+      const lateLog = join(lateLogDir, "transcript_full.jsonl");
+      await writeFile(lateLog, `${JSON.stringify(userRow("late", "2026-12-10T03:00:00Z"))}\n`, "utf8");
+      expect((await stat(brainDir)).mtimeMs).toBe(brainMtimeBefore);
+
+      // 25초 주기 전에는 미감지, 25초 도달 시 둘 다 즉시 감지한다.
+      expect(await discoverAgy(since, t0 + 10_000)).toEqual([]);
+      expect((await discoverAgy(since, t0 + 25_000)).map((f) => f.sessionId).sort()).toEqual([dormantId, lateLogId]);
+
+      // 2) conversation_summaries.db-wal mtime 변화 시 25초 주기를 기다리지 않고 즉시 휴면 대화 재개를 감지한다.
+      await appendFile(dbTriggerLog, `${JSON.stringify(userRow("resumed-db", "2026-12-10T03:05:00Z"))}\n`, "utf8");
+      await writeFile(join(home, "conversation_summaries.db-wal"), "wal-change", "utf8");
+      expect((await discoverAgy(since, t0 + 26_000)).map((f) => f.sessionId).sort()).toEqual([dormantId, lateLogId, dbTriggerId]);
+    } finally {
+      resetAgyDiscoverCacheForTest();
+      resetAgyRowCacheForTest();
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
 });
 
 describe("agy orchestrator call counts", () => {
@@ -611,8 +680,8 @@ describe("AGY 부모 DB 캐시 · 아티팩트 메타 캐시 · contextWindow �
       };
 
       const t0 = 2_000_000;
-      expect(readConversationParent(missingId, t0, countingOpen)).toBeUndefined();
-      expect(readConversationParent(missingId, t0 + 1_000, countingOpen)).toBeUndefined();
+      expect(await readConversationParent(missingId, t0, countingOpen)).toBeUndefined();
+      expect(await readConversationParent(missingId, t0 + 1_000, countingOpen)).toBeUndefined();
       expect(openCount).toBe(0);
 
       const enc = new TextEncoder();
@@ -624,12 +693,40 @@ describe("AGY 부모 DB 캐시 · 아티팩트 메타 캐시 · contextWindow �
       db.query("insert into parent_references values (?, ?)").run(0, payload);
       db.close();
 
-      expect(readConversationParent(sid, t0, countingOpen)).toBe(parentId);
+      expect(await readConversationParent(sid, t0, countingOpen)).toBe(parentId);
       expect(openCount).toBe(1);
       // 파일이 바뀌지 않았으면 재조회해도 SQLite 를 다시 열지 않는다.
-      expect(readConversationParent(sid, t0 + 10_000, countingOpen)).toBe(parentId);
+      expect(await readConversationParent(sid, t0 + 10_000, countingOpen)).toBe(parentId);
       expect(openCount).toBe(1);
     } finally {
+      if (prevHome === undefined) delete process.env.AGY_HOME;
+      else process.env.AGY_HOME = prevHome;
+    }
+  });
+
+  test("readRow 는 일시 DB 오류(undefined)를 30초가 아닌 2초(MISSING_TTL_MS)만 캐싱한다", async () => {
+    resetAgyRowCacheForTest();
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-agy-row-ttl-"));
+    dirs.push(dir);
+    const prevHome = process.env.AGY_HOME;
+    process.env.AGY_HOME = dir;
+    try {
+      const sid = "12121212-3434-5656-7878-909090909090";
+      const t0 = 5_000_000;
+      // DB 파일이 없어 일시 실패(undefined) 반환
+      expect(await readSummaryRowForTest(sid, t0)).toBeUndefined();
+
+      // 정상 DB 생성
+      const db = new Database(join(dir, "conversation_summaries.db"));
+      db.exec("create table conversation_summaries (conversation_id text primary key, title text, parent_conversation_id text)");
+      db.query("insert into conversation_summaries values (?, ?, ?)").run(sid, "복구된 제목", null);
+      db.close();
+
+      // 2초 미만(1초)에는 캐시 유지, 2초 경과 시 30초를 기다리지 않고 즉시 DB 에서 다시 읽는다.
+      expect(await readSummaryRowForTest(sid, t0 + 1_000)).toBeUndefined();
+      expect(await readSummaryRowForTest(sid, t0 + 2_500)).toEqual({ title: "복구된 제목", parent: undefined });
+    } finally {
+      resetAgyRowCacheForTest();
       if (prevHome === undefined) delete process.env.AGY_HOME;
       else process.env.AGY_HOME = prevHome;
     }

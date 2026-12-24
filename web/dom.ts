@@ -487,17 +487,20 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
   return frag;
 }
 
-const composeState = new WeakMap<HTMLTextAreaElement, { len: number; border: number; maxed: boolean; capPx: number; width: number }>();
+const composeState = new WeakMap<HTMLTextAreaElement, { len: number; newlines: number; border: number; maxed: boolean; capPx: number; width: number }>();
 /** `.compose textarea` 의 CSS `max-height` 상한과 맞춘 값(px). */
 const COMPOSE_MAX_PX = 220;
 /** 이 길이 이상이거나 줄바꿈이 COMPOSE_MAX_LINES 개 이상이면 max-height 를 명백히 넘겨 리플로우 측정 없이 고정한다. */
 const COMPOSE_FAST_CHARS = 1_500;
 const COMPOSE_MAX_LINES = 12;
 
-function hasManyLines(text: string, limit: number): boolean {
+function countNewlines(text: string, limit?: number): number {
   let count = 0;
-  for (let pos = -1; (pos = text.indexOf("\n", pos + 1)) !== -1; ) if (++count >= limit) return true;
-  return false;
+  for (let pos = -1; (pos = text.indexOf("\n", pos + 1)) !== -1; ) {
+    count += 1;
+    if (limit !== undefined && count >= limit) return count;
+  }
+  return count;
 }
 
 /**
@@ -518,25 +521,27 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   const tall = box?.classList.contains("tall") === true;
   const capPx = parseFloat(input.style.maxHeight) || COMPOSE_MAX_PX;
   const width = prev?.width ?? 0;
+  const newlines = val.length >= COMPOSE_FAST_CHARS ? COMPOSE_MAX_LINES : countNewlines(val, COMPOSE_MAX_LINES);
   // 긴 텍스트는 height: auto + scrollHeight 강제 리플로우 없이 바로 .tall + 상한 높이로 고정한다.
-  if (val.length >= COMPOSE_FAST_CHARS || hasManyLines(val, COMPOSE_MAX_LINES)) {
+  if (val.length >= COMPOSE_FAST_CHARS || newlines >= COMPOSE_MAX_LINES) {
     box?.classList.add("tall");
     const cap = input.style.maxHeight || `${COMPOSE_MAX_PX}px`;
     if (input.style.height !== cap) input.style.height = cap;
-    composeState.set(input, { len: val.length, border: prev?.border ?? 0, maxed: true, capPx, width });
+    composeState.set(input, { len: val.length, newlines, border: prev?.border ?? 0, maxed: true, capPx, width });
     return;
   }
   // 한 줄 상태이고 줄바꿈이 없으며 아직 넘치지 않았으면 DOM 을 건드리지 않는다 — 매 키 입력마다 .tall 토글과
   // height: auto 로 강제 리플로우를 일으키지 않게.
-  if (!tall && !val.includes("\n") && input.scrollHeight <= input.clientHeight + 2) {
-    composeState.set(input, { len: val.length, border: prev?.border ?? 0, maxed: false, capPx, width });
+  if (!tall && newlines === 0 && input.scrollHeight <= input.clientHeight + 2) {
+    composeState.set(input, { len: val.length, newlines: 0, border: prev?.border ?? 0, maxed: false, capPx, width });
     return;
   }
-  // 이미 여러 줄(.tall)이고 글이 줄지 않았으며 상한(capPx)과 폭도 그대로면 .tall 을 떼었다 붙이지 않는다 —
+  // 이미 여러 줄(.tall)이고 글·개행이 줄지 않았으며 상한(capPx)과 폭도 그대로면 .tall 을 떼었다 붙이지 않는다 —
   // 이미 최대 높이에 도달했으면 측정 자체를 생략하고, 아니면 넘칠 때만 높이를 키운다.
-  if (tall && !force && prev && prev.capPx === capPx && val.length >= prev.len) {
+  if (tall && !force && prev && prev.capPx === capPx && val.length >= prev.len && newlines >= prev.newlines) {
     if (prev.maxed) {
       prev.len = val.length;
+      prev.newlines = newlines;
       return;
     }
     const sh = input.scrollHeight;
@@ -548,16 +553,17 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
       if (hPx >= capPx) prev.maxed = true;
     }
     prev.len = val.length;
+    prev.newlines = newlines;
     return;
   }
   // 줄바꿈이 들어 있으면 1줄로 돌아갈 수 없으므로 .tall 을 유지한 채 높이만 다시 잰다.
-  if (tall && val.includes("\n")) {
+  if (tall && newlines > 0) {
     input.style.height = "auto";
     const border = input.offsetHeight - input.clientHeight;
     const hPx = input.scrollHeight + border;
     const next = `${hPx}px`;
     if (input.style.height !== next) input.style.height = next;
-    composeState.set(input, { len: val.length, border, maxed: hPx >= capPx, capPx, width });
+    composeState.set(input, { len: val.length, newlines, border, maxed: hPx >= capPx, capPx, width });
     return;
   }
   // 한 줄 배치의 폭에서 재서 정한다 — 넓어진 폭에서 재면 줄 수가 줄어 두 배치 사이를 오간다.
@@ -573,7 +579,7 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   const hPx = input.scrollHeight + border;
   const next = `${hPx}px`;
   if (input.style.height !== next) input.style.height = next;
-  composeState.set(input, { len: val.length, border, maxed: hPx >= capPx, capPx, width });
+  composeState.set(input, { len: val.length, newlines, border, maxed: hPx >= capPx, capPx, width });
 }
 
 /** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */
@@ -591,7 +597,7 @@ export function growCompose(input: HTMLTextAreaElement): void {
     if (state) state.width = width;
     // 폭이 줄어들거나 같을 때만 maxed 스킵을 허용한다 — 폭이 넓어지면 줄바꿈이 줄어 상한 아래로 내려갈 수 있으므로
     // 명백히 상한 줄 수를 넘는 경우를 제외하면 다시 잰다.
-    if (state?.maxed && (width <= prevWidth || hasManyLines(input.value, COMPOSE_MAX_LINES))) return;
+    if (state?.maxed && (width <= prevWidth || countNewlines(input.value, COMPOSE_MAX_LINES) >= COMPOSE_MAX_LINES)) return;
     // perf-ok: 글 칸 폭이 바뀐 때 한 번 — 도는 것이 아니다
     requestAnimationFrame(() => fitCompose(input, true));
   }).observe(input);

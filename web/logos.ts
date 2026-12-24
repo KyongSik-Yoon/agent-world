@@ -598,13 +598,17 @@ export function setRosterVisible(visible: boolean): void {
   if (visible === rosterVisible) return;
   rosterVisible = visible;
   if (!visible) return;
+  detailEl ??= document.getElementById("detail");
+  const hiddenDetail = detailEl && detailEl.hidden ? detailEl : null;
   for (const strip of activeStrips) {
     if (!strip.isConnected) {
       activeStrips.delete(strip);
       continue;
     }
+    if (hiddenDetail?.contains(strip)) continue;
     place(strip);
   }
+  if (hasDetailStrip()) onDetailWake?.();
 }
 
 /** 상태 창(#detail)이나 보이는 목록(#roster) 안에 움직이는 로고 띠가 붙어 있는지. solo 박자가 전체 DOM 을 훑지 않게 한다. */
@@ -613,11 +617,13 @@ export function hasDetailStrip(): boolean {
   detailEl ??= document.getElementById("detail");
   const detailVisible = Boolean(detailEl && !detailEl.hidden);
   if (!rosterVisible && !detailVisible) return false;
+  const hiddenDetail = detailVisible ? null : detailEl;
   for (const strip of activeStrips) {
     if (!strip.isConnected) {
       activeStrips.delete(strip);
       continue;
     }
+    if (hiddenDetail?.contains(strip)) continue;
     if (rosterVisible || detailEl?.contains(strip)) return true;
   }
   return false;
@@ -628,14 +634,16 @@ export function stepLogos(): void {
   step += 1;
   if (activeStrips.size === 0) return;
   detailEl ??= document.getElementById("detail");
-  if (!rosterVisible && (!detailEl || detailEl.hidden)) return;
+  const detailVisible = Boolean(detailEl && !detailEl.hidden);
+  if (!rosterVisible && !detailVisible) return;
   const hiddenRoster = rosterVisible ? null : (rosterEl ??= document.getElementById("roster"));
+  const hiddenDetail = detailVisible ? null : detailEl;
   for (const strip of activeStrips) {
     if (!strip.isConnected) {
       activeStrips.delete(strip);
       continue;
     }
-    if (hiddenRoster?.contains(strip)) continue;
+    if (hiddenRoster?.contains(strip) || hiddenDetail?.contains(strip)) continue;
     place(strip);
   }
 }

@@ -322,6 +322,7 @@ export class WorldScene {
     if (away === this.released || (away && !touchDevice.matches)) return;
     this.released = away;
     if (away) {
+      this.pauseLoop();
       this.renderer.setSize(1, 1, false);
       this.scene.traverse((o) => {
         const shadow = (o as Partial<THREE.DirectionalLight>).shadow;
@@ -334,7 +335,12 @@ export class WorldScene {
     this.resize();
     // 그림자 지도는 다음 프레임에 새로 잡아 그린다. 돌아온 첫 화면에 빈 캔버스가 비치지 않게 여기서 바로 한 장 그린다.
     this.shadowAt = 0;
-    if (!this.covered) this.frame();
+    if (!this.covered) {
+      this.parked = false;
+      this.clock.getDelta();
+      this.frame();
+      this.scheduleFrame();
+    }
   }
 
   /** 좌우 패널이 덮은 폭과 가운데 아래 무대가 덮은 높이를 알려 준다. 시야는 다음 프레임들에 걸쳐 부드럽게 옮겨 간다. */
@@ -864,10 +870,29 @@ export class WorldScene {
     this.callbacks.onSelect(this.pickAt(e.clientX, e.clientY));
   }
 
+  /** 예약된 타이머·rAF 를 즉시 취소하고 루프를 멈춰 둔다. */
+  private pauseLoop(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.raf !== 0) {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+    this.dueAt = 0;
+    this.chained = false;
+    this.parked = true;
+  }
+
   /** 화면이 다른 것에 덮여 있는 동안에는 그리기를 멈추고, 걷히면 바로 이어 그린다. */
   setCovered(covered: boolean): void {
     this.covered = covered;
-    if (covered || !this.parked) return;
+    if (covered) {
+      this.pauseLoop();
+      return;
+    }
+    if (!this.parked || this.released) return;
     this.parked = false;
     this.clock.getDelta(); // 덮여 있던 동안은 흐르지 않은 것으로 친다 — 걷히는 순간 캐릭터가 건너뛰지 않게.
     this.scheduleFrame();
@@ -905,7 +930,7 @@ export class WorldScene {
    */
   private readonly tick = (stamp?: number): void => {
     this.raf = 0;
-    if (this.covered) {
+    if (this.covered || this.released) {
       this.parked = true;
       this.dueAt = 0;
       return;

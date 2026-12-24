@@ -632,7 +632,7 @@ export class DiffReader {
     }
 
     const at = mark ? this.page.find((u) => u.f.path === mark.path) : undefined;
-    if (at) this.wake(at);
+    if (at) this.wake(at, false);
     this.drawSome(at);
     this.renderAbout();
     this.cur = cursor && this.linesOf(cursor)?.[0];
@@ -735,7 +735,7 @@ export class DiffReader {
       hold.u.folded = false;
       this.syncFile(hold.u);
     }
-    if (hold) this.wake(hold.u);
+    if (hold) this.wake(hold.u, false);
     this.drawSome(hold?.u);
     this.decorate();
     if (hold?.u.lines.includes(hold) && y !== undefined) {
@@ -1287,20 +1287,31 @@ export class DiffReader {
    * 바로 위의 파일들도 함께 편다 — 브라우저는 화면 가까이 온 것을 뒤늦게 그리는데, 그때 어림보다 커지거나 작아지면 도착한 자리가 밀린다.
    * 멀어진 것은 다시 놓아준다. 한 번 그린 파일은 잰 높이가 남아 있다.
    */
-  private wake(u: FileUi): void {
+  private wake(u: FileUi, decorate = true): void {
     if (this.awake[0] === u) return;
     const near: FileUi[] = [];
+    const drawn: FileUi[] = [];
     const room = this.main.clientHeight * 2;
     for (let i = this.page.indexOf(u), above = 0; i >= 0 && (near.length === 0 || above < room); i -= 1) {
       const f = this.page[i]!;
       near.push(f);
-      if (!f.folded && !f.drawn) this.draw(f);
+      if (!f.folded && !f.drawn) {
+        this.draw(f);
+        drawn.push(f);
+      }
       f.code.style.contentVisibility = "visible";
       // 루프 안 offsetHeight 읽기로 인한 강제 리플로우 스래싱을 피하려고 줄 수 기반 높이 추정치를 쓴다.
       if (f !== u) above += f.folded ? 42 : f.lines.length * LINE_PX + 42;
     }
     for (const f of this.awake) if (!near.includes(f)) f.code.style.contentVisibility = "";
     this.awake = near;
+    if (decorate && drawn.length > 0) {
+      const notes = this.draft()?.notes;
+      if (notes && notes.length > 0) {
+        const paths = new Set(drawn.map((f) => f.f.path));
+        if (notes.some((n) => n.mr === undefined && paths.has(n.path))) this.decorate();
+      }
+    }
   }
 
   private toFile(u: FileUi): void {
@@ -1799,6 +1810,7 @@ export class DiffReader {
     const u = this.files.find((x) => x.f.path === note.path);
     if (u?.folded) this.setFolded(u, false);
     if (u) this.wake(u);
+    if (!this.rowOf.get(note)?.isConnected) this.decorate();
     const el = this.rowOf.get(note);
     if (el?.isConnected) this.main.scrollTop += el.getBoundingClientRect().top - (this.main.getBoundingClientRect().top + this.main.clientHeight * 0.4);
   }

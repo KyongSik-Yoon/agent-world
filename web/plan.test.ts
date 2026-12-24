@@ -331,4 +331,45 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
       restore();
     }
   });
+
+  test("PlanReader 창을 닫거나 새 대화상자를 열면 대기 중인 응답 재시도 타이머와 visibilitychange 리스너가 즉시 정리된다", async () => {
+    const watchers = new Set<() => void>();
+    const restore = installEnv(async () => {
+      throw new TypeError("offline");
+    });
+    const doc = globalThis.document as unknown as {
+      addEventListener: (t: string, fn: () => void) => void;
+      removeEventListener: (t: string, fn: () => void) => void;
+    };
+    doc.addEventListener = (_t, fn) => watchers.add(fn);
+    doc.removeEventListener = (_t, fn) => watchers.delete(fn);
+    try {
+      const { clearReplyCachesForTest } = await import("./filepreview.ts");
+      const { PlanReader } = await import("./plan.ts");
+      clearReplyCachesForTest();
+
+      const reader = new PlanReader();
+      reader.open(makeAgent({ status: "done", lastReply: "확인: `web/a.ts`…", lastReplyTruncated: true }), "reply");
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(watchers.size).toBeGreaterThan(0);
+
+      // 창을 닫으면 cancelReplyAwait(this) 가 호출되어 모든 리스너가 즉시 정리된다.
+      reader.close();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(watchers.size).toBe(0);
+
+      // 다시 연 뒤 곧바로 파일 참조 없는 새 대화상자를 열어도 이전 대기 리스너가 남지 않는다.
+      reader.open(makeAgent({ status: "done", lastReply: "확인: `web/b.ts`…", lastReplyTruncated: true }), "reply");
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(watchers.size).toBeGreaterThan(0);
+
+      reader.open(makeAgent({ status: "done", lastReply: "단순 응답", lastReplyTruncated: false }), "reply");
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(watchers.size).toBe(0);
+
+      reader.close();
+    } finally {
+      restore();
+    }
+  });
 });

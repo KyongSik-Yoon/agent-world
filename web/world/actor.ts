@@ -236,6 +236,7 @@ export class Actor {
       hideable: () => this.view.status !== "blocked" && this.view.status !== "done",
       setLevel: (level) => {
         this.lod = level;
+        this.syncTagClass();
       },
     });
     labels.measure(this.bubble, (w, h) => {
@@ -357,11 +358,27 @@ export class Actor {
     return this.cachedSizes;
   }
 
+  private syncTagClass(): void {
+    // 표시는 드물게 바뀐다. 비트마스크로 비교해 달라졌을 때만 문자열을 만들고 DOM 을 건드린다.
+    const lodIdx = this.lod >= 0 && this.lod < LOD_CLASS.length ? this.lod : 2;
+    const shownMask =
+      (this.far ? 1 : 0) |
+      (this.hovered ? 2 : 0) |
+      (this.selected ? 4 : 0) |
+      (this.muted ? 8 : 0) |
+      (lodIdx << 4);
+    if (shownMask !== this.shownMask) {
+      this.shownMask = shownMask;
+      this.tag.className = `tag${this.far ? " far" : ""}${this.hovered ? " hovered" : ""}${this.selected ? " selected" : ""}${this.muted ? " muted" : ""} ${LOD_CLASS[lodIdx]}`;
+    }
+  }
+
   private syncFollowers(): void {
     const want = this.view.status === "working" ? Math.min(this.view.subagents, MAX_FOLLOWERS) : 0;
     while (this.followers.length < want) {
       const rig = createRig(this.view.vendor, this.seed + this.followers.length * 7.3, { lite: true });
       rig.group.scale.setScalar(0.38);
+      if (this.dim > 0) rig.setDim(this.dim);
       this.group.add(rig.group);
       this.followers.push({ rig, phase: this.followers.length });
     }
@@ -494,18 +511,7 @@ export class Actor {
 
     this.syncBubble();
     this.far = camera.position.distanceTo(pos) > FAR_DISTANCE;
-    // 매 프레임 불리지만 표시는 드물게 바뀐다. 비트마스크로 비교해 달라졌을 때만 문자열을 만들고 DOM 을 건드린다.
-    const lodIdx = this.lod >= 0 && this.lod < LOD_CLASS.length ? this.lod : 2;
-    const shownMask =
-      (this.far ? 1 : 0) |
-      (this.hovered ? 2 : 0) |
-      (this.selected ? 4 : 0) |
-      (this.muted ? 8 : 0) |
-      (lodIdx << 4);
-    if (shownMask !== this.shownMask) {
-      this.shownMask = shownMask;
-      this.tag.className = `tag${this.far ? " far" : ""}${this.hovered ? " hovered" : ""}${this.selected ? " selected" : ""}${this.muted ? " muted" : ""} ${LOD_CLASS[lodIdx]}`;
-    }
+    this.syncTagClass();
   }
 
   /**

@@ -641,7 +641,7 @@ export function patchLine(row: Row, raw: string, start: Style, reflow: boolean):
           span.style.cssText = s.rule;
           if (s.ownBg) span.style.background = "none";
         }
-        if (p.chunk !== s.chunk) {
+        if (p.chunk !== s.chunk || (p.rule !== s.rule && s.chunk.includes(IMAGE_CELL))) {
           if (span.childNodes.length === 1 && span.firstChild!.nodeType === 3 && PLAIN_SAFE.test(s.chunk)) {
             (span.firstChild as Text).data = s.chunk;
           } else {
@@ -4352,6 +4352,7 @@ export class TermScreen {
       if (this.pinned && dirty && this.overflowY) this.el.scrollTop = this.el.scrollHeight;
       return dirty;
     }
+    const wasSplit = this.splitView !== undefined;
     if (this.splitView) {
       this.splitView = undefined;
       this.splitHint = 0;
@@ -4367,7 +4368,7 @@ export class TermScreen {
       raw = this.decorateInput(raw);
       const m = matchRows(this.rows, raw, {}, false, false, this.rowCache);
       this.rows = m.rows;
-      const changed = !m.same && syncChildren(this.el, m.rows.map((r) => r.node));
+      const changed = (!m.same || wasSplit) && syncChildren(this.el, m.rows.map((r) => r.node));
       this.images.sync(this.paneId, raw, m.rows, () => {
         this.dirtyLines = undefined;
         this.redraw();

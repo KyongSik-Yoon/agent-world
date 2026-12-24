@@ -1528,4 +1528,148 @@ describe("diffScreen 증분 shift 및 needSnap 캐시", () => {
     await routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }));
     expect(calls.filter((c) => c.method === "session.snapshot").length).toBe(1);
   });
+
+  test("안전 가드 경로(/api/prompt·/api/stop·/api/model·/api/agent/start)는 캐시를 우회해 최신 스냅샷으로 상태를 검증한다", async () => {
+    let status = "idle";
+    let paneOccupied = false;
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "w1", number: 1, label: "main" }],
+              tabs: [{ tab_id: "t1", workspace_id: "w1" }],
+              panes: [
+                { pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" },
+                { pane_id: "p2", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" },
+              ],
+              agents: [
+                { pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "codex", agent_status: status },
+                ...(paneOccupied ? [{ pane_id: "p2", workspace_id: "w1", tab_id: "t1", agent: "claude", agent_status: "idle" }] : []),
+              ],
+            },
+          },
+        };
+      }
+      if (method === "server.agent_manifests") return { result: { manifests: [{ agent: "claude" }] } };
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    // 먼저 /api/seen 으로 p1=idle, p2=비어있음 스냅샷을 캐시에 채운다.
+    expect((await routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }))).status).toBe(200);
+    expect(calls.filter((c) => c.method === "session.snapshot").length).toBe(1);
+
+    // 1) 직후 p1 이 blocked 로 바뀌었으면 /api/prompt·/api/stop·/api/model 모두 캐시를 타지 않고 즉시 409 agent_blocked 로 막아야 한다.
+    status = "blocked";
+    const promptRes = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "x".repeat(10_500) }) }),
+    );
+    expect(promptRes.status).toBe(409);
+    expect(((await promptRes.json()) as { code?: string }).code).toBe("agent_blocked");
+
+    const stopRes = await routes["/api/stop"]!.POST!(
+      new Request("http://localhost/api/stop", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }),
+    );
+    expect(stopRes.status).toBe(409);
+    expect(((await stopRes.json()) as { code?: string }).code).toBe("agent_blocked");
+
+    const modelRes = await routes["/api/model"]!.POST!(
+      new Request("http://localhost/api/model", { method: "POST", body: JSON.stringify({ paneId: "p1", model: "gpt-5.4" }) }),
+    );
+    expect(modelRes.status).toBe(409);
+    expect(((await modelRes.json()) as { code?: string }).code).toBe("agent_blocked");
+
+    // 2) p2 가 그사이 다른 에이전트로 점유됐으면 /api/agent/start(셸 폴백)도 캐시를 타지 않고 최신 점유 상태로 409 를 반환한다.
+    paneOccupied = true;
+    const startRes = await routes["/api/agent/start"]!.POST!(
+      new Request("http://localhost/api/agent/start", {
+        method: "POST",
+        body: JSON.stringify({ paneId: "p2", kind: "sakana", name: "sakana-1" }),
+      }),
+    );
+    expect(startRes.status).toBe(409);
+    expect(((await startRes.json()) as { code?: string }).code).toBe("agent_pane_busy");
+  });
+
+  test("snapSeq 세대 가드: 무효화 전에 시작된 느린 snapInflight 가 무효화 뒤 끝나도 스테일 결과를 캐시에 되돌리지 않는다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-world-herdr-race-"));
+    const socketPath = join(dir, "herdr.sock");
+    let snapCall = 0;
+    let releaseFirst: (() => void) | undefined;
+    let firstSnapStarted: (() => void) | undefined;
+    const firstStartedPromise = new Promise<void>((r) => {
+      firstSnapStarted = r;
+    });
+    const server: Server = createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string };
+        if (req.method === "session.snapshot") {
+          snapCall += 1;
+          const myCall = snapCall;
+          const reply = (hasP2: boolean) => {
+            const panes = [
+              { pane_id: "p1", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" },
+              ...(hasP2 ? [{ pane_id: "p2", workspace_id: "w1", tab_id: "t1", cwd: "/tmp" }] : []),
+            ];
+            socket.end(
+              `${JSON.stringify({
+                id: req.id,
+                result: {
+                  snapshot: {
+                    workspaces: [{ workspace_id: "w1", number: 1, label: "main" }],
+                    tabs: [{ tab_id: "t1", workspace_id: "w1" }],
+                    panes,
+                    agents: [{ pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "codex", agent_status: "idle" }],
+                  },
+                },
+              })}\n`,
+            );
+          };
+          if (myCall === 1) {
+            firstSnapStarted?.();
+            releaseFirst = () => reply(false);
+            return;
+          }
+          reply(true);
+          return;
+        }
+        socket.end(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const prevSocket = process.env.HERDR_SOCKET_PATH;
+    process.env.HERDR_SOCKET_PATH = socketPath;
+    cleanups.push(async () => {
+      if (prevSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = prevSocket;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const routes = makeRoutes();
+    // 1) 읽기성 요청(/api/seen)이 첫 session.snapshot(p2 없음)을 시작하고 대기 중.
+    const slowRead = routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }));
+    await firstStartedPromise;
+
+    // 2) 그사이에 상태 변경(/api/prompt)이 freshOnly 로 두 번째 스냅샷을 읽고 완료하며 invalidateSnapCache()(snapSeq++)를 호출.
+    const mutateRes = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "p1", text: "go" }) }),
+    );
+    expect(mutateRes.status).toBe(200);
+    const callsAfterMutate = snapCall;
+
+    // 3) 이제 무효화 전 시작됐던 느린 첫 번째 스냅샷이 뒤늦게 완료된다.
+    releaseFirst?.();
+    expect((await slowRead).status).toBe(200);
+
+    // 4) 스테일 결과가 캐시에 기록되지 않았으므로 다음 /api/seen 은 새 스냅샷을 조회해야 한다.
+    const nextRead = await routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }));
+    expect(nextRead.status).toBe(200);
+    expect(snapCall).toBe(callsAfterMutate + 1);
+  });
 });

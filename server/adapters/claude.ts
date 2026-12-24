@@ -49,6 +49,10 @@ const TYPED_CACHE_MAX = 64;
 const DISCOVER_CONCURRENCY = 16;
 /** 오래된 비활성 프로젝트 파일 전수 재스캔 주기. 새 파일은 디렉터리 mtime 변경으로 즉시 감지한다. */
 const FULL_DISCOVER_MS = 5 * 60_000;
+/** 침묵 후 재개된 기존 세션 파일(디렉터리 mtime 불변)을 저빈도로 재확인하는 주기와 후보 범위·상한. */
+const DORMANT_RECHECK_MS = 25_000;
+const DORMANT_WINDOW_MS = 30 * 24 * 60 * 60_000;
+const DORMANT_MAX_FILES = 200;
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   if (map.has(key)) map.delete(key);
@@ -681,12 +685,14 @@ const subagentCache = new Map<string, SubagentDirCache>();
 interface ClaudeDiscoverDirState {
   dirMtimeMs: number;
   activeFiles: Map<string, string>;
+  dormantFiles: Map<string, { sessionId: string; mtimeMs: number }>;
 }
 
 interface ClaudeDiscoverCache {
   base: string;
   lastSinceMs: number;
   fullScannedAt: number;
+  dormantCheckedAt: number;
   rootMtimeMs: number;
   dirs: Map<string, ClaudeDiscoverDirState>;
 }
@@ -869,14 +875,19 @@ async function typedFor(
   return result;
 }
 
-async function scanProjectDir(dirPath: string, sinceMs: number): Promise<{ activeFiles: Map<string, string>; found: LogFile[] }> {
+async function scanProjectDir(
+  dirPath: string,
+  sinceMs: number,
+  dormantSinceMs: number,
+): Promise<{ activeFiles: Map<string, string>; dormantFiles: Map<string, { sessionId: string; mtimeMs: number }>; found: LogFile[] }> {
   const activeFiles = new Map<string, string>();
+  const dormantFiles = new Map<string, { sessionId: string; mtimeMs: number }>();
   const found: LogFile[] = [];
   let names: string[];
   try {
     names = await readdir(dirPath);
   } catch {
-    return { activeFiles, found };
+    return { activeFiles, dormantFiles, found };
   }
   const candidates = names.filter((name) => name.endsWith(".jsonl") && SESSION_ID.test(name.slice(0, -6)));
   await mapLimited(candidates, DISCOVER_CONCURRENCY, async (name) => {
@@ -887,12 +898,185 @@ async function scanProjectDir(dirPath: string, sinceMs: number): Promise<{ activ
       if (info.mtimeMs >= sinceMs) {
         activeFiles.set(path, sessionId);
         found.push({ sessionId, path, mtimeMs: info.mtimeMs });
+      } else if (info.mtimeMs >= dormantSinceMs) {
+        dormantFiles.set(path, { sessionId, mtimeMs: info.mtimeMs });
       }
     } catch {
       // 사이에 지워진 파일.
     }
   });
-  return { activeFiles, found };
+  return { activeFiles, dormantFiles, found };
+}
+
+function pruneClaudeDormant(dirs: Map<string, ClaudeDiscoverDirState>, dormantSinceMs: number): void {
+  const all: Array<{ dirName: string; path: string; mtimeMs: number }> = [];
+  for (const [dirName, state] of dirs) {
+    for (const [path, info] of state.dormantFiles) {
+      if (info.mtimeMs < dormantSinceMs) state.dormantFiles.delete(path);
+      else all.push({ dirName, path, mtimeMs: info.mtimeMs });
+    }
+  }
+  if (all.length <= DORMANT_MAX_FILES) return;
+  all.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (let i = DORMANT_MAX_FILES; i < all.length; i += 1) {
+    const drop = all[i]!;
+    dirs.get(drop.dirName)?.dormantFiles.delete(drop.path);
+  }
+}
+
+export async function discoverClaude(sinceMs: number, now = Date.now()): Promise<LogFile[]> {
+  const base = root();
+  const dormantSinceMs = now - DORMANT_WINDOW_MS;
+  let rootMtimeMs: number;
+  try {
+    rootMtimeMs = (await stat(base)).mtimeMs;
+  } catch {
+    claudeDiscoverCache = undefined;
+    return [];
+  }
+
+  const needFull =
+    !claudeDiscoverCache ||
+    claudeDiscoverCache.base !== base ||
+    sinceMs < claudeDiscoverCache.lastSinceMs ||
+    now - claudeDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
+
+  const found: LogFile[] = [];
+  if (needFull) {
+    let dirNames: string[];
+    try {
+      dirNames = await readdir(base);
+    } catch {
+      claudeDiscoverCache = undefined;
+      return [];
+    }
+    const dirs = new Map<string, ClaudeDiscoverDirState>();
+    await mapLimited(dirNames, DISCOVER_CONCURRENCY, async (dirName) => {
+      const dirPath = join(base, dirName);
+      let dirMtimeMs: number;
+      try {
+        const st = await stat(dirPath);
+        if (!st.isDirectory()) return;
+        dirMtimeMs = st.mtimeMs;
+      } catch {
+        return;
+      }
+      const scanned = await scanProjectDir(dirPath, sinceMs, dormantSinceMs);
+      dirs.set(dirName, { dirMtimeMs, activeFiles: scanned.activeFiles, dormantFiles: scanned.dormantFiles });
+      found.push(...scanned.found);
+    });
+    pruneClaudeDormant(dirs, dormantSinceMs);
+    claudeDiscoverCache = { base, lastSinceMs: sinceMs, fullScannedAt: now, dormantCheckedAt: now, rootMtimeMs, dirs };
+    return found;
+  }
+
+  const cache = claudeDiscoverCache!;
+  if (cache.rootMtimeMs !== rootMtimeMs) {
+    let dirNames: string[];
+    try {
+      dirNames = await readdir(base);
+    } catch {
+      claudeDiscoverCache = undefined;
+      return [];
+    }
+    const present = new Set(dirNames);
+    for (const existing of [...cache.dirs.keys()]) {
+      if (!present.has(existing)) cache.dirs.delete(existing);
+    }
+    for (const dirName of dirNames) {
+      if (!cache.dirs.has(dirName)) cache.dirs.set(dirName, { dirMtimeMs: -1, activeFiles: new Map(), dormantFiles: new Map() });
+    }
+    cache.rootMtimeMs = rootMtimeMs;
+  }
+
+  const rescannedDirs = new Set<string>();
+  await mapLimited([...cache.dirs.entries()], DISCOVER_CONCURRENCY, async ([dirName, state]) => {
+    const dirPath = join(base, dirName);
+    let dirMtimeMs: number;
+    try {
+      const st = await stat(dirPath);
+      if (!st.isDirectory()) {
+        cache.dirs.delete(dirName);
+        return;
+      }
+      dirMtimeMs = st.mtimeMs;
+    } catch {
+      cache.dirs.delete(dirName);
+      return;
+    }
+    // 폴더 mtime 이 바뀌었으면 새 세션 파일이 생겼을 수 있으므로 해당 프로젝트 폴더만 즉시 다시 훑는다.
+    if (dirMtimeMs !== state.dirMtimeMs) {
+      const scanned = await scanProjectDir(dirPath, sinceMs, dormantSinceMs);
+      state.dirMtimeMs = dirMtimeMs;
+      state.activeFiles = scanned.activeFiles;
+      state.dormantFiles = scanned.dormantFiles;
+      rescannedDirs.add(dirName);
+      found.push(...scanned.found);
+      return;
+    }
+    if (state.activeFiles.size === 0) return;
+    await mapLimited([...state.activeFiles.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
+      try {
+        const info = await stat(path);
+        if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
+        else {
+          state.activeFiles.delete(path);
+          if (info.mtimeMs >= dormantSinceMs) state.dormantFiles.set(path, { sessionId, mtimeMs: info.mtimeMs });
+        }
+      } catch {
+        state.activeFiles.delete(path);
+      }
+    });
+  });
+
+  // 기존 휴면 세션이 append 로 재개되면 부모 디렉터리 mtime 이 바뀌지 않으므로 25초 주기로 최근 휴면 후보를 재-stat 한다.
+  if (now - cache.dormantCheckedAt >= DORMANT_RECHECK_MS) {
+    cache.dormantCheckedAt = now;
+    const candidates: Array<{ dirName: string; path: string; sessionId: string; mtimeMs: number }> = [];
+    for (const [dirName, state] of cache.dirs) {
+      if (rescannedDirs.has(dirName)) continue;
+      for (const [path, info] of state.dormantFiles) {
+        if (state.activeFiles.has(path)) {
+          state.dormantFiles.delete(path);
+          continue;
+        }
+        if (info.mtimeMs < dormantSinceMs) {
+          state.dormantFiles.delete(path);
+          continue;
+        }
+        candidates.push({ dirName, path, sessionId: info.sessionId, mtimeMs: info.mtimeMs });
+      }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const toCheck = candidates.slice(0, DORMANT_MAX_FILES);
+    for (let i = DORMANT_MAX_FILES; i < candidates.length; i += 1) {
+      const drop = candidates[i]!;
+      cache.dirs.get(drop.dirName)?.dormantFiles.delete(drop.path);
+    }
+    await mapLimited(toCheck, DISCOVER_CONCURRENCY, async ({ dirName, path, sessionId }) => {
+      const state = cache.dirs.get(dirName);
+      if (!state) return;
+      try {
+        const info = await stat(path);
+        if (info.mtimeMs >= sinceMs) {
+          state.dormantFiles.delete(path);
+          state.activeFiles.set(path, sessionId);
+          found.push({ sessionId, path, mtimeMs: info.mtimeMs });
+        } else if (info.mtimeMs >= dormantSinceMs) {
+          state.dormantFiles.set(path, { sessionId, mtimeMs: info.mtimeMs });
+        } else {
+          state.dormantFiles.delete(path);
+        }
+      } catch {
+        state.dormantFiles.delete(path);
+      }
+    });
+  } else if (rescannedDirs.size > 0) {
+    pruneClaudeDormant(cache.dirs, dormantSinceMs);
+  }
+
+  cache.lastSinceMs = sinceMs;
+  return found;
 }
 
 export const claude: Omit<Harness, "resolve"> & { resolve(sessionId: string, cwd?: string): Promise<string | null> } = {
@@ -909,105 +1093,7 @@ export const claude: Omit<Harness, "resolve"> & { resolve(sessionId: string, cwd
   async subagents(path) {
     return countSubagents(path);
   },
-  async discover(sinceMs) {
-    const base = root();
-    const now = Date.now();
-    let rootMtimeMs: number;
-    try {
-      rootMtimeMs = (await stat(base)).mtimeMs;
-    } catch {
-      claudeDiscoverCache = undefined;
-      return [];
-    }
-
-    const needFull =
-      !claudeDiscoverCache ||
-      claudeDiscoverCache.base !== base ||
-      sinceMs < claudeDiscoverCache.lastSinceMs ||
-      now - claudeDiscoverCache.fullScannedAt >= FULL_DISCOVER_MS;
-
-    const found: LogFile[] = [];
-    if (needFull) {
-      let dirNames: string[];
-      try {
-        dirNames = await readdir(base);
-      } catch {
-        claudeDiscoverCache = undefined;
-        return [];
-      }
-      const dirs = new Map<string, ClaudeDiscoverDirState>();
-      await mapLimited(dirNames, DISCOVER_CONCURRENCY, async (dirName) => {
-        const dirPath = join(base, dirName);
-        let dirMtimeMs: number;
-        try {
-          const st = await stat(dirPath);
-          if (!st.isDirectory()) return;
-          dirMtimeMs = st.mtimeMs;
-        } catch {
-          return;
-        }
-        const scanned = await scanProjectDir(dirPath, sinceMs);
-        dirs.set(dirName, { dirMtimeMs, activeFiles: scanned.activeFiles });
-        found.push(...scanned.found);
-      });
-      claudeDiscoverCache = { base, lastSinceMs: sinceMs, fullScannedAt: now, rootMtimeMs, dirs };
-      return found;
-    }
-
-    const cache = claudeDiscoverCache!;
-    if (cache.rootMtimeMs !== rootMtimeMs) {
-      let dirNames: string[];
-      try {
-        dirNames = await readdir(base);
-      } catch {
-        claudeDiscoverCache = undefined;
-        return [];
-      }
-      const present = new Set(dirNames);
-      for (const existing of [...cache.dirs.keys()]) {
-        if (!present.has(existing)) cache.dirs.delete(existing);
-      }
-      for (const dirName of dirNames) {
-        if (!cache.dirs.has(dirName)) cache.dirs.set(dirName, { dirMtimeMs: -1, activeFiles: new Map() });
-      }
-      cache.rootMtimeMs = rootMtimeMs;
-    }
-
-    await mapLimited([...cache.dirs.entries()], DISCOVER_CONCURRENCY, async ([dirName, state]) => {
-      const dirPath = join(base, dirName);
-      let dirMtimeMs: number;
-      try {
-        const st = await stat(dirPath);
-        if (!st.isDirectory()) {
-          cache.dirs.delete(dirName);
-          return;
-        }
-        dirMtimeMs = st.mtimeMs;
-      } catch {
-        cache.dirs.delete(dirName);
-        return;
-      }
-      // 폴더 mtime 이 바뀌었으면 새 세션 파일이 생겼을 수 있으므로 해당 프로젝트 폴더만 즉시 다시 훑는다.
-      if (dirMtimeMs !== state.dirMtimeMs) {
-        const scanned = await scanProjectDir(dirPath, sinceMs);
-        state.dirMtimeMs = dirMtimeMs;
-        state.activeFiles = scanned.activeFiles;
-        found.push(...scanned.found);
-        return;
-      }
-      if (state.activeFiles.size === 0) return;
-      await mapLimited([...state.activeFiles.entries()], DISCOVER_CONCURRENCY, async ([path, sessionId]) => {
-        try {
-          const info = await stat(path);
-          if (info.mtimeMs >= sinceMs) found.push({ sessionId, path, mtimeMs: info.mtimeMs });
-          else state.activeFiles.delete(path);
-        } catch {
-          state.activeFiles.delete(path);
-        }
-      });
-    });
-
-    cache.lastSinceMs = sinceMs;
-    return found;
+  discover(sinceMs) {
+    return discoverClaude(sinceMs);
   },
 };

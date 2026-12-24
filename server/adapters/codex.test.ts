@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { codex, codexReader, resetCodexDiscoverCacheForTest } from "./codex.ts";
+import { codex, codexReader, discoverCodex, resetCodexDiscoverCacheForTest } from "./codex.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
 
@@ -106,5 +106,48 @@ describe("codex.discover 캐시 및 홈 경로 격리", () => {
     // CODEX_HOME 이 바뀌면 캐시가 오염되지 않고 새 홈의 세션만 반환한다.
     process.env.CODEX_HOME = homeB;
     expect((await codex.discover!(since)).map((f) => f.sessionId)).toEqual([sOtherHome]);
+  });
+
+  test("30분 이상 침묵한 최근·과거 날짜 폴더의 rollout 파일이 append 로 재개돼도 25초 주기로 재감지한다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-codex-dormant-"));
+    dirs.push(home);
+    process.env.CODEX_HOME = home;
+
+    const dRecent1 = join(home, "sessions", "2026", "12", "23");
+    const dRecent2 = join(home, "sessions", "2026", "12", "22");
+    const dOld = join(home, "sessions", "2026", "12", "18");
+    await mkdir(dRecent1, { recursive: true });
+    await mkdir(dRecent2, { recursive: true });
+    await mkdir(dOld, { recursive: true });
+
+    const sRecentDormant = "55555555-5555-5555-5555-555555555555";
+    const sOldDormant = "66666666-6666-6666-6666-666666666666";
+    const fRecent = join(dRecent1, `rollout-2026-12-23T00-00-00-${sRecentDormant}.jsonl`);
+    const fOld = join(dOld, `rollout-2026-12-18T00-00-00-${sOldDormant}.jsonl`);
+    await writeFile(fRecent, "{}\n", "utf8");
+    await writeFile(fOld, "{}\n", "utf8");
+
+    const t0 = Date.now();
+    const past = new Date(t0 - 2 * 60 * 60_000);
+    await utimes(fRecent, past, past);
+    await utimes(fOld, past, past);
+
+    const since = t0 - 30 * 60_000;
+    const mRecentBefore = (await stat(dRecent1)).mtimeMs;
+    const mOldBefore = (await stat(dOld)).mtimeMs;
+    expect(await discoverCodex(since, t0)).toEqual([]);
+
+    // 두 휴면 파일 모두 append(부모 디렉터리 mtime 불변)
+    await appendFile(fRecent, '{"type":"event_msg"}\n', "utf8");
+    await appendFile(fOld, '{"type":"event_msg"}\n', "utf8");
+    const resumedTime = new Date(t0 + 5_000);
+    await utimes(fRecent, resumedTime, resumedTime);
+    await utimes(fOld, resumedTime, resumedTime);
+    expect((await stat(dRecent1)).mtimeMs).toBe(mRecentBefore);
+    expect((await stat(dOld)).mtimeMs).toBe(mOldBefore);
+
+    // 25초 주기 전에는 미감지, 25초 도달 시 최근/과거 날짜 폴더 모두 재감지한다.
+    expect(await discoverCodex(since, t0 + 10_000)).toEqual([]);
+    expect((await discoverCodex(since, t0 + 25_000)).map((f) => f.sessionId).sort()).toEqual([sRecentDormant, sOldDormant]);
   });
 });

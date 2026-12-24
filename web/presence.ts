@@ -63,10 +63,13 @@ function update(refresh = false): void {
 
 async function detect(): Promise<void> {
   if (!Detector || detecting) return;
-  const state = await navigator.permissions.query({ name: "idle-detection" as PermissionName }).catch(() => null);
-  if (state?.state !== "granted") return;
   const controller = new AbortController();
   detecting = controller;
+  const state = await navigator.permissions.query({ name: "idle-detection" as PermissionName }).catch(() => null);
+  if (controller.signal.aborted || !endpoint || state?.state !== "granted") {
+    if (detecting === controller) detecting = null;
+    return;
+  }
   const detector = new Detector();
   detector.addEventListener("change", () => {
     inputActive = detector.userState === "active";
@@ -77,7 +80,7 @@ async function detect(): Promise<void> {
   try {
     await detector.start({ threshold: IDLE_MS, signal: controller.signal });
   } catch {
-    detecting = null;
+    if (detecting === controller) detecting = null;
   }
 }
 
