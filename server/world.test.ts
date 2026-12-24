@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -516,5 +517,377 @@ describe("World 경량 replyFiles MR 슬롯 비오염 및 AGY skills 빠른 경�
     const skills = await world.skills("p-agy", "ko");
     expect(snapCalls).toBe(callsBefore);
     expect(skills?.find((s) => s.name === "fast-agy-skill")?.description).toBe("빠른 경로 확인");
+  });
+
+  test("World.skills 는 추적 중인 sakana·claude 세션의 로그에 cwd 가 없어도 프로젝트 스킬을 누락 없이 반환한다", async () => {
+    const dir = await makeTempDir("aw-world-sakana-claude-skills-");
+    const sakanaHome = join(dir, "sakana-home");
+    const claudeDir = join(dir, "claude");
+    const stateDir = join(dir, "state");
+    const sakanaProj = join(dir, "sakana-proj");
+    const claudeProj = join(dir, "claude-proj");
+    const socketPath = join(dir, "herdr.sock");
+    await mkdir(sakanaHome, { recursive: true });
+    await mkdir(sakanaProj, { recursive: true });
+    await mkdir(claudeProj, { recursive: true });
+
+    // Sakana 세션(JSONL 에 cwd 없음) + 프로젝트 스킬(.sakana/skills)
+    const sakanaSid = "1797399000001-aabbccdd";
+    const sakanaSessionsDir = join(sakanaProj, ".sakana", "sessions");
+    await mkdir(sakanaSessionsDir, { recursive: true });
+    await writeFile(
+      join(sakanaSessionsDir, `${sakanaSid}.jsonl`),
+      `${JSON.stringify({ type: "message", ts: Date.now(), role: "assistant", content: "안녕" })}\n`,
+      "utf8",
+    );
+    const sdb = new Database(join(sakanaHome, "sessions.db"));
+    sdb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        name TEXT,
+        model TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    sdb
+      .query("INSERT INTO sessions (id, project, title, name, model, reasoning_effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(sakanaSid, sakanaProj, "제목", "sakana", "fugu-max", "high", Date.now());
+    sdb.close();
+
+    const sakanaSkillDir = join(sakanaProj, ".sakana", "skills", "proj-sakana-skill");
+    await mkdir(sakanaSkillDir, { recursive: true });
+    await writeFile(join(sakanaSkillDir, "SKILL.md"), "---\nname: proj-sakana-skill\ndescription: 사카나 프로젝트 스킬\n---\n", "utf8");
+
+    // Claude 세션(로그에 cwd 없음) + disable-model-invocation 프로젝트 스킬(.claude/skills)
+    const claudeSid = "22222222-3333-4444-5555-666666666666";
+    const claudeLogDir = join(claudeDir, "projects", claudeProj.replace(/[^a-zA-Z0-9]/g, "-"));
+    await mkdir(claudeLogDir, { recursive: true });
+    await writeFile(
+      join(claudeLogDir, `${claudeSid}.jsonl`),
+      `${JSON.stringify({
+        parentUuid: null,
+        type: "assistant",
+        timestamp: new Date().toISOString(),
+        message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "준비됨" }], stop_reason: "end_turn" },
+      })}\n`,
+      "utf8",
+    );
+    const claudeSkillDir = join(claudeProj, ".claude", "skills", "proj-claude-skill");
+    await mkdir(claudeSkillDir, { recursive: true });
+    await writeFile(
+      join(claudeSkillDir, "SKILL.md"),
+      "---\nname: proj-claude-skill\ndescription: 클로드 프로젝트 스킬\ndisable-model-invocation: true\n---\n",
+      "utf8",
+    );
+
+    let snapCalls = 0;
+    const server: Server = createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string };
+        if (req.method === "session.snapshot") {
+          snapCalls += 1;
+          const panes = [
+            {
+              pane_id: "p-sakana",
+              workspace_id: "w1",
+              tab_id: "t1",
+              label: "sakana",
+              cwd: sakanaProj,
+              agent: "sakana",
+              agent_status: "idle",
+              agent_session: { kind: "id", value: sakanaSid, agent: "sakana" },
+            },
+            {
+              pane_id: "p-claude",
+              workspace_id: "w1",
+              tab_id: "t1",
+              label: "claude",
+              cwd: claudeProj,
+              agent: "claude",
+              agent_status: "idle",
+              agent_session: { kind: "id", value: claudeSid, agent: "claude" },
+            },
+          ];
+          socket.end(
+            `${JSON.stringify({
+              id: req.id,
+              result: {
+                snapshot: {
+                  workspaces: [{ workspace_id: "w1", label: "ws", number: 1, focused: true }],
+                  tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+                  panes,
+                  agents: panes,
+                },
+              },
+            })}\n`,
+          );
+          return;
+        }
+        socket.end(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const prevSocket = process.env.HERDR_SOCKET_PATH;
+    const prevSakana = process.env.SAKANA_HOME;
+    const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.HERDR_SOCKET_PATH = socketPath;
+    process.env.SAKANA_HOME = sakanaHome;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.XDG_STATE_HOME = stateDir;
+    resetSkillsCacheForTest();
+    cleanups.push(async () => {
+      resetSkillsCacheForTest();
+      if (prevSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = prevSocket;
+      if (prevSakana === undefined) delete process.env.SAKANA_HOME;
+      else process.env.SAKANA_HOME = prevSakana;
+      if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const world = new World(true);
+    await world.snapshot();
+    const callsBefore = snapCalls;
+
+    const sakanaList = await world.skills("p-sakana", "ko");
+    const claudeList = await world.skills("p-claude", "ko");
+    expect(snapCalls).toBe(callsBefore);
+    expect(sakanaList?.find((s) => s.name === "proj-sakana-skill")?.description).toBe("사카나 프로젝트 스킬");
+    expect(claudeList?.find((s) => s.name === "proj-claude-skill")?.description).toBe("클로드 프로젝트 스킬");
+  });
+
+  test("World.diffMr(fresh=true) 와 World.replyFile 은 영구 diffs 슬롯에 고착되지 않고 최신 브랜치·커밋 변경을 반영한다", async () => {
+    const dir = await makeTempDir("aw-world-diff-stale-");
+    const repo = join(dir, "repo");
+    const binDir = join(dir, "bin");
+    const forgeDir = join(dir, "forge");
+    const claudeDir = join(dir, "claude");
+    const stateDir = join(dir, "state");
+    const socketPath = join(dir, "herdr.sock");
+    await mkdir(repo, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await mkdir(forgeDir, { recursive: true });
+
+    const gitAt = (...args: string[]): string => {
+      const r = Bun.spawnSync(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args],
+        { cwd: repo, stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } },
+      );
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+      return r.stdout.toString().trim();
+    };
+    const commitFile = async (name: string, body: string) => {
+      await writeFile(join(repo, name), body, "utf8");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", name);
+    };
+
+    gitAt("init", "-q", "-b", "main");
+    await commitFile("base.ts", "base\n");
+    const mainSha = gitAt("rev-parse", "HEAD");
+    gitAt("checkout", "-qb", "feat/a");
+    await commitFile("a.ts", "branch a\n");
+    gitAt("checkout", "-q", "main");
+    gitAt("checkout", "-qb", "feat/b");
+    await commitFile("b.ts", "branch b\n");
+    gitAt("checkout", "-q", "feat/a");
+    gitAt("remote", "add", "origin", "https://gitlab.example.com/team/repo.git");
+    gitAt("update-ref", "refs/remotes/origin/main", mainSha);
+    gitAt("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+
+    // MR #10 용 커밋 v1 / v2 준비
+    gitAt("checkout", "-qb", "mr10-tmp", mainSha);
+    await commitFile("note.ts", "version 1\n");
+    const mrHead1 = gitAt("rev-parse", "HEAD");
+    await commitFile("note.ts", "version 2\n");
+    const mrHead2 = gitAt("rev-parse", "HEAD");
+    gitAt("checkout", "-q", "feat/a");
+    gitAt("branch", "-qD", "mr10-tmp");
+
+    await writeFile(
+      join(forgeDir, "mr-feat-a.json"),
+      JSON.stringify([{ iid: 1, title: "MR A", description: "desc A", web_url: "https://gitlab.example.com/team/repo/-/merge_requests/1", state: "opened", target_branch: "main", draft: false }]),
+      "utf8",
+    );
+    await writeFile(
+      join(forgeDir, "mr-feat-b.json"),
+      JSON.stringify([{ iid: 2, title: "MR B", description: "desc B", web_url: "https://gitlab.example.com/team/repo/-/merge_requests/2", state: "opened", target_branch: "main", draft: false }]),
+      "utf8",
+    );
+    const writeMr10 = async (headSha: string) => {
+      await writeFile(
+        join(forgeDir, "10.json"),
+        JSON.stringify({
+          iid: 10,
+          title: "리뷰 MR 10",
+          description: "설명",
+          web_url: "https://gitlab.example.com/team/repo/-/merge_requests/10",
+          state: "opened",
+          source_branch: "other/mr10",
+          target_branch: "main",
+          source_project_id: 1,
+          target_project_id: 1,
+          diff_refs: { base_sha: mainSha, head_sha: headSha },
+        }),
+        "utf8",
+      );
+    };
+    await writeMr10(mrHead1);
+
+    const glabBin = join(binDir, "glab");
+    await writeFile(
+      glabBin,
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        `  *"--source-branch feat/a"*) cat '${forgeDir}/mr-feat-a.json' ;;`,
+        `  *"--source-branch feat/b"*) cat '${forgeDir}/mr-feat-b.json' ;;`,
+        `  "api projects/:id/merge_requests/"*) cat '${forgeDir}'"/\${2##*/}.json" ;;`,
+        "  *) echo '[]' ;;",
+        "esac",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await chmod(glabBin, 0o755);
+
+    const sid = "33333333-4444-5555-6666-777777777777";
+    const logDir = join(claudeDir, "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"));
+    await mkdir(logDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      join(logDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ parentUuid: null, type: "user", cwd: repo, timestamp: nowIso, message: { role: "user", content: "MR !10 봐 줘" } }),
+        JSON.stringify({
+          parentUuid: "u1",
+          type: "assistant",
+          cwd: repo,
+          timestamp: nowIso,
+          message: {
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "git fetch origin refs/merge-requests/10/head" } }],
+            stop_reason: "tool_use",
+          },
+        }),
+        JSON.stringify({
+          parentUuid: "a1",
+          type: "user",
+          cwd: repo,
+          timestamp: nowIso,
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+        }),
+        JSON.stringify({
+          parentUuid: "u2",
+          type: "assistant",
+          cwd: repo,
+          timestamp: nowIso,
+          message: {
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "파일 확인: `note.ts`" }],
+            stop_reason: "end_turn",
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const server: Server = createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string };
+        if (req.method === "session.snapshot") {
+          const pane = {
+            pane_id: "p1",
+            workspace_id: "w1",
+            tab_id: "t1",
+            label: "repo",
+            cwd: repo,
+            agent: "claude",
+            agent_status: "idle",
+            agent_session: { kind: "id", value: sid, agent: "claude" },
+          };
+          socket.end(
+            `${JSON.stringify({
+              id: req.id,
+              result: {
+                snapshot: {
+                  workspaces: [{ workspace_id: "w1", label: "repo", number: 1, focused: true }],
+                  tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+                  panes: [pane],
+                  agents: [pane],
+                },
+              },
+            })}\n`,
+          );
+          return;
+        }
+        socket.end(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const prevPath = process.env.PATH;
+    const prevSocket = process.env.HERDR_SOCKET_PATH;
+    const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+    process.env.HERDR_SOCKET_PATH = socketPath;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.XDG_STATE_HOME = stateDir;
+    resetDiffCacheForTest(true);
+    cleanups.push(async () => {
+      resetDiffCacheForTest(true);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = prevSocket;
+      if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const world = new World(true);
+    await world.snapshot();
+
+    // 1) feat/a 에서 diffMr 조회 -> diffs.own 에 feat/a 가 저장된다.
+    const mrA = await world.diffMr("p1", false, 0);
+    expect(mrA.mr?.id).toBe(1);
+
+    // 2) 작업 폴더 브랜치를 feat/b 로 바꾼 뒤 diffMr(fresh=true) 를 부르면 diffs.own 슬롯을 갱신해 MR B(#2) 를 돌려준다.
+    gitAt("checkout", "-q", "feat/b");
+    const mrB = await world.diffMr("p1", true, 0);
+    expect(mrB.mr?.id).toBe(2);
+
+    // 3) MR #10 을 v1 커밋으로 먼저 replyFile 조회한다.
+    const f1 = await world.replyFile("p1", "note.ts", 10);
+    expect(f1?.kind).toBe("json");
+    if (f1?.kind === "json" && f1.body.kind === "text") expect(f1.body.text).toBe("version 1\n");
+
+    // 4) MR #10 이 v2 커밋으로 갱신되고 TTL(diffCache) 이 만료되면,
+    //    replyFile 은 영구 diffs 슬롯의 v1 에 고착되지 않고 v2 내용을 읽는다.
+    await writeMr10(mrHead2);
+    resetDiffCacheForTest(true);
+    const f2 = await world.replyFile("p1", "note.ts", 10);
+    expect(f2?.kind).toBe("json");
+    if (f2?.kind === "json" && f2.body.kind === "text") expect(f2.body.text).toBe("version 2\n");
   });
 });

@@ -1734,8 +1734,9 @@ export class World {
   /** 방금 읽어 준 변경의 MR·PR — 그 브랜치로 열린 것이거나, 세션이 읽고 있는 것 — 의 제목과 설명. */
   async diffMr(agentId: string, fresh: boolean, pick?: number): Promise<MrAnswer> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    const known = await this.knownDiff(agentId, pick);
     if (!cwd) return { why: "none" };
+    if (fresh) await this.diffOf(agentId, pick ?? 0, true);
+    const known = await this.knownDiff(agentId, pick);
     return known?.review ? readReviewMr(cwd, known.review.id, fresh) : readMr(cwd, fresh, known?.branch);
   }
 
@@ -1787,7 +1788,13 @@ export class World {
   /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. pick 은 목록을 받을 때 견준 변경이다. */
   async replyFile(agentId: string, path: string, pick?: number): Promise<ReadReplyFileResult | null> {
     const ctx = await this.replyFileContext(agentId);
-    return ctx ? readReplyFile({ ...ctx, diff: await this.knownDiff(agentId, pick).catch(() => undefined) }, path) : null;
+    if (!ctx) return null;
+    const read = await this.diffOf(agentId, pick, false).catch(() => undefined);
+    const review = read?.view.review?.shown ? read.view.review : undefined;
+    const diff: ReplyDiff | undefined = read
+      ? { root: read.root, rev: read.rev, files: read.view.files, ...(review ? { review } : {}) }
+      : undefined;
+    return readReplyFile({ ...ctx, diff }, path);
   }
 
   /**
@@ -1840,9 +1847,9 @@ export class World {
   async skills(agentId: string, lang?: Lang): Promise<SkillView[] | undefined> {
     const key = this.logOf.get(agentId);
     const entry = key ? this.tracked.get(key) : undefined;
-    if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd, lang);
+    if (entry?.harness.vendor === "claude") return claudeSkills(entry.path, entry.tail.state.cwd || this.replyFileContexts.get(agentId)?.cwd || undefined, lang);
     if (entry?.harness.vendor === "agy") return agySkills(entry.tail.state.cwd || this.replyFileContexts.get(agentId)?.cwd || undefined, lang);
-    if (entry?.harness.vendor === "sakana") return sakanaSkills(entry.tail.state.cwd, lang);
+    if (entry?.harness.vendor === "sakana") return sakanaSkills(entry.tail.state.cwd || this.replyFileContexts.get(agentId)?.cwd || sakanaProjectOf(entry.path), lang);
     // 첫 지시 전에는 로그가 없다 — AGY 는 디스크에서, Claude 는 같은 폴더의 다른 로그나 디스크에서 목록을 얻으니 pane 의 폴더만 있으면 된다.
     const snap = await herdrSnapshot();
     const pane = snap.agents.find((p) => p.pane_id === agentId);

@@ -155,7 +155,29 @@ export function herdrRpc<T = unknown>(method: string, params: Record<string, unk
   return call(method, params, timeoutMs, fastOpen);
 }
 
-function call<T>(method: string, params: Record<string, unknown>, timeoutMs: number, open: FastOpen | null): Promise<T> {
+interface FastConnectDeps {
+  connect?: (options: unknown) => Promise<{ terminate(): void }>;
+  closeFd?: (fd: number) => void;
+}
+
+/** 테스트 전용: fastOpen + Bun.connect 경합 시나리오를 결정론적으로 검증한다. */
+export function herdrFastCallForTest<T = unknown>(
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs: number,
+  open: FastOpen,
+  deps: FastConnectDeps,
+): Promise<T> {
+  return call<T>(method, params, timeoutMs, open, deps);
+}
+
+function call<T>(
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs: number,
+  open: FastOpen | null,
+  deps?: FastConnectDeps,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const id = `agent-world:${++seq}`;
     const line = `${JSON.stringify({ id, method, params })}\n`;
@@ -198,26 +220,59 @@ function call<T>(method: string, params: Record<string, unknown>, timeoutMs: num
     if (fd !== undefined) {
       // 요청은 이미 들어갔다 — 여기서부터는 답만 읽는다. 실패해도 예전 길로 다시 보내지 않는다(입력이 두 번 들어간다).
       const opened = fd;
-      let adopted = false;
-      hangUp = () => {
-        if (!adopted) closeFd(opened);
+      const closeOpened = deps?.closeFd ?? closeFd;
+      const connect = deps?.connect ?? ((o: unknown) => Bun.connect(o as Parameters<typeof Bun.connect>[0]));
+      let bunSocket: { terminate(): void } | undefined;
+      let terminated = false;
+      const terminateOnce = () => {
+        if (terminated || !bunSocket) return;
+        terminated = true;
+        bunSocket.terminate();
       };
+      const adopt = (s: unknown) => {
+        if (!bunSocket && s && typeof (s as { terminate?: unknown }).terminate === "function") {
+          bunSocket = s as { terminate(): void };
+        }
+        if (settled) terminateOnce();
+      };
+      // Bun.connect 호출 이후에는 fd 소유권이 Bun 으로 넘어가므로 hangUp 에서 closeFd(opened) 를 직접 부르지 않는다.
+      hangUp = terminateOnce;
       const options = {
         fd: opened,
         socket: {
-          data: (_s: unknown, c: Buffer) => onData(c),
-          end: () => parse(),
-          close: () => parse(),
-          error: (_s: unknown, e: Error) => broken(e),
+          data: (s: unknown, c: Buffer) => {
+            adopt(s);
+            onData(c);
+          },
+          end: (s: unknown) => {
+            adopt(s);
+            parse();
+          },
+          close: (s: unknown) => {
+            adopt(s);
+            parse();
+          },
+          error: (s: unknown, e: Error) => {
+            adopt(s);
+            broken(e);
+          },
         },
       };
-      Bun.connect(options as unknown as Parameters<typeof Bun.connect>[0]).then(
-        (s) => {
-          adopted = true;
-          hangUp = () => s.terminate();
-          if (settled) s.terminate();
+      let pending: Promise<{ terminate(): void }>;
+      try {
+        pending = connect(options);
+      } catch (e) {
+        if (!bunSocket) closeOpened(opened);
+        broken(e as Error);
+        return;
+      }
+      pending.then(
+        (s) => adopt(s),
+        (e: Error) => {
+          // Bun 이 fd 인수에 실패했을 때만 직접 닫는다.
+          if (!bunSocket) closeOpened(opened);
+          broken(e);
         },
-        (e: Error) => broken(e),
       );
       return;
     }

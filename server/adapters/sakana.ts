@@ -210,7 +210,7 @@ function readSession(sessionId: string): SessionRow | null | undefined {
   const path = dbPath();
   const key = `${path}\0${sessionId}`;
   const hit = rowsCache.get(key);
-  if (hit && Date.now() - hit.at < (hit.row === null ? MISSING_TTL_MS : ROW_TTL_MS)) return hit.row;
+  if (hit && Date.now() - hit.at < (hit.row == null ? MISSING_TTL_MS : ROW_TTL_MS)) return hit.row;
   let row: SessionRow | null | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const reused = dbs.has(path);

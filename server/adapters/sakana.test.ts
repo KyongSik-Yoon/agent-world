@@ -221,4 +221,69 @@ describe("sakanaReader", () => {
       sakanaDocOfCall("apply_patch", { input: "*** Begin Patch\n*** Update File: docs/plans/a.md\n*** Move to: docs/plans/b.md\n*** Delete File: docs/plans/c.md\n*** End Patch" }, "2026-12-17T00:00:00.000Z"),
     ).toEqual({ path: "docs/plans/b.md", at: "2026-12-17T00:00:00.000Z", shown: true });
   });
+
+  test("sessions.db 일시 오류(undefined)는 30초가 아닌 2초(MISSING_TTL_MS)만 캐시하고 복구 후 즉시 읽는다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-sakana-errttl-"));
+    const project = await mkdtemp(join(tmpdir(), "agent-world-sakana-errproj-"));
+    dirs.push(home, project);
+    process.env.SAKANA_HOME = home;
+
+    const sessionId = "1797394999999-deadbeef";
+    const sessionsDir = join(project, ".sakana", "sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    const logFile = join(sessionsDir, `${sessionId}.jsonl`);
+    await writeFile(logFile, `${JSON.stringify({ type: "message", ts: Date.now(), role: "assistant", content: "ok" })}\n`, "utf8");
+
+    const origNow = Date.now;
+    let fakeNow = 1_800_000_000_000;
+    Date.now = () => fakeNow;
+    try {
+      // 1) sessions.db 가 아직 없어 DB 열기 오류(row === undefined)가 발생한다.
+      expect(await sakana.resolve(sessionId)).toBeNull();
+      expect(await sakana.title!(sessionId)).toBeUndefined();
+
+      // 2) 직후 sessions.db 가 정상 생성된다.
+      const db = new Database(join(home, "sessions.db"));
+      db.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          project TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          name TEXT,
+          model TEXT NOT NULL DEFAULT '',
+          reasoning_effort TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.query("INSERT INTO sessions (id, project, title, name, model, reasoning_effort, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        sessionId,
+        project,
+        "복구된 세션",
+        "복구 이름",
+        "fugu-max",
+        "high",
+        fakeNow,
+      );
+      db.close();
+
+      // 3) 1초 경과(< MISSING_TTL_MS 2초)에서는 짧은 캐시가 유지되지만,
+      fakeNow += 1_000;
+      expect(await sakana.title!(sessionId)).toBeUndefined();
+
+      // 4) 2.5초 경과(>= 2초, << 30초 ROW_TTL_MS)에서는 캐시가 만료돼 DB 를 다시 읽고 즉시 복구된다.
+      fakeNow += 1_500;
+      expect(await sakana.resolve(sessionId)).toBe(logFile);
+      expect(await sakana.title!(sessionId)).toBe("복구 이름");
+      expect(await sakana.sessionModel!(sessionId)).toBe("fugu-max");
+
+      // 5) 정상 행이 캐시된 뒤에는 5초 경과(< 30초 ROW_TTL_MS) 동안 캐시를 유지한다.
+      const db2 = new Database(join(home, "sessions.db"));
+      db2.query("UPDATE sessions SET name = ? WHERE id = ?").run("변경된 이름", sessionId);
+      db2.close();
+      fakeNow += 5_000;
+      expect(await sakana.title!(sessionId)).toBe("복구 이름");
+    } finally {
+      Date.now = origNow;
+    }
+  });
 });

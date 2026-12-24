@@ -789,7 +789,7 @@ async function reloadIfUpdated(): Promise<void> {
     // 걸어 둔 채여도 치는 중이 아니다(무대는 창을 떠나도 입력을 놓지 않는다 — 걸어 두고 떠난 창이 옛 화면에 머물면 안 된다).
     (document.querySelector("#stage.typing") !== null && document.hasFocus()) ||
     document.querySelector("dialog[open]") !== null ||
-    [...document.querySelectorAll("textarea")].some((el) => el.value.trim() !== "");
+    [...document.querySelectorAll("textarea")].some((el) => el.closest("[hidden]") === null && el.value.trim() !== "");
   const tryReload = (): void => {
     if (busy()) setTimeout(tryReload, 5000);
     else location.reload();

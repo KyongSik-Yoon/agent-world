@@ -470,7 +470,7 @@ async function* reverseCompleteChunks(
     carryBytes += part.length;
   };
 
-  while (cursor > 0 && scanned < maxScanBytes) {
+  while (cursor > 0 && (scanned < maxScanBytes || carryBytes > 0 || carryOverflow)) {
     const start = Math.max(0, cursor - chunkBytes);
     const chunk = await readRangeFrom(handle, start, cursor);
     scanned += cursor - start;
@@ -478,9 +478,9 @@ async function* reverseCompleteChunks(
 
     if (start > 0 && lastNl === -1) {
       // 청크 전체에 줄바꿈이 없다 — 단일 줄이 여러 청크에 걸쳐 있으므로 배열에만 누적한다.
+      // 줄 경계에 닿기 전에는 yield 하지 않아 nextBefore 가 항상 실제 줄 경계에 놓이게 한다.
       pushCarry(chunk);
       cursor = start;
-      yield { base: start, complete: Buffer.alloc(0) };
       continue;
     }
 
@@ -509,16 +509,19 @@ async function* reverseCompleteChunks(
       const firstNl = chunk.indexOf(PAGE_NEWLINE);
       base = start + firstNl + 1;
       complete = lastNl > firstNl ? chunk.subarray(firstNl + 1, lastNl + 1) : Buffer.alloc(0);
-      if (firstNl > PAGE_MAX_CARRY_BYTES) {
-        carryOverflow = true;
-      } else if (firstNl > 0) {
-        const head = chunk.subarray(0, firstNl);
-        carryParts = [firstNl < chunk.length / 2 ? Buffer.from(head) : head];
-        carryBytes = firstNl;
+      if (scanned < maxScanBytes || (base === startCursor && firstNl > 0)) {
+        if (firstNl > PAGE_MAX_CARRY_BYTES) {
+          carryOverflow = true;
+        } else if (firstNl > 0) {
+          const head = chunk.subarray(0, firstNl);
+          carryParts = [firstNl < chunk.length / 2 ? Buffer.from(head) : head];
+          carryBytes = firstNl;
+        }
       }
     }
 
     cursor = start;
+    if (base === startCursor && complete.length === 0 && !boundary && cursor > 0) continue;
     yield { base, complete, boundary };
   }
 }

@@ -150,4 +150,38 @@ describe("codex.discover 캐시 및 홈 경로 격리", () => {
     expect(await discoverCodex(since, t0 + 10_000)).toEqual([]);
     expect((await discoverCodex(since, t0 + 25_000)).map((f) => f.sessionId).sort()).toEqual([sRecentDormant, sOldDormant]);
   });
+
+  test("자정 경과로 recentDirs 에서 밀려난 날짜 폴더의 활성 세션이 oldActive 로 이관돼 유실되지 않는다", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-world-codex-midnight-"));
+    dirs.push(home);
+    process.env.CODEX_HOME = home;
+
+    const day22 = join(home, "sessions", "2026", "12", "22");
+    const day23 = join(home, "sessions", "2026", "12", "23");
+    await mkdir(day22, { recursive: true });
+    await mkdir(day23, { recursive: true });
+
+    const sDay22 = "77777777-7777-7777-7777-777777777777";
+    const sDay23 = "88888888-8888-8888-8888-888888888888";
+    const sDay24 = "99999999-9999-9999-9999-999999999999";
+
+    const f22 = join(day22, `rollout-2026-12-22T23-50-00-${sDay22}.jsonl`);
+    const f23 = join(day23, `rollout-2026-12-23T23-55-00-${sDay23}.jsonl`);
+    await writeFile(f22, "{}\n", "utf8");
+    await writeFile(f23, "{}\n", "utf8");
+
+    const t0 = Date.now();
+    const since = t0 - 30 * 60_000;
+    expect((await discoverCodex(since, t0)).map((f) => f.sessionId).sort()).toEqual([sDay22, sDay23]);
+
+    // 자정이 지나 새 날짜 폴더(2026/12/24)가 생기면 day22 는 RECENT_DAYS(2) 밖으로 밀려난다.
+    // 전체 재스캔(5분) 전이라도 day22 의 진행 중 활성 세션이 oldActive 로 이관돼 계속 감지되어야 한다.
+    const day24 = join(home, "sessions", "2026", "12", "24");
+    await mkdir(day24, { recursive: true });
+    const f24 = join(day24, `rollout-2026-12-24T00-00-05-${sDay24}.jsonl`);
+    await writeFile(f24, "{}\n", "utf8");
+
+    const afterMidnight = await discoverCodex(since, t0 + 10_000);
+    expect(afterMidnight.map((f) => f.sessionId).sort()).toEqual([sDay22, sDay23, sDay24]);
+  });
 });

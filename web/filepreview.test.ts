@@ -261,6 +261,8 @@ describe("FilePreviewModal fetchList 스테일 응답·abort 방지", () => {
     scrollTop = 0;
     isConnected = true;
     listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    deferClose = false;
+    closeQueued = false;
     classList = {
       toggle: () => false,
     };
@@ -285,7 +287,18 @@ describe("FilePreviewModal fetchList 스테일 응답·abort 방지", () => {
     focus(): void {}
     showModal(): void {}
     close(): void {
+      if (this.deferClose) {
+        this.closeQueued = true;
+        return;
+      }
+      this.emitClose();
+    }
+    emitClose(): void {
+      this.closeQueued = false;
       for (const fn of this.listeners.close ?? []) fn();
+    }
+    querySelector(): MiniEl | null {
+      return null;
     }
     querySelectorAll(): MiniEl[] {
       return [];
@@ -361,6 +374,183 @@ describe("FilePreviewModal fetchList 스테일 응답·abort 방지", () => {
       g.fetch = prev.fetch;
       g.location = prev.location;
       g.HTMLElement = prev.HTMLElement;
+    }
+  });
+
+  it("이미 열린 모달에서 openFile/openList 재호출 후 이전 dlg 의 비동기 close 이벤트가 발화해도 새 모달의 요청·타이머·상태가 유지된다", async () => {
+    jest.useFakeTimers();
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      fetch: g.fetch,
+      location: g.location,
+      HTMLElement: g.HTMLElement,
+      navigator: g.navigator,
+      createObjectURL: URL.createObjectURL,
+      revokeObjectURL: URL.revokeObjectURL,
+    };
+    const body = new MiniEl("body");
+    const dialogs: MiniEl[] = [];
+    g.HTMLElement = MiniEl;
+    g.document = {
+      documentElement: { lang: "ko" },
+      activeElement: null,
+      body,
+      createElement: (tag: string) => {
+        const el = new MiniEl(tag);
+        if (tag === "dialog") {
+          el.deferClose = true;
+          dialogs.push(el);
+        }
+        return el;
+      },
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl("#fragment"),
+      createTextNode: (text: string) => text,
+    };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.navigator = { clipboard: { writeText: async () => {} } };
+
+    let urlSeq = 0;
+    const revoked: string[] = [];
+    URL.createObjectURL = () => `blob:fp-${++urlSeq}`;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+
+    const pending: Array<{ url: string; signal?: AbortSignal; resolve: (res: Response) => void; reject: (err: unknown) => void }> = [];
+    g.fetch = ((input: unknown, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        pending.push({ url: String(input), signal: init?.signal ?? undefined, resolve, reject });
+      })) as unknown as typeof fetch;
+
+    const flushMicrotasks = async (): Promise<void> => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+
+    try {
+      clearReplyCachesForTest();
+      const modal = new FilePreviewModal();
+      let closeCalls = 0;
+      modal.onClose = () => {
+        closeCalls += 1;
+      };
+      const agent = { id: "a1", title: "에이전트", vendor: "claude", status: "done", cwd: "/tmp", lastReply: "first reply" } as unknown as import("../shared/types.ts").AgentView;
+
+      // 1) 첫 openFile 로 이미지를 로드해 blob URL 생성
+      modal.openFile(agent, "a.png");
+      expect(dialogs.length).toBe(1);
+      const dlg1 = dialogs[0]!;
+      const imgReq1 = pending[0]!;
+      const listReq1 = pending[1]!;
+      imgReq1.resolve(new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }));
+      await flushMicrotasks();
+      expect(revoked).toEqual([]);
+
+      // 2) 열린 상태에서 openFile 재호출 -> openShell 이 이전 요청·blob URL 을 즉시 정리하고 dlg1 close 는 비동기 대기
+      modal.openFile({ ...agent, lastReply: "second reply" }, "b.ts");
+      expect(dialogs.length).toBe(2);
+      const dlg2 = dialogs[1]!;
+      expect(dlg1.closeQueued).toBe(true);
+      expect(listReq1.signal?.aborted).toBe(true);
+      expect(revoked).toEqual(["blob:fp-1"]);
+      const fileReq2 = pending[2]!;
+      const listReq2 = pending[3]!;
+      expect(fileReq2.signal?.aborted).toBe(false);
+      expect(listReq2.signal?.aborted).toBe(false);
+
+      // 3) 이전 dlg1 의 비동기 close 이벤트가 뒤늦게 발화 -> dlg1 만 DOM 제거되고 새 모달(dlg2)의 요청·타이머·onClose 는 건드리지 않는다.
+      dlg1.emitClose();
+      expect(dlg1.isConnected).toBe(false);
+      expect(closeCalls).toBe(0);
+      expect(modal.isOpen).toBe(true);
+      expect(fileReq2.signal?.aborted).toBe(false);
+      expect(listReq2.signal?.aborted).toBe(false);
+
+      // 새 모달의 waitTimer(120ms)도 취소되지 않고 정상 동작한다.
+      const internal = modal as unknown as {
+        stage: MiniEl | undefined;
+        codeStream: unknown;
+        copyBtn: MiniEl | undefined;
+        copyActive: () => void;
+      };
+      internal.stage!.replaceChildren();
+      jest.advanceTimersByTime(120);
+      expect(internal.stage!.textContent).not.toBe("");
+
+      // 4) dlg2 에 코드 스트림 + copyTimer 가 활성화된 상태에서 openList 재호출 -> dlg2 의 비동기 close 가 새 모달(dlg3)의 상태를 깨지 않는다.
+      fileReq2.resolve(
+        new Response(
+          JSON.stringify({
+            path: "b.ts",
+            rel: "b.ts",
+            name: "b.ts",
+            ext: "ts",
+            kind: "text",
+            size: 100,
+            text: Array.from({ length: 350 }, (_, i) => `const x${i} = ${i};`).join("\n"),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await flushMicrotasks();
+      expect(internal.codeStream).toBeDefined();
+      internal.copyActive();
+      await flushMicrotasks();
+      expect(internal.copyBtn?.attrs["aria-pressed"]).toBe("true");
+
+      // openList 로 dlg3 오픈 후 dlg3 가 텍스트+복사 상태를 가진 시점에 dlg2 의 비동기 close 발화
+      modal.openList({ ...agent, lastReply: "third reply" });
+      expect(dialogs.length).toBe(3);
+      const dlg3 = dialogs[2]!;
+      expect(dlg2.closeQueued).toBe(true);
+      expect(listReq2.signal?.aborted).toBe(true);
+      const listReq3 = pending[4]!;
+      listReq3.resolve(
+        new Response(JSON.stringify({ files: [{ path: "c.ts", name: "c.ts", rel: "c.ts", ext: "ts", kind: "text", size: 20, mtime: 1 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await flushMicrotasks();
+      const fileReq3 = pending[5]!;
+      fileReq3.resolve(
+        new Response(
+          JSON.stringify({ path: "c.ts", rel: "c.ts", name: "c.ts", ext: "ts", kind: "text", size: 20, text: "const ok = 1;" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await flushMicrotasks();
+      internal.copyActive();
+      await flushMicrotasks();
+      expect(internal.codeStream).toBeDefined();
+      expect(internal.copyBtn?.attrs["aria-pressed"]).toBe("true");
+
+      // dlg2 의 지연 close 발화 -> dlg3 의 codeStream·copyTimer·isOpen·onClose 모두 유지
+      dlg2.emitClose();
+      expect(dlg2.isConnected).toBe(false);
+      expect(closeCalls).toBe(0);
+      expect(modal.isOpen).toBe(true);
+      expect(internal.codeStream).toBeDefined();
+      // dlg3 의 copyTimer(1400ms)가 여전히 살아 있어 1400ms 뒤 aria-pressed 가 false 로 돌아온다.
+      jest.advanceTimersByTime(1400);
+      expect(internal.copyBtn?.attrs["aria-pressed"]).toBe("false");
+
+      // 5) 마지막 정상 닫기 시에만 onClose 가 1회 호출된다.
+      modal.close();
+      dlg3.emitClose();
+      expect(dlg3.isConnected).toBe(false);
+      expect(modal.isOpen).toBe(false);
+      expect(closeCalls).toBe(1);
+    } finally {
+      jest.useRealTimers();
+      g.document = prev.document;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.HTMLElement = prev.HTMLElement;
+      g.navigator = prev.navigator;
+      URL.createObjectURL = prev.createObjectURL;
+      URL.revokeObjectURL = prev.revokeObjectURL;
     }
   });
 });

@@ -323,9 +323,15 @@ export class FilePreviewModal {
   }
 
   private openShell(agent: AgentView, initialPath: string): void {
-    this.dlg?.close();
+    const prevDlg = this.dlg;
+    this.dlg = undefined;
+    prevDlg?.close();
     this.abortLoad();
     this.abortList();
+    this.revokeObjectUrl();
+    clearTimeout(this.waitTimer);
+    clearTimeout(this.copyTimer);
+    this.codeStream = undefined;
     this.agentId = agent.id;
     this.agentTitle = agent.title;
     this.files = [];
@@ -339,7 +345,6 @@ export class FilePreviewModal {
     this.activeTruncated = false;
     this.showRaw = false;
     this.canToggleRaw = false;
-    this.codeStream = undefined;
     this.loadSeq += 1;
 
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -390,16 +395,15 @@ export class FilePreviewModal {
       }
     });
     dlg.addEventListener("close", () => {
+      dlg.remove();
+      if (this.dlg !== dlg) return;
       this.abortLoad();
       this.abortList();
       this.revokeObjectUrl();
       clearTimeout(this.waitTimer);
       clearTimeout(this.copyTimer);
       this.codeStream = undefined;
-      if (this.dlg === dlg) {
-        this.dlg = this.strip = this.stage = this.titleEl = this.subEl = this.navEl = this.prevBtn = this.nextBtn = this.rawBtn = this.copyBtn = undefined;
-      }
-      dlg.remove();
+      this.dlg = this.strip = this.stage = this.titleEl = this.subEl = this.navEl = this.prevBtn = this.nextBtn = this.rawBtn = this.copyBtn = undefined;
       if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
       this.onClose?.();
     });

@@ -148,11 +148,16 @@ describe("web/logos 정지 SVG 경량화 및 활성 띠 분리", () => {
       expect(svg).not.toBeNull();
       expect(svg!.innerHTML).not.toContain("feGaussianBlur");
       expect(svg!.innerHTML).not.toContain("filter=");
+      expect(svg!.innerHTML).not.toContain("logo-agy-halo");
+      expect(svg!.innerHTML).not.toContain("logo-sakana-halo");
+      expect(svg!.innerHTML).not.toContain("lg-clawd-halo");
     }
     const defsSvg = body.children.find((c) => c.tagName === "svg");
     expect(defsSvg).toBeDefined();
     expect(defsSvg!.innerHTML).not.toContain("feGaussianBlur");
     expect(defsSvg!.innerHTML).not.toContain("<filter");
+    expect(defsSvg!.innerHTML).not.toContain("lg-clawd-halo");
+    expect(defsSvg!.innerHTML).not.toContain("lg-sakana-halo");
   });
 
   test("활성 .logo-strip 이 붙으면 정지 SVG 를 DOM 에서 분리하고 정지 시 복원한다", async () => {

@@ -160,6 +160,10 @@ class MiniNode {
   }
   focus(): void {}
   blur(): void {}
+  showModal(): void {}
+  close(): void {
+    this.dispatch("close");
+  }
   cloneNode(deep = false): MiniNode {
     const copy = new MiniNode(this.tagName);
     copy.className = this.className;
@@ -331,7 +335,11 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     g.getComputedStyle = () => ({ paddingTop: "10px", paddingBottom: "10px", lineHeight: "20px" });
     g.requestAnimationFrame = () => 1;
     g.cancelAnimationFrame = () => {};
-    g.fetch = (async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    g.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const bodyData = url.startsWith("/api/skills") ? { skills: [] } : { ok: true, id: "file-1" };
+      return new Response(JSON.stringify(bodyData), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
 
     return {
       body,
@@ -558,6 +566,104 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       expect(parsedLater.p2).toBeUndefined();
     } finally {
       jest.useRealTimers();
+      env.restore();
+    }
+  });
+
+  test("상태 창 닫기 및 setDock(null) 시 초안은 저장되되 input.value·첨부 이미지·확대 모달·알림·skills 가 정리되고 재오픈 시 초안이 복원된다", async () => {
+    const env = setupDetailEnv();
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    let urlSeq = 0;
+    const revoked: string[] = [];
+    URL.createObjectURL = () => `blob:shot-${++urlSeq}`;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const { COMPOSE_DRAFTS_KEY } = await import("./draft.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const snap = makeSnapshot();
+      panel.render(snap, "a1");
+
+      const internal = panel as unknown as {
+        input: MiniNode;
+        note: MiniNode;
+        shotsEl: MiniNode;
+        shots: Array<{ id?: string; url?: string; el: MiniNode }>;
+        shotDlg: { dlg: MiniNode; url: string } | null;
+        skills: { isOpen: boolean; agent: string | null };
+        attach: (files: File[]) => boolean;
+        openShotPreview: (url: string) => void;
+        setNote: (text: string, tone: "" | "err" | "wait") => void;
+      };
+
+      // 1) a1 에서 슬래시 입력(초안+스킬 팝업), 안내 문구, 첨부 이미지 + 확대 모달 준비
+      internal.input.value = "/te";
+      internal.input.dispatch("input");
+      expect(internal.skills.isOpen).toBe(true);
+      expect(internal.skills.agent).toBe("a1");
+
+      internal.setNote("임시 오류", "err");
+      expect(internal.note.hidden).toBe(false);
+
+      const img1 = new File([new Uint8Array([1, 2, 3])], "a.png", { type: "image/png" });
+      expect(internal.attach([img1])).toBe(true);
+      expect(internal.shots.length).toBe(1);
+      const url1 = internal.shots[0]!.url!;
+      internal.openShotPreview(url1);
+      expect(internal.shotDlg).not.toBeNull();
+
+      // 2) 상태 창 닫기(selectedId === null) -> 초안 저장 + 입력창·첨부·모달·note·skills 모두 정리
+      panel.render(snap, null);
+      expect(JSON.parse(env.store.get(COMPOSE_DRAFTS_KEY)!).p1.text).toBe("/te");
+      expect(internal.input.value).toBe("");
+      expect(internal.shots.length).toBe(0);
+      expect(internal.shotsEl.hidden).toBe(true);
+      expect(internal.shotDlg).toBeNull();
+      expect(revoked).toContain(url1);
+      expect(internal.note.textContent).toBe("");
+      expect(internal.note.hidden).toBe(true);
+      expect(internal.skills.isOpen).toBe(false);
+      expect(internal.skills.agent).toBeNull();
+
+      // 3) a1 재오픈 시 저장된 초안이 복원된다.
+      panel.render(snap, "a1");
+      expect(internal.input.value).toBe("/te");
+      expect(internal.skills.agent).toBe("a1");
+
+      // 4) 읽기 전용 전환(setDock(null) 경로)에서도 동일하게 초안 저장 후 입력·첨부·모달·note·skills 정리 및 복원
+      internal.input.value = "/ro";
+      internal.input.dispatch("input");
+      expect(internal.skills.isOpen).toBe(true);
+      internal.setNote("읽기 전용 전 오류", "err");
+      const img2 = new File([new Uint8Array([4, 5, 6])], "b.png", { type: "image/png" });
+      expect(internal.attach([img2])).toBe(true);
+      const url2 = internal.shots[0]!.url!;
+      internal.openShotPreview(url2);
+      expect(internal.shotDlg).not.toBeNull();
+
+      panel.render({ ...snap, control: false }, "a1", true);
+      expect(JSON.parse(env.store.get(COMPOSE_DRAFTS_KEY)!).p1.text).toBe("/ro");
+      expect(internal.input.value).toBe("");
+      expect(internal.shots.length).toBe(0);
+      expect(internal.shotsEl.hidden).toBe(true);
+      expect(internal.shotDlg).toBeNull();
+      expect(revoked).toContain(url2);
+      expect(internal.note.textContent).toBe("");
+      expect(internal.note.hidden).toBe(true);
+      expect(internal.skills.isOpen).toBe(false);
+      expect(internal.skills.agent).toBeNull();
+
+      // 다시 제어 가능 상태로 돌아오면 초안이 복원된다.
+      panel.render(snap, "a1", true);
+      expect(internal.input.value).toBe("/ro");
+    } finally {
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
       env.restore();
     }
   });

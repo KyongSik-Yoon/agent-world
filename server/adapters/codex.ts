@@ -302,8 +302,14 @@ export async function discoverCodex(sinceMs: number, now = Date.now()): Promise<
 
   const found: LogFile[] = [];
   const recentSet = new Set(recentList);
-  for (const key of [...cache.recentDirs.keys()]) {
-    if (!recentSet.has(key)) cache.recentDirs.delete(key);
+  for (const [key, state] of [...cache.recentDirs.entries()]) {
+    if (!recentSet.has(key)) {
+      // 자정 경과 등으로 최근 날짜 목록에서 밀려난 폴더의 활성 세션은 oldActive 로 이관해 유실을 막는다.
+      for (const [path, sessionId] of state.activeFiles) {
+        cache.oldActive.set(path, sessionId);
+      }
+      cache.recentDirs.delete(key);
+    }
   }
 
   const rescannedDirs = new Set<string>();

@@ -1321,6 +1321,7 @@ export class DetailPanel {
       if (this.body.hasChildNodes()) this.body.replaceChildren();
       this.sectionOf.prompt = this.sectionOf.reply = undefined;
       this.setDock(null);
+      this.skills.setAgent(null);
       this.preview.clear();
       this.syncStage(false);
       return;
@@ -1403,14 +1404,18 @@ export class DetailPanel {
     this.docked = target;
     this.dock.hidden = target === null;
     this.attachBtn.hidden = !target?.agent;
-    if (same || !target) return;
+    if (same) return;
     this.skills.close();
     this.clearShots();
+    this.setNote("", "");
+    if (!target) {
+      this.setInput("", false);
+      return;
+    }
     const touch = target.agent && touchFirst.matches;
     this.input.placeholder = !target.agent ? t("Enter 실행") : touch ? t("Enter 줄바꿈 · 보내기 단추로 전송") : t("Enter 전송 · Shift+Enter 줄바꿈");
     this.input.enterKeyHint = touch ? "enter" : target.agent ? "send" : "go";
     this.sendBtn.textContent = target.agent ? t("보내기") : t("실행");
-    this.setNote("", "");
     this.setInput(this.composeDrafts.get(target.paneId) ?? "", false);
   }
 
