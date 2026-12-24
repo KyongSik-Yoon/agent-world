@@ -523,7 +523,7 @@ export class Hud {
           class: "pchip",
           type: "button",
           "aria-pressed": String(active),
-          title: t("{name} 프로젝트 소속만 보기 (더블클릭으로 열기)", { name: p.name }),
+          title: t("{name} 마을 소속만 보기 (더블클릭으로 열기)", { name: p.name }),
         },
         h("span", {}, p.name),
         n > 0 ? h("b", {}, String(n)) : null,

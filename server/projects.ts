@@ -168,7 +168,7 @@ export class ProjectStore {
   }
 
   docsDir(id: string): string {
-    if (!PROJECT_ID_RE.test(id)) throw new ProjectError(L("프로젝트 ID 가 올바르지 않습니다.", "Invalid project ID."), 400, "bad_id");
+    if (!PROJECT_ID_RE.test(id)) throw new ProjectError(L("마을 ID 가 올바르지 않습니다.", "Invalid village ID."), 400, "bad_id");
     return join(this.baseDir(), "projects", id);
   }
 
@@ -249,7 +249,7 @@ export class ProjectStore {
 
   need(id: string): ProjectSummary {
     const found = this.items.get(id);
-    if (!found) throw new ProjectError(L("프로젝트를 찾을 수 없습니다.", "Project not found."), 404, "no_project");
+    if (!found) throw new ProjectError(L("마을을 찾을 수 없습니다.", "Village not found."), 404, "no_project");
     return found;
   }
 
@@ -273,7 +273,7 @@ export class ProjectStore {
   private async normalizeRepos(raw: unknown): Promise<ProjectRepo[]> {
     if (!Array.isArray(raw)) throw new ProjectError(L("repos 는 배열이어야 합니다.", "repos must be an array."), 400);
     if (raw.length > PROJECT_MAX_REPOS) {
-      throw new ProjectError(L(`저장소는 프로젝트당 최대 ${PROJECT_MAX_REPOS}개까지 연결할 수 있습니다.`, `A project can link at most ${PROJECT_MAX_REPOS} repositories.`), 400);
+      throw new ProjectError(L(`집(폴더)은 마을당 최대 ${PROJECT_MAX_REPOS}개까지 묶을 수 있습니다.`, `A village can link at most ${PROJECT_MAX_REPOS} houses.`), 400);
     }
     const repos: ProjectRepo[] = [];
     const seen = new Set<string>();
@@ -300,20 +300,20 @@ export class ProjectStore {
   }): Promise<ProjectSummary> {
     await this.load();
     if (this.items.size >= PROJECT_MAX_COUNT) {
-      throw new ProjectError(L(`프로젝트는 최대 ${PROJECT_MAX_COUNT}개까지 만들 수 있습니다.`, `You can create up to ${PROJECT_MAX_COUNT} projects.`), 400);
+      throw new ProjectError(L(`마을은 최대 ${PROJECT_MAX_COUNT}개까지 만들 수 있습니다.`, `You can create up to ${PROJECT_MAX_COUNT} villages.`), 400);
     }
     const name = input.name.trim().slice(0, 80);
-    if (!name) throw new ProjectError(L("프로젝트 이름을 입력해 주세요.", "Enter a project name."), 400, "empty_name");
+    if (!name) throw new ProjectError(L("마을 이름을 입력해 주세요.", "Enter a village name."), 400, "empty_name");
     const repos = await this.normalizeRepos(input.repos);
     const now = Date.now();
     const id = makeProjectId(name, new Set(this.items.keys()));
     const instructions = typeof input.instructions === "string" ? input.instructions : "";
     const memory = typeof input.memory === "string" ? input.memory : "";
     if (instructions.length > PROJECT_INSTRUCTIONS_MAX) {
-      throw new ProjectError(L(`프로젝트 지침은 ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Project instructions can be at most ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()} characters.`), 400, "too_long");
+      throw new ProjectError(L(`마을 규칙은 ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Village rules can be at most ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()} characters.`), 400, "too_long");
     }
     if (memory.length > PROJECT_MEMORY_MAX) {
-      throw new ProjectError(L(`프로젝트 메모리는 ${PROJECT_MEMORY_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Project memory can be at most ${PROJECT_MEMORY_MAX.toLocaleString()} characters.`), 400, "too_long");
+      throw new ProjectError(L(`수첩은 ${PROJECT_MEMORY_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Notebook can be at most ${PROJECT_MEMORY_MAX.toLocaleString()} characters.`), 400, "too_long");
     }
 
     await mkdir(this.docsDir(id), { recursive: true, mode: 0o700 });
@@ -354,7 +354,7 @@ export class ProjectStore {
     await this.load();
     const cur = this.need(id);
     const name = patch.name !== undefined ? patch.name.trim().slice(0, 80) : cur.name;
-    if (!name) throw new ProjectError(L("프로젝트 이름을 입력해 주세요.", "Enter a project name."), 400, "empty_name");
+    if (!name) throw new ProjectError(L("마을 이름을 입력해 주세요.", "Enter a village name."), 400, "empty_name");
     const description = patch.description !== undefined ? cleanLabel(patch.description, 300) : cur.description;
     const repos = patch.repos !== undefined ? await this.normalizeRepos(patch.repos) : cur.repos;
     const autoReport = patch.autoReport !== undefined ? patch.autoReport === true : cur.autoReport;
@@ -409,7 +409,7 @@ export class ProjectStore {
     await this.load();
     const cur = this.need(id);
     if (text.length > PROJECT_INSTRUCTIONS_MAX) {
-      throw new ProjectError(L(`프로젝트 지침은 ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Project instructions can be at most ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()} characters.`), 400, "too_long");
+      throw new ProjectError(L(`마을 규칙은 ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Village rules can be at most ${PROJECT_INSTRUCTIONS_MAX.toLocaleString()} characters.`), 400, "too_long");
     }
     await writePrivate(this.instructionsPath(id), text);
     const now = Date.now();
@@ -423,7 +423,7 @@ export class ProjectStore {
     await this.load();
     const cur = this.need(id);
     if (text.length > PROJECT_MEMORY_MAX) {
-      throw new ProjectError(L(`프로젝트 메모리는 ${PROJECT_MEMORY_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Project memory can be at most ${PROJECT_MEMORY_MAX.toLocaleString()} characters.`), 400, "too_long");
+      throw new ProjectError(L(`수첩은 ${PROJECT_MEMORY_MAX.toLocaleString()}자까지 적을 수 있습니다.`, `Notebook can be at most ${PROJECT_MEMORY_MAX.toLocaleString()} characters.`), 400, "too_long");
     }
     await writePrivate(this.memoryPath(id), text);
     const now = Date.now();
@@ -435,13 +435,13 @@ export class ProjectStore {
 
   async appendMemory(id: string, entry: string): Promise<ProjectSummary> {
     const trimmed = entry.trim();
-    if (!trimmed) throw new ProjectError(L("추가할 메모리 내용이 비어 있습니다.", "Memory entry is empty."), 400, "empty");
+    if (!trimmed) throw new ProjectError(L("추가할 수첩 내용이 비어 있습니다.", "Notebook entry is empty."), 400, "empty");
     const docs = await this.readDocs(id);
     const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
     const block = `\n\n## ${stamp}\n${trimmed}\n`;
     const nextText = (docs.memory.trimEnd() + block).trimStart();
     if (nextText.length > PROJECT_MEMORY_MAX) {
-      throw new ProjectError(L(`프로젝트 메모리 상한(${PROJECT_MEMORY_MAX.toLocaleString()}자)을 넘었습니다. 오래된 내용을 정리한 뒤 다시 기록해 주세요.`, `Project memory limit (${PROJECT_MEMORY_MAX.toLocaleString()} chars) exceeded. Trim older notes before adding more.`), 400, "too_long");
+      throw new ProjectError(L(`수첩 상한(${PROJECT_MEMORY_MAX.toLocaleString()}자)을 넘었습니다. 오래된 내용을 정리한 뒤 다시 기록해 주세요.`, `Notebook limit (${PROJECT_MEMORY_MAX.toLocaleString()} chars) exceeded. Trim older notes before adding more.`), 400, "too_long");
     }
     return this.writeMemory(id, nextText);
   }
@@ -514,7 +514,7 @@ export class ProjectStore {
     await this.load();
     const cur = this.need(id);
     const existing = cur.members.find((m) => m.paneId === paneId);
-    if (!existing) throw new ProjectError(L("프로젝트에 속하지 않은 세션입니다.", "That session is not a member of this project."), 404, "no_member");
+    if (!existing) throw new ProjectError(L("마을에 속하지 않은 주민입니다.", "That resident is not a member of this village."), 404, "no_member");
     const now = Date.now();
     const role = patch.role !== undefined ? cleanLabel(patch.role) : existing.role;
     if (patch.moveToProjectId && patch.moveToProjectId !== id) {
@@ -853,7 +853,7 @@ function resolveProjectRepo(project: ProjectSummary, rawPath: string): ProjectRe
   const matched = project.repos.find((r) => r.path === target);
   if (!matched) {
     throw new ProjectError(
-      L(`이 프로젝트에 연결된 저장소가 아닙니다: ${target}`, `This folder is not linked to the project: ${target}`),
+      L(`이 마을에 묶인 집(폴더)이 아닙니다: ${target}`, `This folder is not linked to the village: ${target}`),
       403,
       "repo_not_linked",
     );
@@ -866,7 +866,7 @@ function assertProjectWorker(project: ProjectSummary, paneId: string): ProjectMe
   const member = project.members.find((m) => m.paneId === paneId);
   if (!member) {
     throw new ProjectError(
-      L("이 프로젝트에 속한 워커 세션이 아닙니다.", "That pane is not a worker in this project."),
+      L("이 마을에 속한 주민이 아닙니다.", "That pane is not a resident in this village."),
       403,
       "not_project_worker",
     );
@@ -966,7 +966,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       : repoPathRaw
         ? resolveProjectRepo(project, repoPathRaw)
         : project.repos[0];
-    if (!repo) throw new ProjectError(L("프로젝트에 연결된 저장소가 없습니다. 먼저 저장소를 추가해 주세요.", "No repository is linked to this project. Add a repository first."), 400, "no_repo");
+    if (!repo) throw new ProjectError(L("마을에 묶인 집(폴더)이 없습니다. 먼저 폴더를 추가해 주세요.", "No house is linked to this village. Add a folder first."), 400, "no_repo");
 
     const kind = str(body, "kind", 40) || "claude";
     const role = cleanLabel(body.role);
@@ -1123,7 +1123,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       const id = str(body, "id", 80);
       const raw = body.members;
       if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) {
-        throw new ProjectError(L("편입할 세션을 1개 이상 골라 주세요.", "Select at least one session to attach."), 400);
+        throw new ProjectError(L("합류할 주민을 1명 이상 골라 주세요.", "Select at least one resident to add."), 400);
       }
       const entries: Array<{ paneId: string; role?: string }> = [];
       for (const item of raw) {
@@ -1172,7 +1172,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       const paneId = str(body, "paneId", 120).trim();
       const project = store.need(id);
       if (!isProjectAgent(project, paneId)) {
-        throw new ProjectError(L("이 프로젝트에 속하지 않은 세션입니다.", "That session does not belong to this project."), 403);
+        throw new ProjectError(L("이 마을에 속하지 않은 주민입니다.", "That resident does not belong to this village."), 403);
       }
       const docs = await store.readDocs(id);
       const isCoord = project.coordinatorPaneId === paneId;

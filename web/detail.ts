@@ -1811,10 +1811,10 @@ export class DetailPanel {
 
     const wrap = h("div", { class: "d-proj" });
     for (const b of belongs) {
-      const tag = b.coord ? t("코디네이터") : b.role || t("워커");
+      const tag = b.coord ? t("반장") : b.role || t("주민");
       const btn = h(
         "button",
-        { class: `d-proj-chip ${b.coord ? "coord" : ""}`, type: "button", title: t("{name} 프로젝트 열기", { name: b.name }) },
+        { class: `d-proj-chip ${b.coord ? "coord" : ""}`, type: "button", title: t("{name} 마을 열기", { name: b.name }) },
         icon("compass"),
         h("b", {}, b.name),
         h("span", {}, tag),
@@ -1826,11 +1826,11 @@ export class DetailPanel {
       const paneId = a.paneId;
       if (avail.length === 1) {
         const target = avail[0]!;
-        const addBtn = h("button", { class: "d-proj-add", type: "button" }, icon("plus"), h("span", {}, t("{name}에 편입", { name: target.name })));
+        const addBtn = h("button", { class: "d-proj-add", type: "button" }, icon("plus"), h("span", {}, t("{name} 마을에 합류", { name: target.name })));
         addBtn.addEventListener("click", () => this.callbacks.act({ type: "attach-project", projectId: target.id, paneIds: [paneId] }));
         wrap.append(addBtn);
       } else {
-        const sel = h("select", { class: "d-proj-sel", "aria-label": t("프로젝트에 편입") }, h("option", { value: "" }, t("프로젝트에 편입…")));
+        const sel = h("select", { class: "d-proj-sel", "aria-label": t("마을에 합류") }, h("option", { value: "" }, t("마을에 합류…")));
         for (const p of avail) sel.append(h("option", { value: p.id }, p.name));
         sel.addEventListener("change", () => {
           const pid = sel.value;
@@ -3380,12 +3380,12 @@ export class DetailPanel {
                 const unattached = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));
                 if (unattached.length === 0) return null;
                 return this.button(
-                  t("{name}에 일괄 편입 ({n})", { name: p.name, n: unattached.length }),
+                  t("{name}에 한꺼번에 합류 ({n})", { name: p.name, n: unattached.length }),
                   () => this.callbacks.act({ type: "attach-project", projectId: p.id, paneIds: unattached }),
-                  { icon: "compass", title: t("이 집의 실행 중인 주민들을 프로젝트에 한꺼번에 편입합니다") },
+                  { icon: "compass", title: t("이 집의 실행 중인 주민들을 마을에 한꺼번에 합류시킵니다") },
                 );
               }
-              const sel = h("select", { class: "d-proj-sel", "aria-label": t("이 집 주민 프로젝트에 편입") }, h("option", { value: "" }, t("프로젝트에 일괄 편입…")));
+              const sel = h("select", { class: "d-proj-sel", "aria-label": t("이 집 주민 마을에 합류") }, h("option", { value: "" }, t("마을에 한꺼번에 합류…")));
               let anyOption = false;
               for (const p of projectList) {
                 const unattached = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));

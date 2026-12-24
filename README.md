@@ -82,7 +82,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 ### Build Workspaces, Worktrees & Usage Tracking
 
 - **Build a house (`B`)** — Pick folder, name, worktree option, agent harness, session-only model/effort, and initial prompt in one dialog. Claude Code supports per-session **Code Mode (experimental)** — Code Mode residents wear a dark visor with a lit `>_` prompt, and Claude residents reflect model tier by build (Haiku small, Sonnet medium-small, Opus standard, Fable largest with a golden star).
-- **Projects (`P`)** — Group 1–N local repositories under a project with a coordinator session and linked workers. Because each worker runs in its own local repository worktree, repo-level settings, hooks, and local environments stay intact while coordinating across Claude, Codex, Antigravity, and Sakana. Attach or edit existing sessions, launch new workers, share `INSTRUCTIONS.md` and `MEMORY.md`, and optionally auto-report worker completions/blocks to the coordinator via the scoped CLI (`scripts/project-ctl.ts`).
+- **Villages (`P`)** — Group 1–N local houses (repositories) into a village with a lead (coordinator) and residents. Because each resident runs in its own local worktree annex, repo-level settings, hooks, and local environments stay intact while coordinating across Claude, Codex, Antigravity, and Sakana. Add or edit existing residents, launch new ones, share village rules (`INSTRUCTIONS.md`) and a notebook (`MEMORY.md`), and optionally auto-report completions/blocks to the lead via the scoped CLI (`scripts/project-ctl.ts`) or session-only MCP (`scripts/project-mcp.ts`).
 - **Main house + worktree annexes** — Worktrees of the same Git repository share a single lot: the main checkout is the main house and linked worktrees appear as annexes beside it. Click any house sign for `New resident`, `New tab`, `Add worktree`, rename, or safe demolish (lists running agents before closing).
 - **Plan & limit usage bar** — Displays each harness's logo and peak window percentage (5h, 7d, per-model; orange ≥ 70%, red ≥ 90%). Click to inspect plan name, usage, remaining quota, and reset time.
 
@@ -125,7 +125,7 @@ No need to cycle through terminal tabs — just glance at who is jumping at a ga
 | `M` | Read `desk-look` document | `Esc` | Close active window / panel |
 | `A` | Read the last reply in a large view | `Alt`+`1`–`9` | Select the Nth agent in the roster, top to bottom |
 | `J` / `K` | Select the next / previous agent in the roster | `G` | Read changes (branch diff & MR description) |
-| `P` | Open the Projects command center | | |
+| `P` | Open the Villages view | | |
 
 Shortcuts are disabled while typing in an input or terminal.
 

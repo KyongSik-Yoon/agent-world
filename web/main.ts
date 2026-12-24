@@ -47,7 +47,7 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [kbd("`"), " ", t("터미널")],
     [kbd("D"), " ", t("확인 완료")],
     [kbd("G"), " ", t("변경 읽기")],
-    [kbd("P"), " ", t("프로젝트")],
+    [kbd("P"), " ", t("마을")],
     [kbd("B"), " ", t("집 짓기")],
     [kbd("Enter"), " ", t("herdr 로")],
     [kbd("Esc"), " ", t("닫기")],
@@ -456,9 +456,9 @@ function act(action: Action): void {
       })
         .then(() => {
           const name = hud.latest?.projects?.find((p) => p.id === action.projectId)?.name ?? "";
-          hud.toast(t("세션을 편입했습니다"), name ? `${name} · ${t("{n}개 세션이 프로젝트에 합류했습니다.", { n: action.paneIds.length })}` : t("{n}개 세션이 프로젝트에 합류했습니다.", { n: action.paneIds.length }), "var(--accent)");
+          hud.toast(t("마을에 합류했습니다"), name ? `${name} · ${t("주민 {n}명이 마을에 합류했습니다.", { n: action.paneIds.length })}` : t("주민 {n}명이 마을에 합류했습니다.", { n: action.paneIds.length }), "var(--accent)");
         })
-        .catch((e: Error) => hud.toast(t("세션을 편입하지 못했습니다"), e.message, "var(--blocked)"));
+        .catch((e: Error) => hud.toast(t("합류시키지 못했습니다"), e.message, "var(--blocked)"));
       break;
   }
 }
