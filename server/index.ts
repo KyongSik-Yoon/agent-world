@@ -24,6 +24,7 @@ import { asAwayReport, recordAway } from "./away.ts";
 import { asSlowTermReport, recordSlowTerm } from "./slowterm.ts";
 import pkg from "../package.json";
 import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts";
+import { ProjectReporter, ProjectStore, projectRoutes, type ControlBridge } from "./projects.ts";
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
 import { L, defaultLang, langOf, say } from "./text.ts";
 import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
@@ -73,6 +74,13 @@ const DEV = process.env.AGENT_WORLD_DEV === "1";
 // 앞 서버가 agy 의 기본 모델을 되돌리기 전에 죽었으면 이어서 되돌린다.
 if (!READONLY) void recoverAgySettings();
 const world = new World(!READONLY, process.env.AGENT_WORLD_OUTSIDE === "1");
+const projectStore = new ProjectStore();
+void projectStore.load();
+world.setProjectsProvider(() => projectStore.list());
+let controlBridge: ControlBridge | undefined;
+const projectReporter = new ProjectReporter(projectStore, async (paneId, text) => {
+  if (controlBridge) await controlBridge.sendPrompt(paneId, text);
+});
 /** 화면을 닫아 둔 브라우저에 보내는 알림. 구독이 없으면 아무 일도 하지 않는다. */
 const pusher = new Pusher(READONLY, (id) => world.planText(id), (paneId) => world.askCard(paneId));
 void pusher.load();
@@ -251,6 +259,7 @@ async function tick(force = false): Promise<void> {
     publish(snapshot);
     if (relay) relay.update(snapshot);
     pusher.observe(snapshot);
+    if (!READONLY) projectReporter.observe(snapshot);
   } catch (e) {
     console.error(say(L("스냅샷 실패:", "Snapshot failed:")), e);
   } finally {
@@ -946,6 +955,23 @@ const listen = (at: number) =>
       fresh: freshSnapshot,
       stillDone: (a, ticket) => pusher.stillDone(a, ticket),
       registerScreenReader: (reader) => world.setScreenReader(reader),
+      registerBridge: (bridge) => {
+        controlBridge = bridge;
+      },
+    }),
+    ...projectRoutes({
+      store: projectStore,
+      world,
+      bridge: {
+        sendPrompt: (paneId, prompt) => controlBridge!.sendPrompt(paneId, prompt),
+        stopAgent: (paneId) => controlBridge!.stopAgent(paneId),
+        spawnAgent: (opts) => controlBridge!.spawnAgent(opts),
+      },
+      readonly: READONLY,
+      guarded,
+      json,
+      refresh: () => void tick(true),
+      fresh: freshSnapshot,
     }),
   },
   fetch: () => new Response("not found", { status: 404 }),

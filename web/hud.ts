@@ -185,6 +185,7 @@ export interface HudCallbacks {
   onHover(id: string | null): void;
   onFilter(pass: ((a: AgentView) => boolean) | null): void;
   onAction(action: Action): void;
+  onOpenProject?(projectId: string): void;
 }
 
 export class Hud {
@@ -192,6 +193,9 @@ export class Hud {
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
   private statusFilter: AgentStatus | null = null;
+  private projectFilter: string | null = null;
+  private projectBarSig = "";
+  private coordinatorIds = new Set<string>();
   private query = "";
   private queryTokens: string[] = [];
   private rosterSig = "";
@@ -200,6 +204,7 @@ export class Hud {
   private readonly rows = new Map<string, RowEntry>();
   private readonly groupHeads = new Map<AgentStatus, { el: HTMLDivElement; label: Text }>();
   private readonly chips = document.getElementById("chips")!;
+  private readonly projectBar = document.getElementById("project-bar");
   private readonly list = document.getElementById("roster-list")!;
   private readonly detail = document.getElementById("detail")!;
   private readonly conn = document.getElementById("conn")!;
@@ -291,11 +296,29 @@ export class Hud {
   update(snapshot: WorldSnapshot): void {
     this.snapshot = snapshot;
     this.usage.update(snapshot.usage ?? EMPTY_USAGE);
+    const projects = snapshot.projects ?? [];
+    if (this.projectFilter && !projects.some((p) => p.id === this.projectFilter)) {
+      this.projectFilter = null;
+      this.applyFilter();
+    }
+    const nextCoords = new Set<string>();
+    for (let i = 0; i < projects.length; i += 1) {
+      const cid = projects[i]!.coordinatorPaneId;
+      if (cid) nextCoords.add(cid);
+    }
+    this.coordinatorIds = nextCoords;
     const id = this.selectedId;
     const alive = id === null || snapshot.agents.some((a) => a.id === id) || snapshot.panes.some((p) => p.id === id) || snapshot.workspaces.some((w) => workspaceKey(w.id) === id);
     // 고른 것이 사라졌으면 고르기를 푼다 — 장면과 메인도 함께 알도록 바깥을 거친다.
     if (!alive) this.callbacks.onSelect(null, true);
     else this.render();
+  }
+
+  setProjectFilter(projectId: string | null): void {
+    if (this.projectFilter === projectId) return;
+    this.projectFilter = projectId;
+    this.applyFilter();
+    if (this.snapshot) this.render();
   }
 
   setConnection(state: "live" | "logs" | "down", text: string, why = ""): void {
@@ -332,13 +355,24 @@ export class Hud {
     return ok;
   }
 
+  private passProject(a: AgentView): boolean {
+    if (!this.projectFilter) return true;
+    const project = this.snapshot?.projects?.find((p) => p.id === this.projectFilter);
+    if (!project) return true;
+    if (project.coordinatorPaneId === a.id) return true;
+    for (let i = 0; i < project.members.length; i += 1) {
+      if (project.members[i]!.paneId === a.id) return true;
+    }
+    return false;
+  }
+
   private pass(a: AgentView): boolean {
     const bucket = a.status === "unknown" ? "idle" : a.status;
-    return (!this.statusFilter || bucket === this.statusFilter) && this.matchesCached(a);
+    return (!this.statusFilter || bucket === this.statusFilter) && this.passProject(a) && this.matchesCached(a);
   }
 
   private applyFilter(): void {
-    this.callbacks.onFilter(this.statusFilter || this.query ? (a) => this.pass(a) : null);
+    this.callbacks.onFilter(this.statusFilter || this.projectFilter || this.query ? (a) => this.pass(a) : null);
   }
 
   /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
@@ -359,6 +393,7 @@ export class Hud {
     if (!this.snapshot) return;
     this.searchSync.sync(false);
     const waiting = this.renderChips();
+    this.renderProjectBar();
     this.renderRoster();
     this.panel.render(this.snapshot, this.selectedId);
     const waitingText = String(waiting);
@@ -438,16 +473,80 @@ export class Hud {
     this.rows.get(id)?.el.scrollIntoView({ block: "nearest" });
   }
 
+  private renderProjectBar(): void {
+    const bar = this.projectBar;
+    if (!bar || !this.snapshot) return;
+    const projects = this.snapshot.projects ?? [];
+    if (projects.length === 0) {
+      if (!bar.hidden) {
+        bar.hidden = true;
+        bar.replaceChildren();
+        this.projectBarSig = "";
+      }
+      return;
+    }
+    bar.hidden = false;
+    const agents = this.snapshot.agents;
+    const byId = new Map<string, AgentView>();
+    for (let i = 0; i < agents.length; i += 1) byId.set(agents[i]!.id, agents[i]!);
+    let sig = `${this.projectFilter ?? ""}`;
+    const counts = new Map<string, number>();
+    for (let i = 0; i < projects.length; i += 1) {
+      const p = projects[i]!;
+      let n = 0;
+      const coord = p.coordinatorPaneId ? byId.get(p.coordinatorPaneId) : undefined;
+      if (coord && needsAttention(coord.status)) n += 1;
+      for (let j = 0; j < p.members.length; j += 1) {
+        const a = byId.get(p.members[j]!.paneId);
+        if (a && needsAttention(a.status)) n += 1;
+      }
+      counts.set(p.id, n);
+      sig += `\x01${p.id}:${p.name}:${n}`;
+    }
+    if (sig === this.projectBarSig) return;
+    this.projectBarSig = sig;
+
+    const allBtn = h(
+      "button",
+      { class: "pchip", type: "button", "aria-pressed": String(this.projectFilter === null) },
+      t("전체"),
+    );
+    allBtn.addEventListener("click", () => this.setProjectFilter(null));
+
+    const items: HTMLElement[] = [allBtn];
+    for (const p of projects) {
+      const n = counts.get(p.id) ?? 0;
+      const active = this.projectFilter === p.id;
+      const btn = h(
+        "button",
+        {
+          class: "pchip",
+          type: "button",
+          "aria-pressed": String(active),
+          title: t("{name} 프로젝트 소속만 보기 (더블클릭으로 열기)", { name: p.name }),
+        },
+        h("span", {}, p.name),
+        n > 0 ? h("b", {}, String(n)) : null,
+      );
+      btn.addEventListener("click", () => this.setProjectFilter(active ? null : p.id));
+      btn.addEventListener("dblclick", () => this.callbacks.onOpenProject?.(p.id));
+      items.push(btn);
+    }
+    bar.replaceChildren(...items);
+  }
+
   private renderRoster(): void {
     const snap = this.snapshot!;
     const all = snap.agents;
     const hasQuery = this.queryTokens.length > 0;
     // 에이전트 상태·정렬 키·필터·검색어 시그니처가 직전과 같으면 전체 재필터·재정렬·DOM 비교를 건너뛰고 개별 행 내용만 갱신한다.
-    let sig = `${this.statusFilter ?? ""}\0${this.query}\0${all.length === 0 ? `${snap.herdr ? 1 : 0}:${snap.control ? 1 : 0}:${snap.herdrError?.[lang] ?? ""}` : ""}`;
+    let sig = `${this.statusFilter ?? ""}\0${this.projectFilter ?? ""}\0${this.query}\0${all.length === 0 ? `${snap.herdr ? 1 : 0}:${snap.control ? 1 : 0}:${snap.herdrError?.[lang] ?? ""}` : ""}`;
     for (let i = 0; i < all.length; i += 1) {
       const a = all[i]!;
       const sortKey = a.status === "working" ? a.workspaceNumber : a.statusSince;
-      sig += `\x01${a.id}:${a.status}:${sortKey}${hasQuery ? (this.matchesCached(a) ? ":1" : ":0") : ""}`;
+      const projHit = this.projectFilter ? (this.passProject(a) ? ":p1" : ":p0") : "";
+      const coordMark = this.coordinatorIds.has(a.id) ? ":c" : "";
+      sig += `\x01${a.id}:${a.status}:${sortKey}${projHit}${coordMark}${hasQuery ? (this.matchesCached(a) ? ":1" : ":0") : ""}`;
     }
     if (sig === this.rosterSig) {
       for (let i = 0; i < all.length; i += 1) {
@@ -540,6 +639,8 @@ export class Hud {
     const row = entry.el;
     row.classList.toggle("selected", a.id === this.selectedId);
     row.classList.toggle("hovered", a.id === this.hoveredId);
+    const isCoord = this.coordinatorIds.has(a.id);
+    if (row.dataset.coord !== (isCoord ? "1" : "")) row.dataset.coord = isCoord ? "1" : "";
     if (entry.agent === a) {
       setLogoActive(entry.tile, a.status === "working");
       return row;

@@ -19,6 +19,7 @@ import { DiffReader } from "./diff.ts";
 import { PlanReader } from "./plan.ts";
 import { FilePreviewModal, retryReplies } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
+import { ProjectsModal, projectAttentionCount } from "./projects.ts";
 import { ReviewReader } from "./review.ts";
 import { resolveGlobalShortcut } from "./shortcuts.ts";
 import { TermOverlay, loadTermTheme } from "./term.ts";
@@ -46,6 +47,7 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [kbd("`"), " ", t("터미널")],
     [kbd("D"), " ", t("확인 완료")],
     [kbd("G"), " ", t("변경 읽기")],
+    [kbd("P"), " ", t("프로젝트")],
     [kbd("B"), " ", t("집 짓기")],
     [kbd("Enter"), " ", t("herdr 로")],
     [kbd("Esc"), " ", t("닫기")],
@@ -70,6 +72,16 @@ const hud = new Hud({
   },
   onFilter: (pass) => scene.setFilter(pass),
   onAction: (action) => act(action),
+  onOpenProject: (projectId) => projectsModal.open(projectId),
+});
+
+const projectsModal = new ProjectsModal({
+  snapshot: () => hud.latest,
+  selectAgent: (id) => select(id),
+  openTerminal: (paneId) => openTerminal(paneId),
+  openDiff: (agent) => diffReader.open(agent),
+  toast: (title, text, color) => hud.toast(title, text, color),
+  onActiveProjectChange: (id) => hud.setProjectFilter(id),
 });
 
 const terminal = new TermOverlay();
@@ -753,10 +765,18 @@ function applyVisual(snapshot: WorldSnapshot): void {
   planReader.sync(snapshot.agents);
   reviewReader.sync(snapshot.agents);
   diffReader.sync(snapshot.agents);
+  projectsModal.sync(snapshot);
   builder.observe(snapshot);
   restoreView(snapshot);
   selectWanted(snapshot);
   buildBtn.hidden = !snapshot.herdr || !snapshot.control;
+  const projectList = snapshot.projects ?? [];
+  projectsBtn.hidden = !snapshot.herdr && projectList.length === 0;
+  let projAttention = 0;
+  for (let i = 0; i < projectList.length; i += 1) projAttention += projectAttentionCount(projectList[i]!, snapshot.agents);
+  const projCountText = String(projAttention);
+  if (projCountEl.textContent !== projCountText) projCountEl.textContent = projCountText;
+  projCountEl.hidden = projAttention === 0;
 }
 
 function show(snapshot: WorldSnapshot): void {
@@ -898,6 +918,8 @@ void fetch("/api/identity", { headers: headers() })
   .catch(() => {});
 
 const buildBtn = document.getElementById("btn-build")!;
+const projectsBtn = document.getElementById("btn-projects")!;
+const projCountEl = document.getElementById("proj-count")!;
 
 const phoneLayout = matchMedia("(max-width: 760px)");
 
@@ -1202,6 +1224,7 @@ void hasAccess().then((ok) => {
 // ── 단추와 단축키 ────────────────────────────────────────────────────────────────────────────
 
 document.getElementById("btn-next")!.addEventListener("click", nextAttention);
+projectsBtn.addEventListener("click", () => projectsModal.open());
 buildBtn.addEventListener("click", () => builder.newHouse());
 document.getElementById("btn-home")!.addEventListener("click", () => {
   select(null);
@@ -1289,6 +1312,12 @@ window.addEventListener("keydown", (e) => {
       if (!buildBtn.hidden) {
         e.preventDefault();
         builder.newHouse();
+      }
+      break;
+    case "projects":
+      if (!projectsBtn.hidden) {
+        e.preventDefault();
+        projectsModal.open();
       }
       break;
     case "seen": {

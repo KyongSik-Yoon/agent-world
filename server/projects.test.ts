@@ -1,0 +1,316 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { AgentView, WorldSnapshot } from "../shared/types.ts";
+import {
+  PROJECT_INSTRUCTIONS_MAX,
+  PROJECT_MEMORY_MAX,
+  ProjectError,
+  ProjectReporter,
+  ProjectStore,
+  buildCoordinatorBrief,
+  buildWorkerBrief,
+  projectRoutes,
+  type ControlBridge,
+} from "./projects.ts";
+import type { World } from "./world.ts";
+
+let workDir = "";
+let repoA = "";
+let repoB = "";
+let repoUnlinked = "";
+
+function makeAgent(id: string, status: AgentView["status"], extra?: Partial<AgentView>): AgentView {
+  return {
+    id,
+    paneId: id,
+    vendor: "claude",
+    workspaceId: "ws-1",
+    workspaceLabel: "backend",
+    workspaceNumber: 1,
+    title: `agent-${id}`,
+    status,
+    statusSource: "herdr",
+    focused: false,
+    cwd: repoA,
+    hasLog: true,
+    recent: [],
+    statusSince: Date.now(),
+    subagents: 0,
+    ...extra,
+  };
+}
+
+function makeSnapshot(agents: AgentView[]): WorldSnapshot {
+  return {
+    at: Date.now(),
+    herdr: true,
+    control: true,
+    workspaces: [{ id: "ws-1", label: "backend", number: 1, focused: true, managed: true }],
+    tabs: [],
+    panes: agents.map((a) => ({ id: a.id, workspaceId: "ws-1", tabId: "t-1", title: a.title, cwd: a.cwd, agentId: a.id })),
+    agents,
+    usage: [],
+  };
+}
+
+beforeEach(async () => {
+  workDir = await mkdtemp(join(tmpdir(), "aw-projects-test-"));
+  repoA = join(workDir, "repo-backend");
+  repoB = join(workDir, "repo-frontend");
+  repoUnlinked = join(workDir, "repo-other");
+  await Promise.all([mkdir(repoA), mkdir(repoB), mkdir(repoUnlinked)]);
+});
+
+afterEach(async () => {
+  if (workDir) await rm(workDir, { recursive: true, force: true });
+});
+
+describe("ProjectStore", () => {
+  test("멀티 저장소 프로젝트 생성·영속화·메모리 캐시 참조 동등성을 유지한다", async () => {
+    const storeDir = join(workDir, "state");
+    const store = new ProjectStore({ dir: storeDir });
+    const created = await store.create({
+      name: "결제 개편",
+      description: "백엔드·프론트 동시 개편",
+      repos: [
+        { path: repoA, label: "backend", defaultBase: "main" },
+        { path: repoB, label: "frontend" },
+        { path: repoA, label: "duplicate" },
+      ],
+      instructions: "공통 규칙: API 변경 시 MEMORY.md 에 스펙을 남긴다.",
+    });
+
+    expect(created.repos.length).toBe(2);
+    expect(created.repos[0]?.label).toBe("backend");
+    expect(created.autoReport).toBe(true);
+
+    // 변경이 없을 때 list() 는 직전과 같은 배열 참조를 반환해 유휴 틱 직렬화를 막는다.
+    const ref1 = store.list();
+    const ref2 = store.list();
+    expect(ref1).toBe(ref2);
+
+    // 새 인스턴스로 디스크에서 복원해도 그대로 읽힌다.
+    const reloaded = new ProjectStore({ dir: storeDir });
+    await reloaded.load();
+    expect(reloaded.list().length).toBe(1);
+    expect(reloaded.get(created.id)?.name).toBe("결제 개편");
+    const docs = await reloaded.readDocs(created.id);
+    expect(docs.instructions).toContain("API 변경");
+  });
+
+  test("기존 세션 편입·역할 편집·프로젝트 이동·코디네이터 승격·제외가 동작한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p1 = await store.create({ name: "P1", repos: [repoA] });
+    const p2 = await store.create({ name: "P2", repos: [repoB] });
+
+    const { project: afterAdd, added } = await store.addMembers(p1.id, [
+      { paneId: "w1:p1", role: "백엔드" },
+      { paneId: "w1:p2", role: "프론트" },
+    ]);
+    expect(added).toEqual(["w1:p1", "w1:p2"]);
+    expect(afterAdd.members.length).toBe(2);
+
+    // 워커 역할 수정
+    const afterRole = await store.updateMember(p1.id, "w1:p1", { role: "API 코어" });
+    expect(afterRole.members.find((m) => m.paneId === "w1:p1")?.role).toBe("API 코어");
+
+    // 워커를 코디네이터로 승격하면 members 에서 중복 제거된다.
+    const afterCoord = await store.assignCoordinator(p1.id, "w1:p1");
+    expect(afterCoord.coordinatorPaneId).toBe("w1:p1");
+    expect(afterCoord.members.some((m) => m.paneId === "w1:p1")).toBe(false);
+
+    // 다른 프로젝트로 이동
+    await store.updateMember(p1.id, "w1:p2", { moveToProjectId: p2.id });
+    expect(store.get(p1.id)?.members.length).toBe(0);
+    expect(store.get(p2.id)?.members.some((m) => m.paneId === "w1:p2")).toBe(true);
+
+    // 제외
+    await store.removeMember(p2.id, "w1:p2");
+    expect(store.get(p2.id)?.members.length).toBe(0);
+  });
+
+  test("지침·메모리 길이 상한을 넘기면 거절하고, appendMemory 가 타임스탬프 섹션을 쌓는다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "한도 테스트", repos: [repoA] });
+    await expect(store.writeInstructions(p.id, "a".repeat(PROJECT_INSTRUCTIONS_MAX + 1))).rejects.toThrow(ProjectError);
+    await expect(store.writeMemory(p.id, "b".repeat(PROJECT_MEMORY_MAX + 1))).rejects.toThrow(ProjectError);
+
+    await store.appendMemory(p.id, "결정 1: JWT 만료는 15분으로 고정");
+    await store.appendMemory(p.id, "결정 2: 프론트는 refresh 쿠키 사용");
+    const docs = await store.readDocs(p.id);
+    expect(docs.memory).toContain("결정 1");
+    expect(docs.memory).toContain("결정 2");
+  });
+
+  test("브리프 생성기에 연결 저장소·CLI·지침·메모리가 포함된다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({
+      name: "통합 플랫폼",
+      repos: [
+        { path: repoA, label: "backend" },
+        { path: repoB, label: "frontend" },
+      ],
+      instructions: "모든 변경에 테스트를 붙인다.",
+      memory: "v2 스키마 확정",
+    });
+    const docs = await store.readDocs(p.id);
+    const coordBrief = buildCoordinatorBrief(p, docs, { ctlPath: "/abs/scripts/project-ctl.ts", initialGoal: "결제 흐름 정리" });
+    expect(coordBrief).toContain("bun /abs/scripts/project-ctl.ts overview");
+    expect(coordBrief).toContain("모든 변경에 테스트를 붙인다.");
+    expect(coordBrief).toContain("v2 스키마 확정");
+    expect(coordBrief).toContain("결제 흐름 정리");
+
+    const workerBrief = buildWorkerBrief(p, docs, { role: "프론트 UI", task: "결제 폼 구현" });
+    expect(workerBrief).toContain("프론트 UI");
+    expect(workerBrief).toContain("결제 폼 구현");
+    expect(workerBrief).toContain("v2 스키마 확정");
+  });
+});
+
+describe("ProjectReporter", () => {
+  test("워커 working → done/blocked 전이를 배치로 묶어 코디네이터에게 1회 보고한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "배치 테스트", repos: [repoA], autoReport: true });
+    await store.assignCoordinator(p.id, "coord-1");
+    await store.addMembers(p.id, [
+      { paneId: "w-1", role: "백엔드" },
+      { paneId: "w-2", role: "프론트" },
+    ]);
+
+    const sent: Array<{ paneId: string; text: string }> = [];
+    const reporter = new ProjectReporter(
+      store,
+      async (paneId, text) => {
+        sent.push({ paneId, text });
+      },
+      { batchMs: 30 },
+    );
+
+    try {
+      // 초기 스냅샷(priming)에서는 보고하지 않는다.
+      reporter.observe(
+        makeSnapshot([
+          makeAgent("coord-1", "idle"),
+          makeAgent("w-1", "working"),
+          makeAgent("w-2", "working"),
+        ]),
+      );
+      await Bun.sleep(60);
+      expect(sent.length).toBe(0);
+
+      // 두 워커가 동시에 완료/막힘으로 바뀌면 1건의 배치 보고로 합쳐진다.
+      reporter.observe(
+        makeSnapshot([
+          makeAgent("coord-1", "idle"),
+          makeAgent("w-1", "done", { lastReply: "API 엔드포인트 완료" }),
+          makeAgent("w-2", "blocked", { pending: { tool: "Bash", detail: "npm run migrate", asksUser: false, at: "" } }),
+        ]),
+      );
+      await Bun.sleep(70);
+      expect(sent.length).toBe(1);
+      expect(sent[0]?.paneId).toBe("coord-1");
+      expect(sent[0]?.text).toContain("API 엔드포인트 완료");
+      expect(sent[0]?.text).toContain("npm run migrate");
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  test("코디네이터가 blocked 이거나 autoReport 가 꺼져 있으면 보고하지 않는다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "차단 테스트", repos: [repoA], autoReport: false });
+    await store.assignCoordinator(p.id, "coord-1");
+    await store.addMembers(p.id, [{ paneId: "w-1" }]);
+
+    const sent: string[] = [];
+    const reporter = new ProjectReporter(
+      store,
+      async (_paneId, text) => {
+        sent.push(text);
+      },
+      { batchMs: 20 },
+    );
+    try {
+      reporter.observe(makeSnapshot([makeAgent("coord-1", "idle"), makeAgent("w-1", "working")]));
+      reporter.observe(makeSnapshot([makeAgent("coord-1", "idle"), makeAgent("w-1", "done", { lastReply: "끝" })]));
+      await Bun.sleep(50);
+      expect(sent.length).toBe(0);
+    } finally {
+      reporter.dispose();
+    }
+  });
+});
+
+describe("projectRoutes 스코프 보안", () => {
+  test("코디네이터 CLI 는 프로젝트에 연결되지 않은 저장소 스폰과 타 소속 워커 제어를 차단한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p = await store.create({ name: "보안 테스트", repos: [repoA] });
+    await store.addMembers(p.id, [{ paneId: "w-in", role: "워커" }]);
+
+    const sentPrompts: Array<{ paneId: string; prompt: string }> = [];
+    const bridge: ControlBridge = {
+      sendPrompt: async (paneId, prompt) => {
+        sentPrompts.push({ paneId, prompt });
+      },
+      stopAgent: async () => {},
+      spawnAgent: async () => ({ workspaceId: "ws-2", paneId: "w-new", name: "claude-2" }),
+    };
+
+    const snap = makeSnapshot([makeAgent("w-in", "idle"), makeAgent("w-out", "idle")]);
+    const worldStub = {
+      has: async (_kind: string, id: string) => id === "w-in" || id === "w-out",
+      snapshot: async () => snap,
+      replyText: async () => ({ text: "응답 원문", truncated: false }),
+      diffView: async () => undefined,
+      planText: async () => undefined,
+    } as unknown as World;
+
+    const routes = projectRoutes({
+      store,
+      world: worldStub,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+      refresh: () => {},
+      fresh: async () => snap,
+    });
+
+    // 1) 미연결 저장소로의 스폰은 403 거절
+    const badSpawn = await routes["/api/projects/ctl/spawn"]!.POST!(
+      new Request("http://127.0.0.1/api/projects/ctl/spawn", {
+        method: "POST",
+        body: JSON.stringify({ project: p.id, repo: repoUnlinked, prompt: "테스트" }),
+      }),
+    );
+    expect(badSpawn.status).toBe(403);
+
+    // 2) 미소속 워커에 send 는 403 거절
+    const badSend = await routes["/api/projects/ctl/send"]!.POST!(
+      new Request("http://127.0.0.1/api/projects/ctl/send", {
+        method: "POST",
+        body: JSON.stringify({ project: p.id, paneId: "w-out", prompt: "몰래 지시" }),
+      }),
+    );
+    expect(badSend.status).toBe(403);
+
+    // 3) 소속 워커에 send 는 200 허용
+    const okSend = await routes["/api/projects/ctl/send"]!.POST!(
+      new Request("http://127.0.0.1/api/projects/ctl/send", {
+        method: "POST",
+        body: JSON.stringify({ project: p.id, paneId: "w-in", prompt: "테스트 돌려줘" }),
+      }),
+    );
+    expect(okSend.status).toBe(200);
+    expect(sentPrompts).toEqual([{ paneId: "w-in", prompt: "테스트 돌려줘" }]);
+
+    // 4) 미소속 워커 read 는 403 거절
+    const badRead = await routes["/api/projects/ctl/read"]!.GET!(
+      new Request(`http://127.0.0.1/api/projects/ctl/read?project=${p.id}&pane=w-out`),
+    );
+    expect(badRead.status).toBe(403);
+  });
+});

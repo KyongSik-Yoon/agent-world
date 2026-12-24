@@ -285,6 +285,52 @@ export interface UsageView {
   asOf?: number;
 }
 
+/** 프로젝트에 연결된 로컬 저장소(또는 작업 폴더) 하나. */
+export interface ProjectRepo {
+  /** 정규화된 절대 경로. */
+  path: string;
+  /** 표시용 별칭(예: backend, frontend). 비어 있으면 폴더 이름을 쓴다. */
+  label?: string;
+  /** 새 워크트리를 열 때 기본으로 쓸 기준 브랜치(선택). */
+  defaultBase?: string;
+}
+
+/** 프로젝트에 편입·추가된 워커 세션 하나. */
+export interface ProjectMember {
+  /** 소속 에이전트의 paneId(또는 로그 전용 에이전트 id). */
+  paneId: string;
+  /** 역할 라벨(예: "백엔드 API", "프론트 UI", "리뷰어"). */
+  role?: string;
+  /** 프로젝트에 편입된 시각(ms). */
+  joinedAt: number;
+  /** 프로젝트 맥락(지침·메모리)을 마지막으로 주입한 시각(ms). */
+  briefedAt?: number;
+}
+
+/**
+ * 스냅샷에 싣는 프로젝트 경량 요약.
+ * INSTRUCTIONS.md·MEMORY.md 본문은 스냅샷에 싣지 않고(/api/projects/detail 로 열 때만 읽는다)
+ * 수정 시각만 실어 유휴 틱과 모바일 배터리에 부담을 주지 않는다.
+ */
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  description?: string;
+  repos: ProjectRepo[];
+  /** 이 프로젝트의 코디네이터로 지정된 paneId. */
+  coordinatorPaneId?: string;
+  /** 소속 워커 목록(편입·추가된 세션). */
+  members: ProjectMember[];
+  /** 워커가 done·blocked 로 바뀔 때 코디네이터에게 자동 보고할지. */
+  autoReport: boolean;
+  /** INSTRUCTIONS.md 마지막 수정 시각(ms). */
+  instructionsUpdatedAt?: number;
+  /** MEMORY.md 마지막 수정 시각(ms). */
+  memoryUpdatedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface WorldSnapshot {
   at: number;
   /** herdr 소켓에 닿았는지. false 면 로그만으로 만든 스냅샷이다. */
@@ -303,6 +349,8 @@ export interface WorldSnapshot {
   reservedNames?: string[];
   /** 하네스별 사용량. 남긴 것이 없는 하네스는 빠진다. */
   usage: UsageView[];
+  /** 로컬 멀티저장소·멀티하네스 프로젝트 목록. 프로젝트가 없으면 생략한다. */
+  projects?: ProjectSummary[];
 }
 
 /**

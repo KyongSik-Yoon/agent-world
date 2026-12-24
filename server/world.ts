@@ -9,7 +9,7 @@ import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
 import { codeBoxes } from "../shared/code-box.ts";
 import type { DiffView, MrAnswer } from "../shared/diff.ts";
 import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
-import type { Activity, AgentStatus, AgentView, PaneView, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
+import type { Activity, AgentStatus, AgentView, PaneView, ProjectSummary, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
 import { agy, scanOrchestratorPrefix } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
 import { codex } from "./adapters/codex.ts";
@@ -1295,6 +1295,7 @@ export class World {
     }
 
     this.builtAt = Date.now();
+    const projects = this.projectsProvider?.();
     return {
       at: this.builtAt,
       herdr: snap !== undefined,
@@ -1307,7 +1308,15 @@ export class World {
       agents,
       reservedNames: [...reserved].sort(),
       usage: this.usage.current(() => [...this.tracked.values()].filter((t) => t.harness.vendor === "codex").map((t) => t.path), active),
+      ...(projects && projects.length > 0 ? { projects } : {}),
     };
+  }
+
+  private projectsProvider?: () => ProjectSummary[];
+
+  /** 스냅샷에 실을 경량 프로젝트 목록 공급자를 등록한다. */
+  setProjectsProvider(provider: () => ProjectSummary[]): void {
+    this.projectsProvider = provider;
   }
 
   /** 월드에서 pane 이름을 바꿨다고 적는다(비웠으면 지운다). */

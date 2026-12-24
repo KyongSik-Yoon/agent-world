@@ -46,6 +46,7 @@ import { clearSkippedCells } from "./termgap.ts";
 import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
 import { askNotice } from "./push.ts";
+import type { ControlBridge } from "./projects.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
 import type { World } from "./world.ts";
 import { appendRecord, deviceOf } from "./record.ts";
@@ -185,6 +186,8 @@ export interface ControlDeps {
   stillDone(agent: AgentView, ticket: string): boolean;
   /** 터미널 폴러가 최근 읽어 둔 ANSI 제거 화면을 외부(World)에서 조회할 수 있도록 리더를 등록한다. */
   registerScreenReader?(reader: (paneId: string) => string | undefined): void;
+  /** 프로젝트 코디네이터·자동 보고가 같은 지시·중단·스폰 안전 경로를 재사용하도록 브리지를 등록한다. */
+  registerBridge?(bridge: ControlBridge): void;
 }
 
 // eslint-disable-next-line no-control-regex
@@ -607,7 +610,7 @@ class TermPoller implements Watcher {
 
 const ASK_GONE = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
 
-export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader }: ControlDeps): Record<string, Record<string, Handler>> {
+export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader, registerBridge }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
   registerScreenReader?.((paneId) => {
@@ -929,6 +932,231 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
 
   const herdrDown = (e: unknown, req: Request): Response =>
     json({ error: e instanceof HerdrError ? say(e.text, langOf(req)) : (e as Error).message, code: (e as HerdrError).code }, 502);
+
+  /** 에이전트 pane 에 평문 지시를 보낸다(긴 글 .txt 변환, Twin 접두사, blocked/asking 거부 포함). */
+  const sendPlainPrompt = async (paneId: string, rawPrompt: string): Promise<void> => {
+    const snap = await needSnap("agent", paneId, true);
+    const pane = snap.agents.find((p) => p.pane_id === paneId);
+    let prompt = rawPrompt;
+    if (!prompt.trim()) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
+    if (!pane && world.shellStatus?.(paneId) === "blocked") {
+      throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+    }
+    if (pane?.agent_status === "blocked") {
+      throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+    }
+    const isTwin = pane?.agent === "agy" && world.isTwin(paneId);
+    if (isLargeText(prompt)) {
+      await refuseIfAsking(paneId);
+      const split = splitLargeSlashPrompt(prompt);
+      const saved = await saveFile(ENCODER.encode(split ? split.body : prompt), "pasted-prompt.txt");
+      const resolved = await filePath(saved.id);
+      if (resolved) {
+        const textWithPath = split ? `${split.prefix} ${resolved.path}` : resolved.path;
+        await deliver(paneId, isTwin ? withTwinPrefix(textWithPath) : textWithPath, pane);
+        world.markSeen(paneId, false);
+        world.promptSent(paneId, undefined);
+        poke(paneId);
+        return;
+      }
+    }
+    const sentText = isTwin ? withTwinPrefix(prompt) : prompt;
+    await deliver(paneId, sentText, pane);
+    world.markSeen(paneId, false);
+    world.promptSent(paneId, sentText);
+    poke(paneId);
+  };
+
+  /** 일하는 중인 에이전트의 현재 턴만 깔끔하게 멈춘다(질문·권한 대기 중이면 거절). */
+  const stopAgentPane = async (paneId: string): Promise<void> => {
+    const snap = await needSnap("agent", paneId, true);
+    await refuseIfAsking(paneId);
+    const agent = async () => (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
+    const now = snap.agents.find((p) => p.pane_id === paneId);
+    if (!now && world.shellAgent?.(paneId)) {
+      const working = world.shellStatus?.(paneId) === "working";
+      if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
+      await herdrInput(paneId, undefined, ["esc"]);
+      world.shellStopped?.(paneId);
+      poke(paneId);
+      return;
+    }
+    if (now?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+    const working = now?.agent_status === "working";
+    if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
+    world.stopRequested(paneId, now?.state_change_seq ?? 0, working);
+    const settled = async (ms: number): Promise<boolean> => {
+      for (const until = Date.now() + ms; ; await Bun.sleep(SUBMIT_POLL_MS)) {
+        if ((await agent())?.agent_status !== "working") return true;
+        if (Date.now() > until) return false;
+      }
+    };
+    const steps: string[][] = [["esc"], ["esc"], ...(now?.agent === "claude" ? [KILL_AGENTS] : [])];
+    for (const keys of steps) {
+      await herdrInput(paneId, undefined, keys);
+      poke(paneId);
+      if (await settled(keys === KILL_AGENTS ? STOP_AGENTS_MS : STOP_SETTLE_MS)) return;
+    }
+    world.stopCancelled(paneId);
+    throw new Reject(L("멈춤 키를 보냈지만 아직 일하는 중으로 보입니다. 터미널 화면을 확인해 주세요.", "The stop key was sent but it still looks busy. Check the terminal."), 504, "stop_unconfirmed");
+  };
+
+  /** 지정 pane 에 에이전트를 띄운다(기존 /api/agent/start 와 프로젝트 스폰 공용). */
+  const startAgentInPane = async (opts: {
+    paneId: string;
+    kind: string;
+    name?: string;
+    autoName?: boolean;
+    model?: string;
+    effort?: string;
+    codeMode?: boolean;
+    twin?: boolean;
+    yolo?: boolean;
+    args?: string[];
+  }): Promise<{ name: string }> => {
+    const paneId = opts.paneId;
+    const snap = await needSnap("pane", paneId, true);
+    const kind = opts.kind;
+    if (!/^[a-z][a-z0-9_-]*$/.test(kind)) throw new Reject(L("에이전트 종류가 올바르지 않습니다.", "That agent kind is not valid."), 400);
+    const collectUsedNames = (s: HerdrSnapshot): Set<string> => {
+      const used = new Set<string>();
+      for (const a of s.agents) if (a.name) used.add(a.name);
+      for (const p of s.panes) {
+        const shell = world.shellAgent?.(p.pane_id);
+        if (shell?.name) used.add(shell.name);
+      }
+      return used;
+    };
+    const autoName = opts.autoName === true;
+    const usedNames = autoName ? collectUsedNames(snap) : undefined;
+    let name = opts.name?.trim() ?? "";
+    if (!name && usedNames) name = pickFreeAgentName(kind, usedNames);
+    if (!AGENT_NAME.test(name)) throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
+    if (usedNames) name = pickFreeAgentName(kind, usedNames, name);
+    const args = opts.args ?? [];
+    if (args.length > 32 || args.some((a) => typeof a !== "string" || a.length > 2000)) throw new Reject(L("args 가 올바르지 않습니다.", "args is not valid."), 400);
+    const model = opts.model ?? "";
+    const effort = opts.effort ?? "";
+    const flags = await startFlags(kind, model, effort, args);
+    const codeMode = opts.codeMode === true;
+    if (codeMode) flags.push(...codeModeFlags(kind, args));
+    const twin = kind === "agy" && opts.twin === true;
+    const yolo = kind === "sakana" && opts.yolo === true;
+    if (yolo && !args.some((a) => a === "--yolo" || a === "--permission-mode" || a.startsWith("--permission-mode="))) {
+      flags.push("--yolo");
+    }
+    const fullArgs = [...flags, ...args];
+    const useShellFallback = SHELL_FALLBACK_KINDS.has(kind) && !(await herdrAgentKinds().catch((): string[] => [])).includes(kind);
+    if (useShellFallback && (snap.agents.some((p) => p.pane_id === paneId && p.agent) || world.shellAgent?.(paneId))) {
+      throw new Reject(L("이 pane 에는 이미 에이전트가 떠 있습니다.", "An agent is already running in this pane."), 409, "agent_pane_busy");
+    }
+    world.setTwin(paneId, twin);
+    world.agentStarted(paneId, { model: kind === "agy" ? (agyPresetLabel(model) ?? model) : model, effort, codeMode });
+    try {
+      if (useShellFallback) {
+        for (const until = Date.now() + SHELL_BOOT_MS; Date.now() < until; await Bun.sleep(100)) {
+          const screen = await herdrScreen(paneId).catch(() => "");
+          if (screen.trim().length > 0) break;
+        }
+        const cmd = [kind, ...fullArgs].map(shellQuote).join(" ");
+        const startedAt = Date.now();
+        await herdrInput(paneId, cmd, ["enter"]);
+        world.shellAgentStarted?.(paneId, { vendor: kind, name, startedAt });
+        poke(paneId);
+      } else {
+        const MAX_NAME_RETRIES = 5;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await herdrStartAgent(paneId, kind, name, fullArgs);
+            break;
+          } catch (e) {
+            if (!autoName || !isAgentNameUsedError(e) || attempt >= MAX_NAME_RETRIES) throw e;
+            usedNames!.add(name);
+            const latest = await herdrSnapshot().catch(() => undefined);
+            if (latest) for (const n of collectUsedNames(latest)) usedNames!.add(n);
+            name = pickFreeAgentName(kind, usedNames!);
+          }
+        }
+      }
+    } catch (e) {
+      world.agentStarted(paneId, {});
+      world.setTwin(paneId, false);
+      if (useShellFallback) world.shellAgentRemoved?.(paneId);
+      throw e;
+    }
+    return { name };
+  };
+
+  registerBridge?.({
+    sendPrompt: async (paneId, prompt) => {
+      await sendPlainPrompt(paneId, prompt);
+      refresh();
+    },
+    stopAgent: async (paneId) => {
+      await stopAgentPane(paneId);
+      refresh();
+    },
+    spawnAgent: async (opts) => {
+      const dir = await directory(opts.repoPath);
+      let workspaceId = "";
+      let tabId: string | undefined;
+      let paneId = "";
+      if (opts.worktree) {
+        const { snap } = await readSnap(true);
+        const mainWs = snap.workspaces.find((w) => !w.worktree?.is_linked_worktree && (w.worktree?.repo_root === dir || w.worktree?.checkout_path === dir));
+        const created = await herdrCreateWorktree({
+          workspaceId: mainWs?.workspace_id,
+          cwd: mainWs ? undefined : dir,
+          branch: gitName(opts.branch ?? ""),
+          base: gitName(opts.base ?? ""),
+          label: opts.label?.trim() || undefined,
+          trust: opts.trust === true,
+        });
+        workspaceId = created.workspaceId ?? mainWs?.workspace_id ?? "";
+        tabId = created.tabId;
+        paneId = created.paneId ?? "";
+      } else {
+        let reusedWs: string | undefined;
+        if (opts.reuseWorkspace) {
+          const { snap } = await readSnap(true);
+          const hit = snap.workspaces.find((w) => {
+            if (w.worktree?.is_linked_worktree) return false;
+            if (w.worktree?.checkout_path === dir || w.worktree?.repo_root === dir) return true;
+            return snap.panes.some((p) => p.workspace_id === w.workspace_id && typeof p.cwd === "string" && p.cwd !== "" && resolve(p.cwd) === dir);
+          });
+          reusedWs = hit?.workspace_id;
+        }
+        if (reusedWs) {
+          const created = await herdrCreateTab(reusedWs, opts.label?.trim() || undefined);
+          workspaceId = reusedWs;
+          tabId = created.tabId;
+          paneId = created.paneId ?? "";
+        } else {
+          const created = await herdrCreateWorkspace(dir, opts.label?.trim() || undefined);
+          workspaceId = created.workspaceId ?? "";
+          tabId = created.tabId;
+          paneId = created.paneId ?? "";
+        }
+      }
+      if (!paneId) throw new Reject(L("새 pane 을 만들지 못했습니다.", "Could not create a new pane."), 502);
+      invalidateSnapCache();
+      const started = await startAgentInPane({
+        paneId,
+        kind: opts.kind,
+        name: opts.name,
+        autoName: true,
+        model: opts.model,
+        effort: opts.effort,
+        codeMode: opts.codeMode,
+        twin: opts.twin,
+        yolo: opts.yolo,
+        args: opts.args,
+      });
+      invalidateSnapCache();
+      refresh();
+      return { workspaceId, tabId, paneId, name: started.name };
+    },
+  });
 
   return {
     // ── 터미널 미러 ──────────────────────────────────────────────────────────────────────────────
@@ -1298,37 +1526,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     //   - 백그라운드 에이전트가 돌면 턴이 끝나도 제목 스피너가 남는다 → 그 에이전트들을 끈다.
     // 사람이 멈춘 것이라 그 뒤의 완료는 알리지 않는다(stopRequested). 멈추지 못했으면 그 표시를 거둔다.
     "/api/stop": mutate(async (body) => {
-      const paneId = text(body, "paneId");
-      const snap = await needSnap("agent", paneId, true);
-      await refuseIfAsking(paneId);
-      const agent = async () => (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
-      const now = snap.agents.find((p) => p.pane_id === paneId);
-      if (!now && world.shellAgent?.(paneId)) {
-        const working = world.shellStatus?.(paneId) === "working";
-        if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
-        await herdrInput(paneId, undefined, ["esc"]);
-        world.shellStopped?.(paneId);
-        poke(paneId);
-        return;
-      }
-      if (now?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
-      const working = now?.agent_status === "working";
-      if (!working && !world.holding(paneId)) throw new Reject(L("지금 하는 일이 없습니다. 이미 끝났을 수 있습니다.", "It is not working on anything. It may already have finished."), 409, "not_working");
-      world.stopRequested(paneId, now?.state_change_seq ?? 0, working);
-      const settled = async (ms: number): Promise<boolean> => {
-        for (const until = Date.now() + ms; ; await Bun.sleep(SUBMIT_POLL_MS)) {
-          if ((await agent())?.agent_status !== "working") return true;
-          if (Date.now() > until) return false;
-        }
-      };
-      const steps: string[][] = [["esc"], ["esc"], ...(now?.agent === "claude" ? [KILL_AGENTS] : [])];
-      for (const keys of steps) {
-        await herdrInput(paneId, undefined, keys);
-        poke(paneId);
-        if (await settled(keys === KILL_AGENTS ? STOP_AGENTS_MS : STOP_SETTLE_MS)) return;
-      }
-      world.stopCancelled(paneId);
-      throw new Reject(L("멈춤 키를 보냈지만 아직 일하는 중으로 보입니다. 터미널 화면을 확인해 주세요.", "The stop key was sent but it still looks busy. Check the terminal."), 504, "stop_unconfirmed");
+      await stopAgentPane(text(body, "paneId"));
     }),
     // 플랜 승인 카드의 "Approve and start"(desk-plan 의 1 키). 키 단추로 1 을 보내는 것과 달리, 카드가 아직 떠 있을 때만
     // 보낸다 — 터미널에서 먼저 답해 카드가 내려간 뒤라면 1 이 입력창에 그대로 찍힌다. 보낸 뒤 카드가 내려가는 것까지 본다.
@@ -1478,85 +1676,20 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const direction = body.direction === "down" ? "down" : "right";
       return herdrSplit(await need("pane", text(body, "paneId")), direction);
     }),
-    "/api/agent/start": mutate(async (body) => {
-      const paneId = text(body, "paneId");
-      const snap = await needSnap("pane", paneId, true);
-      const kind = text(body, "kind", 40);
-      let name = text(body, "name", 40);
-      const autoName = body.autoName === true;
-      if (!/^[a-z][a-z0-9_-]*$/.test(kind)) throw new Reject(L("에이전트 종류가 올바르지 않습니다.", "That agent kind is not valid."), 400);
-      if (!AGENT_NAME.test(name)) throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
-      const collectUsedNames = (s: HerdrSnapshot): Set<string> => {
-        const used = new Set<string>();
-        for (const a of s.agents) if (a.name) used.add(a.name);
-        for (const p of s.panes) {
-          const shell = world.shellAgent?.(p.pane_id);
-          if (shell?.name) used.add(shell.name);
-        }
-        return used;
-      };
-      const usedNames = autoName ? collectUsedNames(snap) : undefined;
-      if (usedNames) name = pickFreeAgentName(kind, usedNames, name);
-      const args = Array.isArray(body.args) ? body.args : [];
-      if (args.length > 32 || args.some((a) => typeof a !== "string" || a.length > 2000)) throw new Reject(L("args 가 올바르지 않습니다.", "args is not valid."), 400);
-      // 고른 모델·수준은 실행 인자로 넘긴다 — 그 세션에만 적용되고 하네스의 기본값은 그대로다(models.ts).
-      const model = text(body, "model", 120);
-      const effort = text(body, "effort", 20);
-      const flags = await startFlags(kind, model, effort, args as string[]);
-      // Code Mode 는 체크한 주민에게만 실행 인자로 넘긴다 — 켜 두면 못 쓰는 도구가 있어 전역으로는 켜지 않는다.
-      const codeMode = body.codeMode === true;
-      if (codeMode) flags.push(...codeModeFlags(kind, args as string[]));
-      // Twin 모드는 Antigravity 전용이다 — 켜 두면 보내는 지시 앞에 `/twin ` 을 자동으로 붙인다.
-      const twin = kind === "agy" && body.twin === true;
-      // Sakana Code 는 기본 전체 권한이 없어 사용자가 선택했을 때만 --yolo 를 넘긴다.
-      const yolo = kind === "sakana" && body.yolo === true;
-      if (yolo && !(args as string[]).some((a) => a === "--yolo" || a === "--permission-mode" || a.startsWith("--permission-mode="))) {
-        flags.push("--yolo");
-      }
-      const fullArgs = [...flags, ...(args as string[])];
-      const useShellFallback = SHELL_FALLBACK_KINDS.has(kind) && !(await herdrAgentKinds().catch((): string[] => [])).includes(kind);
-      if (useShellFallback && (snap.agents.some((p) => p.pane_id === paneId && p.agent) || world.shellAgent?.(paneId))) {
-        throw new Reject(L("이 pane 에는 이미 에이전트가 떠 있습니다.", "An agent is already running in this pane."), 409, "agent_pane_busy");
-      }
-      world.setTwin(paneId, twin);
-      // 첫 응답 전에는 로그에 모델도 Code Mode 도 없다. 고른 값을 상세·차림에 바로 보이게 적어 둔다(world.started).
-      world.agentStarted(paneId, { model: kind === "agy" ? (agyPresetLabel(model) ?? model) : model, effort, codeMode });
-      try {
-        if (useShellFallback) {
-          // 방금 만든 pane 은 셸 프롬프트가 뜨기 전에 입력을 넣으면 씹힐 수 있어 화면에 글자가 보일 때까지 잠깐 기다린다.
-          for (const until = Date.now() + SHELL_BOOT_MS; Date.now() < until; await Bun.sleep(100)) {
-            const screen = await herdrScreen(paneId).catch(() => "");
-            if (screen.trim().length > 0) break;
-          }
-          const cmd = [kind, ...fullArgs].map(shellQuote).join(" ");
-          const startedAt = Date.now();
-          await herdrInput(paneId, cmd, ["enter"]);
-          world.shellAgentStarted?.(paneId, { vendor: kind, name, startedAt });
-          poke(paneId);
-        } else {
-          // 자동 추천 이름이 경합으로 이미 점유됐으면 herdr 거절을 보고 다음 빈 번호로 다시 시도한다.
-          const MAX_NAME_RETRIES = 5;
-          for (let attempt = 0; ; attempt += 1) {
-            try {
-              await herdrStartAgent(paneId, kind, name, fullArgs);
-              break;
-            } catch (e) {
-              if (!autoName || !isAgentNameUsedError(e) || attempt >= MAX_NAME_RETRIES) throw e;
-              usedNames!.add(name);
-              const latest = await herdrSnapshot().catch(() => undefined);
-              if (latest) for (const n of collectUsedNames(latest)) usedNames!.add(n);
-              name = pickFreeAgentName(kind, usedNames!);
-            }
-          }
-        }
-      } catch (e) {
-        world.agentStarted(paneId, {});
-        world.setTwin(paneId, false);
-        if (useShellFallback) world.shellAgentRemoved?.(paneId);
-        throw e;
-      }
-      return { name };
-    }),
+    "/api/agent/start": mutate(async (body) =>
+      startAgentInPane({
+        paneId: text(body, "paneId"),
+        kind: text(body, "kind", 40),
+        name: text(body, "name", 40),
+        autoName: body.autoName === true,
+        model: text(body, "model", 120),
+        effort: text(body, "effort", 20),
+        codeMode: body.codeMode === true,
+        twin: body.twin === true,
+        yolo: body.yolo === true,
+        args: Array.isArray(body.args) ? (body.args as string[]) : [],
+      }),
+    ),
     "/api/twin": mutate(async (body) => {
       const paneId = text(body, "paneId");
       const snap = await needSnap("agent", paneId);

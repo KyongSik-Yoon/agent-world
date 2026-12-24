@@ -6698,11 +6698,11 @@ dialog.dlg .warn {
   }
 
   /* 윗줄은 서랍을 열었을 때만. 글 단추는 왼쪽, 그림 단추는 오른쪽. */
-  #topbar :is(#btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
+  #topbar :is(#btn-projects, #btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
     order: 11;
   }
 
-  #topbar :is(#btn-build, #btn-all) {
+  #topbar :is(#btn-projects, #btn-build, #btn-all) {
     order: 10;
   }
 
@@ -6710,7 +6710,7 @@ dialog.dlg .warn {
     margin-left: auto;
   }
 
-  body:not([data-roster="open"]) #topbar :is(#btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
+  body:not([data-roster="open"]) #topbar :is(#btn-projects, #btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
     display: none;
   }
 
@@ -6726,7 +6726,7 @@ dialog.dlg .warn {
     transition: height 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
-  body.roster-leaving #topbar :is(#btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
+  body.roster-leaving #topbar :is(#btn-projects, #btn-build, #btn-all, #btn-notify, #btn-lang, #btn-theme, #btn-home) {
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -7623,5 +7623,689 @@ dialog.dlg .warn {
   background: var(--code-head);
   font-weight: 600;
 }
+
+/* ── 프로젝트 ──────────────────────────────────────────────────────── */
+
+#btn-projects b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+#btn-projects b[hidden] {
+  display: none;
+}
+
+/* 로스터 상단 프로젝트 필터 칩 — 프로젝트가 없으면 hidden */
+.project-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+  padding: 0 10px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.project-bar[hidden] {
+  display: none;
+}
+
+.project-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.project-bar .pchip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 140px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.project-bar .pchip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.project-bar .pchip b {
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.project-bar .pchip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* 로스터 행의 코디네이터 정적 표시(애니메이션 없음) */
+.row[data-coord="1"] .title::after {
+  content: "★";
+  margin-left: 5px;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+/* 프로젝트 커맨드 센터 모달(plan-dlg 상속 — 휴대폰에서 뒤의 3D 장면·로고 박자 정지) */
+dialog.dlg.plan-dlg.proj-dlg {
+  width: min(920px, 95vw);
+}
+
+.proj-dlg .proj-head {
+  gap: 8px;
+}
+
+.proj-head-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.proj-head-main b {
+  flex: none;
+  font-size: 14px;
+}
+
+.proj-select {
+  max-width: 280px;
+  min-width: 130px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+}
+
+.proj-tabs {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 6px 14px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.proj-tabs[hidden] {
+  display: none;
+}
+
+.proj-tab {
+  flex: none;
+  padding: 7px 12px 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.proj-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.proj-body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 18px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.proj-live {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.proj-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proj-desc {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.proj-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.proj-repo-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-2);
+  font: 11.5px var(--mono);
+}
+
+.proj-flag {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.proj-flag.on {
+  background: color-mix(in srgb, var(--done) 16%, transparent);
+  color: var(--done);
+}
+
+.proj-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+}
+
+.proj-sec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.proj-sec-head h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.proj-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn.sm {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.btn.ghost {
+  background: transparent;
+}
+
+.proj-coord-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.proj-coord-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.proj-coord-title,
+.proj-worker-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.proj-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c) 16%, transparent);
+  color: var(--c);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.proj-role {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-solid);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.proj-sub {
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.proj-preview,
+.proj-doing {
+  margin: 6px 0 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.proj-doing {
+  -webkit-line-clamp: 2;
+  margin-top: 4px;
+}
+
+.proj-compose {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.proj-compose-in {
+  flex: 1;
+  min-height: 44px;
+  max-height: 160px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font: inherit;
+  resize: none;
+}
+
+.proj-promote-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.proj-inline-select {
+  flex: 1;
+  min-width: 180px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font: inherit;
+}
+
+.check.inline {
+  margin: 0;
+}
+
+.proj-worker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.proj-worker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+}
+
+.proj-worker.offline {
+  opacity: 0.72;
+}
+
+.proj-worker-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.proj-worker-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.proj-worker-btns {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.proj-offline-dot {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--soft-2);
+}
+
+.proj-member-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.proj-member-edit input,
+.proj-member-edit select {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--soft);
+  color: var(--ink);
+  font: inherit;
+}
+
+.proj-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--panel-solid);
+}
+
+.proj-subpanel h5 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.proj-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.proj-pick-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+
+.proj-pick-row {
+  display: flex;
+  flex: 1;
+  min-width: 180px;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.proj-pick-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.proj-pick-name b,
+.proj-pick-name small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-pick-name small {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.proj-role-in {
+  width: 150px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.field-triple {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.proj-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.proj-form h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.proj-lead,
+.proj-hint {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.proj-repo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proj-repo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+
+.proj-repo-item b {
+  flex: none;
+  font-size: 12.5px;
+}
+
+.proj-repo-item .mono {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font: 11.5px var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-repo-add {
+  display: grid;
+  grid-template-columns: 1fr 140px auto;
+  gap: 6px;
+}
+
+.proj-repo-add input {
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-solid);
+  color: var(--ink);
+}
+
+.proj-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.proj-chips-label {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.proj-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink-2);
+  font: 11.5px var(--mono);
+  cursor: pointer;
+}
+
+.proj-doc-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 360px;
+}
+
+.proj-doc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.proj-doc-title {
+  display: flex;
+  flex-direction: column;
+  margin-right: auto;
+  min-width: 0;
+}
+
+.proj-doc-title .mono {
+  color: var(--ink-3);
+  font: 11px var(--mono);
+  word-break: break-all;
+}
+
+.proj-counter {
+  color: var(--ink-3);
+  font: 11.5px var(--mono);
+}
+
+.proj-doc-area {
+  flex: 1;
+  min-height: 280px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font: 13px/1.6 var(--mono);
+  resize: vertical;
+}
+
+.proj-mem-view {
+  flex: 1;
+  min-height: 240px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  overflow: auto;
+}
+
+.proj-settings-foot {
+  justify-content: space-between;
+}
+
+@media (max-width: 760px) {
+  .proj-body {
+    padding: 12px 12px 18px;
+  }
+
+  .proj-head-main b {
+    display: none;
+  }
+
+  .proj-select {
+    flex: 1;
+    max-width: none;
+  }
+
+  .proj-worker-main {
+    flex-wrap: wrap;
+  }
+
+  .proj-worker-btns {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .field-triple,
+  .proj-repo-add {
+    grid-template-columns: 1fr;
+  }
+
+  .proj-compose {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .proj-role-in {
+    width: 100%;
+  }
+}
+
 
 

@@ -4,6 +4,7 @@ export type GlobalShortcut =
   | "compose"
   | "terminal"
   | "build"
+  | "projects"
   | "seen"
   | "review"
   | "doc"
@@ -25,6 +26,7 @@ const CODE_MAP: Record<string, GlobalShortcut> = {
   KeyC: "compose",
   Backquote: "terminal",
   KeyB: "build",
+  KeyP: "projects",
   KeyD: "seen",
   KeyR: "review",
   KeyM: "doc",
@@ -40,6 +42,7 @@ const KEY_FALLBACK: Record<string, GlobalShortcut> = {
   c: "compose",
   "`": "terminal",
   b: "build",
+  p: "projects",
   d: "seen",
   r: "review",
   m: "doc",
