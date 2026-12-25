@@ -73,6 +73,25 @@ const WORKER_STATUS_RANK: Record<AgentStatus | "offline", number> = {
   offline: 5,
 };
 
+/**
+ * appearance: base-select 를 지원하는 브라우저에서는 <button><selectedcontent> 를 넣어 긴 마을·항목 이름이
+ * ::picker-icon 을 밀지 않고 말줄임되게 한다(web/build.ts 와 동일한 표준 패턴).
+ */
+function selectBox(attrs: Record<string, string> = {}): HTMLSelectElement {
+  const sel = h("select", attrs);
+  if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("appearance", "base-select")) {
+    sel.append(h("button", { type: "button" }, document.createElement("selectedcontent")));
+  }
+  return sel;
+}
+
+/** selectBox 의 <button><selectedcontent> 는 보존한 채 <option> 만 교체한다. */
+function setSelectOptions(sel: HTMLSelectElement, options: HTMLOptionElement[]): void {
+  const first = sel.firstElementChild;
+  if (first?.tagName === "BUTTON") sel.replaceChildren(first, ...options);
+  else sel.replaceChildren(...options);
+}
+
 function repoDisplay(repo: ProjectRepo): string {
   if (repo.label) return repo.label;
   const parts = repo.path.replace(/\/+$/, "").split("/");
@@ -297,12 +316,15 @@ export class ProjectsModal {
 
     if (this.dlg) {
       this.renderAll();
-      if (!this.dlg.open) this.dlg.showModal();
+      if (!this.dlg.open) {
+        this.dlg.showModal();
+        this.dlg.focus({ preventScroll: true });
+      }
       void this.ensureDetail(false);
       return;
     }
 
-    const select = h("select", { class: "proj-select", "aria-label": t("마을 선택") });
+    const select = selectBox({ class: "proj-select", "aria-label": t("마을 선택") });
     select.addEventListener("change", () => {
       this.selectedProjectId = select.value || null;
       if (this.selectedProjectId) store(LAST_PROJECT_KEY, this.selectedProjectId);
@@ -338,7 +360,7 @@ export class ProjectsModal {
     const contentEl = h("div", { class: "proj-body" });
 
     // plan-dlg 클래스를 함께 달아 휴대폰에서 뒤의 3D 장면·로고 박자·터미널 미리보기를 멈춘다(dev/perf/lint.ts).
-    const dlg = h("dialog", { class: "dlg plan-dlg proj-dlg" }, head, tabBar, contentEl);
+    const dlg = h("dialog", { class: "dlg plan-dlg proj-dlg", tabindex: "-1" }, head, tabBar, contentEl);
     dlg.addEventListener("click", (e) => {
       if (e.target === dlg) this.close();
     });
@@ -363,8 +385,10 @@ export class ProjectsModal {
     this.tabBar = tabBar;
     this.contentEl = contentEl;
     document.body.append(dlg);
-    dlg.showModal();
     this.renderAll();
+    dlg.showModal();
+    // 모달을 열 때 첫 번째 콤보박스(<select>)에 브라우저 기본 포커스 테두리가 자동으로 잡히지 않도록 대화상자에 포커스를 둔다.
+    dlg.focus({ preventScroll: true });
     void this.ensureDetail(false);
   }
 
@@ -460,19 +484,30 @@ export class ProjectsModal {
 
   private syncSelect(projects: readonly ProjectSummary[]): void {
     const sel = this.projectSelect;
-    const hideSelect = projects.length === 0 || this.creating;
+    // 마을이 2개 이상일 때만 전환용 콤보박스를 보인다. 1개뿐이면 헤더 제목으로 깔끔하게 표시한다.
+    const showSelect = !this.creating && projects.length > 1;
     if (sel) {
-      sel.hidden = hideSelect;
+      sel.hidden = !showSelect;
       const sig = projects.map((p) => `${p.id}:${p.name}`).join("\n");
       if (sel.dataset.sig !== sig) {
         sel.dataset.sig = sig;
-        sel.replaceChildren(...projects.map((p) => h("option", { value: p.id }, p.name)));
+        setSelectOptions(
+          sel,
+          projects.map((p) => h("option", { value: p.id }, p.name)),
+        );
       }
       if (this.selectedProjectId && sel.value !== this.selectedProjectId) {
         sel.value = this.selectedProjectId;
       }
     }
-    if (this.headTitle) this.headTitle.toggleAttribute("data-solo", hideSelect);
+    if (this.headTitle) {
+      this.headTitle.hidden = showSelect;
+      if (!showSelect) {
+        const solo = !this.creating && projects.length === 1 ? projects[0]! : undefined;
+        const label = solo ? solo.name : t("마을");
+        if (this.headTitle.textContent !== label) this.headTitle.textContent = label;
+      }
+    }
     if (this.newBtn) this.newBtn.hidden = this.creating || !this.canControl();
   }
 
@@ -1144,10 +1179,11 @@ export class ProjectsModal {
         ? h("p", { class: "proj-hint" }, t("지정된 반장({pane})이 현재 실행 중이 아닙니다. 아래에서 다른 주민을 반장으로 세우거나 새 반장을 띄워 주세요.", { pane: project.coordinatorPaneId }))
         : h("p", { class: "proj-hint" }, t("아직 반장이 없습니다. 이미 있는 주민을 반장으로 세우거나 새 반장을 띄우면, 한 창에서 조언과 병렬 지시를 주고받을 수 있습니다."));
       if (control && candidates.length > 0) {
-        const sel = h("select", { class: "proj-inline-select" });
-        for (const a of candidates) {
-          sel.append(h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`));
-        }
+        const sel = selectBox({ class: "proj-inline-select" });
+        setSelectOptions(
+          sel,
+          candidates.map((a) => h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`)),
+        );
         const briefCheck = h("input", { type: "checkbox" });
         briefCheck.checked = true;
         const promoteBtn = h("button", { class: "btn", type: "button" }, t("반장으로 세우기"));
@@ -1399,10 +1435,12 @@ export class ProjectsModal {
     if (managing) {
       const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 리뷰어)") });
       roleInput.value = member.role ?? "";
-      const moveSelect = otherProjects.length > 0 ? h("select", {}) : null;
+      const moveSelect = otherProjects.length > 0 ? selectBox({}) : null;
       if (moveSelect) {
-        moveSelect.append(h("option", { value: "" }, t("현재 마을 유지")));
-        for (const p of otherProjects) moveSelect.append(h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name })));
+        setSelectOptions(moveSelect, [
+          h("option", { value: "" }, t("현재 마을 유지")),
+          ...otherProjects.map((p) => h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name }))),
+        ]);
       }
       const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
       saveBtn.addEventListener("click", () =>

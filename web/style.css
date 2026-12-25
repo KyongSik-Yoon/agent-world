@@ -7809,35 +7809,80 @@ dialog.dlg .warn {
 /* 프로젝트 커맨드 센터 모달(plan-dlg 상속 — 휴대폰에서 뒤의 3D 장면·로고 박자 정지) */
 dialog.dlg.plan-dlg.proj-dlg {
   width: min(920px, 95vw);
+  outline: none;
 }
 
 .proj-dlg .proj-head {
-  gap: 8px;
+  gap: 10px;
+}
+
+.proj-dlg .proj-head > .ico {
+  color: var(--accent);
 }
 
 .proj-head-main {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
 .proj-head-main b {
-  flex: none;
-  font-size: 14px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
+.proj-head-main b[hidden],
+.proj-select[hidden] {
+  display: none !important;
+}
+
+/* 헤더 마을 스위처 및 모달 내부 고르기 칸 — .field select 와 동일한 커스텀 꺾쇠·포커스·base-select 피커 규격으로 통일한다. */
 .proj-select {
-  max-width: 280px;
-  min-width: 130px;
-  padding: 5px 10px;
+  appearance: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(360px, 100%);
+  height: 34px;
+  padding: 0 32px 0 11px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--soft);
+  border-radius: 10px;
+  background: var(--soft) var(--chevron) no-repeat right 10px center / 14px;
   color: var(--ink);
-  font: inherit;
-  font-weight: 600;
+  font: 600 14px/1.2 var(--font);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.proj-select:hover:not(:disabled, :focus-visible),
+.proj-inline-select:hover:not(:disabled, :focus-visible),
+.proj-member-edit select:hover:not(:disabled, :focus-visible) {
+  border-color: color-mix(in srgb, var(--ink) 24%, transparent);
+}
+
+.proj-select:hover:not(:disabled, :focus-visible) {
+  background-color: var(--soft-2);
+}
+
+.proj-select:focus,
+.proj-inline-select:focus,
+.proj-member-edit select:focus {
+  outline: none;
+}
+
+.proj-select:focus-visible,
+.proj-inline-select:focus-visible,
+.proj-member-edit select:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .proj-tabs {
@@ -8184,14 +8229,20 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-inline-select {
+  appearance: none;
   flex: 1;
   min-width: 180px;
-  padding: 6px 9px;
+  height: 34px;
+  padding: 0 30px 0 10px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel-solid);
+  border-radius: 9px;
+  background: var(--panel-solid) var(--chevron) no-repeat right 9px center / 13px;
   color: var(--ink);
   font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 .check.inline {
@@ -8265,12 +8316,160 @@ dialog.dlg.plan-dlg.proj-dlg {
 .proj-member-edit select {
   flex: 1;
   min-width: 130px;
-  padding: 5px 8px;
+  height: 32px;
+  padding: 0 9px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--soft);
   color: var(--ink);
   font: inherit;
+}
+
+.proj-member-edit select {
+  appearance: none;
+  padding-right: 28px;
+  background: var(--soft) var(--chevron) no-repeat right 8px center / 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@supports (appearance: base-select) {
+  .proj-select,
+  .proj-select::picker(select),
+  .proj-inline-select,
+  .proj-inline-select::picker(select),
+  .proj-member-edit select,
+  .proj-member-edit select::picker(select) {
+    appearance: base-select;
+  }
+
+  .proj-select,
+  .proj-inline-select,
+  .proj-member-edit select {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 10px;
+    background-image: none;
+  }
+
+  .proj-select > button,
+  .proj-inline-select > button,
+  .proj-member-edit select > button {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: inherit;
+    outline: none;
+  }
+
+  .proj-select selectedcontent,
+  .proj-inline-select selectedcontent,
+  .proj-member-edit select selectedcontent {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .proj-select::picker-icon,
+  .proj-inline-select::picker-icon,
+  .proj-member-edit select::picker-icon {
+    content: "";
+    flex: none;
+    margin-left: auto;
+    width: 14px;
+    height: 14px;
+    background: var(--chevron) center / contain no-repeat;
+  }
+
+  .proj-select:open::picker-icon,
+  .proj-inline-select:open::picker-icon,
+  .proj-member-edit select:open::picker-icon {
+    rotate: 180deg;
+  }
+
+  .proj-select:open,
+  .proj-inline-select:open,
+  .proj-member-edit select:open {
+    border-color: var(--accent);
+    outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  .proj-select::picker(select),
+  .proj-inline-select::picker(select),
+  .proj-member-edit select::picker(select) {
+    box-sizing: border-box;
+    min-width: anchor-size(width);
+    max-width: calc(100vw - 24px);
+    margin: 4px 0;
+    padding: 4px;
+    max-height: min(320px, 50dvh);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel-solid);
+    color: var(--ink);
+    box-shadow: var(--shadow);
+    overflow-y: auto;
+  }
+
+  .proj-select option,
+  .proj-inline-select option,
+  .proj-member-edit select option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    font: 500 13.5px/1.35 var(--font);
+    white-space: normal;
+    cursor: pointer;
+  }
+
+  .proj-select option:hover,
+  .proj-select option:focus-visible,
+  .proj-inline-select option:hover,
+  .proj-inline-select option:focus-visible,
+  .proj-member-edit select option:hover,
+  .proj-member-edit select option:focus-visible {
+    background: var(--soft-2);
+    outline: none;
+  }
+
+  .proj-select option:checked,
+  .proj-inline-select option:checked,
+  .proj-member-edit select option:checked {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .proj-select option::checkmark,
+  .proj-inline-select option::checkmark,
+  .proj-member-edit select option::checkmark {
+    order: 1;
+    width: 14px;
+    margin-left: auto;
+    content: "✓";
+    text-align: center;
+  }
+
+  .proj-select option:not(:checked)::checkmark,
+  .proj-inline-select option:not(:checked)::checkmark,
+  .proj-member-edit select option:not(:checked)::checkmark {
+    visibility: hidden;
+  }
 }
 
 .proj-subpanel {
@@ -8579,21 +8778,26 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-dlg .proj-head {
     padding: 10px 12px;
-    gap: 6px;
-  }
-
-  .proj-head-main b:not([data-solo]) {
-    display: none;
+    gap: 8px;
   }
 
   .proj-select {
     flex: 1;
     min-width: 0;
     max-width: none;
+    height: 36px;
   }
 
   .proj-new-btn {
-    padding: 6px 9px;
+    min-width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+
+  .proj-head .btn.icon {
+    min-width: 36px;
+    height: 36px;
+    padding: 0;
   }
 
   .proj-new-btn span {

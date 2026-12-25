@@ -285,6 +285,9 @@ class ProjMiniNode {
   }
   focus(): void {}
   blur(): void {}
+  cloneNode(): ProjMiniNode {
+    return new ProjMiniNode(this.tagName.toLowerCase());
+  }
   scrollIntoView(): void {}
   getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
     this.rectReads += 1;
@@ -676,6 +679,54 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
       expect(env.winResizeCount()).toBe(baseWinResize + 1);
       overviewTab.click();
       expect(env.winResizeCount()).toBe(baseWinResize);
+
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("상단 헤더: 마을이 1개면 콤보박스를 숨기고 마을 이름 제목을, 2개 이상이면 콤보박스를 표시한다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const { ProjectsModal } = await import("./projects.ts");
+      let snap = makeRichSnapshot();
+      const modal = new ProjectsModal({
+        snapshot: () => snap,
+        selectAgent: () => {},
+        openTerminal: () => {},
+        openDiff: () => {},
+        toast: () => {},
+      });
+
+      modal.open("p-1");
+      const dlg = env.body.querySelector("dialog")!;
+      const headMain = dlg.querySelector(".proj-head-main")!;
+      const titleEl = headMain.querySelector("b")!;
+      const selectEl = headMain.querySelector(".proj-select")!;
+
+      // 마을 1개: 콤보박스 숨김 + 헤더 제목에 마을 이름 표시.
+      expect(selectEl.hidden).toBe(true);
+      expect(titleEl.hidden).toBe(false);
+      expect(titleEl.textContent).toBe("결제 개편");
+
+      // 마을이 2개로 늘어나면: 제목 숨김 + 콤보박스 표시.
+      const secondProject: ProjectSummary = {
+        ...snap.projects![0]!,
+        id: "p-2",
+        name: "빌드 마을",
+      };
+      snap = { ...snap, projects: [snap.projects![0]!, secondProject] };
+      modal.sync(snap);
+      expect(selectEl.hidden).toBe(false);
+      expect(titleEl.hidden).toBe(true);
+      expect(selectEl.querySelectorAll("option").map((o) => o.textContent)).toEqual(["결제 개편", "빌드 마을"]);
+
+      // 새 마을 만들기 버튼 클릭: 콤보박스 숨김 + 제목에 "마을" 표시.
+      dlg.querySelector(".proj-new-btn")!.click();
+      expect(selectEl.hidden).toBe(true);
+      expect(titleEl.hidden).toBe(false);
+      expect(titleEl.textContent).toBe("마을");
 
       modal.close();
     } finally {
