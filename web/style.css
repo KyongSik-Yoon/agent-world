@@ -362,6 +362,7 @@ body[data-beat-quick] .tag[data-status="blocked"] .dot {
 }
 
 .plate .name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -7755,17 +7756,18 @@ dialog.dlg .warn {
   color: var(--accent);
 }
 
-/* 로스터 행의 코디네이터 정적 표시(애니메이션 없음) */
-.row[data-coord="1"] .title::after {
+/* 로스터 행의 코디네이터 정적 표시(애니메이션 없음, 말줄임에 잘리지 않게 제목 앞에 둔다) */
+.row[data-coord="1"] .title::before {
   content: "★";
-  margin-left: 5px;
+  margin-right: 5px;
   color: var(--accent);
   font-size: 11px;
 }
 
-/* 3D 이름표의 코디네이터 정적 표시(드로우콜 0 증가, transition·animation 없음) */
-.tag[data-coord="1"] .plate .name::after {
-  content: " ★";
+/* 3D 이름표의 코디네이터 정적 표시(드로우콜 0 증가, transition·animation 없음, 말줄임·축약에도 고정 표시) */
+.tag[data-coord="1"] .plate::after {
+  content: "★";
+  flex: none;
   color: var(--accent);
 }
 
