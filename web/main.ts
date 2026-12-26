@@ -164,6 +164,11 @@ diffReader.onSend = async (a, text) => {
   await post("/api/prompt", { paneId: a.paneId, text });
   hud.trackSent(a.paneId, text, was);
 };
+diffReader.onAnswer = (a) => {
+  // 다른 주민의 터미널이 화면을 덮고 있으면 걷는다. 그 주민의 터미널이면 거기서 바로 답한다.
+  if (terminal.isOpen && terminal.pane !== a.paneId) terminal.close();
+  select(a.id);
+};
 diffReader.onReply = (a) => planReader.open(a, "reply");
 planReader.canDiff = (a) => hud.latest !== undefined && inRepo(a, hud.latest);
 planReader.onDiff = (a, file, line) => {

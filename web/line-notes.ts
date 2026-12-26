@@ -11,6 +11,23 @@ export function noteRow(where: string | undefined, body: string, onDelete: () =>
   return h("div", { class: "plan-cmt" }, where ? h("span", { class: "where" }, where) : null, h("span", { class: "say" }, body), del);
 }
 
+/** 댓글 칸에 적던 글. 빈칸뿐이면 비어 있다. */
+export function typedNote(edit: HTMLElement | undefined): string {
+  return edit?.querySelector("textarea")?.value.trim() ?? "";
+}
+
+/**
+ * 댓글 칸이 열린 창에서 누른 Esc(dialog 의 cancel). 빈 칸이면 접는다(fold). 적던 글이 있으면 글은 두고 초점만 본문(home)으로
+ * 옮긴다. 초점이 이미 밖이면 창이 닫히게 둔다 — 적던 글은 창이 닫힐 때 댓글로 남긴다.
+ */
+export function escapeNote(e: Event, edit: HTMLElement | undefined, home: HTMLElement, fold: () => void): void {
+  const typed = typedNote(edit) !== "";
+  if (typed && !edit!.contains(document.activeElement)) return;
+  e.preventDefault();
+  if (typed) home.focus({ preventScroll: true });
+  else fold();
+}
+
 /** 댓글을 적는 칸. 화면에 놓인 뒤 초점을 잡고, 놓이거나 글이 늘어 높이가 바뀔 때마다 onReveal 을 부른다. */
 export function noteEditor(where: string | undefined, on: { add: (body: string) => void; cancel: () => void; reveal: () => void }): HTMLElement {
   const input = h("textarea", { class: "rv-note", rows: "1", placeholder: where ? t("{lines} 줄에 댓글 — Enter 로 달기", { lines: where }) : t("이 글에 댓글 — Enter 로 달기"), "aria-label": t("줄 댓글") });

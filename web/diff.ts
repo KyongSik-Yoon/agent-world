@@ -32,7 +32,7 @@ import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
-import { noteEditor, noteRow } from "./line-notes.ts";
+import { escapeNote, noteEditor, noteRow, typedNote } from "./line-notes.ts";
 import { moment } from "./format.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -193,6 +193,8 @@ export class DiffReader {
   canSend: () => boolean = () => false;
   /** 지시를 보낸다. 닿지 않으면 던진다 — 적던 것은 그대로 둔다. */
   onSend: ((a: AgentView, text: string) => Promise<void>) | undefined;
+  /** 에이전트의 질문에 답하러 간다. 이 창은 닫힌 뒤다. */
+  onAnswer: ((a: AgentView) => void) | undefined;
   /** 마지막 응답을 이 창 위에 연다. */
   onReply: ((a: AgentView) => void) | undefined;
 
@@ -201,6 +203,8 @@ export class DiffReader {
   }
 
   open(a: AgentView, spot?: DiffSpot): void {
+    // close 이벤트는 뒤늦게 온다 — 그때는 이미 새 창의 것이라, 적던 댓글은 여기서 남긴다.
+    this.keepEdits();
     this.dlg?.close();
     this.agent = a;
     this.spot = spot;
@@ -298,18 +302,14 @@ export class DiffReader {
       e.stopPropagation();
       this.onKey(e);
     });
-    // 스킬 목록이나 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
+    // 스킬 목록이나 빈 댓글 칸에서 누른 Esc 는 그 칸만 접는다. 댓글을 적던 중이면 글은 두고 칸에서만 나온다.
     dlg.addEventListener("cancel", (e) => {
       if (this.skills?.isOpen) {
         e.preventDefault();
         this.skills.close();
       } else if (this.desc.picking && this.about.clientHeight > 0 && !(this.pick && this.main.contains(document.activeElement))) {
-        e.preventDefault();
-        this.desc.setPick(undefined);
-      } else if (this.pick) {
-        e.preventDefault();
-        this.setPick(undefined);
-      }
+        this.desc.escape(e);
+      } else if (this.pick) escapeNote(e, this.editRow, this.main, () => this.setPick(undefined));
     });
     this.bindMain(this.main);
     this.about.addEventListener("click", (e) => this.onAboutClick(e));
@@ -351,6 +351,7 @@ export class DiffReader {
       ro.disconnect();
       dlg.remove();
       if (this.dlg !== dlg) return;
+      this.keepEdits();
       clearTimeout(this.drawTimer);
       clearTimeout(this.checkTimer);
       this.checkTimer = undefined;
@@ -1661,7 +1662,7 @@ export class DiffReader {
   /** 코드에 적던 댓글을 단 것으로 남긴다. 다른 변경으로 옮겨 그리면 적던 자리가 사라진다. */
   private keepEdit(): void {
     const { pick } = this;
-    const body = this.editRow?.querySelector("textarea")?.value.trim();
+    const body = typedNote(this.editRow);
     if (!pick) return;
     const d = this.draft();
     if (body && d) {
@@ -1671,6 +1672,12 @@ export class DiffReader {
     }
     this.setPick(undefined);
     this.updateFoot();
+  }
+
+  /** 창이 닫힌다 — 코드와 설명에 적던 댓글을 모두 단 것으로 남긴다. */
+  private keepEdits(): void {
+    this.keepEdit();
+    this.desc?.keepEdit();
   }
 
   private revealEdit(): void {
@@ -2002,7 +2009,14 @@ export class DiffReader {
       b.addEventListener("click", run);
       return h("div", { class: `df-say ${cls}` }, h("span", {}, label), b);
     };
-    if (askState === "blocked") out.push(h("div", { class: "df-say ask" }, h("span", {}, t("에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요."))));
+    if (askState === "blocked")
+      out.push(
+        link("ask", t("에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요."), t("답하러 가기"), () => {
+          const to = this.agent;
+          this.dlg?.close();
+          if (to) this.onAnswer?.(to);
+        }),
+      );
     else if (askState === "working") out.push(h("div", { class: "df-say" }, h("span", {}, t("보냈습니다. 에이전트가 읽고 있어요…"))));
     else if (askState === "done")
       out.push(

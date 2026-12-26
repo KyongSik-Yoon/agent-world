@@ -25,7 +25,7 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
+import { blockAt, escapeNote, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -173,6 +173,7 @@ export class PlanReader {
   open(a: AgentView, kind: Exclude<Kind, "activity"> = a.plan ? "plan" : "artifact"): void {
     const stamp = stampOf(a, kind);
     if (!stamp) return;
+    this.keepEdit();
     this.activityKey = "";
     this.activityClock = "";
     this.activityPlain = false;
@@ -181,6 +182,7 @@ export class PlanReader {
 
   /** 활동 로그 한 줄의 원문을 마지막 응답 크게 보기와 같은 창으로 연다. */
   openActivity(a: AgentView, target: ActivityOpen): void {
+    this.keepEdit();
     this.activityKey = target.key;
     this.activityClock = clock(target.item.at);
     this.activityPlain = target.item.kind === "tool";
@@ -343,16 +345,14 @@ export class PlanReader {
       e.stopPropagation();
       this.onKey(e, a);
     });
-    // 스킬 목록이나 줄 댓글을 적다가 누른 Esc 는 그 칸만 접는다.
+    // 스킬 목록이나 빈 댓글 칸에서 누른 Esc 는 그 칸만 접는다. 댓글을 적던 중이면 글은 두고 칸에서만 나온다.
     dlg.addEventListener("cancel", (e) => {
       if (this.skills?.isOpen) {
         e.preventDefault();
         this.skills.close();
         return;
       }
-      if (!this.pick) return;
-      e.preventDefault();
-      this.setPick(undefined);
+      if (this.pick) escapeNote(e, this.editRow, body, () => this.setPick(undefined));
     });
     // 모바일 가상 키보드가 올라오면 포커스 직후보다 늦게 본문(.plan-body) 높이가 줄어든다.
     // 본문이 줄어든 시점에 열려 있는 줄댓글 입력 칸을 다시 보이게 굴린다.
@@ -383,6 +383,7 @@ export class PlanReader {
       dlg.remove();
       if (this.dlg !== dlg) return;
       cancelReplyAwait(this);
+      this.keepEdit();
       const key = this.draftKey();
       const d = this.drafts.get(key);
       // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다. 아무것도 적지 않은 빈 초안도 즉시 정리한다.
@@ -569,7 +570,8 @@ export class PlanReader {
       this.clearReplyTimer();
     }
     this.lines = !this.lines;
-    this.pick = undefined;
+    // 적던 댓글은 같은 줄에 옮겨 심는다(pickRow). 빈 칸은 접는다.
+    if (!typedNote(this.editRow)) this.pick = undefined;
     this.ui?.lineBtn.setAttribute("aria-pressed", String(this.lines));
     this.render(false);
     const now = line !== undefined ? this.unitEls[this.index(line)] : undefined;
@@ -820,9 +822,7 @@ export class PlanReader {
     }
     const row = noteEditor(lineLabel(this.unitEls, this.unitRanges, pick), {
       add: (body) => {
-        const notes = this.draft().notes;
-        notes.push({ ...pick, body });
-        notes.sort((x, y) => x.to - y.to || x.from - y.from);
+        this.addNote(pick, body);
         this.setPick(undefined);
         this.updateFoot();
       },
@@ -834,6 +834,22 @@ export class PlanReader {
     row.querySelector("textarea")!.value = was?.querySelector("textarea")!.value ?? "";
     this.editRow = row;
     return row;
+  }
+
+  private addNote(pick: { from: number; to: number }, body: string): void {
+    const notes = this.draft().notes;
+    notes.push({ ...pick, body });
+    notes.sort((x, y) => x.to - y.to || x.from - y.from);
+  }
+
+  /** 적던 댓글을 단 것으로 남긴다. 창이 닫히거나 잠기면 적던 칸이 사라진다. 초안의 열쇠(draftKey)가 바뀌기 전에 부른다. */
+  private keepEdit(): void {
+    const { pick } = this;
+    if (!pick) return;
+    const body = typedNote(this.editRow);
+    if (body) this.addNote(pick, body);
+    this.setPick(undefined);
+    this.updateFoot();
   }
 
   /** 열려 있는 줄댓글 입력 칸이 본문 영역 안에 보이게 굴린다. */
@@ -1116,7 +1132,7 @@ export class PlanReader {
     ui.lineBtn.disabled = true;
     ui.note.closest("footer")?.before(h("p", { class: "plan-note", role: "status" }, t("다른 곳에서 이미 답한 글입니다. 적은 것은 복사해 두고, 닫은 뒤 입력줄로 보내세요.")));
     this.showError("");
-    if (this.pick) this.setPick(undefined);
+    this.keepEdit();
     this.updateFoot();
   }
 

@@ -656,6 +656,7 @@ export const en: Record<string, string> = {
   "지금 리뷰하는 {mr} 에 단 코멘트입니다. 묻는 것에는 답만 하고, 고치거나 {mr} 에 글을 남기는 일은 그러라고 한 것만 해 주세요.": "These are comments on {mr}, which we are reviewing. Just answer the questions; only edit code or post to {mr} where I ask for it.",
   "이 브랜치의 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.": "These are comments on this branch's changes. Just answer the questions; only edit where I ask for a change.",
   "에이전트가 확인을 기다립니다. 이 창을 닫고 답해 주세요.": "The agent is waiting for you. Close this window and answer it.",
+  "답하러 가기": "Go answer",
   "보냈습니다. 에이전트가 읽고 있어요…": "Sent. The agent is reading it…",
   "이 브랜치의 MR 설명에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.": "These are comments on this branch's MR description. Just answer the questions; only edit where I ask for a change.",
   "댓글": "Comment",

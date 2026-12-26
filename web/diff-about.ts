@@ -5,7 +5,7 @@
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
 import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { blockAt, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, unfold } from "./line-notes.ts";
+import { blockAt, escapeNote, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
 
 interface Hooks {
@@ -311,6 +311,21 @@ export class AboutNotes {
     if (typed) this.edit.querySelector("textarea")!.value = typed;
     place(pick.to, this.edit);
     this.rows.push(this.edit);
+  }
+
+  /** 적던 댓글을 단 것으로 남긴다 — 창이 닫히면 적던 칸이 사라진다. */
+  keepEdit(): void {
+    const { pick } = this;
+    if (!pick) return;
+    const body = typedNote(this.edit);
+    this.pick = undefined;
+    if (body) this.on.add(this.noteOf(pick, body));
+    this.setPick(undefined);
+  }
+
+  /** 댓글 칸이 열려 있을 때 누른 Esc. */
+  escape(e: Event): void {
+    escapeNote(e, this.edit, this.el, () => this.setPick(undefined));
   }
 
   /** 열린 댓글 칸이 가려지지 않게 굴린다. */

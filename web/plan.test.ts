@@ -184,6 +184,7 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
     }
     setAttribute(k: string, v: string): void {
       this.attrs[k] = v;
+      if (k === "hidden") this.hidden = true;
     }
     append(...nodes: Array<MiniEl | string>): void {
       for (const n of nodes) this.children.push(n);
@@ -201,6 +202,12 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
     }
     remove(): void {
       this.isConnected = false;
+    }
+    get lastElementChild(): MiniEl | undefined {
+      return this.children.findLast((c): c is MiniEl => c instanceof MiniEl);
+    }
+    getBoundingClientRect(): { top: number; bottom: number } {
+      return { top: 0, bottom: 20 };
     }
     focus(): void {}
     showModal(): void {}
@@ -371,5 +378,94 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
     } finally {
       restore();
     }
+  });
+
+  interface Inside {
+    dlg?: MiniEl;
+    body: MiniEl;
+    pick: { from: number; to: number } | undefined;
+    editRow: unknown;
+    ui: { count: MiniEl };
+    draft: () => { notes: Array<{ from: number; to: number; body: string }> };
+    toggleLines: () => void;
+  }
+  /** 둘째 줄에 댓글을 적던 상태로 둔다. 이 DOM 은 줄을 찾지 못해 적는 칸을 직접 놓는다. */
+  function write(inside: Inside, value: string, focused: boolean): void {
+    inside.pick = { from: 2, to: 2 };
+    inside.editRow = { querySelector: () => ({ value }), contains: () => focused, isConnected: false, dataset: {} };
+  }
+  /** Esc 를 누른다. 창이 막지 않으면 브라우저처럼 닫는다. */
+  function esc(inside: Inside): boolean {
+    let stopped = false;
+    const dlg = inside.dlg!;
+    for (const fn of dlg.listeners.cancel ?? []) fn({ preventDefault: () => (stopped = true) });
+    if (!stopped) dlg.close();
+    return stopped;
+  }
+  async function withReader(run: (reader: import("./plan.ts").PlanReader, inside: Inside, open: () => void) => void): Promise<void> {
+    const restore = installEnv(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    try {
+      const { PlanReader } = await import("./plan.ts");
+      const reader = new PlanReader();
+      reader.canApprove = () => true;
+      reader.onArtifactSend = async () => {};
+      const open = (): void => reader.open(makeAgent({ status: "done", paneId: "p1", lastReply: "첫 줄\n둘째 줄" }), "reply");
+      open();
+      run(reader, reader as unknown as Inside, open);
+      reader.close();
+    } finally {
+      restore();
+    }
+  }
+
+  test("창을 닫거나 다른 글을 열어도 적던 줄 댓글이 남아 다시 열면 보인다", async () => {
+    await withReader((reader, inside, open) => {
+      write(inside, " 적던 말 ", true);
+      reader.close();
+      open();
+      expect(inside.draft().notes).toEqual([{ from: 2, to: 2, body: "적던 말" }]);
+      expect(inside.ui.count.textContent).toBe("줄 댓글 1개");
+
+      write(inside, "로그를 열기 전", true);
+      const item = { at: "2026-01-01T00:00:00Z", kind: "text", text: "로그" } as unknown as import("../shared/activity.ts").ActivityPageItem;
+      reader.openActivity(makeAgent({ status: "done", paneId: "p1" }), { item, n: 0, key: "k", initialText: "로그 원문" });
+      expect(inside.draft().notes).toEqual([]);
+      open();
+      expect(inside.draft().notes.map((n) => n.body)).toEqual(["적던 말", "로그를 열기 전"]);
+    });
+  });
+
+  test("글이 있으면 첫 Esc 는 칸에서만 나오고, 다음 Esc 는 글을 남기고 닫는다. 빈 칸의 Esc 는 칸을 접는다", async () => {
+    await withReader((reader, inside, open) => {
+      write(inside, "", true);
+      expect(esc(inside)).toBe(true);
+      expect(inside.pick).toBeUndefined();
+      expect(reader.isOpen).toBe(true);
+
+      write(inside, "적던 말", true);
+      let focused = 0;
+      inside.body.focus = () => (focused += 1);
+      expect(esc(inside)).toBe(true);
+      expect(focused).toBe(1);
+      expect(inside.pick).toEqual({ from: 2, to: 2 });
+      expect(reader.isOpen).toBe(true);
+
+      write(inside, "적던 말", false);
+      expect(esc(inside)).toBe(false);
+      expect(reader.isOpen).toBe(false);
+      open();
+      expect(inside.draft().notes.map((n) => n.body)).toEqual(["적던 말"]);
+    });
+  });
+
+  test("줄 보기로 바꿔도 적던 줄 댓글의 자리를 놓지 않는다", async () => {
+    await withReader((_reader, inside) => {
+      write(inside, "적던 말", false);
+      inside.toggleLines();
+      expect(inside.pick).toEqual({ from: 2, to: 2 });
+      write(inside, "", false);
+      inside.toggleLines();
+      expect(inside.pick).toBeUndefined();
+    });
   });
 });

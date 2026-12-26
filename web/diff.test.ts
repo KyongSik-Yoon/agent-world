@@ -329,3 +329,187 @@ describe("DiffReader 미렌더 파일 댓글 이동(nextNote · wake)", () => {
     }
   });
 });
+
+describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
+  const VIEW: DiffView = {
+    sig: "sig-1",
+    base: "main",
+    branch: "feat/test",
+    files: [{ path: "src/a.ts", status: "modified", add: 2, del: 0, hash: "h1", sha1: "s1", sha256: "s2", hunks: [{ o: 1, n: 1, head: "", lines: ["+const x = 1;", "+const y = 2;"] }] }],
+  };
+  const agent = { id: "a1", title: "테스트", vendor: "claude", status: "idle", cwd: "/tmp/repo", paneId: "p1" } as unknown as AgentView;
+  interface Inside {
+    dlg?: MiniEl;
+    main: MiniEl;
+    about: MiniEl;
+    bar: MiniEl;
+    files: Array<{ lines: object[] }>;
+    pick: object | undefined;
+    editRow: MiniEl | undefined;
+    asked: object | undefined;
+    ui: { count: MiniEl };
+    desc: { src: object[]; mr: string; pick: object | undefined; edit: MiniEl | undefined; keepEdit: () => void };
+    setPick: (pick: object | undefined) => void;
+    draft: () => { notes: Array<{ path: string; body: string; mr?: string }> } | undefined;
+  }
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 15; i += 1) await Promise.resolve();
+  };
+
+  async function withReader(run: (reader: import("./diff.ts").DiffReader, inside: Inside, doc: { activeElement: unknown }) => Promise<void> | void): Promise<void> {
+    const g = globalThis as Record<string, unknown>;
+    const names = ["document", "window", "localStorage", "fetch", "location", "ResizeObserver", "matchMedia", "visualViewport"];
+    const prev = names.map((n) => [n, n in g, g[n]] as const);
+    const store = new Map<string, string>();
+    const doc = {
+      documentElement: { lang: "ko" },
+      visibilityState: "visible",
+      hidden: false,
+      activeElement: null as unknown,
+      body: new MiniEl("body"),
+      createElement: (tag: string) => new MiniEl(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl("#fragment"),
+      createTextNode: (text: string) => text,
+    };
+    const focus = MiniEl.prototype.focus;
+    MiniEl.prototype.focus = function (this: MiniEl) {
+      doc.activeElement = this;
+    };
+    Object.assign(g, {
+      document: doc,
+      window: { getSelection: () => null, addEventListener: () => {} },
+      localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v), removeItem: (k: string) => store.delete(k) },
+      location: { hash: "", pathname: "/", search: "", reload: () => {} },
+      ResizeObserver: class {
+        observe(): void {}
+        disconnect(): void {}
+      },
+      matchMedia: () => ({ matches: false }),
+      visualViewport: undefined,
+      fetch: async (url: string) => new Response(JSON.stringify(String(url).includes("/api/diff/mr") ? { why: "none" } : VIEW), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    try {
+      const { DiffReader } = await import("./diff.ts");
+      const reader = new DiffReader();
+      reader.canSend = () => true;
+      reader.onSend = async () => {};
+      reader.open(agent);
+      await flush();
+      const inside = reader as unknown as Inside;
+      await run(reader, inside, doc);
+      inside.dlg?.close();
+    } finally {
+      MiniEl.prototype.focus = focus;
+      for (const [n, had, v] of prev) {
+        if (had) g[n] = v;
+        else delete g[n];
+      }
+    }
+  }
+
+  /** 첫 줄에 댓글 칸을 열고 글을 적는다. */
+  async function write(inside: Inside, body: string): Promise<MiniEl> {
+    const line = inside.files[0]!.lines[0]!;
+    inside.setPick({ a: line, b: line });
+    await flush();
+    const input = inside.editRow!.querySelector("textarea")!;
+    input.value = body;
+    return input;
+  }
+  /** Esc 를 누른다. 창이 막지 않으면 브라우저처럼 닫는다. */
+  function esc(inside: Inside): boolean {
+    let stopped = false;
+    const dlg = inside.dlg!;
+    for (const fn of dlg.listeners.cancel ?? []) fn({ preventDefault: () => (stopped = true) });
+    if (!stopped) dlg.close();
+    return stopped;
+  }
+
+  test("닫기 단추·바깥 클릭으로 닫아도 적던 댓글이 남아 다시 열면 보인다", async () => {
+    await withReader(async (reader, inside) => {
+      const ways = [
+        (dlg: MiniEl) => dlg.querySelectorAll("button").find((b) => b.attrs["aria-label"] === "닫기")!.listeners.click![0]!(),
+        (dlg: MiniEl) => dlg.listeners.click!.forEach((fn) => fn({ target: dlg, clientX: -10, clientY: -10 })),
+      ];
+      for (const [i, leave] of ways.entries()) {
+        await write(inside, `적던 말 ${i}`);
+        leave(inside.dlg!);
+        expect(reader.isOpen).toBe(false);
+        reader.open(agent);
+        await flush();
+        expect(inside.draft()!.notes.map((n) => n.body)).toContain(`적던 말 ${i}`);
+        expect(inside.main.textContent).toContain(`적던 말 ${i}`);
+        expect(inside.ui.count.textContent).toBe(`줄 댓글 ${i + 1}개`);
+      }
+    });
+  });
+
+  test("닫힘 이벤트보다 새 창이 먼저 열려도 적던 댓글이 남는다", async () => {
+    await withReader(async (reader, inside) => {
+      await write(inside, "적던 말");
+      // 브라우저의 close 이벤트는 뒤늦게 온다.
+      const old = inside.dlg!;
+      const late = old.close;
+      old.close = () => {};
+      reader.open(agent);
+      late.call(old);
+      await flush();
+      expect(reader.isOpen).toBe(true);
+      expect(inside.draft()!.notes.map((n) => n.body)).toEqual(["적던 말"]);
+    });
+  });
+
+  test("글이 있으면 첫 Esc 는 칸에서만 나오고, 다음 Esc 는 글을 남기고 닫는다. 빈 칸의 Esc 는 칸을 접는다", async () => {
+    await withReader(async (reader, inside, doc) => {
+      await write(inside, "  ");
+      expect(esc(inside)).toBe(true);
+      expect(inside.pick).toBeUndefined();
+      expect(inside.draft()!.notes).toEqual([]);
+
+      const input = await write(inside, "적던 말");
+      expect(doc.activeElement).toBe(input);
+      expect(esc(inside)).toBe(true);
+      expect(reader.isOpen).toBe(true);
+      expect(doc.activeElement).toBe(inside.main);
+      expect(inside.editRow!.querySelector("textarea")!.value).toBe("적던 말");
+
+      expect(esc(inside)).toBe(false);
+      expect(reader.isOpen).toBe(false);
+      reader.open(agent);
+      await flush();
+      expect(inside.draft()!.notes.map((n) => n.body)).toEqual(["적던 말"]);
+    });
+  });
+
+  test("MR 설명에 적던 댓글도 창을 닫을 때 남는다", async () => {
+    await withReader(async (reader, inside) => {
+      const edit = new MiniEl("div");
+      const input = new MiniEl("textarea");
+      input.value = "설명에 적던 말";
+      edit.append(input);
+      Object.assign(inside.desc, { src: [{ k: "ctx", n: 1, t: "설명 첫 줄" }], mr: "MR !1", pick: { from: 1, to: 1 }, edit });
+      inside.dlg!.close();
+      reader.open(agent);
+      await flush();
+      expect(inside.draft()!.notes).toMatchObject([{ mr: "MR !1", body: "설명에 적던 말" }]);
+    });
+  });
+
+  test("질문을 기다리는 동안 '답하러 가기'를 누르면 적던 것을 남기고 닫은 뒤 그 에이전트로 간다", async () => {
+    await withReader(async (reader, inside) => {
+      const went: Array<[string, boolean]> = [];
+      reader.onAnswer = (a) => went.push([a.id, reader.isOpen]);
+      inside.asked = { reply: undefined, started: true };
+      reader.sync([{ ...agent, status: "blocked" } as AgentView]);
+      const go = inside.bar.querySelector("button")!;
+      expect(go.textContent).toBe("답하러 가기");
+      await write(inside, "적던 말");
+      go.listeners.click![0]!();
+      expect(went).toEqual([["a1", false]]);
+      reader.open(agent);
+      await flush();
+      expect(inside.draft()!.notes.map((n) => n.body)).toEqual(["적던 말"]);
+    });
+  });
+});
