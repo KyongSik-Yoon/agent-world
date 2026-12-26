@@ -357,6 +357,7 @@ export const en: Record<string, string> = {
   "붙인 이미지": "Attached image",
   "파일을 올리는 중입니다. 잠시 뒤에 다시 보내 주세요.": "Still uploading the file. Send again in a moment.",
   "에이전트가 질문에 대한 답을 기다리는 중입니다. 화면의 선택지를 위 키로 먼저 눌러 주세요.": "The agent is waiting for an answer. Pick an option with the keys above first.",
+  "{name}에게 보내지 못했습니다": "Could not send to {name}",
   "에이전트가 받았습니다": "The agent received it",
   "에이전트가 일하기 시작했습니다": "The agent started working",
   "아직 받은 흔적이 없습니다. 터미널 화면에서 입력창에 그대로 남아 있는지 확인해 보세요.": "No sign it was received yet. Check the terminal to see if it is still sitting in the input.",

@@ -711,4 +711,166 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       env.restore();
     }
   });
+
+  /** a1 에게 보낸 지시의 응답을 붙들어 두는 상태 창. release 로 성공·실패를 정한다. */
+  async function setupSending(env: ReturnType<typeof setupDetailEnv>) {
+    const replies: Array<(res: Response) => void> = [];
+    const base = globalThis.fetch;
+    globalThis.fetch = ((input: unknown, init?: RequestInit) =>
+      String(input).startsWith("/api/prompt") ? new Promise<Response>((r) => replies.push(r)) : base(input as string, init)) as unknown as typeof fetch;
+    const { DetailPanel } = await import("./detail.ts");
+    const root = new MiniNode("aside");
+    env.body.append(root);
+    const toasts: Array<{ title: string; text: string; onClick?: () => void }> = [];
+    const acts: unknown[] = [];
+    const panel = new DetailPanel(root as unknown as HTMLElement, {
+      act: (action) => acts.push(action),
+      toast: (title, text, _color, onClick) => toasts.push({ title, text, onClick }),
+    });
+    const internal = panel as unknown as { input: MiniNode; note: MiniNode; sendBtn: MiniNode; sent: Map<string, unknown>; submit: () => Promise<void> };
+    const json = (body: unknown, status: number): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    return {
+      panel,
+      internal,
+      toasts,
+      acts,
+      ok: () => replies.shift()!(json({ ok: true }, 200)),
+      fail: () => replies.shift()!(json({ error: "herdr 가 응답하지 않습니다" }, 502)),
+    };
+  }
+
+  test("보내는 중에 다른 주민으로 옮긴 뒤 실패하면 지금 칸은 그대로 두고, 누르면 그 주민으로 가는 알림을 띄운다", async () => {
+    const env = setupDetailEnv();
+    try {
+      const { panel, internal, toasts, acts, fail } = await setupSending(env);
+      const snap = makeSnapshot();
+      panel.render(snap, "a1");
+      internal.input.value = "a1 에게 보낼 글";
+      const done = internal.submit();
+      panel.render(snap, "a2");
+      internal.input.value = "a2 에 쓰던 글";
+      fail();
+      await done;
+
+      expect(internal.note.hidden).toBe(true);
+      expect(internal.note.textContent).toBe("");
+      expect(internal.input.value).toBe("a2 에 쓰던 글");
+      expect(toasts.length).toBe(1);
+      expect(toasts[0]!.title).toContain("에이전트 1");
+      expect(toasts[0]!.text).toContain("herdr 가 응답하지 않습니다");
+      toasts[0]!.onClick!();
+      expect(acts).toEqual([{ type: "select", id: "a1" }]);
+      // 보내지 못한 글은 그 주민의 초안에 남아 있다.
+      panel.render(snap, "a1");
+      expect(internal.input.value).toBe("a1 에게 보낼 글");
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("같은 주민을 보고 있을 때 실패하면 입력창 아래에 적고 알림은 띄우지 않는다", async () => {
+    const env = setupDetailEnv();
+    try {
+      const { panel, internal, toasts, fail } = await setupSending(env);
+      panel.render(makeSnapshot(), "a1");
+      internal.input.value = "보낼 글";
+      const done = internal.submit();
+      fail();
+      await done;
+      expect(internal.note.hidden).toBe(false);
+      expect(internal.note.textContent).toContain("herdr 가 응답하지 않습니다");
+      expect(internal.note.dataset.tone).toBe("err");
+      expect(internal.input.value).toBe("보낼 글");
+      expect(toasts).toEqual([]);
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("보내는 동안 단추는 '보내는 중…'으로 잠기고 끝나면 돌아온다. 다른 주민의 단추는 잠기지 않는다", async () => {
+    const env = setupDetailEnv();
+    try {
+      const { panel, internal, ok, fail } = await setupSending(env);
+      const snap = makeSnapshot();
+      panel.render(snap, "a1");
+      const label = (): [string, boolean] => [internal.sendBtn.textContent, internal.sendBtn.disabled];
+      expect(label()).toEqual(["보내기", false]);
+      for (const end of [ok, fail]) {
+        internal.input.value = "지시";
+        const done = internal.submit();
+        expect(label()).toEqual(["보내는 중…", true]);
+        panel.render(snap, "a2");
+        expect(label()).toEqual(["보내기", false]);
+        panel.render(snap, "a1");
+        expect(label()).toEqual(["보내는 중…", true]);
+        end();
+        await done;
+        expect(label()).toEqual(["보내기", false]);
+      }
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("다른 주민으로 옮겨도 받은 흔적을 이어서 살핀다: 12초가 지나면 한 번 알리고, 돌아오면 적어 두고, 받으면 지운다", async () => {
+    const env = setupDetailEnv();
+    const realNow = Date.now;
+    try {
+      const { panel, internal, toasts, ok } = await setupSending(env);
+      const make = (lastPrompt: string): WorldSnapshot => {
+        const s = makeSnapshot();
+        Object.assign(s.agents[0]!, { hasLog: true, lastPrompt });
+        return s;
+      };
+      panel.render(make("지시 1"), "a1");
+      internal.input.value = "새 지시";
+      const done = internal.submit();
+      ok();
+      await done;
+      panel.render(make("지시 1"), "a2");
+      expect(internal.sent.has("p1")).toBe(true);
+      expect(toasts).toEqual([]);
+
+      Date.now = () => realNow() + 13_000;
+      panel.render(make("지시 1"), "a2");
+      panel.render(make("지시 1"), "a2");
+      expect(toasts.map((x) => x.title)).toEqual(["에이전트 1"]);
+      expect(toasts[0]!.text).toContain("아직 받은 흔적이 없습니다");
+      expect(internal.note.hidden).toBe(true);
+
+      panel.render(make("지시 1"), "a1");
+      expect(internal.note.textContent).toContain("아직 받은 흔적이 없습니다");
+
+      panel.render(make("지시 1"), "a2");
+      panel.render(make("새 지시"), "a2");
+      expect(toasts.at(-1)).toMatchObject({ title: "에이전트가 받았습니다", text: "에이전트 1" });
+      expect(internal.sent.size).toBe(0);
+    } finally {
+      Date.now = realNow;
+      env.restore();
+    }
+  });
+
+  test("사라진 주민과 오래 보지 않은 주민의 추적은 지운다", async () => {
+    const env = setupDetailEnv();
+    const realNow = Date.now;
+    try {
+      const { panel, internal } = await setupSending(env);
+      const snap = makeSnapshot();
+      Object.assign(snap.agents[0]!, { hasLog: true });
+      panel.render(snap, "a2");
+      panel.trackSent("p1", "줄 댓글", snap.agents[0]);
+      expect(internal.sent.has("p1")).toBe(true);
+      panel.render({ ...snap, agents: [snap.agents[1]!] }, "a2");
+      expect(internal.sent.size).toBe(0);
+
+      panel.trackSent("p1", "줄 댓글", snap.agents[0]);
+      Date.now = () => realNow() + 11 * 60_000;
+      panel.render(snap, "a2", true);
+      expect(internal.sent.size).toBe(0);
+    } finally {
+      Date.now = realNow;
+      env.restore();
+    }
+  });
 });

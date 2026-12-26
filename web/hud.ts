@@ -225,7 +225,7 @@ export class Hud {
   constructor(private readonly callbacks: HudCallbacks) {
     this.panel = new DetailPanel(this.detail, {
       act: (action) => this.callbacks.onAction(action),
-      toast: (title, text, color) => this.toast(title, text, color),
+      toast: (title, text, color, onClick) => this.toast(title, text, color, onClick),
     }, document.getElementById("stage") ?? undefined);
     this.searchSync = bindSearchInput(this.search, this.searchClear, (query, fromEvent) => {
       this.query = query;

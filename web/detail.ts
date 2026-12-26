@@ -63,7 +63,7 @@ export type Action =
 
 export interface DetailCallbacks {
   act(action: Action): void;
-  toast(title: string, text: string, color: string): void;
+  toast(title: string, text: string, color: string, onClick?: () => void): void;
 }
 
 // 글자 키는 raw(키보드로 친 바이트 그대로)로 보낸다. 그냥 text 로 보내면 herdr 가 붙여넣기로 감싸서,
@@ -118,6 +118,18 @@ function logKey(a: Activity, n: number): string {
 
 /** Codex 가 긴 지시를 기록할 때 가운데를 비우고 남기는 표식. */
 const OMITTED = /<truncated omitted_approx_tokens="(\d+)"\s*\/>/g;
+/** 보낸 지시 하나와, 받았는지 견줄 보내기 전의 모습. */
+interface Sent {
+  text: string;
+  at: number;
+  before?: string;
+  beforeCommand?: string;
+  beforeStatus?: string;
+  /** 받은 흔적이 없다고 이미 알렸다 — 다른 주민을 보는 동안의 알림은 한 번만 띄운다. */
+  warned?: boolean;
+}
+/** 보고 있지 않은 주민에게 보낸 지시를 이만큼까지만 살핀다. */
+const SENT_KEEP_MS = 10 * 60_000;
 /** 한 번에 붙일 수 있는 파일 수(서버의 MAX_FILES 와 같다). */
 const MAX_SHOTS = 8;
 /** 서버가 받는 최대 이미지 크기(server/files.ts MAX_IMAGE_BYTES 와 같다). */
@@ -341,7 +353,8 @@ export class DetailPanel {
   private selectedId: string | null = null;
   /** 도크가 지금 붙어 있는 pane 과 방식. */
   private docked: { paneId: string; agent: boolean } | null = null;
-  private sent: { paneId: string; text: string; at: number; confirmed: boolean; before?: string; beforeCommand?: string; beforeStatus?: string } | null = null;
+  /** 보냈지만 아직 받은 흔적을 못 본 지시(paneId 별). 다른 주민을 보는 동안에도 이어서 살피고, 받았으면 지운다. */
+  private readonly sent = new Map<string, Sent>();
   /** 마지막 응답은 읽으려고 여는 것이라 펼쳐 두고, 필요할 때 접는다. 지시와 터미널 미리보기는 접어 둔다. */
   private readonly open = { prompt: false, reply: true, screen: false };
   private readonly sectionOf: { prompt?: TextSectionCache; reply?: TextSectionCache } = {};
@@ -434,7 +447,8 @@ export class DetailPanel {
     },
     { root: this.body },
   );
-  private busy = false;
+  /** 지시를 보내는 중인 pane 들 — 다른 주민에게는 그동안에도 보낼 수 있다. */
+  private readonly sending = new Set<string>();
   /** 멈추기를 보내고 답을 기다리는 pane — 두 번 누른 것은 한 번만 보내고, 그동안 단추를 잠가 둔다. */
   private readonly stopping = new Set<string>();
 
@@ -1251,7 +1265,7 @@ export class DetailPanel {
         (ws !== undefined && prev.ws === ws && prev.houseRefs !== undefined && houseRefs !== undefined && prev.houseRefs.length === houseRefs.length && prev.houseRefs.every((r, i) => r === houseRefs[i])))
     ) {
       this.snapshot = snapshot;
-      if (agent && this.sent && !this.sent.confirmed) this.confirmDelivery(agent);
+      this.confirmDeliveries(snapshot);
       return;
     }
 
@@ -1261,7 +1275,6 @@ export class DetailPanel {
       cancelReplyAwait(this);
       this.open.prompt = this.open.screen = false;
       this.open.reply = true;
-      this.sent = null;
       this.logOpen = null;
       this.logPin = null;
       this.logText.clear();
@@ -1332,6 +1345,7 @@ export class DetailPanel {
       this.skills.setAgent(null);
       this.preview.clear();
       this.syncStage(false);
+      this.confirmDeliveries(snapshot);
       return;
     }
     this.lastRender = {
@@ -1398,7 +1412,7 @@ export class DetailPanel {
     else if (pane && control) this.setDock({ paneId: pane.id, agent: false });
     else this.setDock(null);
     this.skills.setAgent(agent?.paneId && control && supportsSkills(agent.vendor) ? agent.id : null);
-    if (agent) this.confirmDelivery(agent);
+    this.confirmDeliveries(snapshot);
   }
 
   // ── 도크 ───────────────────────────────────────────────────────────────────────────────────
@@ -1424,8 +1438,17 @@ export class DetailPanel {
     const touch = target.agent && touchFirst.matches;
     this.input.placeholder = !target.agent ? t("Enter 실행") : touch ? t("Enter 줄바꿈 · 보내기 단추로 전송") : t("Enter 전송 · Shift+Enter 줄바꿈");
     this.input.enterKeyHint = touch ? "enter" : target.agent ? "send" : "go";
-    this.sendBtn.textContent = target.agent ? t("보내기") : t("실행");
+    this.syncSendBtn();
     this.setInput(this.composeDrafts.get(target.paneId) ?? "", false);
+  }
+
+  /** 보내는 단추는 지금 보는 주민의 것이다 — 그 주민에게 보내는 중일 때만 잠근다. */
+  private syncSendBtn(): void {
+    const target = this.docked;
+    if (!target) return;
+    const sending = this.sending.has(target.paneId);
+    this.sendBtn.disabled = sending;
+    this.sendBtn.textContent = sending ? t("보내는 중…") : target.agent ? t("보내기") : t("실행");
   }
 
   /** 입력창 아래에 남겨 둘 말(고쳐야 할 것). 잘 됐다는 확인은 여기 두지 않고 알림으로 띄운다 — 자리를 계속 차지하지 않게. */
@@ -1554,62 +1577,84 @@ export class DetailPanel {
     const target = this.docked;
     const text = this.input.value;
     const shots = target?.agent ? this.shots : [];
-    if (!target || (!text.trim() && shots.length === 0) || this.busy) return;
+    if (!target || (!text.trim() && shots.length === 0) || this.sending.has(target.paneId)) return;
     if (shots.some((s) => !s.id)) {
       this.setNote(t("파일을 올리는 중입니다. 잠시 뒤에 다시 보내 주세요."), "wait");
       return;
     }
     this.flushComposeDraft();
-    this.busy = true;
-    this.sendBtn.disabled = true;
+    this.sending.add(target.paneId);
+    this.syncSendBtn();
     // 보내는 동안 새 스냅샷이 오면 화면을 다시 그리면서 docked 가 새 객체로 바뀐다. 같은 대상인지는 값으로 견준다 —
     // 객체로 견주면 그때마다 "다른 대상"이 되어, 보낸 글이 입력창에 남는다.
     const still = (): boolean => this.docked?.paneId === target.paneId && this.docked.agent === target.agent;
+    const was = this.snapshot?.agents.find((a) => a.paneId === target.paneId);
+    const pane = this.snapshot?.panes.find((p) => p.id === target.paneId);
     try {
       if (target.agent) {
-        // 보내기 전의 모습을 먼저 잡아 둔다. 서버는 글이 입력창을 떠난 것까지 보고 답하므로, 그 사이에 온 스냅샷에 이미 새 행이
+        // 보내기 전의 모습(was)을 먼저 잡아 둔다. 서버는 글이 입력창을 떠난 것까지 보고 답하므로, 그 사이에 온 스냅샷에 이미 새 행이
         // 실려 있으면 "앞의 것"이 방금 보낸 것이 되어 끝내 받은 줄 모른다.
-        const was = this.snapshot?.agents.find((a) => a.paneId === target.paneId);
         const res = await post<{ convertedFile?: boolean }>("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
-        this.sent = { paneId: target.paneId, text: res.convertedFile ? "" : text, at: Date.now(), confirmed: false, before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status };
-        this.setNote("", "");
-        if (still()) this.clearShots();
+        this.sent.set(target.paneId, { text: res.convertedFile ? "" : text, at: Date.now(), before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status });
+        if (still()) {
+          this.setNote("", "");
+          this.clearShots();
+        }
       } else {
         await sendInput(target.paneId, { text, keys: ["enter"] });
-        this.setNote("", "");
-        this.open.screen = true;
+        if (still()) {
+          this.setNote("", "");
+          this.open.screen = true;
+        }
       }
       // 보내는 사이에 이어서 친 글이 있으면 그것은 남긴다. 전송 중 다른 세션으로 옮겼더라도 보낸 몫은 초안에서 덜어 낸다.
       if (still()) this.setInput(remainingAfterSubmit(this.input.value, text));
       else this.composeDrafts.consumeSent(target.paneId, text);
     } catch (e) {
-      if (e instanceof ApiError && e.code === "agent_blocked") {
-        this.setNote(t("에이전트가 질문에 대한 답을 기다리는 중입니다. 화면의 선택지를 위 키로 먼저 눌러 주세요."), "err");
-        this.open.screen = true;
+      const blocked = e instanceof ApiError && e.code === "agent_blocked";
+      const message = blocked ? t("에이전트가 질문에 대한 답을 기다리는 중입니다. 화면의 선택지를 위 키로 먼저 눌러 주세요.") : (e as Error).message;
+      if (!still()) {
+        // 그새 다른 주민으로 옮겼다. 지금 보는 칸은 건드리지 않고 알림으로 알린다 — 적은 글은 그 주민의 초안에 남아 있다.
+        const id = was?.id ?? target.paneId;
+        const name = was?.title ?? pane?.label ?? pane?.title ?? target.paneId;
+        this.callbacks.toast(t("{name}에게 보내지 못했습니다", { name }), message, "var(--blocked)", () => this.callbacks.act({ type: "select", id }));
       } else {
-        this.setNote((e as Error).message, "err");
-        if (e instanceof ApiError && (e.code === "image_not_attached" || e.code === "prompt_unconfirmed" || e.code === "composer_draft")) this.open.screen = true;
+        this.setNote(message, "err");
+        if (blocked) this.open.screen = true;
+        else if (e instanceof ApiError && (e.code === "image_not_attached" || e.code === "prompt_unconfirmed" || e.code === "composer_draft")) this.open.screen = true;
       }
     } finally {
-      this.busy = false;
-      this.sendBtn.disabled = false;
+      this.sending.delete(target.paneId);
+      this.syncSendBtn();
       if (this.snapshot) this.render(this.snapshot, this.selectedId, true);
     }
   }
 
   /** 외부 창(줄댓글·아티팩트·리뷰 보고)에서 `/api/prompt` 로 보낸 지시도 같은 로그 기반 수신 확인을 탄다. */
   trackSent(paneId: string, text: string, before?: AgentView): void {
-    if (this.docked?.paneId !== paneId) return;
-    this.sent = { paneId, text, at: Date.now(), confirmed: false, before: before?.lastPrompt, beforeCommand: before?.lastCommandAt, beforeStatus: before?.status };
-    this.setNote("", "");
+    this.sent.set(paneId, { text, at: Date.now(), before: before?.lastPrompt, beforeCommand: before?.lastCommandAt, beforeStatus: before?.status });
+    if (this.docked?.paneId === paneId) this.setNote("", "");
     const cur = this.snapshot?.agents.find((a) => a.paneId === paneId);
     if (cur) this.confirmDelivery(cur);
   }
 
+  /** 받은 흔적을 기다리는 지시를 모두 살핀다. 기다리는 것이 없으면 하는 일이 없다. */
+  private confirmDeliveries(snapshot: WorldSnapshot): void {
+    if (this.sent.size === 0) return;
+    for (const [paneId, sent] of this.sent) {
+      const a = snapshot.agents.find((x) => x.paneId === paneId);
+      if (!a || (this.docked?.paneId !== paneId && Date.now() - sent.at > SENT_KEEP_MS)) this.sent.delete(paneId);
+      else this.confirmDelivery(a);
+    }
+  }
+
   /** 보낸 말이 실제로 들어갔는지는 herdr 의 응답이 아니라 로그에 찍힌 사용자 턴으로 확인한다. */
   private confirmDelivery(a: AgentView): void {
-    const sent = this.sent;
-    if (!sent || sent.confirmed || sent.paneId !== a.paneId) return;
+    const paneId = a.paneId;
+    const sent = paneId === undefined ? undefined : this.sent.get(paneId);
+    if (!paneId || !sent) return;
+    // 입력창 아래의 말은 지금 보는 주민의 것이다.
+    const here = this.docked?.paneId === paneId;
     // 이미지를 붙여 보내면 로그의 사용자 턴 앞에 [Image #N] 표시가 붙고, 그 밖의 파일은 경로가 글 뒤에 실린다. 글 없이 파일만
     // 보냈으면 턴이 바뀐 것으로 안다.
     const bare = (v: string): string => norm(v.replace(/^(\[Image #\d+\]\s*)+/, ""));
@@ -1628,17 +1673,20 @@ export class DetailPanel {
     // 글이 입력창을 떠난 것은 서버가 이미 보고 답했다. 일하던 중에 보낸 명령은 줄에 선 것(queued)으로 안다.
     const started = /^[/!]/.test(typed) && a.status === "working" && sent.beforeStatus !== undefined && sent.beforeStatus !== "working";
     if (queued || command || started || (logged !== undefined && (want ? logged.startsWith(want) : a.lastPrompt !== sent.before))) {
-      sent.confirmed = true;
-      this.setNote("", "");
+      this.sent.delete(paneId);
+      if (here) this.setNote("", "");
       this.callbacks.toast(t("에이전트가 받았습니다"), a.title, "var(--done)");
       buzzConfirm();
     } else if (!a.hasLog && a.status === "working") {
-      sent.confirmed = true;
-      this.setNote("", "");
+      this.sent.delete(paneId);
+      if (here) this.setNote("", "");
       this.callbacks.toast(t("에이전트가 일하기 시작했습니다"), a.title, "var(--done)");
       buzzConfirm();
     } else if (Date.now() - sent.at > 12_000) {
-      this.setNote(t("아직 받은 흔적이 없습니다. 터미널 화면에서 입력창에 그대로 남아 있는지 확인해 보세요."), "err");
+      const message = t("아직 받은 흔적이 없습니다. 터미널 화면에서 입력창에 그대로 남아 있는지 확인해 보세요.");
+      if (here) this.setNote(message, "err");
+      else if (!sent.warned) this.callbacks.toast(a.title, message, "var(--blocked)", () => this.callbacks.act({ type: "select", id: a.id }));
+      sent.warned = true;
     }
   }
 
