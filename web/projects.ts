@@ -113,6 +113,69 @@ export function projectAttentionCount(project: ProjectSummary, agents: readonly 
   return count;
 }
 
+export type ReportState = "off" | "no-lead" | "offline" | "blocked" | "on" | "quiet";
+
+/**
+ * 자동 보고가 지금 실제로 도는지. 조건은 서버의 ProjectReporter.flush(보고)와 suppressedWorkerDone(완료 알림 억제)에 맞춘다 —
+ * 설정이 켜져 있어도 반장이 없거나, 꺼져 있거나, 답을 기다리면 보고도 억제도 멈춘다.
+ */
+export function reportState(project: ProjectSummary, coord: AgentView | undefined): ReportState {
+  if (!project.autoReport) return "off";
+  if (!project.coordinatorPaneId) return "no-lead";
+  if (!coord?.paneId) return "offline";
+  if (coord.status === "blocked") return "blocked";
+  return project.quietWorkerPush !== false ? "quiet" : "on";
+}
+
+function reportLabel(state: ReportState): string {
+  switch (state) {
+    case "off":
+      return t("자동 보고 꺼짐");
+    case "no-lead":
+      return t("자동 보고 대기 (반장 없음)");
+    case "offline":
+      return t("자동 보고 대기 (반장 오프라인)");
+    case "blocked":
+      return t("자동 보고 대기 (반장 확인 대기)");
+    case "on":
+      return t("자동 보고 활성");
+    case "quiet":
+      return t("자동 보고·알림 억제 활성");
+  }
+}
+
+/** 자동 보고와 그에 딸린 알림 억제 체크. 자동 보고를 끄면 억제는 고른 값을 둔 채 잠근다. */
+function reportChecks(auto: boolean, quiet: boolean, control: boolean): { autoCheck: HTMLInputElement; quietCheck: HTMLInputElement; rows: HTMLElement[] } {
+  const autoCheck = h("input", { type: "checkbox" });
+  autoCheck.checked = auto;
+  autoCheck.disabled = !control;
+  const quietCheck = h("input", { type: "checkbox" });
+  quietCheck.checked = quiet;
+  const sync = () => {
+    quietCheck.disabled = !control || !autoCheck.checked;
+  };
+  autoCheck.addEventListener("change", sync);
+  sync();
+  return {
+    autoCheck,
+    quietCheck,
+    rows: [
+      h("label", { class: "check" }, autoCheck, h("span", {}, t("주민이 완료되거나 확인 필요로 바뀌면 반장에게 자동 보고"))),
+      h(
+        "label",
+        { class: "check sub proj-quiet" },
+        quietCheck,
+        h(
+          "span",
+          {},
+          t("반장이 온라인이면 마을 주민의 일반 완료 푸시 알림 억제 (폰·워치 배터리 절약)"),
+          h("small", {}, t("자동 보고가 켜져 있어야 동작합니다.")),
+        ),
+      ),
+    ],
+  };
+}
+
 /**
  * 부모의 자식 목록을 desired 순서에 맞춘다.
  * 이미 들어 있는 노드는 제거·재삽입하지 않아 입력창 초점·커서·펼친 응답 스크롤 위치를 유지한다.
@@ -273,6 +336,9 @@ export class ProjectsModal {
   private composePaneId: string | undefined;
   private composeInput: HTMLTextAreaElement | undefined;
   private composeSendBtn: HTMLButtonElement | undefined;
+  private composeSending = false;
+  /** 반장이 답을 기다리는 동안 글 칸 위에 두는 안내. */
+  private composeHoldEl: HTMLElement | undefined;
   private coordReplyExpanded = false;
   private pendingFiles: PendingAttachment[] = [];
   private activeCombos: DirCombo[] = [];
@@ -320,6 +386,7 @@ export class ProjectsModal {
     this.workerOrder = [];
     this.composeInput = undefined;
     this.composeSendBtn = undefined;
+    this.composeHoldEl = undefined;
     this.composePaneId = undefined;
   }
 
@@ -688,10 +755,7 @@ export class ProjectsModal {
   private buildCreateView(snap: WorldSnapshot | undefined): HTMLElement {
     const nameInput = h("input", { type: "text", required: "", maxlength: "80", placeholder: t("예: 결제 API + 어드민 개편") });
     const descInput = h("input", { type: "text", maxlength: "300", placeholder: t("마을 목표나 범위 한 줄 요약 (선택)") });
-    const autoCheck = h("input", { type: "checkbox" });
-    autoCheck.checked = true;
-    const quietCheck = h("input", { type: "checkbox" });
-    quietCheck.checked = true;
+    const { autoCheck, quietCheck, rows: reportRows } = reportChecks(true, true, true);
     const insInput = h("textarea", {
       rows: "5",
       maxlength: String(INSTRUCTIONS_MAX),
@@ -817,8 +881,7 @@ export class ProjectsModal {
         repoCombo.list,
         chipBox,
       ),
-      h("label", { class: "check" }, autoCheck, h("span", {}, t("주민이 완료되거나 확인 필요로 바뀌면 반장에게 자동 보고"))),
-      h("label", { class: "check" }, quietCheck, h("span", {}, t("반장이 온라인이면 마을 주민의 일반 완료 푸시 알림 억제 (폰·워치 배터리 절약)"))),
+      ...reportRows,
       h(
         "details",
         { class: "proj-more" },
@@ -881,24 +944,25 @@ export class ProjectsModal {
     const reposSig = project.repos.map((r) => `${r.path}\0${r.label ?? ""}`).join("\x01");
     const coord = project.coordinatorPaneId ? byId.get(project.coordinatorPaneId) : undefined;
 
-    this.updateMetaSlot(project, reposSig);
+    this.updateMetaSlot(project, coord, reposSig);
     this.updateSubForm(project, coord, snap, control, reposSig);
     this.updateCoordSlot(project, coord, snap, control);
     this.updateWorkersSlot(project, byId, snap, control);
   }
 
-  private updateMetaSlot(project: ProjectSummary, reposSig: string): void {
+  private updateMetaSlot(project: ProjectSummary, coord: AgentView | undefined, reposSig: string): void {
     const slot = this.metaSlot;
     if (!slot) return;
-    const metaSig = `${project.id}\0${project.description ?? ""}\0${reposSig}\0${project.autoReport ? 1 : 0}`;
+    const report = reportState(project, coord);
+    const metaSig = `${project.id}\0${project.description ?? ""}\0${reposSig}\0${report}`;
     if (metaSig === this.metaSig) return;
     this.metaSig = metaSig;
 
     const repoChips = project.repos.map((r) => h("span", { class: "proj-repo-badge", title: r.path }, repoDisplay(r)));
     const autoBadge = h(
       "span",
-      { class: `proj-flag ${project.autoReport ? "on" : ""}` },
-      project.autoReport ? t("자동 보고 켜짐") : t("자동 보고 꺼짐"),
+      { class: `proj-flag ${report === "off" ? "" : report === "on" || report === "quiet" ? "on" : "wait"}` },
+      reportLabel(report),
     );
     const children: HTMLElement[] = [];
     if (project.description) children.push(h("p", { class: "proj-desc" }, project.description));
@@ -1178,7 +1242,8 @@ export class ProjectsModal {
               ? curSnap?.agents.find((a) => a.id === curProject.coordinatorPaneId)
               : undefined;
             const targetPaneId = curCoord?.paneId ?? curProject?.coordinatorPaneId;
-            if ((!text && this.pendingFiles.length === 0) || !targetPaneId || sendBtn.disabled) return;
+            if ((!text && this.pendingFiles.length === 0) || !targetPaneId || this.composeSending || curCoord?.status === "blocked") return;
+            this.composeSending = true;
             sendBtn.disabled = true;
             try {
               const uploadedIds: string[] = [];
@@ -1197,7 +1262,8 @@ export class ProjectsModal {
             } catch (e) {
               this.deps.toast(t("지시를 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
             } finally {
-              sendBtn.disabled = false;
+              this.composeSending = false;
+              this.refreshOverview();
             }
           };
           sendBtn.addEventListener("click", () => void doSend());
@@ -1228,6 +1294,11 @@ export class ProjectsModal {
           this.composeSendBtn = sendBtn;
           this.coordComposeEl = h("div", { class: "proj-compose" }, fileInput, attachBtn, input, sendBtn);
         }
+        // 답을 기다리는 반장에게 보낸 지시는 서버가 거절한다. 적기는 두고 보내기만 미리 막는다.
+        const held = coord.status === "blocked";
+        if (this.composeSendBtn) this.composeSendBtn.disabled = held || this.composeSending;
+        if (!held) this.composeHoldEl = undefined;
+        else this.composeHoldEl ??= h("p", { class: "proj-hint", role: "status" }, t("반장이 답을 기다리는 동안에는 지시를 보낼 수 없습니다. 위의 '질문·권한 답하기'로 먼저 답해 주세요. 적던 글은 그대로 남습니다."));
       } else {
         this.coordFilesSig = "";
         this.coordFilesEl = undefined;
@@ -1236,12 +1307,14 @@ export class ProjectsModal {
         this.composePaneId = undefined;
         this.composeInput = undefined;
         this.composeSendBtn = undefined;
+        this.composeHoldEl = undefined;
       }
 
       const coordChildren: HTMLElement[] = [this.coordHeadEl];
       if (this.coordAlertEl) coordChildren.push(this.coordAlertEl);
       if (this.coordInfoEl) coordChildren.push(this.coordInfoEl);
       if (this.coordFilesEl) coordChildren.push(this.coordFilesEl);
+      if (this.composeHoldEl) coordChildren.push(this.composeHoldEl);
       if (this.coordComposeEl) coordChildren.push(this.coordComposeEl);
       syncChildren(slot, coordChildren);
       return;
@@ -1257,6 +1330,7 @@ export class ProjectsModal {
     this.composePaneId = undefined;
     this.composeInput = undefined;
     this.composeSendBtn = undefined;
+    this.composeHoldEl = undefined;
 
     const candidates = control ? snap.agents.filter((a) => Boolean(a.paneId)) : [];
     const offlineSig = `offline\0${project.id}\0${project.coordinatorPaneId ?? ""}`;
@@ -2028,12 +2102,7 @@ export class ProjectsModal {
     const descInput = h("input", { type: "text", maxlength: "300" });
     descInput.value = project.description ?? "";
     descInput.disabled = !control;
-    const autoCheck = h("input", { type: "checkbox" });
-    autoCheck.checked = project.autoReport;
-    autoCheck.disabled = !control;
-    const quietCheck = h("input", { type: "checkbox" });
-    quietCheck.checked = project.quietWorkerPush !== false;
-    quietCheck.disabled = !control;
+    const { autoCheck, quietCheck, rows: reportRows } = reportChecks(project.autoReport, project.quietWorkerPush !== false, control);
 
     const repos: Array<{ path: string; label: string; defaultBase: string }> = project.repos.map((r) => ({
       path: r.path,
@@ -2193,8 +2262,7 @@ export class ProjectsModal {
       { class: "proj-form" },
       h("label", { class: "field" }, h("span", {}, t("마을 이름")), nameInput),
       h("label", { class: "field" }, h("span", {}, t("설명")), descInput),
-      h("label", { class: "check" }, autoCheck, h("span", {}, t("주민이 완료되거나 확인 필요로 바뀌면 반장에게 자동 보고"))),
-      h("label", { class: "check" }, quietCheck, h("span", {}, t("반장이 온라인이면 마을 주민의 일반 완료 푸시 알림 억제 (폰·워치 배터리 절약)"))),
+      ...reportRows,
       h(
         "div",
         { class: "field" },

@@ -8137,6 +8137,21 @@ dialog.dlg.plan-dlg.proj-dlg {
   color: var(--done);
 }
 
+.proj-flag.wait {
+  background: color-mix(in srgb, var(--blocked) 14%, transparent);
+  color: var(--blocked);
+}
+
+.proj-quiet small {
+  display: block;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.proj-quiet:has(input:disabled) {
+  color: var(--ink-3);
+}
+
 .proj-card {
   display: flex;
   flex-direction: column;

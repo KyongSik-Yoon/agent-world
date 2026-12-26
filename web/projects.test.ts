@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
 import { FullStreamTracker } from "../server/watch-stream.ts";
-import { projectAttentionCount } from "./projects.ts";
+import { projectAttentionCount, reportState } from "./projects.ts";
 
 function makeAgent(id: string, status: AgentView["status"]): AgentView {
   return {
@@ -47,6 +47,20 @@ describe("projectAttentionCount", () => {
       makeAgent("outsider", "blocked"),
     ];
     expect(projectAttentionCount(project, agents)).toBe(2);
+  });
+});
+
+describe("reportState", () => {
+  const base: ProjectSummary = { id: "p", name: "p", repos: [], coordinatorPaneId: "c", members: [], autoReport: true, createdAt: 1, updatedAt: 1 };
+  test("설정과 반장의 지금 상태를 함께 본다", () => {
+    const idle = makeAgent("c", "idle");
+    expect(reportState({ ...base, autoReport: false, quietWorkerPush: true }, idle)).toBe("off");
+    expect(reportState({ ...base, coordinatorPaneId: undefined }, undefined)).toBe("no-lead");
+    expect(reportState(base, undefined)).toBe("offline");
+    expect(reportState(base, { ...idle, paneId: undefined })).toBe("offline");
+    expect(reportState(base, makeAgent("c", "blocked"))).toBe("blocked");
+    expect(reportState({ ...base, quietWorkerPush: false }, idle)).toBe("on");
+    expect(reportState(base, makeAgent("c", "working"))).toBe("quiet");
   });
 });
 
@@ -1179,4 +1193,72 @@ describe("경로 콤보", () => {
       }
     });
   }
+});
+
+describe("자동 보고 UI 와 반장 확인 대기", () => {
+  for (const where of ["새 마을", "설정"] as const) {
+    test(`${where}: 자동 보고를 끄면 알림 억제를 값은 둔 채 잠그고, 다시 켜면 푼다`, async () => {
+      const env = setupProjectsDomEnv();
+      try {
+        const { modal, dlg } = await openModal(env, makeRichSnapshot());
+        if (where === "설정") dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "설정")!.click();
+        else dlg.querySelector(".proj-new-btn")!.click();
+        const quietRow = dlg.querySelector(".proj-quiet")!;
+        const quiet = quietRow.querySelector("input")!;
+        const auto = dlg.querySelectorAll(".check").find((c) => c.textContent.includes("반장에게 자동 보고"))!.querySelector("input")!;
+        expect(quietRow.textContent).toContain("자동 보고가 켜져 있어야 동작합니다.");
+        expect([auto.checked, quiet.checked, quiet.disabled]).toEqual([true, true, false]);
+        auto.checked = false;
+        auto.dispatch("change");
+        expect([quiet.checked, quiet.disabled]).toEqual([true, true]);
+        auto.checked = true;
+        auto.dispatch("change");
+        expect([quiet.checked, quiet.disabled]).toEqual([true, false]);
+        modal.close();
+      } finally {
+        env.restore();
+      }
+    });
+  }
+
+  test("반장이 막히면 배지·안내가 바뀌고 보내기가 잠기며, 글 칸과 적던 글은 그대로다가 풀리면 보낼 수 있다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const { modal, dlg, push } = await openModal(env, makeRichSnapshot({ coordStatus: "idle" }));
+      const flag = () => dlg.querySelector(".proj-flag")!.textContent;
+      const coordText = () => dlg.querySelector(".proj-coord")!.textContent;
+      const input = dlg.querySelector(".proj-compose-in")!;
+      const send = dlg.querySelector(".proj-compose")!.querySelectorAll("button").at(-1)!;
+      const prompts = () => env.fetchUrls.filter((u) => u === "/api/prompt").length;
+      input.value = "적던 지시";
+      expect(flag()).toBe("자동 보고·알림 억제 활성");
+      expect(send.disabled).toBe(false);
+
+      push(makeRichSnapshot({ coordStatus: "blocked" }));
+      expect(flag()).toBe("자동 보고 대기 (반장 확인 대기)");
+      expect(coordText()).toContain("지시를 보낼 수 없습니다");
+      expect(dlg.querySelectorAll("button").some((b) => b.textContent === "질문·권한 답하기")).toBe(true);
+      expect(send.disabled).toBe(true);
+      input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+      await settle();
+      expect(prompts()).toBe(0);
+      expect(dlg.querySelector(".proj-compose-in")).toBe(input);
+      expect(input.value).toBe("적던 지시");
+
+      push(makeRichSnapshot({ coordStatus: "idle" }));
+      expect(coordText()).not.toContain("지시를 보낼 수 없습니다");
+      expect(send.disabled).toBe(false);
+      send.click();
+      await settle();
+      expect(prompts()).toBe(1);
+      expect([input.value, send.disabled]).toEqual(["", false]);
+
+      const gone = makeRichSnapshot();
+      push({ ...gone, agents: gone.agents.filter((a) => a.id !== "coord") });
+      expect(flag()).toBe("자동 보고 대기 (반장 오프라인)");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
 });
