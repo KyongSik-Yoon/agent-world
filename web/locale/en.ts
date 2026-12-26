@@ -279,10 +279,14 @@ export const en: Record<string, string> = {
 
   // ── 목록 ──
   "조건에 맞는 에이전트가 없습니다.": "No agents match.",
+  "{n}/{total}명 보는 중": "Showing {n} of {total}",
+  "모두 풀기": "Clear all",
+  "필터 모두 풀기": "Clear all filters",
+  "필터가 켜져 있습니다": "Filters are on",
   "herdr 에 붙지 못했습니다.": "Could not connect to herdr.",
   "최근 30분 안에 움직인 에이전트 세션도 없습니다. herdr 를 띄우면 여기에 나타납니다.": "No agent sessions have been active in the last 30 minutes either. Start herdr and they will show up here.",
   "아직 에이전트가 없습니다.": "No agents yet.",
-  "위의 집 짓기 (B) 에서 폴더를 열고 에이전트를 들여 보세요.": "Use New house (B) above to open a folder and add an agent.",
+  "집 짓기 (B) 로 폴더를 열고 에이전트를 들여 보세요.": "Use New house (B) to open a folder and add an agent.",
   "herdr 에서 띄운 에이전트도 여기에 나타납니다.": "Agents started in herdr show up here too.",
   "herdr 에서 에이전트를 띄우면 여기에 나타납니다.": "Agents started in herdr show up here.",
   "되돌리기": "Undo",

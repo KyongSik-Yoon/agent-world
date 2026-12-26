@@ -6,7 +6,7 @@ import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
 import { STATUS_VAR, h } from "./dom.ts";
 import { STATUS_LABEL, STATUS_ORDER, bubbleText, needsAttention, statusAge } from "./format.ts";
 import { lang, t } from "./i18n.ts";
-import { bindSearchInput } from "./search.ts";
+import { bindSearchInput, bindSearchKeys } from "./search.ts";
 import { UsageChip } from "./usage.ts";
 
 function matches(a: AgentView, tokens: readonly string[]): boolean {
@@ -185,6 +185,8 @@ export interface HudCallbacks {
   onHover(id: string | null): void;
   onFilter(pass: ((a: AgentView) => boolean) | null): void;
   onAction(action: Action): void;
+  /** 빈 목록의 집 짓기 단추. */
+  onBuild?(): void;
   onOpenProject?(projectId: string): void;
 }
 
@@ -208,6 +210,8 @@ export class Hud {
   private readonly groupHeads = new Map<AgentStatus, { el: HTMLDivElement; label: Text }>();
   private readonly chips = document.getElementById("chips")!;
   private readonly projectBar = document.getElementById("project-bar");
+  private readonly filterBar = document.getElementById("filter-bar")!;
+  private readonly filterCount = document.createTextNode("");
   private readonly list = document.getElementById("roster-list")!;
   private readonly detail = document.getElementById("detail")!;
   private readonly conn = document.getElementById("conn")!;
@@ -233,6 +237,16 @@ export class Hud {
       this.applyFilter();
       if (fromEvent && this.snapshot) this.renderRoster();
     });
+    bindSearchKeys(this.search, {
+      first: () => this.pickRow(this.rosterOrder[0]),
+      step: (dir) => this.pickRow(this.rosterStep(dir)),
+      clear: () => {
+        this.search.value = "";
+        this.searchSync.sync(true);
+      },
+    });
+    this.filterBar.append(h("span", {}, this.filterCount), h("b", {}, t("모두 풀기")));
+    this.filterBar.addEventListener("click", () => this.clearFilters());
     // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
     setInterval(() => this.refreshAges(), 15_000);
     document.addEventListener("visibilitychange", () => {
@@ -356,6 +370,13 @@ export class Hud {
     this.search.select();
   }
 
+  private pickRow(id: string | undefined): boolean {
+    if (id === undefined) return false;
+    this.callbacks.onSelect(id);
+    this.revealRow(id);
+    return true;
+  }
+
   private matchesCached(a: AgentView): boolean {
     if (this.queryTokens.length === 0) return true;
     const hit = this.matchCache.get(a);
@@ -392,7 +413,36 @@ export class Hud {
   }
 
   private applyFilter(): void {
-    this.callbacks.onFilter(this.statusFilter || this.projectFilter || this.query ? (a) => this.pass(a) : null);
+    this.callbacks.onFilter(this.filtering ? (a) => this.pass(a) : null);
+  }
+
+  private get filtering(): boolean {
+    return this.statusFilter !== null || this.projectFilter !== null || this.query !== "";
+  }
+
+  /** 상태·마을·검색 거르기를 한 번에 푼다. */
+  clearFilters(): void {
+    this.statusFilter = null;
+    this.projectFilter = null;
+    this.syncProjectFilterIds();
+    this.search.value = "";
+    // 검색어가 있었으면 sync 가 장면까지 알린다.
+    if (!this.searchSync.sync(false)) this.applyFilter();
+    if (this.snapshot) this.render();
+  }
+
+  /** 거르기가 켜져 있음을 알리는 표시들: 목록 위의 줄, 목록을 여는 단추의 점(style.css 의 data-filtered). */
+  private renderFilterMark(shown: number, total: number): void {
+    const on = this.filtering;
+    if (this.filterBar.hidden === on) {
+      this.filterBar.hidden = !on;
+      document.body.toggleAttribute("data-filtered", on);
+      if (on) this.chips.setAttribute("aria-description", t("필터가 켜져 있습니다"));
+      else this.chips.removeAttribute("aria-description");
+    }
+    if (!on) return;
+    const text = t("{n}/{total}명 보는 중", { n: shown, total });
+    if (this.filterCount.data !== text) this.filterCount.data = text;
   }
 
   /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
@@ -615,6 +665,7 @@ export class Hud {
     }
     this.rosterShown = shown;
     this.rosterOrder = [...shown];
+    this.renderFilterMark(shown.size, all.length);
     // 스냅샷에서 실제로 사라진 에이전트만 폐기하고, 상태·검색 필터로 일시 숨겨진 행은 유지해 토글 시 타일 재생성을 막는다.
     const alive = new Set(all.map((a) => a.id));
     for (const [id, entry] of this.rows) {
@@ -634,10 +685,18 @@ export class Hud {
           : !snap.herdr
             ? [t("herdr 에 붙지 못했습니다."), t("최근 30분 안에 움직인 에이전트 세션도 없습니다. herdr 를 띄우면 여기에 나타납니다."), ...(snap.herdrError ? [snap.herdrError[lang]] : [])]
             : snap.control
-              ? [t("아직 에이전트가 없습니다."), t("위의 집 짓기 (B) 에서 폴더를 열고 에이전트를 들여 보세요."), t("herdr 에서 띄운 에이전트도 여기에 나타납니다.")]
+              ? [t("아직 에이전트가 없습니다."), t("집 짓기 (B) 로 폴더를 열고 에이전트를 들여 보세요."), t("herdr 에서 띄운 에이전트도 여기에 나타납니다.")]
               : [t("아직 에이전트가 없습니다."), t("herdr 에서 에이전트를 띄우면 여기에 나타납니다.")];
       const why = paragraphs.join("\n\n");
-      children.push(h("div", { class: "empty" }, why));
+      let cta: HTMLButtonElement | null = null;
+      if (all.length > 0) {
+        cta = h("button", { class: "btn", type: "button" }, t("필터 모두 풀기"));
+        cta.addEventListener("click", () => this.clearFilters());
+      } else if (snap.herdr && snap.control) {
+        cta = h("button", { class: "btn primary", type: "button" }, t("집 짓기"));
+        cta.addEventListener("click", () => this.callbacks.onBuild?.());
+      }
+      children.push(h("div", { class: "empty" }, why, cta));
     }
     // 순서가 그대로면 DOM 을 건드리지 않는다 — 누르려던 행이 발밑에서 바뀌지 않게.
     const cur = this.list.childNodes;

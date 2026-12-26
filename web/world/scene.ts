@@ -9,6 +9,7 @@ import { Actor, PICK_LAYER } from "./actor.ts";
 import { Environment, type Theme } from "./environment.ts";
 import { labels, type Size } from "./labels.ts";
 import { buildLayout, groupLots, lotsKey, shellSpot, type Layout, type Plot } from "./layout.ts";
+import { isTap, nearestHit, pressStart, TOUCH_SNAP_PX, type Press } from "./pick.ts";
 
 export interface SceneCallbacks {
   onSelect(id: string | null): void;
@@ -161,7 +162,7 @@ export class WorldScene {
   private flight: { target: THREE.Vector3; distance: number; position?: THREE.Vector3; at: number } | null = null;
   /** 무언가를 고르기 직전의 시점 — 고르기를 풀면 여기로 돌아간다. */
   private home: { target: THREE.Vector3; position: THREE.Vector3 } | null = null;
-  private downAt: { x: number; y: number } | null = null;
+  private downAt: Press | null = null;
   private lastFrameAt = 0;
   /** 쉬는 동안 다음 프레임을 그리려는 때. 0 이면 시각표가 없다(조작 중이거나 방금 깨어났다). */
   private dueAt = 0;
@@ -265,7 +266,7 @@ export class WorldScene {
     );
     el.addEventListener("pointermove", (e) => this.onPointerMove(e));
     el.addEventListener("pointerdown", (e) => {
-      this.downAt = { x: e.clientX, y: e.clientY };
+      this.downAt = pressStart(e);
       if (e.pointerType !== "touch") {
         this.hasPendingHover = false;
         this.setHover(this.pickAt(e.clientX, e.clientY));
@@ -871,6 +872,13 @@ export class WorldScene {
     return (this.pickHits[0]?.object.userData.actorId as string | undefined) ?? null;
   }
 
+  /** 손가락이 빗나갔을 때: 닿은 자리 가까이에 있는 캐릭터. */
+  private snapAt(clientX: number, clientY: number): string | null {
+    const rect = this.getCanvasRect();
+    const hit = nearestHit(this.hitList, this.camera, rect.width, rect.height, clientX - rect.left, clientY - rect.top, TOUCH_SNAP_PX);
+    return (hit?.userData.actorId as string | undefined) ?? null;
+  }
+
   private onPointerMove(e: PointerEvent): void {
     if (e.buttons !== 0 || e.pointerType === "touch") {
       this.hasPendingHover = false;
@@ -885,9 +893,9 @@ export class WorldScene {
     const down = this.downAt;
     this.downAt = null;
     // 끌어서 카메라를 돌린 것은 클릭이 아니다.
-    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5 || e.button !== 0) return;
+    if (!isTap(down, e)) return;
     this.hasPendingHover = false;
-    this.callbacks.onSelect(this.pickAt(e.clientX, e.clientY));
+    this.callbacks.onSelect(this.pickAt(e.clientX, e.clientY) ?? (e.pointerType === "touch" ? this.snapAt(e.clientX, e.clientY) : null));
   }
 
   /** 예약된 타이머·rAF 를 즉시 취소하고 루프를 멈춰 둔다. */

@@ -72,6 +72,7 @@ const hud = new Hud({
   },
   onFilter: (pass) => scene.setFilter(pass),
   onAction: (action) => act(action),
+  onBuild: () => builder.newHouse(),
   onOpenProject: (projectId) => projectsModal.open(projectId),
 });
 

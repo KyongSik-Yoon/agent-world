@@ -141,6 +141,10 @@ class HudMiniNode {
   getAttribute(k: string): string | null {
     return k in this.attrs ? this.attrs[k]! : null;
   }
+  removeAttribute(k: string): void {
+    delete this.attrs[k];
+  }
+  scrollIntoView(): void {}
   toggleAttribute(k: string, force?: boolean): boolean {
     const on = force ?? !(k in this.attrs);
     if (on) this.attrs[k] = "";
@@ -241,81 +245,111 @@ function makeHudAgent(id: string, status: AgentView["status"] = "idle", activity
   };
 }
 
+/** 가짜 화면을 깔고 Hud 를 다루는 body 를 돌린 뒤 되돌린다. */
+async function withHudDom(body: (byId: Map<string, HudMiniNode>, page: HudMiniNode) => Promise<void>): Promise<void> {
+  jest.useFakeTimers();
+  const g = globalThis as Record<string, unknown>;
+  const prev = {
+    document: g.document,
+    window: g.window,
+    localStorage: g.localStorage,
+    matchMedia: g.matchMedia,
+    ResizeObserver: g.ResizeObserver,
+    IntersectionObserver: g.IntersectionObserver,
+    HTMLElement: g.HTMLElement,
+    HTMLDivElement: g.HTMLDivElement,
+    location: g.location,
+    getComputedStyle: g.getComputedStyle,
+    addEventListener: g.addEventListener,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+  };
+
+  const byId = new Map<string, HudMiniNode>();
+  for (const id of [
+    "chips",
+    "project-bar",
+    "filter-bar",
+    "roster-list",
+    "detail",
+    "conn",
+    "next-count",
+    "btn-next",
+    "btn-usage",
+    "search",
+    "search-clear",
+    "toasts",
+    "topbar",
+    "roster",
+  ]) {
+    byId.set(id, new HudMiniNode(id === "search" ? "input" : "div"));
+  }
+  byId.get("filter-bar")!.hidden = true;
+  const page = new HudMiniNode("body");
+
+  g.HTMLElement = HudMiniNode;
+  g.HTMLDivElement = HudMiniNode;
+  g.document = {
+    documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
+    body: page,
+    hidden: false,
+    title: "",
+    activeElement: null,
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: (tag: string) => new HudMiniNode(tag),
+    createElementNS: (_ns: string, tag: string) => new HudMiniNode(tag),
+    createDocumentFragment: () => new HudMiniNode("#fragment"),
+    createTextNode: (text: string) => ({
+      data: text,
+      get textContent() {
+        return this.data;
+      },
+    }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    querySelector: () => null,
+  };
+  g.window = { innerWidth: 1200, innerHeight: 800, getSelection: () => null, addEventListener: () => {} };
+  g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  g.matchMedia = () => ({ matches: false, addEventListener: () => {} });
+  g.ResizeObserver = class {
+    observe(): void {}
+    disconnect(): void {}
+  };
+  g.IntersectionObserver = class {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  };
+  g.location = { hash: "", pathname: "/", search: "" };
+  g.getComputedStyle = () => ({ fontSize: "12px", paddingTop: "10px", paddingBottom: "10px", lineHeight: "20px" });
+  g.addEventListener = () => {};
+  g.requestAnimationFrame = () => 1;
+  g.cancelAnimationFrame = () => {};
+
+  try {
+    await body(byId, page);
+  } finally {
+    jest.useRealTimers();
+    g.document = prev.document;
+    g.window = prev.window;
+    g.localStorage = prev.localStorage;
+    g.matchMedia = prev.matchMedia;
+    g.ResizeObserver = prev.ResizeObserver;
+    g.IntersectionObserver = prev.IntersectionObserver;
+    g.HTMLElement = prev.HTMLElement;
+    g.HTMLDivElement = prev.HTMLDivElement;
+    g.location = prev.location;
+    g.getComputedStyle = prev.getComputedStyle;
+    g.addEventListener = prev.addEventListener;
+    g.requestAnimationFrame = prev.requestAnimationFrame;
+    g.cancelAnimationFrame = prev.cancelAnimationFrame;
+  }
+}
+
 describe("Hud 프로젝트 필터 · 프로젝트 바 캐시 동치성 (항목 5)", () => {
-  test("동일 projects 참조 틱에서 coordinatorIds·projectBar 를 재할당하지 않고 O(1) 프로젝트 필터 동치성을 유지한다", async () => {
-    jest.useFakeTimers();
-    const g = globalThis as Record<string, unknown>;
-    const prev = {
-      document: g.document,
-      window: g.window,
-      localStorage: g.localStorage,
-      matchMedia: g.matchMedia,
-      ResizeObserver: g.ResizeObserver,
-      IntersectionObserver: g.IntersectionObserver,
-      HTMLElement: g.HTMLElement,
-      HTMLDivElement: g.HTMLDivElement,
-      location: g.location,
-      getComputedStyle: g.getComputedStyle,
-      addEventListener: g.addEventListener,
-      requestAnimationFrame: g.requestAnimationFrame,
-      cancelAnimationFrame: g.cancelAnimationFrame,
-    };
-
-    const byId = new Map<string, HudMiniNode>();
-    for (const id of [
-      "chips",
-      "project-bar",
-      "roster-list",
-      "detail",
-      "conn",
-      "next-count",
-      "btn-next",
-      "btn-usage",
-      "search",
-      "search-clear",
-      "toasts",
-      "topbar",
-      "roster",
-    ]) {
-      byId.set(id, new HudMiniNode(id === "search" ? "input" : "div"));
-    }
-
-    g.HTMLElement = HudMiniNode;
-    g.HTMLDivElement = HudMiniNode;
-    g.document = {
-      documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
-      body: new HudMiniNode("body"),
-      hidden: false,
-      title: "",
-      activeElement: null,
-      getElementById: (id: string) => byId.get(id) ?? null,
-      createElement: (tag: string) => new HudMiniNode(tag),
-      createElementNS: (_ns: string, tag: string) => new HudMiniNode(tag),
-      createDocumentFragment: () => new HudMiniNode("#fragment"),
-      createTextNode: (text: string) => ({ data: text }),
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      querySelector: () => null,
-    };
-    g.window = { innerWidth: 1200, innerHeight: 800, getSelection: () => null, addEventListener: () => {} };
-    g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-    g.matchMedia = () => ({ matches: false, addEventListener: () => {} });
-    g.ResizeObserver = class {
-      observe(): void {}
-      disconnect(): void {}
-    };
-    g.IntersectionObserver = class {
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    };
-    g.location = { hash: "", pathname: "/", search: "" };
-    g.getComputedStyle = () => ({ fontSize: "12px", paddingTop: "10px", paddingBottom: "10px", lineHeight: "20px" });
-    g.addEventListener = () => {};
-    g.requestAnimationFrame = () => 1;
-    g.cancelAnimationFrame = () => {};
-
-    try {
+  test("동일 projects 참조 틱에서 coordinatorIds·projectBar 를 재할당하지 않고 O(1) 프로젝트 필터 동치성을 유지한다", () =>
+    withHudDom(async (byId) => {
       const { Hud } = await import("./hud.ts");
       let activeFilter: ((a: AgentView) => boolean) | null = null;
       const hud = new Hud({
@@ -418,21 +452,115 @@ describe("Hud 프로젝트 필터 · 프로젝트 바 캐시 동치성 (항목 5
       expect(activeFilter!(agents1[0]!)).toBe(false);
       expect(activeFilter!(agents1[1]!)).toBe(true);
       expect(activeFilter!(agents1[2]!)).toBe(true);
-    } finally {
-      jest.useRealTimers();
-      g.document = prev.document;
-      g.window = prev.window;
-      g.localStorage = prev.localStorage;
-      g.matchMedia = prev.matchMedia;
-      g.ResizeObserver = prev.ResizeObserver;
-      g.IntersectionObserver = prev.IntersectionObserver;
-      g.HTMLElement = prev.HTMLElement;
-      g.HTMLDivElement = prev.HTMLDivElement;
-      g.location = prev.location;
-      g.getComputedStyle = prev.getComputedStyle;
-      g.addEventListener = prev.addEventListener;
-      g.requestAnimationFrame = prev.requestAnimationFrame;
-      g.cancelAnimationFrame = prev.cancelAnimationFrame;
-    }
-  });
+    }));
+});
+
+function snapOf(agents: AgentView[], over: Partial<WorldSnapshot> = {}): WorldSnapshot {
+  return { at: 1000, herdr: true, control: true, workspaces: [], tabs: [], panes: [], agents, usage: [], ...over };
+}
+
+const click = (node: HudMiniNode | undefined): void => {
+  for (const fn of node!.listeners.click ?? []) fn();
+};
+
+describe("Hud 거르기 표시와 풀기", () => {
+  const village: ProjectSummary = {
+    id: "p1",
+    name: "마을1",
+    repos: [],
+    members: [
+      { paneId: "a1", joinedAt: 1 },
+      { paneId: "a2", joinedAt: 1 },
+    ],
+    autoReport: true,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const setup = async (snap: WorldSnapshot) => {
+    const { Hud } = await import("./hud.ts");
+    const seen = { selected: [] as Array<string | null>, filters: [] as Array<((a: AgentView) => boolean) | null>, builds: 0 };
+    const hud = new Hud({
+      onSelect: (id) => {
+        seen.selected.push(id);
+        // 상태 창까지 그리지 않고 고른 것만 옮긴다.
+        (hud as unknown as { selectedId: string | null }).selectedId = id;
+      },
+      onHover: () => {},
+      onFilter: (fn) => seen.filters.push(fn),
+      onAction: () => {},
+      onBuild: () => (seen.builds += 1),
+    });
+    hud.update(snap);
+    return { hud, seen };
+  };
+
+  test("상태·마을·검색 중 하나라도 켜지면 몇 명 보는 중인지 알리고, 누르면 셋을 한 번에 푼다", () =>
+    withHudDom(async (byId, page) => {
+      const { hud, seen } = await setup(snapOf([makeHudAgent("a1", "working"), makeHudAgent("a2"), makeHudAgent("b1")], { projects: [village] }));
+      const bar = byId.get("filter-bar")!;
+      const search = byId.get("search")!;
+      expect(bar.hidden).toBe(true);
+      expect(page.hasAttribute("data-filtered")).toBe(false);
+
+      hud.setProjectFilter("p1");
+      expect(bar.hidden).toBe(false);
+      expect(bar.textContent).toContain("2/3명 보는 중");
+      expect(page.hasAttribute("data-filtered")).toBe(true);
+
+      search.value = "a";
+      for (const fn of search.listeners.input!) fn();
+      click(byId.get("chips")!.children[2]); // 작업 중
+      expect(bar.textContent).toContain("1/3명 보는 중");
+      expect(hud.rosterOrder).toEqual(["a1"]);
+
+      const before = seen.filters.length;
+      click(bar);
+      expect(seen.filters.slice(before)).toEqual([null]);
+      expect(search.value).toBe("");
+      expect(hud.rosterOrder.length).toBe(3);
+      expect(bar.hidden).toBe(true);
+      expect(page.hasAttribute("data-filtered")).toBe(false);
+    }));
+
+  test("거른 결과가 없으면 빈 목록에서 바로 풀 수 있다", () =>
+    withHudDom(async (byId) => {
+      const { hud } = await setup(snapOf([makeHudAgent("a1")]));
+      const search = byId.get("search")!;
+      search.value = "없는이름";
+      for (const fn of search.listeners.input!) fn();
+      const cta = byId.get("roster-list")!.children[0]!.children[0]!;
+      expect(cta.textContent).toBe("필터 모두 풀기");
+      click(cta);
+      expect(hud.rosterOrder).toEqual(["a1"]);
+    }));
+
+  test("에이전트가 없을 때의 집 짓기 단추는 조작할 수 있는 월드에서만 나온다", () =>
+    withHudDom(async (byId) => {
+      const { hud, seen } = await setup(snapOf([]));
+      const list = byId.get("roster-list")!;
+      const cta = list.children[0]!.children[0]!;
+      expect(cta.textContent).toBe("집 짓기");
+      click(cta);
+      expect(seen.builds).toBe(1);
+
+      hud.update(snapOf([], { control: false }));
+      expect(list.children[0]!.children.length).toBe(0);
+      hud.update(snapOf([], { herdr: false }));
+      expect(list.children[0]!.children.length).toBe(0);
+    }));
+
+  test("검색 입력란의 Enter 는 목록의 첫 줄을, ↓ 는 고른 줄의 아래를 고른다", () =>
+    withHudDom(async (byId) => {
+      const { seen } = await setup(snapOf([makeHudAgent("a1"), makeHudAgent("a2"), makeHudAgent("b1")]));
+      const search = byId.get("search")!;
+      const press = (key: string): void => {
+        for (const fn of search.listeners.keydown!) fn({ key, preventDefault() {}, stopPropagation() {} });
+      };
+      search.value = "a";
+      for (const fn of search.listeners.input!) fn();
+      press("Enter");
+      press("ArrowDown");
+      expect(seen.selected).toEqual(["a1", "a2"]);
+    }));
 });

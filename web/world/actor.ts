@@ -7,6 +7,7 @@ import { bubbleParts } from "../format.ts";
 import { createRig, type Pose, type Rig } from "./characters.ts";
 import { labels, type Size } from "./labels.ts";
 import { gateSpot, plazaSlot, restSpot, workSpots, type Layout, type Spot } from "./layout.ts";
+import { muteLook } from "./mute.ts";
 
 const STATUS_COLOR: Record<AgentStatus, string> = {
   working: "#F5A524",
@@ -229,7 +230,7 @@ export class Actor {
       el: this.tag,
       anchor: this.anchor,
       order: view.id,
-      rank: () => (this.hovered || this.selected ? 0 : this.muted ? 8 : RANK[this.view.status]),
+      rank: () => (this.hovered || this.selected ? 0 : this.muted ? muteLook(this.view.status).rank : RANK[this.view.status]),
       pinned: () => this.hovered || this.selected,
       sizes: () => this.sizes(),
       lifts: LIFTS,
@@ -491,7 +492,7 @@ export class Actor {
     this.isShadowActive = (pose !== "sleep" && pose !== "idle") || this.followers.length > 0;
 
     const resting = status === "idle" || status === "unknown";
-    const dimTarget = this.muted ? 0.95 : resting && !this.hovered && !this.selected ? 0.75 : 0;
+    const dimTarget = this.muted ? muteLook(status).dim : resting && !this.hovered && !this.selected ? 0.75 : 0;
     if (Math.abs(dimTarget - this.dim) > 0.005) {
       this.dim += (dimTarget - this.dim) * (1 - Math.exp(-dt * 6));
       this.rig.setDim(this.dim);
@@ -507,9 +508,9 @@ export class Actor {
     const pulse = 0.5 + 0.5 * Math.sin(t * beat + this.seed);
     this.ring.visible = !resting || this.selected || this.hovered;
     this.ring.scale.setScalar((this.selected ? 1.18 : 1) + (status === "blocked" ? pulse * 0.16 : status === "done" ? pulse * 0.07 : 0));
-    this.ringMat.opacity = this.muted ? 0.15 : this.selected ? 0.95 : status === "working" ? 0.45 + pulse * 0.25 : 0.55 + pulse * 0.35;
+    this.ringMat.opacity = this.muted ? muteLook(status).ring : this.selected ? 0.95 : status === "working" ? 0.45 + pulse * 0.25 : 0.55 + pulse * 0.35;
     this.ring.rotation.z = t * 0.6;
-    if (this.pillar.visible) this.pillarMat.opacity = this.muted ? 0.04 : (status === "blocked" ? 0.3 : 0.2) + pulse * 0.1;
+    if (this.pillar.visible) this.pillarMat.opacity = this.muted ? muteLook(status).pillar : (status === "blocked" ? 0.3 : 0.2) + pulse * 0.1;
 
     const nFollowers = this.followers.length;
     for (let i = 0; i < nFollowers; i += 1) {
