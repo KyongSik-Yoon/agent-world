@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { ClickGate, HoverSender, InputCaret, TermKeys, TermScreen, applyScreenShift, applySgr, bannerRanges, blankColumns, boxForm, classifyInput, codeToKey, createStackPaneCaches, dropColumns, findSplitRegion, footerStart, keyToInput, liftSideBoxes, mapFlowCell, markInput, matchRows, panelLinesMapped, patchLine, plainText, rawDisplayCols, renderLine, renderPanel, sameLineMetrics, shotRanges, stackPanes, undropCol } from "./term.ts";
 
 function fakeKey(init: Partial<KeyboardEvent>): KeyboardEvent {
@@ -1499,4 +1499,111 @@ describe("TermScreen SSE shift · dirtyLines 빠른 경로 · has-grid 토글 (#
       (g.window as Record<string, unknown>).getSelection = origGetSelection;
     }
   });
+});
+
+describe("TermScreen 끊김 알림", () => {
+  /** 열린 흐름들을 모아 두는 가짜 EventSource 를 물리고 돌린다. */
+  function withStream(run: (sources: FakeSource[], screen: TermScreen) => void | Promise<void>): Promise<void> {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prev = { EventSource: g.EventSource, ResizeObserver: g.ResizeObserver, requestAnimationFrame: g.requestAnimationFrame, cancelAnimationFrame: g.cancelAnimationFrame, fetch: g.fetch };
+    const sources: FakeSource[] = [];
+    g.EventSource = class extends FakeSource {
+      constructor() {
+        super();
+        sources.push(this);
+      }
+    };
+    g.ResizeObserver = class {
+      observe(): void {}
+    };
+    g.requestAnimationFrame = () => 1;
+    g.cancelAnimationFrame = () => {};
+    g.fetch = async () => ({ status: 502 });
+    jest.useFakeTimers();
+    const screen = new TermScreen();
+    return Promise.resolve(run(sources, screen)).finally(() => {
+      screen.stop();
+      jest.useRealTimers();
+      Object.assign(g, prev);
+    });
+  }
+
+  class FakeSource {
+    static CLOSED = 2;
+    readyState = 1;
+    onerror: (() => void) | undefined;
+    private readonly map = new Map<string, (e: { data: string }) => void>();
+    addEventListener(type: string, fn: (e: { data: string }) => void): void {
+      this.map.set(type, fn);
+    }
+    emit(type: string, payload: unknown = {}): void {
+      this.map.get(type)?.({ data: JSON.stringify(payload) });
+    }
+    drop(readyState: number): void {
+      this.readyState = readyState;
+      this.onerror?.();
+    }
+    close(): void {
+      this.readyState = 2;
+    }
+  }
+  const shown = (screen: TermScreen): string | null => (screen.el.classList.contains("stalled") ? (screen.el.dataset.stalled ?? "") : null);
+  const LOST = "연결이 끊겼습니다 — 다시 잇는 중…";
+
+  test("1초 안에 새 화면이 오면 띄우지 않고, 넘으면 띄웠다가 새 화면이 오는 즉시 걷는다", () =>
+    withStream((sources, screen) => {
+      screen.start("p1");
+      const es = sources[0]!;
+      es.emit("screen", { text: "a" });
+      es.drop(0);
+      jest.advanceTimersByTime(900);
+      es.emit("screen", { text: "a" });
+      jest.advanceTimersByTime(5000);
+      expect(shown(screen)).toBeNull();
+
+      es.drop(0);
+      jest.advanceTimersByTime(700);
+      // 다시 붙기에 거듭 실패해도 처음 끊긴 때부터 잰다.
+      es.drop(0);
+      jest.advanceTimersByTime(300);
+      expect(shown(screen)).toBe(LOST);
+      es.emit("lines", { set: [[0, "b"]] });
+      expect(shown(screen)).toBeNull();
+    }));
+
+  test("흐름을 새로 열어 다시 붙는 동안에도 알림을 유지한다", () =>
+    withStream(async (sources, screen) => {
+      screen.start("p1");
+      sources[0]!.emit("screen", { text: "a" });
+      sources[0]!.drop(2);
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      jest.advanceTimersByTime(2000);
+      expect(sources.length).toBe(2);
+      expect(shown(screen)).toBe(LOST);
+      sources[1]!.emit("screen", { text: "a" });
+      expect(shown(screen)).toBeNull();
+    }));
+
+  test("그만 보거나 다른 pane 으로 옮기면 기다리던 알림을 버린다", () =>
+    withStream((sources, screen) => {
+      screen.start("p1");
+      sources[0]!.drop(0);
+      screen.stop();
+      jest.advanceTimersByTime(5000);
+      expect(shown(screen)).toBeNull();
+      screen.start("p1");
+      sources[1]!.drop(0);
+      screen.start("p2");
+      jest.advanceTimersByTime(5000);
+      expect(shown(screen)).toBeNull();
+    }));
+
+  test("herdr 가 답하지 않는 알림은 그대로 뜨고 풀린다", () =>
+    withStream((sources, screen) => {
+      screen.start("p1");
+      sources[0]!.emit("stalled");
+      expect(shown(screen)).toBe("herdr 가 답하지 않습니다 — 다시 읽는 중…");
+      sources[0]!.emit("resumed");
+      expect(shown(screen)).toBeNull();
+    }));
 });

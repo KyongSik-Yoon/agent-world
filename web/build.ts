@@ -17,6 +17,8 @@ export interface BuildDeps {
   toast(title: string, text: string, color: string): void;
   /** 그 pane 의 대화 입력창에 보낼 말을 미리 적어 둔다. */
   draft(paneId: string, text: string): void;
+  /** 그 pane 의 터미널을 전체 화면으로 연다. */
+  openTerminal(paneId: string): void;
 }
 
 interface Created {
@@ -51,7 +53,16 @@ const READY_TIMEOUT_MS = 60_000;
 type Step = ((text: string) => void) & {
   /** 이번에 거칠 단계들을 차례대로 미리 알린다. */
   plan(texts: string[]): void;
+  /** 대화상자가 아직 떠 있는지. 닫은 뒤에 끝난 일은 보던 곳을 옮기지 않는다. */
+  watched(): boolean;
 };
+
+/** pane 은 열렸는데 그 안의 에이전트가 준비되지 않았다. 무슨 일인지는 그 터미널에 있다. */
+class NotReadyError extends Error {
+  constructor(readonly paneId: string) {
+    super(t("에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요."));
+  }
+}
 
 let promptSeq = 0;
 
@@ -337,6 +348,7 @@ export class Builder {
           plan: (texts: string[]) => {
             labels = texts;
           },
+          watched: () => dlg.open,
         },
       );
       draw();
@@ -345,7 +357,20 @@ export class Builder {
         .catch((err: Error) => {
           failed = true;
           draw();
+          // 닫은 창에는 오류를 보여 줄 자리가 없다 — 말없이 사라지지 않게 알림으로 띄운다.
+          if (!dlg.open) {
+            this.deps.toast(title, err.message, "var(--blocked)");
+            return;
+          }
           error.textContent = err.message;
+          if (err instanceof NotReadyError) {
+            const open = h("button", { class: "btn", type: "button" }, t("터미널 열기"));
+            open.addEventListener("click", () => {
+              dlg.close();
+              this.deps.openTerminal(err.paneId);
+            });
+            error.append(open);
+          }
           error.hidden = false;
           // 단추가 첫 지시 칸 안에 있으면 오류는 그 아래에 뜬다 — 낮은 화면에서 접힌 곳 밑에 숨지 않게 보이는 데까지 굴린다.
           error.scrollIntoView({ block: "nearest" });
@@ -434,12 +459,12 @@ export class Builder {
         }
         step(t("에이전트가 준비되기를 기다리는 중…"));
         const agent = await this.waitFor((s) => s.agents.find((a) => a.id === paneId && a.status !== "unknown"), READY_TIMEOUT_MS);
-        if (!agent) throw new Error(t("에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요."));
+        if (!agent) throw new NotReadyError(paneId);
         const text = prompt.value.trim();
         if (!text) return paneId;
         if (agent.status === "blocked") {
           // 폴더 신뢰 확인처럼, 시작하면서 띄운 질문에 먼저 답해야 한다. 지시는 입력창에 남겨 둔다.
-          this.deps.select(paneId);
+          if (step.watched()) this.deps.select(paneId);
           this.deps.draft(paneId, text);
           this.deps.toast(t("에이전트가 먼저 질문을 띄웠습니다"), t("답한 뒤, 입력창에 적어 둔 첫 지시를 보내 주세요."), "var(--blocked)");
           return paneId;
@@ -570,7 +595,7 @@ export class Builder {
         if (!paneId) throw new Error(t("새 스페이스의 pane 을 찾지 못했습니다."));
         if (agent.chosen()) await agent.start(paneId, step);
         await this.waitFor((s) => (s.workspaces.some((w) => w.id === workspaceId) ? true : undefined), 4000);
-        this.deps.select(agent.chosen() ? paneId : workspaceKey(workspaceId));
+        if (step.watched()) this.deps.select(agent.chosen() ? paneId : workspaceKey(workspaceId));
         if (from) this.deps.toast(t("별채를 지었습니다"), label.value || branch.value || (from.repo ?? from.label), "var(--done)");
         else this.deps.toast(t("집을 지었습니다"), label.value || cwd.value, "var(--done)");
       },
@@ -611,7 +636,7 @@ export class Builder {
         opened = target;
       }
       await agent.start(target, step);
-      this.deps.select(target);
+      if (step.watched()) this.deps.select(target);
     }, false, agent.box);
   }
 

@@ -43,7 +43,10 @@ header { flex: none; display: flex; align-items: center; gap: 10px; padding: cal
 header h1 { font: 700 16px var(--body); margin: 0 8px 0 0; }
 #totals { display: flex; gap: 6px; flex-wrap: wrap; }
 #conn { font-size: 13px; background: var(--panel); border-radius: 999px; padding: 4px 12px; }
+#conn:not([hidden]) { display: inline-flex; align-items: center; gap: 10px; }
 #conn.bad { color: var(--blocked); }
+#conn button { flex: none; font: 600 13px var(--body); min-height: 32px; padding: 0 12px; margin-right: -8px; border-radius: 999px; border: 1px solid currentColor; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
+#conn button[hidden] { display: none; }
 .chip { display: inline-flex; align-items: center; gap: 0.35em; font-weight: 600; color: #fff; }
 .chip[hidden] { display: none; }
 .chip::before { content: ""; width: 0.6em; height: 0.6em; border-radius: 50%; background: var(--c); }
@@ -58,7 +61,7 @@ header h1 { font: 700 16px var(--body); margin: 0 8px 0 0; }
 /* 칸의 폭과 높이 중 모자란 쪽에 맞춘다. isolation 은 캐릭터의 z-index 가 섬 밖(덮개 위)으로 새지 않게 한다. */
 .isle { position: relative; width: min(100cqw, 100cqh * 720 / 520); aspect-ratio: 720 / 520; container-type: inline-size; transform-origin: 50% 48%; isolation: isolate; }
 .world:not([data-state="open"]) .isle { opacity: 0.4; filter: saturate(0.35); }
-.world[data-state="down"], .world[data-state="wait"] { cursor: default; }
+.world[data-state="wait"] { cursor: default; }
 .ground { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .f-grass { fill: var(--grass); } .f-grass2 { fill: var(--grass-2); } .f-grass3 { fill: var(--grass-3); } .f-rim { fill: var(--rim); }
 .f-rock1 { fill: var(--rock-1); } .f-rock2 { fill: var(--rock-2); } .f-rock3 { fill: var(--rock-3); }
@@ -111,4 +114,7 @@ dialog button.primary { background: #3b6ef5; border-color: #3b6ef5; color: #fff;
   .world { container-type: inline-size; padding-bottom: 6px; }
   .isle { width: 100cqw; }
   .nameplate { bottom: 0; }
+  /* 섬이 세로로 길게 늘어서 머리줄이 화면 밖일 수 있다 — 알림은 엄지가 닿는 아래에 붙인다. */
+  #conn:not([hidden]) { position: fixed; z-index: 6; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); justify-content: space-between; padding: 8px 14px; border-radius: 14px; background: var(--sign); box-shadow: 0 4px 16px rgba(10, 14, 30, 0.3); }
+  #conn button { min-height: 40px; }
 }

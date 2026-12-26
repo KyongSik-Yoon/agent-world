@@ -11,6 +11,7 @@ import { headers } from "../api.ts";
 import { stored, store } from "../dom.ts";
 import { t } from "../i18n.ts";
 import { acceptKey } from "../key.ts";
+import { Banner } from "./banner.ts";
 import { Isle, ORDER, STATUS_NAME } from "./isle.ts";
 import { counters } from "./walk.ts";
 
@@ -61,7 +62,7 @@ let handed: { ids: string[]; key: string } | undefined;
 
 // ── 화면 ──────────────────────────────────────────────────────────
 const grid = document.getElementById("grid")!;
-const conn = document.getElementById("conn")!;
+const banner = new Banner(document.getElementById("conn")!);
 document.getElementById("title")!.textContent = t("전체 보기");
 const isles = new Map<string, Isle>();
 const totalChips = new Map<DigestStatus, HTMLElement>();
@@ -125,6 +126,7 @@ function apply(ops: AllOp[]): void {
       continue;
     }
     const w = op.w;
+    if (w.id === toldDown && w.state !== "down") hushDown();
     let isle = isles.get(w.id);
     const refused = w.state === "locked" && sent[w.id] !== undefined;
     if (refused && keys[w.id] === sent[w.id]) {
@@ -157,18 +159,39 @@ let stream: AbortController | undefined;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 /** 화면이 가려져 연결을 닫아 두었다. */
 let parked = false;
+/** 지금 스트림이 붙어 있다. */
+let live = false;
 
 function disconnect(): void {
+  live = false;
   clearTimeout(retryTimer);
   retryTimer = undefined;
   stream?.abort();
   stream = undefined;
 }
 
-function say(text: string, bad = false): void {
-  conn.textContent = text;
-  conn.hidden = text === "";
-  conn.classList.toggle("bad", bad);
+/** 닿지 않는 섬을 눌러 띄운 안내의 월드. 다른 알림이 그 자리를 쓰면 비운다. */
+let toldDown: string | undefined;
+let toldTimer: ReturnType<typeof setTimeout> | undefined;
+const TOLD_MS = 8000;
+
+function say(...args: Parameters<Banner["say"]>): void {
+  clearTimeout(toldTimer);
+  toldDown = undefined;
+  banner.say(...args);
+}
+
+function hushDown(): void {
+  if (toldDown !== undefined) say("");
+}
+
+/** 중계가 닿지 못하는 월드를 눌렀다. 중계가 3초마다 스스로 다시 두드리므로(server/all.ts) 기다리면 된다고 알린다. */
+function tellDown(isle: Isle): void {
+  // 서버와의 연결부터 끊겼으면 그 알림이 먼저다.
+  if (!live) return;
+  say(t("{name} 에 닿지 않습니다. 그 PC 가 켜져 있는지 확인해 주세요 — 몇 초마다 다시 시도하고, 닿으면 저절로 열립니다.", { name: isle.world.name }), true);
+  toldDown = isle.world.id;
+  toldTimer = setTimeout(hushDown, TOLD_MS);
 }
 
 async function connect(): Promise<void> {
@@ -180,6 +203,8 @@ async function connect(): Promise<void> {
     const res = await fetch("/api/all/events", { method: "POST", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify({ keys: sent }), signal: mine.signal });
     if (res.status === 401) {
       if (stream === mine) stream = undefined;
+      // 창을 닫아도 다시 열 길이 남게, 창 뒤에 단추를 먼저 띄워 둔다.
+      say(t("접속 열쇠가 필요합니다"), true, { label: t("열쇠 입력"), run: () => askKey(null) });
       askKey(null);
       return;
     }
@@ -189,6 +214,7 @@ async function connect(): Promise<void> {
       return;
     }
     if (!res.ok || !res.body) throw new Error(String(res.status));
+    live = true;
     say("");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -208,7 +234,8 @@ async function connect(): Promise<void> {
     // 아래에서 다시 붙는다.
   }
   if (mine.signal.aborted) return;
-  say(t("서버와 연결이 끊겼습니다. 다시 붙는 중…"), true);
+  live = false;
+  say(t("서버와 연결이 끊겼습니다. 다시 붙는 중…"), true, { label: t("다시 연결"), run: () => void connect() });
   retryTimer = setTimeout(() => {
     retryTimer = undefined;
     if (!mine.signal.aborted && !document.hidden) void connect();
@@ -301,6 +328,7 @@ grid.addEventListener("click", (e) => {
   e.preventDefault();
   if (state === "locked") askKey(isle.world.id);
   else if (state === "open") enter(isle);
+  else if (state === "down") tellDown(isle);
 });
 
 // 다른 주소로 넘어가면 스트림을 끊는다. 브라우저가 이 화면을 뒤로 가기용으로 묵혀 두는 동안(bfcache) 스트림이 살아

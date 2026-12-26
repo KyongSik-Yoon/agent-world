@@ -215,6 +215,8 @@ export class Hud {
   private readonly list = document.getElementById("roster-list")!;
   private readonly detail = document.getElementById("detail")!;
   private readonly conn = document.getElementById("conn")!;
+  /** 연결 표시를 화면 위의 띠로 띄우는 폭(style.css 의 휴대폰 폭). */
+  private readonly phone = matchMedia("(max-width: 760px)");
   private readonly nextCount = document.getElementById("next-count")!;
   private readonly nextBtn = document.getElementById("btn-next")!;
   private readonly search = document.getElementById("search") as HTMLInputElement;
@@ -247,6 +249,7 @@ export class Hud {
     });
     this.filterBar.append(h("span", {}, this.filterCount), h("b", {}, t("모두 풀기")));
     this.filterBar.addEventListener("click", () => this.clearFilters());
+    this.phone.addEventListener("change", () => this.syncConn());
     // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
     setInterval(() => this.refreshAges(), 15_000);
     document.addEventListener("visibilitychange", () => {
@@ -346,9 +349,33 @@ export class Hud {
   }
 
   setConnection(state: "live" | "logs" | "down", text: string, why = ""): void {
-    if (this.conn.dataset.state !== state) this.conn.dataset.state = state;
+    if (this.conn.dataset.state !== state) {
+      this.conn.dataset.state = state;
+      this.syncConn();
+    }
     if (this.conn.textContent !== text) this.conn.textContent = text;
     if (this.conn.title !== why) this.conn.title = why;
+  }
+
+  /**
+   * 끊긴 동안 연결 표시는 눌러서 바로 다시 붙는 단추다. 휴대폰에서는 화면 위의 띠로 뜬다 — 막대(#topbar)는 상태 창보다 아래 층이라
+   * z-index 로는 그 위에 못 올라가므로 최상위 층(popover)에 올린다. 넓은 화면에서는 막대 안에 그대로 있다.
+   */
+  private syncConn(): void {
+    const down = this.conn.dataset.state === "down";
+    if (down) {
+      this.conn.setAttribute("role", "button");
+      this.conn.setAttribute("tabindex", "0");
+    } else {
+      this.conn.removeAttribute("role");
+      this.conn.removeAttribute("tabindex");
+    }
+    const strip = down && this.phone.matches;
+    if (strip === this.conn.hasAttribute("popover")) return;
+    if (strip) {
+      this.conn.setAttribute("popover", "manual");
+      this.conn.showPopover();
+    } else this.conn.removeAttribute("popover");
   }
 
   select(id: string | null, scrollTop?: number): void {

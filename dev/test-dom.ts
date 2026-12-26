@@ -89,6 +89,10 @@ class FakeElement extends FakeContainer {
   rows = 1;
   autocapitalize = "";
   spellcheck = false;
+  hidden = false;
+  disabled = false;
+  open = false;
+  readonly dataset: Record<string, string> = {};
   style: Record<string, string> = { cssText: "" };
   private readonly classes = new Set<string>();
   private readonly listeners = new Map<string, Array<(e: unknown) => void>>();
@@ -119,6 +123,26 @@ class FakeElement extends FakeContainer {
     },
   };
   setAttribute(): void {}
+  getAttribute(): string | null {
+    return null;
+  }
+  scrollIntoView(): void {}
+  focus(): void {}
+  showModal(): void {
+    this.open = true;
+  }
+  close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatch("close", {});
+  }
+  click(): void {
+    this.dispatch("click", {});
+  }
+  dispatchEvent(e: { type: string }): boolean {
+    this.dispatch(e.type, e as unknown as Record<string, unknown>);
+    return true;
+  }
   addEventListener(type: string, fn: (e: unknown) => void): void {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
@@ -144,6 +168,9 @@ g.document = {
   createDocumentFragment: () => new FakeContainer(11),
 };
 g.Node = { TEXT_NODE: 3 };
+// 시험이 끝난 뒤에 도는 늦은 타이머(beat.ts 의 rideFrame)가 다음 시험 파일을 떨어뜨리지 않게, 바탕에도 둔다.
+g.requestAnimationFrame = () => 0;
+g.cancelAnimationFrame = () => {};
 g.matchMedia = () => ({
   matches: false,
   addEventListener: () => {},

@@ -46,6 +46,7 @@ export const en: Record<string, string> = {
   // ── 터미널 ──
   "화면을 읽는 중…": "Reading the screen…",
   "herdr 가 답하지 않습니다 — 다시 읽는 중…": "herdr is not responding — retrying…",
+  "연결이 끊겼습니다 — 다시 잇는 중…": "Connection lost — reconnecting…",
   "이 pane 은 닫혔습니다.": "This pane was closed.",
   "입력은 그대로 터미널로 갑니다 · Shift+Esc 닫기": "Typing goes straight to the terminal · Shift+Esc to close",
   "입력은 그대로 터미널로 갑니다 · Shift+Esc 놓기": "Typing goes straight to the terminal · Shift+Esc to let go",
@@ -212,6 +213,7 @@ export const en: Record<string, string> = {
   "{name} 띄우는 중…": "Starting {name}…",
   "에이전트가 준비되기를 기다리는 중…": "Waiting for the agent to be ready…",
   "에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요.": "The agent was not ready in time. Check the terminal to see what happened.",
+  "터미널 열기": "Open terminal",
   "에이전트가 먼저 질문을 띄웠습니다": "The agent asked a question first",
   "답한 뒤, 입력창에 적어 둔 첫 지시를 보내 주세요.": "Answer it, then send the first prompt waiting in the input box.",
   "첫 지시를 보내는 중…": "Sending the first prompt…",
@@ -326,6 +328,7 @@ export const en: Record<string, string> = {
   "herdr 세션 {name}": "herdr session {name}",
   "herdr 없음 — 로그만으로 표시 · {n}": "No herdr — showing logs only · {n}",
   "서버와 끊김 — 다시 연결 중…": "Disconnected from the server — reconnecting…",
+  "누르면 바로 다시 연결합니다": "Press to reconnect right away",
   "서버에 닿지 못했습니다.": "Could not reach the server.",
 
   // ── 상태 창: 입력 ──
@@ -542,6 +545,9 @@ export const en: Record<string, string> = {
   "연결 끊김": "Unreachable",
   "이 서버는 전체 보기를 내주지 않습니다(AGENT_WORLD_WORLDS 가 없습니다).": "This server does not serve the all-worlds view (AGENT_WORLD_WORLDS is not set).",
   "서버와 연결이 끊겼습니다. 다시 붙는 중…": "Lost the connection to the server. Reconnecting…",
+  "다시 연결": "Reconnect",
+  "열쇠 입력": "Enter key",
+  "{name} 에 닿지 않습니다. 그 PC 가 켜져 있는지 확인해 주세요 — 몇 초마다 다시 시도하고, 닿으면 저절로 열립니다.": "{name} cannot be reached. Check that the machine is on — it is retried every few seconds and opens by itself once it answers.",
   "{name} 열기": "Unlock {name}",
   "서버를 띄울 때 찍힌 주소(…/#k=열쇠)를 붙여 넣으세요. 이 브라우저가 기억합니다.": "Paste the address printed when the server started (…/#k=key). This browser will remember it.",
   "그 PC 의 Agent World 가 찍어 준 주소(…/#k=열쇠)나 열쇠를 붙여 넣으세요. 이 기기에 한 번만 넣으면 됩니다.": "Paste the address that machine's Agent World printed (…/#k=key), or just the key. You only do this once on this device.",

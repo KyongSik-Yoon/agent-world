@@ -145,6 +145,10 @@ class HudMiniNode {
     delete this.attrs[k];
   }
   scrollIntoView(): void {}
+  popovers = 0;
+  showPopover(): void {
+    this.popovers += 1;
+  }
   toggleAttribute(k: string, force?: boolean): boolean {
     const on = force ?? !(k in this.attrs);
     if (on) this.attrs[k] = "";
@@ -562,5 +566,26 @@ describe("Hud 거르기 표시와 풀기", () => {
       press("Enter");
       press("ArrowDown");
       expect(seen.selected).toEqual(["a1", "a2"]);
+    }));
+});
+
+describe("Hud 연결 표시", () => {
+  test("끊긴 동안만 단추가 되고, 휴대폰 폭에서만 최상위 층의 띠로 한 번 뜬다", () =>
+    withHudDom(async (byId) => {
+      const media = { matches: false, addEventListener: () => {} };
+      (globalThis as Record<string, unknown>).matchMedia = () => media;
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      const conn = byId.get("conn")!;
+      hud.setConnection("down", "끊김");
+      expect(conn.attrs).toEqual({ role: "button", tabindex: "0" });
+      hud.setConnection("live", "연결됨");
+      expect(conn.attrs).toEqual({});
+      media.matches = true;
+      hud.setConnection("down", "끊김");
+      hud.setConnection("down", "끊김");
+      expect([conn.attrs.popover, conn.popovers]).toEqual(["manual", 1]);
+      hud.setConnection("live", "연결됨");
+      expect(conn.attrs).toEqual({});
     }));
 });

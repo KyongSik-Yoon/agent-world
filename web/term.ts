@@ -3398,6 +3398,9 @@ function takeFromPool(pool: Map<string, Row[]>, key: string, used?: Set<Row>): R
   return undefined;
 }
 
+/** 흐름이 끊긴 채 이만큼 지나도 새 화면이 없으면 끊겼다고 알린다. 잠깐 끊겼다 붙는 것까지 알리면 화면이 깜빡인다. */
+const LOST_NOTICE_MS = 1000;
+
 /** pane 하나의 화면을 받아 그리는 요소. start 하면 서버의 흐름에 붙고, stop 하면 끊는다. */
 export class TermScreen {
   readonly el = document.createElement("div");
@@ -3424,6 +3427,8 @@ export class TermScreen {
   /** 이 시각까지는 다시 그리지 않는다. */
   private restUntil = 0;
   private restTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 끊긴 흐름을 알리려고 기다리는 중. */
+  private lostTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * 미리보기가 맨 아래에 붙어 있는지와, 떨어져 있다면 어디까지 올려 두었는지. 사용자가 위로 올려 읽는 동안에는 새 화면이
    * 와도 끌어내리지 않는다. 요소가 문서에서 빠졌다 다시 붙으면(상세창이 본문을 새로 지을 때) 브라우저가 스크롤을 0 으로
@@ -3793,7 +3798,9 @@ export class TermScreen {
     // 끊겨서 같은 화면에 다시 붙는 것이면 처음 기다리기 시작한 때부터 이어 잰다.
     const opening = same ? this.opening : undefined;
     if (opening) this.opening = undefined;
-    this.stop();
+    // 다시 붙는 동안에는 끊김 알림을 그대로 둔다 — 시도할 때마다 걷었다 띄우면 깜빡인다.
+    if (same) this.halt();
+    else this.stop();
     this.paneId = paneId;
     this.back = back;
     if (!same) this.resetCaret();
@@ -3812,6 +3819,7 @@ export class TermScreen {
     source.addEventListener("open", () => this.opening?.head());
     source.addEventListener("screen", (e) => {
       this.opening?.screen();
+      this.fresh();
       this.raw = (JSON.parse((e as MessageEvent<string>).data) as { text: string }).text.split(/\r?\n/);
       this.rawLineCols = [];
       this.rawMaxCols = -1;
@@ -3819,6 +3827,7 @@ export class TermScreen {
       this.redraw();
     });
     source.addEventListener("shift", (e) => {
+      this.fresh();
       if (!this.raw) return;
       const shifted = applyScreenShift(
         this.raw,
@@ -3833,6 +3842,7 @@ export class TermScreen {
       this.redraw();
     });
     source.addEventListener("lines", (e) => {
+      this.fresh();
       if (!this.raw) return;
       for (const [i, line] of (JSON.parse((e as MessageEvent<string>).data) as { set: Array<[number, string]> }).set) {
         if (i < 0 || i >= this.raw.length) this.dirtyLines = undefined;
@@ -3845,11 +3855,10 @@ export class TermScreen {
     });
     // herdr 가 읽기에 답하지 않으면 서버가 알려 준다. 멈춘 화면을 살아 있는 것처럼 두지 않는다.
     source.addEventListener("stalled", () => {
-      // 안내 글은 CSS 가 data-stalled 에서 읽는다(글을 스타일시트에 두지 않으려고).
-      this.el.dataset.stalled = t("herdr 가 답하지 않습니다 — 다시 읽는 중…");
-      this.el.classList.add("stalled");
+      this.fresh();
+      this.stall(t("herdr 가 답하지 않습니다 — 다시 읽는 중…"));
     });
-    source.addEventListener("resumed", () => this.el.classList.remove("stalled"));
+    source.addEventListener("resumed", () => this.fresh());
     const gone = () => {
       this.stop();
       this.raw = undefined;
@@ -3859,6 +3868,7 @@ export class TermScreen {
     source.addEventListener("gone", gone);
     source.onerror = () => {
       this.opening?.error();
+      if (this.source === source) this.lostTimer ??= setTimeout(() => this.stall(t("연결이 끊겼습니다 — 다시 잇는 중…")), LOST_NOTICE_MS);
       // 오류 응답을 받은 EventSource 는 다시 붙지 않는다. pane 이 사라진 것인지(404) 서버가 잠깐 꺼진 것인지
       // 가려서, 꺼진 것이면 조금 뒤에 새로 연다.
       if (source.readyState !== EventSource.CLOSED || this.source !== source) return;
@@ -3875,12 +3885,30 @@ export class TermScreen {
     this.wanted = true;
   }
 
+  /** 멈춘 화면임을 알린다. 안내 글은 CSS 가 data-stalled 에서 읽는다(글을 스타일시트에 두지 않으려고). */
+  private stall(text: string): void {
+    this.el.dataset.stalled = text;
+    this.el.classList.add("stalled");
+  }
+
+  /** 서버의 소식이 왔거나 그만 본다 — 멈춤 알림과 그것을 띄우려던 기다림을 걷는다. */
+  private fresh(): void {
+    clearTimeout(this.lostTimer);
+    this.lostTimer = undefined;
+    this.el.classList.remove("stalled");
+  }
+
   stop(): void {
+    this.fresh();
+    this.halt();
+  }
+
+  /** 흐름과 그리기를 멈춘다. 멈춤 알림은 건드리지 않는다. */
+  private halt(): void {
     this.wanted = false;
     this.opened(false);
     // 다음에 열 때는 최신 줄부터 보여 준다.
     this.pinned = true;
-    this.el.classList.remove("stalled");
     this.source?.close();
     this.source = undefined;
     if (this.unride) this.unride();

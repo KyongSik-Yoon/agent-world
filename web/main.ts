@@ -247,6 +247,7 @@ const builder = new Builder({
   select: (id) => select(id),
   toast: (title, text, color) => hud.toast(title, text, color),
   draft: (paneId, text) => hud.setDraft(paneId, text),
+  openTerminal: (paneId) => openTerminal(paneId),
 });
 
 /** 휴대폰에서 목록 서랍을 펴 둔 채 골라 들어왔다 — 뒤로 가기로 상태 창을 닫으면 그 목록으로 돌아간다. */
@@ -879,7 +880,7 @@ function connect(): void {
   });
   events.onerror = () => {
     dropped = true;
-    hud.setConnection("down", t("서버와 끊김 — 다시 연결 중…"));
+    hud.setConnection("down", t("서버와 끊김 — 다시 연결 중…"), t("누르면 바로 다시 연결합니다"));
     // 연결이 그냥 끊긴 것이면 EventSource 가 스스로 다시 붙는다. 하지만 오류 응답을 받으면(서버가 꺼진 동안
     // 앞단 프록시가 502 를 돌려줄 때) 영영 포기하므로, 그때는 직접 새로 연다.
     if (events.readyState !== EventSource.CLOSED || stream !== events) return;
@@ -888,6 +889,21 @@ function connect(): void {
     retryMs = Math.min(retryMs * 1.6, 8000);
   };
 }
+
+// 끊긴 연결 표시를 누르면 남은 기다림(길면 8초)을 건너뛰고 바로 다시 붙는다. 열쇠가 없어 멈춘 것이면(stream 이 없다) 붙어 봐야 소용없다.
+const connEl = document.getElementById("conn")!;
+function reconnectNow(): void {
+  if (connEl.dataset.state !== "down" || !stream) return;
+  retryMs = 1000;
+  connect();
+}
+connEl.addEventListener("click", reconnectNow);
+connEl.addEventListener("keydown", (e) => {
+  if (connEl.dataset.state !== "down" || (e.key !== "Enter" && e.key !== " ")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  reconnectNow();
+});
 
 // 연결이 살아남은 채 인터넷만 돌아오면 전체 상태가 새로 오지 않는다 — 쉬던 물음을 여기서도 깨운다.
 addEventListener("online", retryReplies);

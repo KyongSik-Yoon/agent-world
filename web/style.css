@@ -561,6 +561,15 @@ body[data-ambient] .tag {
   background: var(--blocked);
 }
 
+/* 끊긴 동안에는 누르면 바로 다시 붙는다(main.ts). */
+.conn[data-state="down"] {
+  color: var(--blocked);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
 /* 하네스별 한도 사용량: 로고와 가장 빠듯한 창의 퍼센트만. 나머지는 누르면 뜬다. */
 .btn.usage {
   display: inline-flex;
@@ -6408,6 +6417,13 @@ body[data-beat] .dlg-track i.cur {
   display: none;
 }
 
+.dlg-error > .btn {
+  display: block;
+  margin-top: 8px;
+  padding: 8px 14px;
+  color: var(--ink);
+}
+
 .dlg-actions {
   display: flex;
   justify-content: flex-end;
@@ -6717,6 +6733,31 @@ dialog.dlg .warn {
   #conn,
   #help {
     display: none;
+  }
+
+  /*
+   * 끊긴 동안만 화면 위에 띠로 뜬다(hud.ts 의 syncConn 이 최상위 층에 올린다). 상태 창 머리의 목록·뒤로(왼쪽)와 닫기(오른쪽)
+   * 단추를 가리지 않게 그 사이에 선다. 움직임은 두지 않는다.
+   */
+  #conn[data-state="down"]:popover-open {
+    display: block;
+    box-sizing: border-box;
+    position: fixed;
+    inset: calc(max(6px, env(safe-area-inset-top)) + 8px) 0 auto;
+    width: max-content;
+    max-width: calc(100vw - 196px);
+    height: 36px;
+    margin: 0 auto;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--blocked);
+    color: #fff;
+    line-height: 36px;
+  }
+
+  #conn[data-state="down"]::before {
+    background: #fff;
   }
 
   /*
