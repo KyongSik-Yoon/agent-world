@@ -427,6 +427,35 @@ describe("World 경량 replyFiles MR 슬롯 비오염 및 AGY skills 빠른 경�
     //    진짜 MR 변경 파일(mr-real.ts)은 읽히고, 불완전 main 기준에만 섞였던 release-only.ts 는 거부되어야 한다.
     expect(await world.diffFile("p1", "mr-real.ts", 7)).toBe("real change\n");
     expect(await world.diffFile("p1", "release-only.ts", 7)).toBeUndefined();
+
+    // 3) 사람이 고른 다른 번호(8)도 그 변경에 든 파일만 내준다: 저장소의 다른 파일, 비밀, 밖의 경로는 안 된다. 세션의 MR(7)과 섞이지 않는다.
+    const git = (...args: string[]): string => {
+      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: repo });
+      return r.stdout.toString().trim();
+    };
+    const was = git("rev-parse", "--abbrev-ref", "HEAD");
+    git("checkout", "-qb", "feat/mr8", mrHead);
+    await writeFile(join(repo, "picked.ts"), "picked\n");
+    await writeFile(join(repo, ".env"), "SECRET=1\n");
+    git("add", "-f", "picked.ts", ".env");
+    git("commit", "-qm", "mr8");
+    const head8 = git("rev-parse", "HEAD");
+    git("checkout", "-q", was);
+    git("branch", "-qD", "feat/mr8");
+    await writeFile(
+      join(forgeDir, "8.json"),
+      JSON.stringify({ iid: 8, title: "고른 MR", description: "", web_url: "https://gitlab.example.com/farm/farm/-/merge_requests/8", state: "opened", source_branch: "feat/mr8", target_branch: "main", source_project_id: 1, target_project_id: 1, diff_refs: { base_sha: mrHead, head_sha: head8 } }),
+      "utf8",
+    );
+    const view = await world.diffView("p1", 8, false, { fetch: false });
+    expect(view?.review).toMatchObject({ id: 8, shown: true, picked: true, session: 7 });
+    expect(view?.files.map((f) => [f.path, f.secret])).toEqual([[".env", true], ["picked.ts", undefined]]);
+    expect(JSON.stringify(view)).not.toContain("SECRET");
+    expect(await world.diffFile("p1", "picked.ts", 8, true)).toBe("picked\n");
+    for (const path of [".env", "mr-real.ts", "../outside", "/etc/passwd", ".git/config"]) expect(await world.diffFile("p1", path, 8, true)).toBeUndefined();
+    expect(await world.diffFile("p1", "picked.ts", 7)).toBeUndefined();
+    expect(await world.diffFile("p1", "mr-real.ts", 7)).toBe("real change\n");
+    expect(await world.diffMr("p1", false, 8, true)).toMatchObject({ mr: { id: 8, title: "고른 MR" } });
   });
 
   test("World.skills 는 추적 중인 agy 세션에서 herdrSnapshot IPC 없이 프로젝트 스킬을 즉시 반환한다", async () => {

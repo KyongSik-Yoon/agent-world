@@ -23,6 +23,7 @@ import { createRelay } from "./all.ts";
 import { asAwayReport, recordAway } from "./away.ts";
 import { asSlowTermReport, recordSlowTerm } from "./slowterm.ts";
 import pkg from "../package.json";
+import { MR_ID } from "../shared/mr-ref.ts";
 import { accessKey, keyMatches, keyedUrl, proofOf, writePrivate } from "./key.ts";
 import { ProjectReporter, ProjectStore, projectRoutes, type ControlBridge } from "./projects.ts";
 import { Pusher, asTarget, pushPublicKey } from "./push.ts";
@@ -38,6 +39,13 @@ const NO_ARTIFACT = L("읽을 아티팩트가 없습니다.", "There is no artif
 const NO_DIFF = L("git 저장소가 아니라 읽을 변경이 없습니다.", "This folder is not a git repository, so there are no changes to read.");
 /** 화면이 고른 변경: 0 은 폴더의 것, n 은 읽고 있는 MR n, -n 은 MR n 말고 폴더의 것(diff.ts readDiff). */
 const pickOf = (params: URLSearchParams): number | undefined => (/^-?\d{1,9}$/.test(params.get("mr") ?? "") ? Number(params.get("mr")) : undefined);
+/**
+ * explicit=1 이면 mr 은 사람이 글에서 눌러 고른 번호다 — 세션이 읽는 MR 이 아니어도 읽는다. 원격과 git 에 넘길 값이라 번호가 아니면 받지 않는다.
+ * 창이 스스로 다시 묻는 것(have)은 원격에서 받아 오지 않는다. explicit 이 아니면 undefined.
+ */
+const explicitOf = (params: URLSearchParams): { fetch: boolean } | "bad" | undefined =>
+  params.get("explicit") !== "1" ? undefined : MR_ID.test(params.get("mr") ?? "") ? { fetch: !params.has("have") } : "bad";
+const BAD_MR = L("MR 번호가 올바르지 않습니다.", "That is not a valid MR number.");
 const NO_DIFF_FILE = L("이 파일의 나머지 줄은 읽을 수 없습니다.", "The rest of this file cannot be read.");
 const NO_DOC = L("읽을 문서가 없습니다.", "There is no document to read.");
 const NO_PLAN = L("승인을 기다리는 플랜이 없습니다.", "There is no plan waiting for approval.");
@@ -854,7 +862,9 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          const view = await world.diffView(params.get("agent") ?? "", pickOf(params), params.get("fresh") === "1");
+          const explicit = explicitOf(params);
+          if (explicit === "bad") return json({ error: say(BAD_MR, langOf(req)) }, 400);
+          const view = await world.diffView(params.get("agent") ?? "", pickOf(params), params.get("fresh") === "1", explicit);
           if (!view) return json({ error: say(NO_DIFF, langOf(req)) }, 404);
           return json(params.get("have") === view.sig ? { same: true } : view);
         } catch (e) {
@@ -866,7 +876,9 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          const text = await world.diffFile(params.get("agent") ?? "", params.get("path") ?? "", pickOf(params));
+          const explicit = explicitOf(params);
+          if (explicit === "bad") return json({ error: say(BAD_MR, langOf(req)) }, 400);
+          const text = await world.diffFile(params.get("agent") ?? "", params.get("path") ?? "", pickOf(params), explicit !== undefined);
           return text === undefined ? json({ error: say(NO_DIFF_FILE, langOf(req)) }, 404) : json({ text });
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
@@ -878,7 +890,9 @@ const listen = (at: number) =>
       GET: guarded(async (req) => {
         const params = new URL(req.url).searchParams;
         try {
-          return json(await world.diffMr(params.get("agent") ?? "", params.get("fresh") === "1", pickOf(params)));
+          const explicit = explicitOf(params);
+          if (explicit === "bad") return json({ error: say(BAD_MR, langOf(req)) }, 400);
+          return json(await world.diffMr(params.get("agent") ?? "", params.get("fresh") === "1", pickOf(params), explicit !== undefined));
         } catch (e) {
           return json({ error: (e as Error).message }, 500);
         }

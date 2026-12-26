@@ -1,5 +1,7 @@
 // 서버와 웹이 함께 쓰는 스냅샷 모델. 서버가 herdr 상태와 트랜스크립트 요약을 합쳐 이 모양으로 내보낸다.
 
+import type { RepoRef } from "./mr-ref.ts";
+
 export type AgentStatus = "working" | "blocked" | "done" | "idle" | "unknown";
 
 /** compact: 대화를 요약했다(컴팩션) — 화면이 문장을 붙이고, text 에 요약 한 줄이 있으면 눌러 원문을 펼친다. */
@@ -117,6 +119,8 @@ export interface AgentView {
   docName?: string;
   focused: boolean;
   cwd: string;
+  /** 그 폴더의 저장소가 어느 호스트의 무엇인지 — 글 속의 MR·PR 이 이 저장소의 것인지 가린다. 저장소나 원격이 없으면 없다. */
+  repo?: RepoRef;
   sessionId?: string;
   /** 이 하네스의 로그를 읽는 어댑터가 있는지. 없으면 herdr 가 알려 주는 제목과 상태가 전부다. */
   readable?: boolean;

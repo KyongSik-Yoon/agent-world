@@ -1,6 +1,7 @@
 // 화면 조각들이 함께 쓰는 작은 DOM 도구.
 import { type CodeBox, type CodeFile, FENCE, codeToCopy, fenceEnd, firstLine, takeCode } from "../shared/code-box.ts";
 import { type ReplyFileRef, parseFileRef } from "../shared/file-ref.ts";
+import { type RepoRef, mrOfCode, mrOfUrl, splitMrs } from "../shared/mr-ref.ts";
 import { TABLE_RULE, cells } from "../shared/table.ts";
 import type { AgentStatus } from "../shared/types.ts";
 import { codeLang, codeRows } from "./code-rows.ts";
@@ -148,8 +149,11 @@ const INLINE = /(`[^`\n]+`|\*\*[^\n]+?\*\*|~~[^~\n]+~~|(?<![\w*])\*(?![\s*])[^*\
 const HTML_TAG = { b: "b", strong: "b", i: "i", em: "i", s: "s", del: "s", sub: "sub", sup: "sup" } as const;
 
 /** 링크 하나. 글이 주소 그대로면 다시 풀지 않는다 — 링크 안에 링크가 생긴다. */
-function anchor(target: Node, href: string, label: string): void {
-  const a = target.appendChild(h("a", { href, target: "_blank", rel: "noreferrer" }));
+function anchor(target: Node, href: string, label: string, repo: RepoRef | undefined): void {
+  const id = repo && mrOfUrl(href, repo);
+  // 이 저장소의 MR·PR 이면 그냥 누른 것은 변경 읽기로 연다(main.ts). 링크는 그대로라 새 탭으로 열기와 주소 복사가 산다.
+  const open: Record<string, string> = id === undefined ? {} : { "data-mr-open": String(id), title: t("눌러서 변경 읽기로 열기 — Ctrl+클릭은 새 탭") };
+  const a = target.appendChild(h("a", { href, target: "_blank", rel: "noreferrer", ...open }));
   if (/^https?:\/\/\S+$/.test(label)) a.append(label);
   else inline(a, label);
 }
@@ -164,7 +168,19 @@ export interface FileLink {
   mr?: number;
 }
 
+/** 글로 부른 이 저장소의 MR·PR(`MR !12`)을 변경 읽기로 여는 단추. */
+function mrButton(id: number, inner: Child): HTMLElement {
+  return h("button", { class: "mr-ref", type: "button", "data-mr-open": String(id), title: t("눌러서 변경 읽기로 열기") }, inner);
+}
+
+/** 꾸밈 없는 글. 이 저장소의 MR·PR 을 부른 자리는 단추로. */
+function plainText(target: Node, text: string, repo: RepoRef | undefined): void {
+  for (const part of repo && text ? splitMrs(text, repo) : [text]) target.appendChild(typeof part === "string" ? document.createTextNode(part) : mrButton(part.id, part.text));
+}
+
 export interface ProseOptions {
+  /** 이 글을 쓴 에이전트의 저장소. 있으면 그 저장소의 MR·PR 링크와 언급을 변경 읽기로 연다. */
+  repo?: RepoRef;
   /** 눌러서 열 수 있는 파일들(적힌 경로 → 그 파일). 없으면 이름은 글자로만 둔다. */
   files?: ReadonlyMap<string, FileLink>;
   /** 옮겨 적은 코드에서 변경이 더한 줄들(글의 줄 번호, 1부터) — 변경 읽기 창처럼 칠한다. */
@@ -174,6 +190,8 @@ export interface ProseOptions {
 }
 
 type Files = ProseOptions["files"];
+/** 글에서 눌러 열 것들. */
+type Links = Pick<ProseOptions, "files" | "repo">;
 
 /**
  * 글에 적힌 파일을 여는 단추. 열 수 없는 파일이면 undefined. 바뀐 코드는 변경 읽기 창의 그 줄로, 그 밖의 것과 문서·그림은 미리보기로
@@ -199,24 +217,26 @@ function fileButton(ref: ReplyFileRef, files: Files, cls: string, line: number |
 }
 
 /** 한 줄 안의 꾸밈: 코드, 굵게, 기울임, 취소선, 링크, 그리고 같은 일을 하는 HTML 태그. */
-export function inline(target: Node, text: string, files?: Files): void {
+export function inline(target: Node, text: string, links: Links = {}): void {
+  const { files, repo } = links;
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     let token = m[0];
-    target.appendChild(document.createTextNode(text.slice(last, m.index)));
+    plainText(target, text.slice(last, m.index), repo);
     last = m.index + token.length;
     if (token.startsWith("`")) {
       const inner = token.slice(1, -1);
       const ref = files && parseFileRef(inner);
       const code = h("code", {}, inner);
-      target.appendChild((ref && fileButton(ref, files, "file-ref", undefined, code)) || code);
-    } else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2), files);
-    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2), files);
-    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), files);
+      const mr = repo && mrOfCode(inner, repo);
+      target.appendChild((mr !== undefined && mrButton(mr, code)) || (ref && fileButton(ref, files, "file-ref", undefined, code)) || code);
+    } else if (token.startsWith("**")) inline(target.appendChild(h("b")), token.slice(2, -2), links);
+    else if (token.startsWith("~~")) inline(target.appendChild(h("s")), token.slice(2, -2), links);
+    else if (token.startsWith("*")) inline(target.appendChild(h("i")), token.slice(1, -1), links);
     else if (token.startsWith("[")) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
       // 로컬 파일 링크는 열 수 있는 파일만 단추로, 아니면 이름만 코드로 보여 준다.
-      if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!);
+      if (link[2]!.startsWith("http")) anchor(target, link[2]!, link[1]!, repo);
       else {
         const ref = files && parseFileRef(link[2]!);
         const code = h("code", {}, link[1]!);
@@ -232,18 +252,18 @@ export function inline(target: Node, text: string, files?: Files): void {
         // 주소만 읽고 나머지 속성은 버린다. http(s) 가 아니면(javascript:, 상대 경로) 글만 남긴다.
         const href = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(token.slice(0, open));
         const url = (href?.[1] ?? href?.[2] ?? "").trim();
-        if (/^https?:\/\//.test(url)) anchor(target, url, body);
-        else inline(target, body, files);
-      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body, files);
+        if (/^https?:\/\//.test(url)) anchor(target, url, body, repo);
+        else inline(target, body, links);
+      } else inline(target.appendChild(h(HTML_TAG[tag as keyof typeof HTML_TAG])), body, links);
     } else {
       // 맨 주소. 문장 끝의 구두점은 주소에 넣지 않는다.
       const tail = /[.,;:!?]+$/.exec(token)?.[0] ?? "";
       token = token.slice(0, token.length - tail.length);
-      target.appendChild(h("a", { href: token, target: "_blank", rel: "noreferrer" }, token));
+      anchor(target, token, token, repo);
       last -= tail.length;
     }
   }
-  target.appendChild(document.createTextNode(text.slice(last)));
+  plainText(target, text.slice(last), repo);
 }
 
 const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
@@ -341,7 +361,8 @@ function detailsEnd(lines: readonly string[], from: number): { line: number; at:
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
  */
 export function prose(text: string, base?: number, options?: ProseOptions): DocumentFragment {
-  const { files, added } = options ?? {};
+  const { files, added, repo } = options ?? {};
+  const links: Links = { files, repo };
   const from = options?.from ?? 0;
   // 접는 글과 인용의 안쪽은 같은 글의 n 째 줄부터다.
   const inside = (body: string, n: number): DocumentFragment => prose(body, base === undefined ? undefined : base + n, { ...options, from: from + n });
@@ -396,7 +417,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
         const lead = sum ? sum[0].slice(0, sum[0].search(/\S/)).split("\n").length - 1 : 0;
         const last = start + (sum ? sum[0].split("\n").length - 1 : 0);
         const name = h("span");
-        inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), files);
+        inline(name, sum?.[1]!.replace(/<\/?h[1-6][^<>]*>/gi, "").trim() || t("자세히"), links);
         const first = /\sopen\b/i.test(open[1] ?? "");
         const key = turnedKey(src);
         const el = h("details", (turned.get(key) ?? first) ? { open: "" } : {});
@@ -418,7 +439,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
     if (heading) {
       const el = h("div", { class: `h h${Math.min(heading[1]!.length, 3)}` });
-      inline(el, heading[2]!, files);
+      inline(el, heading[2]!, links);
       frag.append(tag(el, i, i));
       i += 1;
       continue;
@@ -437,7 +458,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
         const tr = h("tr");
         texts.forEach((t, col) => {
           const cell = h(tag, aligns[col] ? { style: `text-align:${aligns[col]}` } : {});
-          inline(cell, t, files);
+          inline(cell, t, links);
           tr.append(cell);
         });
         return tr;
@@ -463,7 +484,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
           const top = stack[stack.length - 1];
           if (!cur.trim() || !top?.item || !/^\s/.test(cur) || startsBlock(cur, lines[i + 1])) break;
           top.item.append("\n");
-          inline(top.item, cur.trim(), files);
+          inline(top.item, cur.trim(), links);
           tag(top.item, Number(top.item.dataset.l) - (base ?? 0) - 1, i);
           i += 1;
           continue;
@@ -481,7 +502,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
         const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]!);
         top.item = tag(h("li", task ? { class: "task" } : {}), i, i);
         if (task) top.item.append(h("input", { type: "checkbox", tabindex: "-1", "aria-readonly": "true", ...(task[1] === " " ? {} : { checked: "" }) }));
-        inline(top.item, task ? task[2]! : m[3]!, files);
+        inline(top.item, task ? task[2]! : m[3]!, links);
         top.list.append(top.item);
         i += 1;
       }
@@ -501,7 +522,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
     i += 1;
     while (i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!, lines[i + 1])) para.push(lines[i++]!);
     const p = h("p");
-    inline(p, para.join("\n"), files);
+    inline(p, para.join("\n"), links);
     frag.append(tag(p, start, i - 1));
   }
   return frag;

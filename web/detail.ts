@@ -229,6 +229,8 @@ interface TextSectionCache {
   displayText: string;
   verified: ReplyFiles | undefined;
   verifiedSig: string;
+  /** 글 속 MR·PR 을 견준 저장소(주소). */
+  repo: string;
   noFiles: boolean;
   hasCandidates?: boolean;
   el: HTMLElement;
@@ -2314,9 +2316,10 @@ export class DetailPanel {
         }
       }
     }
+    const repo = isReply && agent.repo ? `${agent.repo.host}/${agent.repo.path}` : "";
     // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 큰 문자열 결합·분할 없이 섹션을 그대로
     // 재사용한다 — setBody 가 그 노드를 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const sameBase = made !== undefined && made.agentId === agentId && made.title === title && made.open === isOpen && made.displayText === displayText;
+    const sameBase = made !== undefined && made.agentId === agentId && made.title === title && made.open === isOpen && made.displayText === displayText && made.repo === repo;
     if (sameBase && made.verified === verified) return made.el;
     const verifiedSig = isReply ? (verified === undefined ? "pending" : JSON.stringify([verified.mr, verified.added, verified.files.map((f) => [f.path, f.diff, f.gone])])) : "";
     if (sameBase && made.verifiedSig === verifiedSig) {
@@ -2326,7 +2329,7 @@ export class DetailPanel {
       return made.el;
     }
     const long = displayText.length > 420 || displayText.split("\n").length > 8;
-    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, isReply ? replyLinks(verified) : undefined));
+    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, isReply ? { ...replyLinks(verified), repo: agent.repo } : undefined));
     if (isReply) box.dataset.fileAgent = agentId;
     const head = h("h3", {}, title);
     if (isReply) {
@@ -2370,7 +2373,7 @@ export class DetailPanel {
       );
     }
     const el = h("section", {}, head, box);
-    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, noFiles, hasCandidates, el };
+    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, repo, noFiles, hasCandidates, el };
     return el;
   }
 

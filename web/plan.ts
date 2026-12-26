@@ -96,6 +96,8 @@ export class PlanReader {
   private file: HTMLElement | undefined;
   private agentId = "";
   private agentStatus: AgentView["status"] | undefined;
+  /** 글 속의 MR·PR 이 이 에이전트의 저장소 것인지 견줄 저장소. */
+  private repo: AgentView["repo"];
   private kind: Kind = "plan";
   private mode: Mode = "readonly";
   /** 활동 로그 원문을 열었을 때의 줄 열쇠·시각·고정폭 표시 여부. */
@@ -194,6 +196,7 @@ export class PlanReader {
     cancelReplyAwait(this);
     this.agentId = a.id;
     this.agentStatus = a.status;
+    this.repo = a.repo;
     this.kind = kind;
     this.plan = undefined;
     this.lines = false;
@@ -716,18 +719,17 @@ export class PlanReader {
       const count = Math.max(1, src.length);
       body.replaceChildren(h("pre", { class: "plan-raw", "data-l": "1", "data-e": String(count) }, plan.text));
     } else {
-      const isReply = this.kind === "reply";
-      if (isReply) {
-        body.dataset.fileAgent = this.agentId;
+      const { repo } = this;
+      body.dataset.fileAgent = this.agentId;
+      if (this.kind === "reply") {
         const found = getCachedReplyFiles(this.agentId, plan.text);
         // working 스트리밍 중 매 350ms 갱신마다 /api/reply-files 를 호출하지 않고, 처음 열었을 때(!keep) 또는 완료 시점에 1회 검증한다.
         if (found === undefined && (!keep || this.agentStatus !== "working")) {
           this.verifyReplyFiles(this.agentId, plan.text);
         }
-        body.replaceChildren(prose(plan.text, 0, replyLinks(found)));
+        body.replaceChildren(prose(plan.text, 0, { ...replyLinks(found), repo }));
       } else {
-        delete body.dataset.fileAgent;
-        body.replaceChildren(prose(plan.text, 0));
+        body.replaceChildren(prose(plan.text, 0, { repo }));
       }
     }
     this.unitEls = [...body.querySelectorAll<HTMLElement>("[data-l]")];

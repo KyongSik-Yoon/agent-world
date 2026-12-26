@@ -451,3 +451,56 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
     }
   });
 });
+
+describe("글 속의 MR·PR", () => {
+  const lab = { forge: "gitlab", host: "gitlab.example.com", path: "farm/barn" } as const;
+  const hub = { forge: "github", host: "github.com", path: "farm/barn" } as const;
+  /** data-mr-open 이 달린 것들: [태그, 번호, 글]. */
+  const opens = (el: FakeEl): Array<[string, string, string]> => [
+    ...(el.attrs["data-mr-open"] ? [[el.tagName, el.attrs["data-mr-open"], el.textContent] as [string, string, string]] : []),
+    ...el.children.flatMap((c) => (typeof c === "string" ? [] : opens(c))),
+  ];
+  const draw = async (md: string, repo?: typeof lab | typeof hub): Promise<FakeEl> => {
+    const { prose } = await import("./dom.ts");
+    return prose(md, undefined, { repo }) as unknown as FakeEl;
+  };
+
+  test("이 저장소의 주소는 링크를 그대로 두고 표식만 단다", async () => {
+    const restore = installFakeDom();
+    try {
+      const url = "https://gitlab.example.com/farm/barn/-/merge_requests/1398";
+      const frag = await draw(`[!1398](${url}) 와 <a href="${url}/diffs">여기</a>, ${url}.`, lab);
+      expect(opens(frag)).toEqual([["A", "1398", "!1398"], ["A", "1398", "여기"], ["A", "1398", url]]);
+      const a = (frag.children[0] as FakeEl).children.find((c): c is FakeEl => typeof c !== "string")!;
+      expect(a.attrs).toMatchObject({ href: url, target: "_blank", rel: "noreferrer" });
+      expect(a.attrs.title).toBeTruthy();
+      expect(opens(await draw(`${url}#note_1 [x](https://gitlab.example.com/farm/barn/-/issues/3) https://gitlab.example.com/other/barn/-/merge_requests/3`, lab))).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("백틱과 본문의 언급은 단추로 — 제목·목록·표·굵은 글에서도", async () => {
+    const restore = installFakeDom();
+    try {
+      const md = ["## MR !1", "- `!2` 와 **MR !3**", "", "| 번호 |", "|---|", "| `MR !4` |", "", "> MR!5 를 봅니다"].join("\n");
+      expect(opens(await draw(md, lab))).toEqual([["BUTTON", "1", "MR !1"], ["BUTTON", "2", "!2"], ["BUTTON", "3", "MR !3"], ["BUTTON", "4", "MR !4"], ["BUTTON", "5", "MR!5"]]);
+      expect(opens(await draw("`PR #42` 와 PR#7, #9 와 `#9` 는 이슈일 수 있다", hub))).toEqual([["BUTTON", "42", "PR #42"], ["BUTTON", "7", "PR#7"]]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("코드 블록·링크의 이름·저장소를 모르는 글에서는 만들지 않는다", async () => {
+    const restore = installFakeDom();
+    try {
+      expect(opens(await draw("```\nMR !12 `!12`\n```\n\n```ts\n// MR !12\nconst a = 1;\n```\n\n~~~~\nMR !12\n~~~~", lab))).toEqual([]);
+      expect(opens(await draw("[MR !12](https://example.com/x) `echo MR !12`", lab))).toEqual([]);
+      const plain = await draw("MR !12 와 `!12`");
+      expect(opens(plain)).toEqual([]);
+      expect(plain.textContent).toBe("MR !12 와 !12");
+    } finally {
+      restore();
+    }
+  });
+});

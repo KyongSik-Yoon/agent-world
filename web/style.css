@@ -4490,8 +4490,12 @@ button.df-slice {
   padding-block: 7px;
 }
 
-.df-target > .btn {
+.df-turns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   align-self: center;
+  justify-content: flex-end;
 }
 
 .df-target[hidden] {
@@ -4923,9 +4927,9 @@ button.df-slice {
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .df-target > .btn {
+  .df-turns {
     grid-column: 2;
-    justify-self: start;
+    justify-content: flex-start;
   }
 
   .df-target .df-way {
@@ -7563,7 +7567,8 @@ dialog.dlg .warn {
 }
 
 /* 마지막 응답 본문의 클릭 가능한 파일 경로. 코드 상자의 머리는 제 모양(.code-file)이 따로 있다. */
-.prose .file-ref:not(.code-file) {
+.prose .file-ref:not(.code-file),
+.prose .mr-ref {
   display: inline;
   padding: 0;
   border: 0;
@@ -7575,6 +7580,7 @@ dialog.dlg .warn {
   vertical-align: baseline;
 }
 
+.prose .mr-ref,
 .prose .file-ref code {
   color: var(--accent);
   text-decoration: underline;
@@ -7582,6 +7588,12 @@ dialog.dlg .warn {
   text-underline-offset: 2px;
 }
 
+.prose .mr-ref code {
+  color: inherit;
+}
+
+.prose .mr-ref:hover,
+.prose .mr-ref:focus-visible,
 .prose .file-ref:hover code,
 .prose .file-ref:focus-visible code {
   background: color-mix(in srgb, var(--accent) 12%, transparent);

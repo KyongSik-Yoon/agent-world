@@ -81,8 +81,14 @@ export interface Review {
   here?: string;
   /** 그 뒤로 MR 에 올라온 커밋이 이 PC 에는 아직 없다. */
   behind?: boolean;
-  /** MR 의 커밋이 이 PC 에 하나도 없어 보일 수 없다. */
+  /** MR 의 커밋이 이 PC 에 하나도 없어 보일 수 없다. picked 와 함께면 받아 오지도 못했다 — 파일 없이 이 MR 자리만 보인다(shown). */
   absent?: boolean;
+  /** 세션이 읽던 것이 아니라 사람이 글에서 눌러 고른 MR 이다. */
+  picked?: boolean;
+  /** 고른 MR 이 폴더의 지금 브랜치다 — 올리기 전의 고침까지 든 폴더의 변경을 실었다(shown 은 아니다). */
+  own?: boolean;
+  /** 이 세션이 따로 읽고 있는 MR 의 번호. 고른 MR 에서 그리로 돌아갈 때 쓴다. */
+  session?: number;
 }
 
 export interface Away {

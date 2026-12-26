@@ -7,11 +7,15 @@
 // 에이전트가 남의 MR 을 리뷰하는 중이면(브랜치를 바꾸지 않고 커밋만 받아 읽는다 — mr-mark.ts) 폴더의 변경이 아니라 그 MR 의 변경을 읽는다.
 // 이때는 갈라진 자리와 끝 커밋을 glab·gh 에 번호로 물어야 하고, 코드는 받아 둔 커밋에서 읽는다. 커밋을 직접 받아 오지는 않는다.
 //
-// 화면은 경로도 MR 번호도 정하지 못한다. 폴더와 번호는 에이전트의 것이고, 파일 원문은 그 변경에 든 파일만 읽는다(world.ts).
+// 사람이 글에 적힌 MR 을 눌러 골랐을 때만(explicit) 이 저장소의 아무 번호나 읽는다. 그 커밋이 이 PC 에 없으면 한 번 받아 오되, 객체만
+// 더하고 브랜치·색인·작업 폴더·FETCH_HEAD·원격 브랜치 표시는 건드리지 않는다(fetchMr).
+//
+// 화면은 폴더도 경로도 정하지 못한다. 폴더는 에이전트의 것이고, 파일 원문은 그 변경에 든 파일만 읽는다(world.ts).
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { type Away, type DiffFile, type DiffHunk, type DiffView, type Landed, type MergeRequest, type MrAnswer, type Review, capLine } from "../shared/diff.ts";
+import { type RepoRef, repoOfRemote } from "../shared/mr-ref.ts";
 import type { Slices } from "../shared/slices.ts";
 import type { MrMark } from "./mr-mark.ts";
 import type { SliceMark } from "./slices.ts";
@@ -26,11 +30,17 @@ const MAX_FILES = 400;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 const FORGE_TIMEOUT_MS = 8_000;
+const FETCH_TIMEOUT_MS = 15_000;
+/** 받아 오지 못한 MR 을 다시 받아 보기까지. 없는 번호를 거듭 눌러도 원격에 묻지 않는다. */
+const FETCH_COOLDOWN_MS = 30_000;
 const MR_TTL_MS = 60_000;
 const DIFF_CACHE_TTL_MS = 1_500;
 const REPO_AT_TTL_MS = 1_500;
 /** 저장소 루트·원격·기본 브랜치 등 거의 바뀌지 않는 정적 메타의 캐시 TTL. */
 const REPO_STATIC_TTL_MS = 45_000;
+/** 스냅샷에 싣는 저장소 이름은 더 묵혀도 된다 — 에이전트마다 45초에 한 번씩 git 을 띄우지 않는다. */
+const REPO_REF_TTL_MS = 10 * 60_000;
+const REPO_REF_MISS_TTL_MS = 60_000;
 const DIFF_CACHE_MAX = 64;
 const REPO_AT_CACHE_MAX = 128;
 const FORGE_CACHE_MAX = 200;
@@ -219,6 +229,8 @@ interface RepoStatic {
   root: string;
   remote?: string;
   main?: string;
+  /** 원격이 가리키는 저장소. */
+  ref?: RepoRef;
 }
 
 interface Repo extends RepoStatic {
@@ -257,12 +269,19 @@ async function loadRepoStatic(cwd: string): Promise<RepoStatic | undefined> {
   const remotes = await line(root, ["remote"]);
   const list = remotes?.split("\n") ?? [];
   const remote = list.includes("origin") ? "origin" : list[0];
-  let main: string | undefined;
-  if (remote) {
-    const head = await line(root, ["symbolic-ref", "--short", "-q", `refs/remotes/${remote}/HEAD`]);
-    if (head) main = head.slice(remote.length + 1);
-  }
-  return { root, remote, main };
+  if (!remote) return { root };
+  const [head, url] = await Promise.all([line(root, ["symbolic-ref", "--short", "-q", `refs/remotes/${remote}/HEAD`]), line(root, ["remote", "get-url", remote])]);
+  return { root, remote, main: head?.slice(remote.length + 1), ref: url ? repoOfRemote(url) : undefined };
+}
+
+/**
+ * 그 폴더의 저장소가 어느 호스트의 무엇인지. 스냅샷마다 부르므로 기다리지 않는다 — 아는 것을 바로 주고, 모르거나 묵었으면 뒤에서 읽어
+ * 다음 스냅샷에 싣는다.
+ */
+export function repoRefOf(cwd: string): RepoRef | undefined {
+  const hit = getLRU(repoStaticCache, cwd);
+  if (!hit || Date.now() - hit.at > (hit.value ? REPO_REF_TTL_MS : REPO_REF_MISS_TTL_MS)) void repoStaticAt(cwd).catch(() => {});
+  return hit?.value?.ref;
 }
 
 async function repoStaticAt(cwd: string, fresh = false): Promise<RepoStatic | undefined> {
@@ -473,6 +492,8 @@ export interface LightDiffOptions {
 
 export interface ReadDiffOptions {
   light?: LightDiffOptions;
+  /** pick 은 사람이 글에서 눌러 고른 MR 이다 — 세션이 읽는 것이 아니어도 그 번호를 읽는다. fetch 면 없는 커밋을 받아 온다. */
+  explicit?: { fetch: boolean };
 }
 
 /** 너무 긴 줄을 앞부분만 남긴다. 지문(hash)은 줄이기 전의 것으로 낸 뒤에 부른다 — 뒤쪽만 고쳐도 '봤음'이 풀려야 한다. */
@@ -579,10 +600,10 @@ async function untrackedMeta(root: string, path: string): Promise<Parsed | undef
 }
 
 /** 폴더의 브랜치가 바꾼 것(커밋한 것, 커밋 전의 고침, 추적 전 파일). */
-async function ownDiff(repo: Repo, light?: LightDiffOptions): Promise<Found> {
+async function ownDiff(repo: Repo, light?: LightDiffOptions, target?: string): Promise<Found> {
   const { root } = repo;
   let { branch } = repo;
-  const base = await baseOf(repo, branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined);
+  const base = await baseOf(repo, target ?? (branch ? mrs.get(mrKey(root, branch))?.answer.mr?.target : undefined));
   const fetchFiles = (revs: string[]) => (light && !light.needHunks ? filesOfNameStatus(root, revs) : filesOf(root, revs));
   const [diff, dirtyOut, newOut] = await Promise.all([
     fetchFiles([base.sha]),
@@ -698,12 +719,14 @@ export function resetDiffCacheForTest(includeForge = false): void {
   if (includeForge) {
     mrs.clear();
     known.clear();
+    fetchFailed.clear();
   }
 }
 
-async function computeDiff(cwd: string, reading: Reading | undefined, pick: number | undefined, fresh: boolean, light?: LightDiffOptions): Promise<ReadDiff | undefined> {
+async function computeDiff(cwd: string, reading: Reading | undefined, pick: number | undefined, fresh: boolean, { light, explicit }: ReadDiffOptions = {}): Promise<ReadDiff | undefined> {
   const repo = await repoAt(cwd, fresh);
   if (!repo) return undefined;
+  if (explicit && pick !== undefined && pick > 0 && !light) return pickedDiff(repo, cwd, reading, pick, fresh, explicit.fetch);
   const { root, remote } = repo;
   const { mark, editedAt, slices } = reading ?? {};
   const glance = mark?.glance === true && Math.abs(pick ?? 0) !== mark.id;
@@ -724,14 +747,53 @@ async function computeDiff(cwd: string, reading: Reading | undefined, pick: numb
   if (own && own.files.length > 0) return pack(root, own, undefined, await ownSlices());
   const seen = mark && (await reviewOf(repo, cwd, mark, editedAt, pick, fresh, false));
   if (!seen?.tip) return pack(root, own ?? (await ownDiff(repo)), glance ? undefined : seen?.review, (await ownSlices(seen?.here ? mark?.id : undefined)) ?? (await ownSlices()));
-  const { asked, tip } = seen;
+  return tipDiff(repo, seen.asked, seen.tip, seen.review!, slices);
+}
+
+/** MR 의 끝 커밋까지 바뀐 것. */
+async function tipDiff(repo: Repo, asked: Numbered | undefined, tip: string, review: Review, slices: SliceMark | undefined): Promise<ReadDiff> {
+  const { root, remote } = repo;
   const branch = asked && `${asked.source}${asked.fork ? " (fork)" : ""}`;
   const target = asked?.mr.target;
   const sha = asked?.base && (await line(root, ["merge-base", asked.base, tip]));
   const base = sha ? { name: `${remote}/${target}`, sha } : await baseOf({ ...repo, branch, tip }, target);
-  const { files, cut } = await filesOf(root, [base.sha, tip]);
-  const sliced = await slicesFor(mark!.id, slices, async (since) => Number(await line(root, ["show", "-s", "--format=%ct", tip])) * 1000 > since);
-  return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, seen.review, sliced);
+  let from = base.sha;
+  if (from === tip) {
+    // 이미 합쳐졌고 갈라진 자리를 물어 알지 못했다 — 합친 커밋을 찾아 그 앞과 견준다.
+    const range = await landedOf({ ...repo, branch: branch ?? `#${review.id}`, tip }, base.name, undefined);
+    if (range) from = range.from;
+  }
+  const { files, cut } = await filesOf(root, [from, tip]);
+  const sliced = await slicesFor(review.id, slices, async (since) => Number(await line(root, ["show", "-s", "--format=%ct", tip])) * 1000 > since);
+  return pack(root, { files, about: { branch, base: base.name, cut }, rev: tip }, review, sliced);
+}
+
+/**
+ * 사람이 글에서 눌러 고른 MR. 세션이 읽는 MR 이 아니어도 그 번호를 읽는다. 폴더가 그 MR 의 브랜치에 있으면 올리기 전의 고침까지 든 폴더의
+ * 변경을, 커밋을 끝내 얻지 못하면 파일 없이 그 MR 의 자리만(absent) 돌려준다.
+ */
+async function pickedDiff(repo: Repo, cwd: string, reading: Reading | undefined, id: number, fresh: boolean, fetch: boolean): Promise<ReadDiff> {
+  const { root, branch, remote } = repo;
+  const url = remote && (await line(root, ["remote", "get-url", remote]));
+  if (!url) return pack(root, await ownDiff(repo));
+  const mark = reading?.mark && (await sameRepo(repo, cwd, reading.mark, url)) ? reading.mark : undefined;
+  const mine = mark?.id === id;
+  const info = await numberOf(root, url, id, mine ? Date.parse(mark.at) || 0 : 0, fresh);
+  const asked = info.got;
+  let tip = await tipHere(root, id, info);
+  if (fetch && (!tip || (asked && tip !== asked.head) || (asked?.base && !(await hasCommit(root, asked.base))))) tip = (await fetchMr(root, remote, forgeOf(url), id, asked)) ?? tip;
+  const review: Review = { forge: forgeOf(url), id, shown: true, ...(mine ? {} : { picked: true }), ...(mark && !mine && !mark.glance ? { session: mark.id } : {}) };
+  if (await onBranchOf(repo, asked, tip)) {
+    const own = await ownDiff(repo, undefined, asked?.mr.target);
+    // 다 합쳐져 폴더에 볼 것이 없으면 다른 브랜치의 것이 실릴 수 있다 — 고른 MR 이 아니다.
+    if (own.files.length > 0 && !own.about.away) {
+      const slices = await slicesFor(id, reading?.slices, (since) => workedSince(repo, since));
+      return pack(root, own, { ...review, shown: false, own: true }, slices ?? (await slicesFor(undefined, reading?.slices, (since) => workedSince(repo, since))));
+    }
+  }
+  if (!tip) return pack(root, { files: [], about: { branch: asked?.source, base: asked ? `${remote}/${asked.mr.target}` : "" } }, { ...review, absent: true });
+  info.tip = tip;
+  return tipDiff(repo, asked, tip, { ...review, at: tip.slice(0, 9), ...(branch ? { here: branch } : {}), ...(asked && asked.head !== tip ? { behind: true } : {}) }, reading?.slices);
 }
 
 function lightKeyOf(light: LightDiffOptions): string {
@@ -745,11 +807,12 @@ function lightKeyOf(light: LightDiffOptions): string {
  *
  * 세션이 남의 MR 을 읽는 중이면 그 MR 의 것을, 아니면 폴더의 브랜치가 바꾼 것을 읽는다. 제목이나 상태만 본 MR(glance)은 폴더에 볼 것이
  * 하나도 없을 때만 보인다. pick 은 화면이 고른 것이다: 0 은 폴더의 것, n 은 MR n, -n 은 MR n 말고 폴더의 것. 그 사이 세션이 다른 MR 로
- * 넘어갔으면 고른 것은 잊는다.
+ * 넘어갔으면 고른 것은 잊는다. opts.explicit 이면 pick 은 세션과 상관없이 사람이 고른 번호다.
  */
 export async function readDiff(cwd: string, reading?: Reading, pick?: number, fresh = false, opts?: ReadDiffOptions): Promise<ReadDiff | undefined> {
-  const fullKey = `${cwd}\0${pick ?? ""}\0${reading ? JSON.stringify(reading) : ""}`;
   const light = opts?.light;
+  const explicit = light ? undefined : opts?.explicit;
+  const fullKey = `${cwd}\0${pick ?? ""}${explicit ? (explicit.fetch ? "!f" : "!") : ""}\0${reading ? JSON.stringify(reading) : ""}`;
   if (light) {
     if (!fresh) {
       // 직전에 계산된 전체 diff 캐시가 살아 있으면 경량 경로에서도 그대로 재사용한다.
@@ -764,7 +827,7 @@ export async function readDiff(cwd: string, reading?: Reading, pick?: number, fr
       if (inflight) return inflight;
     }
     const seq = ++diffSeq;
-    const promise = computeDiff(cwd, reading, pick, fresh, light).then((value) => {
+    const promise = computeDiff(cwd, reading, pick, fresh, { light }).then((value) => {
       const prev = lightDiffCache.get(key);
       if (!prev || prev.seq < seq) {
         setBounded(lightDiffCache, key, { at: Date.now(), seq, value }, DIFF_CACHE_MAX);
@@ -788,7 +851,7 @@ export async function readDiff(cwd: string, reading?: Reading, pick?: number, fr
     if (inflight) return inflight;
   }
   const seq = ++diffSeq;
-  const promise = computeDiff(cwd, reading, pick, fresh).then((value) => {
+  const promise = computeDiff(cwd, reading, pick, fresh, { explicit }).then((value) => {
     // 요청 세대(seq)를 비교해 fresh=true 결과가 먼저 저장된 뒤 느린 fresh=false 요청이 옛 결과로 덮어쓰지 못하게 막는다.
     const prev = diffCache.get(fullKey);
     if (!prev || prev.seq < seq) {
@@ -1015,9 +1078,11 @@ async function numberOf(root: string, url: string, id: number, since: number, fr
   return had;
 }
 
+const hasCommit = async (root: string, sha: string): Promise<boolean> => (await git(root, ["cat-file", "-e", `${sha}^{commit}`])).ok;
+
 /** 그 MR 의 끝 커밋 가운데 이 PC 에 있는 것: 지금의 끝, 앞서 읽어 준 것, 마지막으로 받은 것(FETCH_HEAD) 순. */
 async function tipHere(root: string, id: number, info: Known): Promise<string | undefined> {
-  const here = async (sha: string | undefined): Promise<boolean> => sha !== undefined && (await git(root, ["cat-file", "-e", `${sha}^{commit}`])).ok;
+  const here = async (sha: string | undefined): Promise<boolean> => sha !== undefined && (await hasCommit(root, sha));
   if (await here(info.got?.head)) return info.got!.head;
   if (await here(info.tip)) return info.tip;
   const file = await line(root, ["rev-parse", "--git-path", "FETCH_HEAD"]);
@@ -1026,12 +1091,67 @@ async function tipHere(root: string, id: number, info: Known): Promise<string | 
   return (await here(sha)) ? sha : undefined;
 }
 
+// 묻는 창을 띄우지 않는다: 아이디·암호·호스트 확인을 물어야 하면 그대로 실패한다. 자격 증명 도우미와 ssh-agent 는 그대로 쓴다.
+const NO_ASK = { ...QUIET, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "false", SSH_ASKPASS: "false", SSH_ASKPASS_REQUIRE: "force" };
+// 객체만 받는다. --refmap= 이 없으면 git 이 받는 김에 refs/remotes/… 를 옮기고, 자동 정리도 띄운다.
+const FETCH = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-auto-maintenance"];
+
+const fetchFailed = new Map<string, number>();
+const fetching = new Map<string, Promise<string | undefined>>();
+
+/**
+ * 고른 MR 의 끝 커밋과 갈라진 자리를 받아 온다. 끝 커밋을 얻었으면 그 sha. 같은 MR 을 동시에 받지 않고, 하나라도 못 받았으면 얼마 동안 다시
+ * 받아 보지 않는다.
+ */
+function fetchMr(root: string, remote: string, forge: MergeRequest["forge"], id: number, asked: Numbered | undefined): Promise<string | undefined> {
+  const key = idKey(root, id);
+  const going = fetching.get(key);
+  if (going) return going;
+  if (Date.now() - (fetchFailed.get(key) ?? -Infinity) < FETCH_COOLDOWN_MS) return Promise.resolve(undefined);
+  const far = (args: string[]): Promise<Ran> => run(["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", ...args], root, FETCH_TIMEOUT_MS, MAX_TEXT_BYTES, NO_ASK);
+  const take = async (what: string, sha: string): Promise<boolean> => (await far([...FETCH, "--", remote, what])).ok && (await hasCommit(root, sha));
+  const p = (async () => {
+    const ref = `refs/${forge === "github" ? "pull" : "merge-requests"}/${id}/head`;
+    // glab·gh 가 답하지 못했으면 끝 커밋이 무엇인지부터 원격에 묻는다 — FETCH_HEAD 를 쓰지 않아 받은 뒤에는 알 길이 없다.
+    const head = asked?.head ?? /^([0-9a-f]{40,64})\t/.exec((await far(["ls-remote", "--", remote, ref])).out)?.[1];
+    const got = head !== undefined && ((await hasCommit(root, head)) || (await take(ref, head)) || (await take(head, head)));
+    let whole = got;
+    if (got && asked?.base && !(await hasCommit(root, asked.base))) {
+      const { target } = asked.mr;
+      // 이름에 `:` 가 들면 받는 것이 아니라 이 PC 의 브랜치를 옮기는 말이 된다.
+      whole = (await take(asked.base, asked.base)) || (/^[^\s:~^?*[\\]+$/.test(target) && (await take(`refs/heads/${target}`, asked.base)));
+    }
+    if (whole) fetchFailed.delete(key);
+    else setBounded(fetchFailed, key, Date.now(), FORGE_CACHE_MAX);
+    return got ? head : undefined;
+  })().finally(() => fetching.delete(key));
+  fetching.set(key, p);
+  return p;
+}
+
 /** 그 뒤로 이 폴더에서 커밋했거나, 추적하는 파일을 고쳐 두었는지. */
 async function workedSince(repo: Repo, since: number): Promise<boolean> {
   if (((await lastWork(repo))?.at ?? 0) > since) return true;
   const dirty = names((await git(repo.root, ["diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=dirty", "HEAD", "--"])).out);
   const times = await Promise.all(dirty.slice(0, MAX_FILES).map((p) => lstat(join(repo.root, p)).then((i) => i.mtimeMs, () => 0)));
   return times.some((at) => at > since);
+}
+
+/** 로그에서 읽은 번호가 이 저장소의 MR 인지. */
+async function sameRepo({ root }: Repo, cwd: string, mark: MrMark, url: string): Promise<boolean> {
+  if (mark.repo && !new RegExp(`[:/]${mark.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\.git)?/?$`, "i").test(url)) return false;
+  if (!mark.dir || mark.dir === root || mark.dir === cwd) return true;
+  // 워크트리에서 받아도 커밋은 저장소가 함께 쓴다. 다른 저장소에서 받은 번호면 이 저장소의 같은 번호와는 남이다.
+  const [ours, theirs] = await Promise.all([root, mark.dir].map((dir) => line(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
+  return ours !== undefined && ours === theirs;
+}
+
+/** 폴더가 그 MR 의 브랜치에 있는지 — 올리기 전의 고침까지 보이는 폴더의 변경이 맞다. 다만 MR 이 앞서 있으면 읽을 것은 그 앞선 코드다. */
+async function onBranchOf({ root, branch, remote }: Repo, asked: Numbered | undefined, tip: string | undefined): Promise<boolean> {
+  if (!asked || !branch || asked.fork) return false;
+  if (branch !== asked.source && (await line(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`])) !== `${remote}/${asked.source}`) return false;
+  const head = await line(root, ["rev-parse", "HEAD"]);
+  return !tip || !head || head === tip || !(await isAncestor(root, head, tip));
 }
 
 /** 세션이 읽고 있는 MR. tip 이 있으면 그 변경을 보일 차례다. 폴더의 브랜치가 곧 그 MR 이면 here, 이 저장소의 MR 이 아니면 undefined. */
@@ -1047,25 +1167,13 @@ async function reviewOf(
   const { root, branch, remote } = repo;
   const url = remote && (await line(root, ["remote", "get-url", remote]));
   if (!url) return undefined;
-  if (mark.repo && !new RegExp(`[:/]${mark.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\.git)?/?$`, "i").test(url)) return undefined;
-  if (mark.dir && mark.dir !== root && mark.dir !== cwd) {
-    // 워크트리에서 받아도 커밋은 저장소가 함께 쓴다. 다른 저장소에서 받은 번호면 이 저장소의 같은 번호와는 남이다.
-    const [ours, theirs] = await Promise.all([root, mark.dir].map((dir) => line(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])));
-    if (!ours || ours !== theirs) return undefined;
-  }
+  if (!(await sameRepo(repo, cwd, mark, url))) return undefined;
   const since = Date.parse(mark.at) || 0;
   // 경량 모드(`/api/reply-files`)에서는 원격 glab·gh API 를 막지 않고 캐시·FETCH_HEAD 만으로 로컬 조회한다.
   const info = skipForgeApi ? (getLRU(known, idKey(root, mark.id)) ?? { at: 0 }) : await numberOf(root, url, mark.id, since, fresh);
   const asked = info.got;
   const tip = await tipHere(root, mark.id, info);
-  if (asked && branch && !asked.fork) {
-    const up = await line(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
-    // 폴더가 그 MR 의 브랜치에 있으면 올리기 전의 고침까지 보이는 폴더의 변경이 맞다. 다만 MR 이 앞서 있으면 읽은 것은 그 앞선 코드다.
-    if (branch === asked.source || up === `${remote}/${asked.source}`) {
-      const head = await line(root, ["rev-parse", "HEAD"]);
-      if (!tip || !head || head === tip || !(await isAncestor(root, head, tip))) return { here: true };
-    }
-  }
+  if (await onBranchOf(repo, asked, tip)) return { here: true };
   const review: Review = { forge: forgeOf(url), id: mark.id, shown: false };
   if (!tip) return asked && { review: { ...review, absent: true }, asked };
   // 리뷰를 마치고 제 일을 시작했으면 그 일을 보인다. 파일을 고친 것이 이 폴더의 것인지는 git 에서 확인한다 — 옆 폴더나 임시 파일일 수 있다.

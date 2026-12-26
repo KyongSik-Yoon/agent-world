@@ -67,6 +67,10 @@ class MiniEl {
     }
     return null;
   }
+  dispatchEvent(e: { type: string }): boolean {
+    for (const fn of this.listeners[e.type] ?? []) fn(e);
+    return true;
+  }
   setAttribute(k: string, v: string): void {
     this.attrs[k] = v;
     if (k === "hidden") this.hidden = true;
@@ -510,6 +514,177 @@ describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
       reader.open(agent);
       await flush();
       expect(inside.draft()!.notes.map((n) => n.body)).toEqual(["적던 말"]);
+    });
+  });
+
+  describe("글에서 고른 MR", () => {
+    const labAgent = { ...agent, repo: { forge: "gitlab", host: "gitlab.example.com", path: "farm/barn" } } as AgentView;
+    const review = (id: number, over: object = {}): DiffView["review"] => ({ forge: "gitlab", id, shown: true, picked: true, at: "abc123456", here: "main", ...over });
+    const mrView = (id: number, over: object = {}): DiffView => ({ ...VIEW, sig: `mr-${id}`, branch: `feat/${id}`, review: review(id, over) });
+
+    /** 서버 흉내: 부른 주소를 적고, 답은 시험이 정한다. hold 를 주면 풀 때까지 답하지 않는다. */
+    async function withServer(answer: (q: URLSearchParams) => DiffView, run: (x: { reader: import("./diff.ts").DiffReader; inside: Inside & Record<string, MiniEl>; asked: URLSearchParams[]; hold: () => () => void }) => Promise<void>): Promise<void> {
+      await withReader(async (reader, inside) => {
+        const asked: URLSearchParams[] = [];
+        let gate: Promise<void> | undefined;
+        (globalThis as Record<string, unknown>).fetch = async (url: string) => {
+          const q = new URL(String(url), "http://x").searchParams;
+          const mr = String(url).includes("/api/diff/mr");
+          q.set("api", mr ? "mr" : "diff");
+          asked.push(q);
+          if (!mr && gate) await gate;
+          const id = Number(q.get("mr"));
+          return new Response(JSON.stringify(mr ? (id > 0 && id !== 99 ? { mr: { forge: "gitlab", id, title: `제목 ${id}`, url: `https://gitlab.example.com/farm/barn/-/merge_requests/${id}`, body: "", target: "main", draft: false } } : { why: "failed" }) : answer(q)), { status: 200, headers: { "content-type": "application/json" } });
+        };
+        const hold = (): (() => void) => {
+          let free = (): void => {};
+          gate = new Promise((done) => (free = done));
+          return () => {
+            gate = undefined;
+            free();
+          };
+        };
+        await run({ reader, inside: inside as Inside & Record<string, MiniEl>, asked, hold });
+      });
+    }
+    const both = (q: URLSearchParams): DiffView => (Number(q.get("mr")) > 0 ? mrView(Number(q.get("mr"))) : VIEW);
+    const button = (el: MiniEl, label: string): MiniEl => el.querySelectorAll("button").find((b) => b.textContent === label)!;
+    const settle = async (): Promise<void> => {
+      for (let i = 0; i < 4; i += 1) await flush();
+    };
+
+    test("열려 있으면 같은 창에서 바로 불러오는 안내로 바꾸고, 고른 번호라고 밝혀 묻는다", async () => {
+      await withServer(both, async ({ reader, inside, asked, hold }) => {
+        const dlg = inside.dlg;
+        const free = hold();
+        reader.open(labAgent, { mr: 1398 });
+        expect(inside.dlg).toBe(dlg);
+        expect(inside.main.textContent).toBe("MR !1398 변경을 불러오는 중…");
+        expect(Object.fromEntries(asked[0]!)).toMatchObject({ mr: "1398", explicit: "1" });
+        // 불러오는 사이 같은 것을 또 눌러도 다시 묻지 않는다.
+        reader.open(labAgent, { mr: 1398 });
+        expect(asked.length).toBe(1);
+        free();
+        await settle();
+        expect(inside.target!.textContent).toContain("선택한 MR !1398 의 변경입니다.");
+        expect(inside.target!.textContent).not.toContain("이 세션이 읽고 있는");
+        expect(inside.mrLink!.hidden).toBe(false);
+        expect((inside.mrLink as unknown as { href: string }).href).toBe("https://gitlab.example.com/farm/barn/-/merge_requests/1398");
+        expect(asked.filter((q) => q.get("api") === "mr").every((q) => q.get("explicit") === "1" && q.get("mr") === "1398")).toBe(true);
+      });
+    });
+
+    test("GitHub 이면 PR 이라고 적는다", async () => {
+      await withServer(both, async ({ reader, inside, hold }) => {
+        inside.dlg!.close();
+        const free = hold();
+        reader.open({ ...labAgent, repo: { forge: "github", host: "github.com", path: "farm/barn" } } as AgentView, { mr: 42 });
+        expect(inside.main.textContent).toBe("PR #42 변경을 불러오는 중…");
+        free();
+        await settle();
+      });
+    });
+
+    test("폴더의 변경과 오가고, 세션이 읽는 MR 로도 돌아간다", async () => {
+      const answer = (q: URLSearchParams): DiffView => {
+        const mr = Number(q.get("mr") ?? 7);
+        if (mr <= 0) return { ...VIEW, review: { forge: "gitlab", id: 7, shown: false } };
+        return mr === 7 ? mrView(7, { picked: undefined }) : mrView(mr, { session: 7 });
+      };
+      await withServer(answer, async ({ reader, inside, asked }) => {
+        reader.open(labAgent, { mr: 12 });
+        await settle();
+        const labels = (): string[] => inside.target!.querySelectorAll("button").map((b) => b.textContent);
+        expect(labels()).toEqual(["폴더의 변경 보기", "MR !7 보기"]);
+
+        button(inside.target!, "폴더의 변경 보기").listeners.click![0]!();
+        await settle();
+        expect(asked.findLast((q) => q.get("api") === "diff")!.get("mr")).toBe("-7");
+        expect(asked.findLast((q) => q.get("api") === "diff")!.has("explicit")).toBe(false);
+        expect(labels()).toEqual(["MR !7 보기", "MR !12 보기"]);
+
+        button(inside.target!, "MR !7 보기").listeners.click![0]!();
+        await settle();
+        expect(inside.target!.textContent).toContain("이 세션이 읽고 있는 MR !7 의 변경입니다.");
+        expect(labels()).toEqual(["폴더의 변경 보기", "MR !12 보기"]);
+
+        button(inside.target!, "MR !12 보기").listeners.click![0]!();
+        await settle();
+        expect(inside.target!.textContent).toContain("선택한 MR !12 의 변경입니다.");
+      });
+    });
+
+    test("적던 댓글은 그 변경의 것으로 남고, 다른 MR 의 초안과 섞이지 않는다", async () => {
+      await withServer(both, async ({ reader, inside }) => {
+        const bodies = (): string[] => inside.draft()!.notes.map((n) => n.body);
+        await write(inside, "폴더에 적던 말");
+        reader.open(labAgent, { mr: 12 });
+        await settle();
+        expect(bodies()).toEqual([]);
+        await write(inside, "12 에 적던 말");
+        reader.open(labAgent, { mr: 13 });
+        await settle();
+        expect(bodies()).toEqual([]);
+        reader.open(labAgent, { mr: 12 });
+        await settle();
+        expect(bodies()).toEqual(["12 에 적던 말"]);
+        expect(inside.main.textContent).toContain("12 에 적던 말");
+        button(inside.target!, "폴더의 변경 보기").listeners.click![0]!();
+        await settle();
+        expect(bodies()).toEqual(["폴더에 적던 말"]);
+      });
+    });
+
+    test("보내는 글은 지금 보는 MR 과 그 커밋을 못 박는다", async () => {
+      await withServer(both, async ({ reader, inside }) => {
+        const sent: string[] = [];
+        reader.onSend = async (_a, text) => void sent.push(text);
+        for (const id of [12, 13]) {
+          reader.open(labAgent, { mr: id });
+          await settle();
+          await write(inside, `${id} 에 묻는 말`);
+          (inside as unknown as { keepEdit: () => void }).keepEdit();
+          await (inside as unknown as { send: () => Promise<void> }).send();
+        }
+        expect(sent.length).toBe(2);
+        expect(sent[0]).toContain("MR !12 에 단 코멘트입니다.");
+        expect(sent[0]).toContain("(MR !12)");
+        expect(sent[0]).toContain("git show abc123456:<path>");
+        expect(sent[0]).not.toContain("지금 리뷰하는");
+        expect(sent[1]).toContain("(MR !13)");
+        expect(sent[1]).toContain("13 에 묻는 말");
+        expect(sent[1]).not.toContain("12 에 묻는 말");
+      });
+    });
+
+    test("코드를 가져오지 못했으면 설명 칸을 열고, 설명도 못 읽었으면 저장소 주소로 바깥 링크를 만든다", async () => {
+      const absent = (q: URLSearchParams): DiffView => (Number(q.get("mr")) > 0 ? { ...mrView(Number(q.get("mr")), { absent: true, at: undefined }), files: [] } : VIEW);
+      await withServer(absent, async ({ reader, inside, asked }) => {
+        reader.open(labAgent, { mr: 99 });
+        await settle();
+        expect(inside.dlg!.dataset.side).toBe("about");
+        expect(inside.main.textContent).toContain("선택한 MR !99 의 코드를 가져오지 못했습니다.");
+        expect(inside.mrLink!.hidden).toBe(false);
+        expect((inside.mrLink as unknown as { href: string }).href).toBe("https://gitlab.example.com/farm/barn/-/merge_requests/99");
+        // 다시 읽으면(R) 새로 받아 본다.
+        const n = asked.length;
+        (inside as unknown as { reload: () => void }).reload();
+        expect(inside.main.textContent).toBe("MR !99 변경을 불러오는 중…");
+        await settle();
+        expect(Object.fromEntries(asked[n]!)).toMatchObject({ mr: "99", explicit: "1", fresh: "1" });
+      });
+    });
+
+    test("늦게 온 앞 MR 의 답은 버린다", async () => {
+      await withServer(both, async ({ reader, inside, hold }) => {
+        const free = hold();
+        reader.open(labAgent, { mr: 12 });
+        reader.open(labAgent, { mr: 13 });
+        free();
+        await settle();
+        expect(inside.target!.textContent).toContain("MR !13");
+        expect(inside.target!.textContent).not.toContain("선택한 MR !12");
+      });
     });
   });
 });

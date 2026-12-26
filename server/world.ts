@@ -24,7 +24,7 @@ import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSn
 import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
 import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
-import { type ReadDiff, type ReadDiffOptions, type Reading, readDiff, readDiffFile, readMr, readReviewMr } from "./diff.ts";
+import { type ReadDiff, type ReadDiffOptions, type Reading, readDiff, readDiffFile, readMr, readReviewMr, repoRefOf } from "./diff.ts";
 import { deskLookIn, docMtime, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
 import { findMrAndSlices, settleSlices } from "./slices.ts";
 import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyDiff, type ReplyFileContext } from "./reply-files.ts";
@@ -338,6 +338,11 @@ export function sameAgentView(a: AgentView, b: AgentView): boolean {
   }
   return true;
 }
+
+/** 읽어 준 변경에서 들고 있는 것. */
+type KnownDiff = ReplyDiff & { branch?: string };
+/** 에이전트 하나에 들고 있는 MR 의 수. */
+const KNOWN_MRS = 4;
 
 export class World {
   private readonly tracked = new Map<string, Tracked>();
@@ -1287,6 +1292,8 @@ export class World {
     for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
     for (const id of this.diffs.keys()) if (!alive.has(id)) this.diffs.delete(id);
     for (const a of agents) {
+      const repo = a.cwd ? repoRefOf(a.cwd) : undefined;
+      if (repo) a.repo = repo;
       const ws = workspaces.get(a.workspaceId);
       const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
       const prev = this.replyFileContexts.get(a.id);
@@ -1657,10 +1664,10 @@ export class World {
   }
 
   /**
-   * 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. 폴더의 변경과 세션이 읽고 있는 MR 의
-   * 변경을 따로 둔다. 두 기기가 서로 다른 것을 보고 있을 수 있다.
+   * 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. 폴더의 변경과 MR 의 변경(번호마다)을
+   * 따로 둔다. 두 기기가 서로 다른 것을 보고 있을 수 있다.
    */
-  private readonly diffs = new Map<string, { own?: ReplyDiff & { branch?: string }; mr?: ReplyDiff & { branch?: string } }>();
+  private readonly diffs = new Map<string, { own?: KnownDiff; mrs: Map<number, KnownDiff> }>();
 
   /** 이 세션이 읽고 있는 MR 과 그것을 나눈 덩어리. 다시 띄운 서버의 꼬리 창에 없으면 로그를 단일 패스로 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
   private async readingOf(agentId: string): Promise<Reading | undefined> {
@@ -1714,38 +1721,53 @@ export class World {
     // 경량 모드(`/api/reply-files`)는 해시·미언급 파일·원격 MR API 조회를 생략한 불완전 뷰일 수 있으므로
     // `/api/diff/file`·`/api/reply-file` 이 신뢰하는 `this.diffs` 슬롯에 저장하지 않는다.
     if (!opts?.light) {
-      const kept = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
-      this.diffs.set(agentId, { ...this.diffs.get(agentId), [review ? "mr" : "own"]: kept });
+      const kept: KnownDiff = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
+      const slot = this.diffs.get(agentId) ?? { mrs: new Map<number, KnownDiff>() };
+      if (review) {
+        slot.mrs.delete(review.id);
+        slot.mrs.set(review.id, kept);
+        if (slot.mrs.size > KNOWN_MRS) slot.mrs.delete(slot.mrs.keys().next().value!);
+      } else slot.own = kept;
+      this.diffs.set(agentId, slot);
     }
     return read;
   }
 
   /** 방금 읽어 준 변경. 서버를 다시 띄운 뒤라 없으면 다시 읽는다. */
-  private async knownDiff(agentId: string, pick: number | undefined) {
-    const slot = pick !== undefined && pick > 0 ? "mr" : "own";
-    const known = this.diffs.get(agentId)?.[slot];
-    // 그 사이 세션이 다른 MR 로 넘어갔으면 앞 MR 의 것이 아니라 지금 것을 다시 읽는다.
-    if (!known || (slot === "mr" && known.review?.id !== pick)) await this.diffOf(agentId, pick ?? 0);
-    return this.diffs.get(agentId)?.[slot];
+  private async knownDiff(agentId: string, pick: number | undefined, explicit: boolean): Promise<KnownDiff | undefined> {
+    const known = (): KnownDiff | undefined => {
+      const slot = this.diffs.get(agentId);
+      return pick !== undefined && pick > 0 ? slot?.mrs.get(pick) : slot?.own;
+    };
+    const had = known();
+    if (had) return had;
+    const read = await this.diffOf(agentId, pick ?? 0, false, explicit ? { explicit: { fetch: false } } : undefined);
+    // 그 사이 세션이 다른 MR 로 넘어갔으면 앞 MR 의 것이 아니라 지금 것이 읽힌다. 고른 번호는 다른 것으로 바뀌지 않는다.
+    const id = read?.view.review?.shown ? read.view.review.id : undefined;
+    return known() ?? (explicit || id === undefined ? undefined : this.diffs.get(agentId)?.mrs.get(id));
   }
 
-  /** 에이전트가 일하는 폴더의 브랜치가 바꾼 것, 또는 그 세션이 읽고 있는 MR 의 변경. git 저장소가 아니면 undefined. */
-  async diffView(agentId: string, pick?: number, fresh = false): Promise<DiffView | undefined> {
-    return (await this.diffOf(agentId, pick, fresh))?.view;
+  /**
+   * 에이전트가 일하는 폴더의 브랜치가 바꾼 것, 또는 그 세션이 읽고 있는 MR 의 변경. explicit 이면 사람이 고른 그 번호의 MR 이다.
+   * git 저장소가 아니면 undefined.
+   */
+  async diffView(agentId: string, pick?: number, fresh = false, explicit?: ReadDiffOptions["explicit"]): Promise<DiffView | undefined> {
+    return (await this.diffOf(agentId, pick, fresh, explicit && { explicit }))?.view;
   }
 
   /** 그 변경에 든 파일의 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
-  async diffFile(agentId: string, path: string, pick?: number): Promise<string | undefined> {
-    const known = await this.knownDiff(agentId, pick);
+  async diffFile(agentId: string, path: string, pick?: number, explicit = false): Promise<string | undefined> {
+    const known = await this.knownDiff(agentId, pick, explicit);
     return known?.files.some((f) => f.path === path) ? readDiffFile(known.root, path, known.rev) : undefined;
   }
 
   /** 방금 읽어 준 변경의 MR·PR — 그 브랜치로 열린 것이거나, 세션이 읽고 있는 것 — 의 제목과 설명. */
-  async diffMr(agentId: string, fresh: boolean, pick?: number): Promise<MrAnswer> {
+  async diffMr(agentId: string, fresh: boolean, pick?: number, explicit = false): Promise<MrAnswer> {
     const cwd = this.replyFileContexts.get(agentId)?.cwd;
     if (!cwd) return { why: "none" };
+    if (explicit && pick !== undefined) return readReviewMr(cwd, pick, fresh);
     if (fresh) await this.diffOf(agentId, pick ?? 0, true);
-    const known = await this.knownDiff(agentId, pick);
+    const known = await this.knownDiff(agentId, pick, false);
     return known?.review ? readReviewMr(cwd, known.review.id, fresh) : readMr(cwd, fresh, known?.branch);
   }
 

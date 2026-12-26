@@ -342,7 +342,7 @@ export function composeDiffPrompt(head: string, about: { branch?: string; base: 
   const code = notes.filter((n) => !n.mr);
   // 폴더에 꺼내 둔 코드와 다른 코드에 단 댓글이다. 어느 브랜치인지 못 박지 않으면 지금 브랜치에서 고친다.
   const { review: r } = about;
-  const elsewhere = r ? ` This is not what is checked out${r.here ? ` (the folder is on branch ${r.here})` : ""}: read these files from commit ${r.at}, for example with git show ${r.at}:<path>, and leave the folder's branch alone.` : about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit ${code.length ? "these lines" : "the code"} on ${of}.` : "";
+  const elsewhere = r && !r.at ? ` Its commits are not on this PC, and the folder is not on it${r.here ? ` (it is on branch ${r.here})` : ""}.` : r ? ` This is not what is checked out${r.here ? ` (the folder is on branch ${r.here})` : ""}: read these files from commit ${r.at}, for example with git show ${r.at}:<path>, and leave the folder's branch alone.` : about.away && !about.landed ? ` This is not what is checked out: the folder is ${about.away.here ? `on branch ${about.away.here}` : "on a detached HEAD"}, so read and edit ${code.length ? "these lines" : "the code"} on ${of}.` : "";
   const parts = [head];
   // MR 에 달린 댓글로 알고 거기에 답을 남기지 않게, 여기에만 있는 말이라고 못 박는다.
   if (said.length) parts.push(`Comments on the description of ${[...new Set(said.map((n) => n.mr))].join(", ")} (${of} into ${about.base}).${code.length ? "" : elsewhere} They exist only here, not on the ${said[0]!.mr!.split(" ")[0]}: answer here and post nothing there. Each quotes the Markdown source as I saw it: line number, text.`, ...said.map(block));

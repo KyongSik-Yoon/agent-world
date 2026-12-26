@@ -16,6 +16,7 @@ import { setSolo } from "./beat.ts";
 import { setRosterVisible } from "./logos.ts";
 import { swipeToClose } from "./sheet.ts";
 import { DiffReader } from "./diff.ts";
+import { mrClickOf } from "./mr-open.ts";
 import { PlanReader } from "./plan.ts";
 import { FilePreviewModal, retryReplies } from "./filepreview.ts";
 import { askForInput, askOnFirstTouch, reportPresence } from "./presence.ts";
@@ -204,7 +205,13 @@ function openFileRef(agent: AgentView, btn: HTMLElement, line?: number): void {
   else diffReader.open(agent, spot);
 }
 
-// 응답 글 안의 파일 이름과 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
+/** 글에서 누른 이 저장소의 MR·PR 을 변경 읽기로 연다. 변경을 읽다가 연 답이면 답을 걷고 읽던 창에서 그 MR 로 바꾼다. */
+function openMr(agent: AgentView, id: number): void {
+  if (diffReader.isOpen) planReader.close();
+  diffReader.open(agent, { mr: id });
+}
+
+// 응답 글 안의 파일 이름과 MR·PR, 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
 const codeCopyTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 document.addEventListener("click", (e) => {
   const fileBtn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".file-ref") : null;
@@ -216,6 +223,15 @@ document.addEventListener("click", (e) => {
       e.stopPropagation();
       openFileRef(agent, fileBtn);
     }
+    return;
+  }
+  const mr = mrClickOf(e);
+  if (mr) {
+    const agent = hud.latest?.agents.find((a) => a.id === mr.agentId);
+    // 에이전트가 사라졌으면 링크는 평소처럼 새 탭으로 열린다.
+    if (!agent) return;
+    e.preventDefault();
+    openMr(agent, mr.id);
     return;
   }
   const btn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>(".code-copy") : null;

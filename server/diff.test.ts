@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr, resetDiffCacheForTest } from "./diff.ts";
+import { type Reading, mrFrom, numberedFrom, parseDiff, readDiff, readDiffFile, readReviewMr, repoRefOf, resetDiffCacheForTest } from "./diff.ts";
 import { listReplyFiles } from "./reply-files.ts";
 
 describe("parseDiff", () => {
@@ -423,6 +423,206 @@ describe("readDiff", () => {
       answer(12, { source_branch: "main", source_project_id: 2 });
       expect(await seen(reading(12))).toEqual({ branch: "main (fork)", files: ["link.ts"], rev: head, review: review(12) });
     });
+  });
+
+  describe("사람이 글에서 고른 MR", () => {
+    // 남이 올린 MR 은 원격(hub)의 refs/merge-requests/<번호>/head 에만 있다. glab 은 forge/<번호>.json 을, git 은 부른 것을 적어 둔다.
+    let hub = "";
+    let mine = "";
+    let theirs = "";
+    let head = "";
+    let fork = "";
+    const path = process.env.PATH;
+    const log = (): string[] => readFileSync(join(dir, "far-git.log"), "utf8").split("\n").filter((l) => / (?:fetch|ls-remote) /.test(l));
+    const forget = (): void => writeFileSync(join(dir, "far-git.log"), "");
+    const answer = (id: number, over: object = {}): void =>
+      writeFileSync(join(dir, "far", `${id}.json`), JSON.stringify({ iid: id, title: `제목 ${id}`, description: "설명", web_url: `https://gitlab.example.com/farm/far/-/merge_requests/${id}`, state: "opened", source_branch: "feat/far", target_branch: "main", source_project_id: 1, target_project_id: 1, diff_refs: { base_sha: fork, head_sha: head }, ...over }));
+    const pick = async (id: number, fetch = true, reading?: Reading): Promise<object> => {
+      resetDiffCacheForTest();
+      const { view, rev } = (await readDiff(mine, reading, id, false, { explicit: { fetch } }))!;
+      return { branch: view.branch, base: view.base, files: view.files.map((f) => f.path), rev, review: view.review };
+    };
+    /** 받아 오기가 건드리면 안 되는 것 전부. */
+    const state = (): object => ({
+      refs: at(mine, "for-each-ref"),
+      head: readFileSync(join(mine, ".git", "HEAD"), "utf8"),
+      status: at(mine, "status", "--porcelain"),
+      index: Bun.hash(readFileSync(join(mine, ".git", "index"))),
+      fetchHead: existsSync(join(mine, ".git", "FETCH_HEAD")),
+    });
+    /** 원격에만 MR 을 하나 올린다. */
+    const publish = (id: number, file: string): string => {
+      at(theirs, "checkout", "-q", "--detach", "origin/main");
+      put(theirs, file, `${file}\n`);
+      at(theirs, "push", "-q", "origin", `HEAD:refs/merge-requests/${id}/head`);
+      return at(theirs, "rev-parse", "HEAD");
+    };
+
+    beforeAll(() => {
+      hub = join(dir, "far.git");
+      mine = join(dir, "far-mine");
+      theirs = join(dir, "far-theirs");
+      for (const d of ["far", "far-bin"]) mkdirSync(join(dir, d));
+      at(dir, "init", "-q", "--bare", "-b", "main", hub);
+      at(hub, "config", "uploadpack.allowAnySHA1InWant", "true");
+      at(dir, "clone", "-q", hub, theirs);
+      put(theirs, "base.ts", "0\n");
+      at(theirs, "push", "-q", "-u", "origin", "HEAD:main");
+      at(dir, "clone", "-q", hub, mine);
+      fork = at(theirs, "rev-parse", "HEAD");
+      head = publish(31, "far.ts");
+      const real = Bun.which("git")!;
+      writeFileSync(join(dir, "far-bin", "git"), `#!/bin/sh\necho " $* " >> '${join(dir, "far-git.log")}'\nexec '${real}' "$@"\n`);
+      writeFileSync(join(dir, "far-bin", "glab"), `#!/bin/sh\ncase "$*" in\n  "api projects/:id/merge_requests/"*) cat '${join(dir, "far")}'"/\${2##*/}.json" ;;\n  *) echo '[]' ;;\nesac\n`);
+      for (const b of ["git", "glab"]) chmodSync(join(dir, "far-bin", b), 0o755);
+      forget();
+      process.env.PATH = `${join(dir, "far-bin")}:${path}`;
+      resetDiffCacheForTest(true);
+      answer(31);
+    });
+    afterAll(() => void (process.env.PATH = path));
+
+    const shown = (id: number, over: object = {}): object => ({ forge: "gitlab", id, shown: true, picked: true, at: head.slice(0, 9), here: "main", ...over });
+
+    test("커밋이 없으면 한 번만 받아 오고, 브랜치·색인·작업 폴더·FETCH_HEAD 는 그대로다", async () => {
+      writeFileSync(join(mine, "base.ts"), "고치던 것\n");
+      const before = state();
+      // 창이 스스로 다시 묻는 것(fetch: false)은 받아 오지 않는다.
+      expect(await pick(31, false)).toEqual({ branch: "feat/far", base: "origin/main", files: [], rev: undefined, review: { forge: "gitlab", id: 31, shown: true, picked: true, absent: true } });
+      expect(log()).toEqual([]);
+
+      resetDiffCacheForTest();
+      const ask = { explicit: { fetch: true } };
+      // fresh 는 캐시도 앞 요청도 기다리지 않는다 — 그래도 받는 것은 하나다.
+      const [a, b] = await Promise.all([readDiff(mine, undefined, 31, true, ask), readDiff(mine, undefined, 31, true, ask)]);
+      expect(a!.view.files.map((f) => f.path)).toEqual(["far.ts"]);
+      expect(b!.view.sig).toBe(a!.view.sig);
+      expect(log().length).toBe(1);
+      expect(log()[0]).toContain("--no-write-fetch-head");
+      expect(log()[0]).toContain("refs/merge-requests/31/head");
+      expect(state()).toEqual(before);
+
+      // 받아 둔 뒤로는 원격에 묻지 않는다.
+      forget();
+      expect(await pick(31)).toEqual({ branch: "feat/far", base: "origin/main", files: ["far.ts"], rev: head, review: shown(31) });
+      expect(await readDiffFile(mine, "far.ts", head)).toBe("far.ts\n");
+      expect(log()).toEqual([]);
+      at(mine, "checkout", "-q", "base.ts");
+    });
+
+    test("견줄 커밋이 없으면 그것도 받되, 원격 브랜치 표시는 옮기지 않는다", async () => {
+      at(theirs, "checkout", "-q", "--detach", "origin/main");
+      put(theirs, "main2.ts", "main 이 앞서갔다\n");
+      at(theirs, "push", "-q", "origin", "HEAD:main");
+      const ahead = at(theirs, "rev-parse", "HEAD");
+      const tip = publish(32, "after.ts");
+      // GitHub 처럼 대상 브랜치의 끝을 준다: MR 의 조상이 아닌, 더 앞선 커밋.
+      at(theirs, "checkout", "-q", "--detach", ahead);
+      put(theirs, "main3.ts", "더 앞서갔다\n");
+      at(theirs, "push", "-q", "origin", "HEAD:main");
+      const top = at(theirs, "rev-parse", "HEAD");
+      answer(32, { diff_refs: { base_sha: top, head_sha: tip } });
+      const before = state();
+      forget();
+      expect(await pick(32)).toMatchObject({ base: "origin/main", files: ["after.ts"], rev: tip });
+      expect(log().length).toBe(2);
+      expect(state()).toEqual(before);
+    });
+
+    test("없는 번호는 오류 없이 absent 로 돌려주고, 거듭 눌러도 원격에 다시 묻지 않는다", async () => {
+      forget();
+      const none = { branch: undefined, base: "", files: [], rev: undefined, review: { forge: "gitlab", id: 99, shown: true, picked: true, absent: true } };
+      expect(await pick(99)).toEqual(none);
+      expect(log().length).toBe(1);
+      for (let i = 0; i < 3; i += 1) expect(await pick(99)).toEqual(none);
+      expect(log().length).toBe(1);
+
+      // 번호는 있는데 원격이 커밋을 내주지 않는다(권한·지워진 fork): 설명은 읽힌다.
+      answer(98, { diff_refs: { base_sha: fork, head_sha: "e".repeat(40) } });
+      forget();
+      expect(await pick(98)).toMatchObject({ branch: "feat/far", files: [], review: { id: 98, absent: true } });
+      expect(await readReviewMr(mine, 98)).toMatchObject({ mr: { id: 98, title: "제목 98" } });
+      const tried = log().length;
+      expect(await pick(98)).toMatchObject({ review: { absent: true } });
+      expect(log().length).toBe(tried);
+    });
+
+    test("glab 이 답하지 못해도 원격에 끝 커밋을 물어 받아 온다", async () => {
+      const tip = publish(33, "quiet.ts");
+      forget();
+      expect(await pick(33)).toMatchObject({ branch: undefined, rev: tip, review: { id: 33, picked: true, at: tip.slice(0, 9) } });
+      expect(log().map((l) => / (fetch|ls-remote) /.exec(l)![1])).toEqual(["ls-remote", "fetch"]);
+      // 받아 온 끝을 기억해, 받아 오지 않는 요청에서도 보인다.
+      expect(await pick(33, false)).toMatchObject({ rev: tip });
+    });
+
+    test("대상 브랜치 이름에 다른 뜻이 섞여 있으면 git 에 넘기지 않는다", async () => {
+      const tip = publish(34, "odd.ts");
+      answer(34, { target_branch: "main:refs/heads/hacked", diff_refs: { base_sha: "d".repeat(40), head_sha: tip } });
+      forget();
+      await pick(34);
+      expect(log().join("\n")).not.toContain("hacked");
+      expect(at(mine, "branch", "--list", "hacked")).toBe("");
+    });
+
+    test("세션이 읽던 MR 이 따로 있으면 돌아갈 번호를 주고, 고른 것이 바로 그것이면 고른 것으로 치지 않는다", async () => {
+      const mark = (id: number, over: object = {}): Reading => ({ mark: { id, at: new Date().toISOString(), dir: mine, ...over } });
+      expect(await pick(31, true, mark(32))).toMatchObject({ rev: head, review: shown(31, { session: 32 }) });
+      expect(await pick(31, true, mark(32, { glance: true }))).toMatchObject({ review: shown(31) });
+      const { picked: _, ...plain } = shown(31) as { picked: boolean };
+      expect(((await pick(31, true, mark(31))) as { review: object }).review).toEqual(plain);
+      // explicit 이 아니면 예전대로 세션의 것이다.
+      resetDiffCacheForTest();
+      expect((await readDiff(mine, mark(32), 31))!.view.review?.id).toBe(32);
+    });
+
+    test("폴더가 고른 MR 의 브랜치면 올리지 않은 고침까지 보이고, 볼 것이 없으면 MR 의 것을 보인다", async () => {
+      at(mine, "checkout", "-qb", "feat/far", head);
+      try {
+        writeFileSync(join(mine, "base.ts"), "아직 안 올림\n");
+        expect(await pick(31)).toMatchObject({ branch: "feat/far", files: ["base.ts", "far.ts"], rev: undefined, review: { id: 31, shown: false, own: true, picked: true } });
+      } finally {
+        at(mine, "checkout", "-q", "base.ts");
+        at(mine, "checkout", "-q", "main");
+        at(mine, "branch", "-qD", "feat/far");
+      }
+    });
+
+    test("이미 합쳐졌고 갈라진 자리를 모르면 합친 커밋의 앞과 견준다", async () => {
+      const tip = publish(35, "merged.ts");
+      at(theirs, "checkout", "-q", "-B", "landing", "origin/main");
+      at(theirs, "merge", "-q", "--no-ff", "-m", "merge 35", tip);
+      at(theirs, "push", "-q", "origin", "landing:main");
+      at(mine, "fetch", "-q", "origin");
+      forget();
+      expect(await pick(35)).toMatchObject({ files: ["merged.ts"], rev: tip });
+      // 커밋이 이미 있으니 코드는 받지 않는다.
+      expect(log().filter((l) => l.includes(" fetch "))).toEqual([]);
+    });
+  });
+
+  test("repoRefOf 는 기다리지 않고 아는 것을 주며, 되풀이해 불러도 git 을 다시 띄우지 않는다", async () => {
+    const r = join(dir, "ref-repo");
+    mkdirSync(r);
+    at(r, "init", "-q", "-b", "main");
+    at(r, "remote", "add", "origin", "https://me:secret@gitlab.example.com/Farm/Ref.git");
+    resetDiffCacheForTest();
+    expect(repoRefOf(r)).toBeUndefined();
+    for (let i = 0; i < 200 && !repoRefOf(r); i += 1) await Bun.sleep(10);
+    expect(repoRefOf(r)).toEqual({ forge: "gitlab", host: "gitlab.example.com", path: "farm/ref" });
+    const spawn = Bun.spawn;
+    let spawned = 0;
+    Bun.spawn = ((...args: Parameters<typeof spawn>) => {
+      spawned += 1;
+      return spawn(...args);
+    }) as typeof spawn;
+    try {
+      for (let i = 0; i < 50; i += 1) repoRefOf(r);
+      await Bun.sleep(5);
+    } finally {
+      Bun.spawn = spawn;
+    }
+    expect(spawned).toBe(0);
   });
 
   test("아주 긴 줄은 앞부분만 싣되, 뒤쪽만 고쳐도 지문이 바뀐다", async () => {
