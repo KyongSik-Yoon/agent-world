@@ -146,6 +146,74 @@ function syncChildren(parent: HTMLElement, desired: readonly HTMLElement[]): voi
   }
 }
 
+/**
+ * 고르기 칸의 항목을 제자리에서 맞춘다. 글자만 바뀌면 그 글자만 고치고, 항목이 드나들 때도 고른 값을 지킨다 —
+ * 스냅샷이 올 때마다 새로 채우면 펼쳐 둔 목록이 닫히고 고른 것이 처음으로 돌아간다.
+ */
+function liveOptions(sel: HTMLSelectElement): (items: ReadonlyArray<readonly [value: string, label: string]>) => void {
+  let opts = new Map<string, { el: HTMLOptionElement; label: string }>();
+  let order = "";
+  return (items) => {
+    const picked = sel.value;
+    const next = new Map<string, { el: HTMLOptionElement; label: string }>();
+    for (const [value, label] of items) {
+      const cur = opts.get(value) ?? { el: h("option", { value }, label), label };
+      if (cur.label !== label) {
+        cur.el.textContent = label;
+        cur.label = label;
+        // 접힌 칸에 비치는 글은 고를 때 떠 둔 사본이라 따로 고친다.
+        const shown = value === picked ? sel.querySelector("selectedcontent") : null;
+        if (shown) shown.textContent = label;
+      }
+      next.set(value, cur);
+    }
+    opts = next;
+    const nextOrder = [...next.keys()].join("\0");
+    if (nextOrder === order) return;
+    order = nextOrder;
+    setSelectOptions(sel, ...[...next.values()].map((o) => o.el));
+    if (picked && next.has(picked)) sel.value = picked;
+  };
+}
+
+/** Enter 를 폼 제출 대신 '추가'로 쓴다. */
+function enterAdds(input: HTMLInputElement, add: HTMLButtonElement): void {
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    add.click();
+  });
+}
+
+/** 어느 마을의 문서가 언제 바뀌었는지. */
+function docsSigOf(project: ProjectSummary): string {
+  return `${project.id}\0${project.instructionsUpdatedAt ?? 0}\0${project.memoryUpdatedAt ?? 0}`;
+}
+
+type DocKind = "instructions" | "memory";
+
+/** 저장하지 않은 글과, 그 글을 쓰기 시작할 때 서버에 있던 본문. 본문이 그 뒤 달라졌으면 충돌이다. */
+interface DocDraft {
+  text: string;
+  base: string;
+}
+
+/** 열어 둔 주민 관리 패널. 줄의 나머지가 바뀌어도 이 DOM 은 그대로 둔다. */
+interface MemberEdit {
+  paneId: string;
+  el: HTMLElement;
+  update(member: ProjectSummary["members"][number], agent: AgentView | undefined, others: readonly ProjectSummary[]): void;
+}
+
+interface WorkerRow {
+  sig: string;
+  el: HTMLElement;
+  info: HTMLElement;
+  btns: HTMLElement;
+  btnSig: string;
+  managing: boolean;
+}
+
 export class ProjectsModal {
   private dlg: HTMLDialogElement | undefined;
   private selectedProjectId: string | null = stored(LAST_PROJECT_KEY);
@@ -157,7 +225,13 @@ export class ProjectsModal {
   private detailCache = new Map<string, ProjectDetailPayload>();
   /** 생성 직후 SSE 패치가 도착하기 전에도 즉시 개요 탭을 그리기 위한 직전 응답 캐시. */
   private pendingProject: ProjectSummary | undefined;
-  private loadingDetail = false;
+  private readonly detailLoads = new Map<string, Promise<ProjectDetailPayload | undefined>>();
+  /** 저장할 때마다 오른다. 저장 전에 떠난 조회의 답이 저장한 본문을 되돌리지 않게 한다. */
+  private docsEpoch = 0;
+  /** 문서 탭에서 마지막으로 본 문서 시각. 달라진 틱에만 본문을 다시 읽는다. */
+  private docsSig = "";
+  /** 상세 응답을 지금 탭에 제자리로 반영한다(폼·글 칸은 새로 만들지 않는다). */
+  private detailRefresh: (() => void) | undefined;
   private busy = false;
   private kinds: KindInfo[] | undefined;
   private readonly catalogs = new Map<string, Promise<ModelCatalog | null>>();
@@ -187,11 +261,14 @@ export class ProjectsModal {
   private coordComposeEl: HTMLElement | undefined;
   private subFormSig = "";
   private subFormEl: HTMLElement | undefined;
+  private attachUpdate: ((candidates: readonly AgentView[]) => void) | undefined;
+  private promoteUpdate: ((candidates: readonly AgentView[]) => void) | undefined;
+  private memberEdit: MemberEdit | undefined;
   private workersHeadSig = "";
   private workersHeadEl: HTMLElement | undefined;
   private workersListEl: HTMLElement | undefined;
   private workersEmptyEl: HTMLElement | undefined;
-  private workerRows = new Map<string, { sig: string; el: HTMLElement }>();
+  private workerRows = new Map<string, WorkerRow>();
   private workerOrder: string[] = [];
   private composePaneId: string | undefined;
   private composeInput: HTMLTextAreaElement | undefined;
@@ -199,7 +276,7 @@ export class ProjectsModal {
   private coordReplyExpanded = false;
   private pendingFiles: PendingAttachment[] = [];
   private activeCombos: DirCombo[] = [];
-  private docsDraft = new Map<string, { instructions?: string; memory?: string }>();
+  private docsDraft = new Map<string, { instructions?: DocDraft; memory?: DocDraft }>();
 
   constructor(private readonly deps: ProjectsCallbacks) {}
 
@@ -232,6 +309,9 @@ export class ProjectsModal {
     this.coordComposeEl = undefined;
     this.subFormSig = "";
     this.subFormEl = undefined;
+    this.attachUpdate = undefined;
+    this.promoteUpdate = undefined;
+    this.memberEdit = undefined;
     this.workersHeadSig = "";
     this.workersHeadEl = undefined;
     this.workersListEl = undefined;
@@ -312,8 +392,9 @@ export class ProjectsModal {
       this.creating = false;
       this.subMode = null;
       this.editingMemberPane = null;
-      this.renderAll();
+      // 읽기를 먼저 떠나보내야 문서 탭이 '불러오는 중'으로 그려진다.
       void this.ensureDetail(false);
+      this.renderAll();
     });
 
     const newBtn = h("button", { class: "btn proj-new-btn", type: "button", title: t("새 마을 만들기") }, icon("plus"), h("span", {}, t("새 마을")));
@@ -348,6 +429,7 @@ export class ProjectsModal {
     dlg.addEventListener("close", () => {
       this.clearCombos();
       this.resetOverviewCaches();
+      this.detailRefresh = undefined;
       dlg.remove();
       this.clearPendingFiles();
       this.coordReplyExpanded = false;
@@ -393,9 +475,16 @@ export class ProjectsModal {
       return;
     }
     this.syncSelect(projects);
-    if (this.creating || this.tab !== "overview") return;
+    if (this.creating || this.tab === "settings") return;
     const project = this.currentProject(snapshot);
     if (!project) return;
+    if (this.tab !== "overview") {
+      const sig = docsSigOf(project);
+      if (sig === this.docsSig) return;
+      this.docsSig = sig;
+      void this.ensureDetail(true);
+      return;
+    }
     if (!this.overviewLiveEl) {
       this.renderAll();
       return;
@@ -429,21 +518,35 @@ export class ProjectsModal {
     ) {
       return cached;
     }
-    if (this.loadingDetail) return cached;
-    this.loadingDetail = true;
+    const running = this.detailLoads.get(project.id);
+    if (running) {
+      if (!force) return running;
+      // 떠나 있는 조회는 방금 바뀐 본문을 못 봤을 수 있다. 끝난 뒤 다시 읽는다.
+      await running;
+    }
+    const load = this.loadDetail(project.id);
+    this.detailLoads.set(project.id, load);
     try {
-      const detail = await get<ProjectDetailPayload>(`/api/projects/detail?id=${encodeURIComponent(project.id)}`);
-      this.detailCache.set(project.id, detail);
-      if (this.isOpen && !this.creating && (this.tab === "instructions" || this.tab === "memory" || this.tab === "settings")) {
-        this.renderBody();
-      }
-      return detail;
+      return await load;
+    } finally {
+      if (this.detailLoads.get(project.id) === load) this.detailLoads.delete(project.id);
+      this.refreshDetail(project.id);
+    }
+  }
+
+  private async loadDetail(id: string): Promise<ProjectDetailPayload | undefined> {
+    const epoch = this.docsEpoch;
+    try {
+      const detail = await get<ProjectDetailPayload>(`/api/projects/detail?id=${encodeURIComponent(id)}`);
+      if (epoch === this.docsEpoch) this.detailCache.set(id, detail);
     } catch (e) {
       this.deps.toast(t("마을 문서를 읽지 못했습니다"), (e as Error).message, "var(--blocked)");
-      return cached;
-    } finally {
-      this.loadingDetail = false;
     }
+    return this.detailCache.get(id);
+  }
+
+  private refreshDetail(id: string): void {
+    if (this.isOpen && this.currentProject()?.id === id) this.detailRefresh?.();
   }
 
   private async loadKinds(): Promise<KindInfo[]> {
@@ -531,9 +634,9 @@ export class ProjectsModal {
           this.tab = item.key;
           this.subMode = null;
           this.editingMemberPane = null;
+          if (item.key !== "overview") void this.ensureDetail(false);
           this.renderTabs();
           this.renderBody();
-          if (item.key === "instructions" || item.key === "memory" || item.key === "settings") void this.ensureDetail(false);
         });
         return btn;
       }),
@@ -545,6 +648,7 @@ export class ProjectsModal {
     if (!body) return;
     this.clearCombos();
     this.resetOverviewCaches();
+    this.detailRefresh = undefined;
 
     const snap = this.deps.snapshot();
     if (this.creating || !this.currentProject(snap)) {
@@ -552,6 +656,7 @@ export class ProjectsModal {
       return;
     }
     const project = this.currentProject(snap)!;
+    this.docsSig = docsSigOf(project);
     switch (this.tab) {
       case "overview": {
         const metaSlot = h("div", { class: "proj-meta" });
@@ -659,12 +764,8 @@ export class ProjectsModal {
       repoLabelInput.value = "";
       repoPathInput.focus();
     });
-    repoPathInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        addRepoBtn.click();
-      }
-    });
+    enterAdds(repoPathInput, addRepoBtn);
+    enterAdds(repoLabelInput, addRepoBtn);
 
     const suggestions = suggestedFolders(snap);
     const chipBox =
@@ -812,19 +913,24 @@ export class ProjectsModal {
     control: boolean,
     reposSig: string,
   ): void {
-    if (!control || !this.subMode || (this.subMode === "spawn-coord" && coord)) {
+    if (!this.subMode || (this.subMode === "spawn-coord" && coord)) {
       this.subFormSig = "";
       this.subFormEl = undefined;
+      this.attachUpdate = undefined;
       return;
     }
+    // 조작이 잠깐 끊긴 동안에는 폼을 감추기만 한다. 다시 이어지면 적던 것이 그대로 나온다.
+    if (!control) return;
     if (this.subMode === "attach") {
       const memberIds = new Set(project.members.map((m) => m.paneId));
       const candidates = snap.agents.filter((a) => Boolean(a.paneId) && a.id !== project.coordinatorPaneId && !memberIds.has(a.id));
-      const candSig = candidates.map((a) => `${a.id}\0${a.title}\0${a.workspaceLabel}\0${a.branch ?? ""}`).join("\x01");
-      const nextSig = `attach\0${project.id}\0${candSig}`;
+      // 후보의 제목·브랜치는 폼을 둔 채 제자리에서 고친다. 새로 만드는 것은 후보가 아예 없다가 생기거나 그 반대일 때뿐이다.
+      const nextSig = `attach\0${project.id}\0${candidates.length > 0 ? 1 : 0}`;
       if (nextSig !== this.subFormSig || !this.subFormEl) {
         this.subFormSig = nextSig;
         this.subFormEl = this.buildAttachForm(project, candidates);
+      } else {
+        this.attachUpdate?.(candidates);
       }
       return;
     }
@@ -889,6 +995,7 @@ export class ProjectsModal {
     if (coord) {
       this.coordOfflineEl = undefined;
       this.coordPromoteEl = undefined;
+      this.promoteUpdate = undefined;
 
       const hasFullReply = Boolean(coord.lastReply && coord.lastReply.trim().length > 0);
       const preview =
@@ -1152,42 +1259,43 @@ export class ProjectsModal {
     this.composeSendBtn = undefined;
 
     const candidates = control ? snap.agents.filter((a) => Boolean(a.paneId)) : [];
-    const promoteSig = candidates.map((a) => `${a.paneId}\0${a.title}\0${a.workspaceLabel}\0${a.vendor}`).join("\x01");
-    const offlineSig = `offline\0${project.id}\0${project.coordinatorPaneId ?? ""}\0${control ? 1 : 0}\0${promoteSig}`;
+    const offlineSig = `offline\0${project.id}\0${project.coordinatorPaneId ?? ""}`;
     if (offlineSig !== this.coordInfoSig || !this.coordOfflineEl) {
       this.coordInfoSig = offlineSig;
       this.coordOfflineEl = project.coordinatorPaneId
         ? h("p", { class: "proj-hint" }, t("지정된 반장({pane})이 현재 실행 중이 아닙니다. 아래에서 다른 주민을 반장으로 세우거나 새 반장을 띄워 주세요.", { pane: project.coordinatorPaneId }))
         : h("p", { class: "proj-hint" }, t("아직 반장이 없습니다. 이미 있는 주민을 반장으로 세우거나 새 반장을 띄우면, 한 창에서 조언과 병렬 지시를 주고받을 수 있습니다."));
-      if (control && candidates.length > 0) {
-        const sel = selectBox({ class: "proj-inline-select" });
-        setSelectOptions(
-          sel,
-          ...candidates.map((a) => h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`)),
-        );
-        const briefCheck = h("input", { type: "checkbox" });
-        briefCheck.checked = true;
-        const promoteBtn = h("button", { class: "btn", type: "button" }, t("반장으로 세우기"));
-        promoteBtn.addEventListener("click", () => {
-          if (!sel.value) return;
-          void this.assignCoordinator(project.id, sel.value, briefCheck.checked);
-        });
-        this.coordPromoteEl = h(
-          "div",
-          { class: "proj-promote-row" },
-          sel,
-          h("label", { class: "check inline" }, briefCheck, h("span", {}, t("안내 보내기"))),
-          promoteBtn,
-        );
-      } else {
-        this.coordPromoteEl = undefined;
-      }
+    }
+    if (candidates.length > 0) {
+      if (!this.coordPromoteEl) this.coordPromoteEl = this.buildPromoteRow(project.id);
+      this.promoteUpdate?.(candidates);
     }
 
     const coordChildren: HTMLElement[] = [this.coordHeadEl, this.coordOfflineEl];
-    if (this.coordPromoteEl) coordChildren.push(this.coordPromoteEl);
+    if (this.coordPromoteEl && candidates.length > 0) coordChildren.push(this.coordPromoteEl);
     if (control && this.subMode === "spawn-coord" && this.subFormEl) coordChildren.push(this.subFormEl);
     syncChildren(slot, coordChildren);
+  }
+
+  private buildPromoteRow(projectId: string): HTMLElement {
+    const sel = selectBox({ class: "proj-inline-select" });
+    const setOptions = liveOptions(sel);
+    this.promoteUpdate = (candidates) =>
+      setOptions(candidates.map((a) => [a.paneId!, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`] as const));
+    const briefCheck = h("input", { type: "checkbox" });
+    briefCheck.checked = true;
+    const promoteBtn = h("button", { class: "btn", type: "button" }, t("반장으로 세우기"));
+    promoteBtn.addEventListener("click", () => {
+      if (!sel.value) return;
+      void this.assignCoordinator(projectId, sel.value, briefCheck.checked);
+    });
+    return h(
+      "div",
+      { class: "proj-promote-row" },
+      sel,
+      h("label", { class: "check inline" }, briefCheck, h("span", {}, t("안내 보내기"))),
+      promoteBtn,
+    );
   }
 
   private updateWorkersSlot(
@@ -1239,7 +1347,9 @@ export class ProjectsModal {
       workerChildren.push(this.subFormEl);
     }
 
+    if (this.memberEdit && this.memberEdit.paneId !== this.editingMemberPane) this.memberEdit = undefined;
     if (project.members.length === 0) {
+      this.memberEdit = undefined;
       this.workerRows.clear();
       this.workerOrder = [];
       this.workersListEl = undefined;
@@ -1252,14 +1362,20 @@ export class ProjectsModal {
     this.workersEmptyEl = undefined;
     this.workersListEl ??= h("div", { class: "proj-worker-list" });
 
+    // 관리 패널을 연 동안에는 줄 순서를 붙든다. 줄이 자리를 옮기면 적던 칸이 초점(휴대폰에서는 자판)을 잃는다.
+    const frozen = this.editingMemberPane !== null && this.workerRows.has(this.editingMemberPane) ? this.workerOrder : null;
     const sorted = [...project.members].sort((a, b) => {
+      if (frozen) {
+        const ia = frozen.indexOf(a.paneId);
+        const ib = frozen.indexOf(b.paneId);
+        return (ia < 0 ? frozen.length : ia) - (ib < 0 ? frozen.length : ib) || a.joinedAt - b.joinedAt;
+      }
       const sa = byId.get(a.paneId)?.status ?? "offline";
       const sb = byId.get(b.paneId)?.status ?? "offline";
       return WORKER_STATUS_RANK[sa] - WORKER_STATUS_RANK[sb] || a.joinedAt - b.joinedAt;
     });
 
     const otherProjects = (snap.projects ?? []).filter((p) => p.id !== project.id);
-    const otherProjectsSig = otherProjects.map((p) => `${p.id}\0${p.name}`).join("\x01");
     const aliveIds = new Set<string>();
     const desiredRows: HTMLElement[] = [];
     const nextOrder: string[] = [];
@@ -1294,17 +1410,24 @@ export class ProjectsModal {
         hasRepo ? "1" : "0",
         control ? "1" : "0",
         managing ? "1" : "0",
-        managing ? otherProjectsSig : "",
         agent?.paneId ?? "",
       ].join("\0");
 
+      if (managing) {
+        this.memberEdit ??= this.buildMemberEdit(project.id, member);
+        this.memberEdit.update(member, agent, otherProjects);
+      }
       const cached = this.workerRows.get(member.paneId);
       if (cached && cached.sig === rowSig) {
         desiredRows.push(cached.el);
+      } else if (cached && managing && cached.managing) {
+        this.patchWorkerRow(cached, member, agent, hasRepo, doing, age, control);
+        cached.sig = rowSig;
+        desiredRows.push(cached.el);
       } else {
-        const el = this.buildWorkerRow(project, member, agent, hasRepo, doing, age, control, managing, otherProjects);
-        this.workerRows.set(member.paneId, { sig: rowSig, el });
-        desiredRows.push(el);
+        const row = this.buildWorkerRow(rowSig, member, agent, hasRepo, doing, age, control, managing);
+        this.workerRows.set(member.paneId, row);
+        desiredRows.push(row.el);
         rowsMutated = true;
       }
     }
@@ -1330,7 +1453,7 @@ export class ProjectsModal {
   }
 
   private buildWorkerRow(
-    project: ProjectSummary,
+    sig: string,
     member: ProjectSummary["members"][number],
     agent: AgentView | undefined,
     hasRepo: boolean,
@@ -1338,11 +1461,28 @@ export class ProjectsModal {
     age: string,
     control: boolean,
     managing: boolean,
-    otherProjects: readonly ProjectSummary[],
-  ): HTMLElement {
-    const status: AgentStatus | "offline" = agent?.status ?? "offline";
-    const row = h("div", { class: `proj-worker ${status === "offline" ? "offline" : ""}` });
+  ): WorkerRow {
+    const info = h("div", { class: "proj-worker-info" });
+    const btns = h("div", { class: "proj-worker-btns" });
+    const el = h("div", {}, h("div", { class: "proj-worker-main" }, info, btns));
+    if (managing && this.memberEdit) el.append(this.memberEdit.el);
+    const row: WorkerRow = { sig, el, info, btns, btnSig: "", managing };
+    this.patchWorkerRow(row, member, agent, hasRepo, doing, age, control);
+    return row;
+  }
 
+  /** 줄의 상태·활동·단추만 새로 쓴다. 열린 관리 패널은 건드리지 않는다. */
+  private patchWorkerRow(
+    row: WorkerRow,
+    member: ProjectSummary["members"][number],
+    agent: AgentView | undefined,
+    hasRepo: boolean,
+    doing: string,
+    age: string,
+    control: boolean,
+  ): void {
+    const status: AgentStatus | "offline" = agent?.status ?? "offline";
+    row.el.className = `proj-worker ${status === "offline" ? "offline" : ""}`;
     const statusBadge = h("span", { class: "proj-status" }, status === "offline" ? t("종료됨") : STATUS_LABEL[status]);
     statusBadge.style.setProperty("--c", status === "offline" ? "var(--idle)" : STATUS_VAR[status]);
 
@@ -1369,7 +1509,16 @@ export class ProjectsModal {
         ].filter(Boolean)
       : [t("현재 실행 중이 아닌 주민")];
 
-    const rowBtns = h("div", { class: "proj-worker-btns" });
+    row.info.replaceChildren(titleLine, h("div", { class: "proj-sub" }, metaParts.join(" · ")), ...(doing ? [h("div", { class: "proj-doing" }, doing)] : []));
+
+    const btnSig = `${agent?.id ?? ""}\0${hasRepo ? 1 : 0}\0${control ? 1 : 0}`;
+    if (btnSig === row.btnSig) return;
+    row.btnSig = btnSig;
+    row.btns.replaceChildren(...this.buildWorkerButtons(member.paneId, agent, hasRepo, control, row.managing));
+  }
+
+  private buildWorkerButtons(paneId: string, agent: AgentView | undefined, hasRepo: boolean, control: boolean, managing: boolean): HTMLElement[] {
+    const rowBtns: HTMLElement[] = [];
     if (agent) {
       const agentId = agent.id;
       const openBtn = h("button", { class: "btn sm", type: "button" }, t("열기"));
@@ -1377,7 +1526,7 @@ export class ProjectsModal {
         this.close();
         this.deps.selectAgent(agentId);
       });
-      rowBtns.append(openBtn);
+      rowBtns.push(openBtn);
 
       if (hasRepo) {
         const diffBtn = h("button", { class: "btn sm", type: "button", title: t("변경 읽기 (G)") }, t("변경"));
@@ -1386,7 +1535,7 @@ export class ProjectsModal {
           this.close();
           this.deps.openDiff(live);
         });
-        rowBtns.append(diffBtn);
+        rowBtns.push(diffBtn);
       }
     }
 
@@ -1397,122 +1546,139 @@ export class ProjectsModal {
         managing ? t("닫기") : t("관리"),
       );
       editBtn.addEventListener("click", () => {
-        this.editingMemberPane = managing ? null : member.paneId;
+        this.editingMemberPane = managing ? null : paneId;
         this.refreshOverview();
       });
-      rowBtns.append(editBtn);
+      rowBtns.push(editBtn);
     }
+    return rowBtns;
+  }
 
-    row.append(
-      h(
-        "div",
-        { class: "proj-worker-main" },
-        h("div", { class: "proj-worker-info" }, titleLine, h("div", { class: "proj-sub" }, metaParts.join(" · ")), doing ? h("div", { class: "proj-doing" }, doing) : null),
-        rowBtns,
-      ),
+  /** 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기) */
+  private buildMemberEdit(projectId: string, member: ProjectSummary["members"][number]): MemberEdit {
+    const paneId = member.paneId;
+    let role = member.role ?? "";
+    let live: AgentView | undefined;
+    const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 리뷰어)") });
+    roleInput.value = role;
+    const moveSelect = selectBox({});
+    const setMoves = liveOptions(moveSelect);
+    const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
+    saveBtn.addEventListener("click", () => void this.updateMember(projectId, paneId, roleInput.value, moveSelect.value || undefined));
+    const briefBtn = h("button", { class: "btn sm", type: "button", title: t("마을 규칙과 수첩 내용을 이 주민에게 1회 보냅니다") }, t("규칙·수첩 전달"));
+    briefBtn.addEventListener("click", () => {
+      if (live?.paneId) void this.sendBrief(projectId, live.paneId, live.title);
+    });
+    const promoteBtn = h("button", { class: "btn sm", type: "button" }, t("반장으로 세우기"));
+    promoteBtn.addEventListener("click", () => void this.assignCoordinator(projectId, paneId, true));
+    const removeBtn = h("button", { class: "btn sm ghost", type: "button", title: t("주민은 끄지 않고 마을 목록에서만 뺍니다") }, t("마을에서 빼기"));
+    removeBtn.addEventListener("click", () => void this.removeMember(projectId, paneId));
+    const el = h(
+      "div",
+      { class: "proj-member-edit" },
+      h("div", { class: "proj-member-fields" }, roleInput, moveSelect, saveBtn),
+      h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn),
     );
-
-    // 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기)
-    if (managing) {
-      const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 리뷰어)") });
-      roleInput.value = member.role ?? "";
-      const moveSelect = otherProjects.length > 0 ? selectBox({}) : null;
-      if (moveSelect) {
-        setSelectOptions(
-          moveSelect,
-          h("option", { value: "" }, t("현재 마을 유지")),
-          ...otherProjects.map((p) => h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name }))),
-        );
-      }
-      const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
-      saveBtn.addEventListener("click", () =>
-        void this.updateMember(project.id, member.paneId, roleInput.value, moveSelect?.value || undefined),
-      );
-      const briefBtn = agent?.paneId
-        ? h("button", { class: "btn sm", type: "button", title: t("마을 규칙과 수첩 내용을 이 주민에게 1회 보냅니다") }, t("규칙·수첩 전달"))
-        : null;
-      briefBtn?.addEventListener("click", () => {
-        if (agent?.paneId) void this.sendBrief(project.id, agent.paneId, agent.title);
-      });
-      const promoteBtn = agent?.paneId ? h("button", { class: "btn sm", type: "button" }, t("반장으로 세우기")) : null;
-      promoteBtn?.addEventListener("click", () => void this.assignCoordinator(project.id, member.paneId, true));
-      const removeBtn = h("button", { class: "btn sm ghost", type: "button", title: t("주민은 끄지 않고 마을 목록에서만 뺍니다") }, t("마을에서 빼기"));
-      removeBtn.addEventListener("click", () => void this.removeMember(project.id, member.paneId));
-      row.append(
-        h(
-          "div",
-          { class: "proj-member-edit" },
-          h("div", { class: "proj-member-fields" }, roleInput, moveSelect, saveBtn),
-          h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn),
-        ),
-      );
-    }
-
-    return row;
+    return {
+      paneId,
+      el,
+      update: (next, agent, others) => {
+        live = agent;
+        briefBtn.hidden = promoteBtn.hidden = !agent?.paneId;
+        moveSelect.hidden = others.length === 0;
+        setMoves([["", t("현재 마을 유지")], ...others.map((p) => [p.id, t("{name}(으)로 이동", { name: p.name })] as const)]);
+        // 역할이 다른 곳에서 바뀌면, 손대지 않은 칸만 따라간다.
+        const nextRole = next.role ?? "";
+        if (nextRole !== role) {
+          if (roleInput.value === role) roleInput.value = nextRole;
+          role = nextRole;
+        }
+      },
+    };
   }
 
   // ── 기존 세션 일괄 편입 폼 ─────────────────────────────────────────────────────────────────────
 
   private buildAttachForm(project: ProjectSummary, candidates: readonly AgentView[]): HTMLElement {
+    this.attachUpdate = undefined;
     if (candidates.length === 0) {
       return h("div", { class: "proj-subpanel" }, h("p", { class: "proj-hint" }, t("합류할 수 있는 다른 주민이 없습니다.")));
     }
 
-    const picks = new Map<string, { checked: boolean; check: HTMLInputElement; roleInput: HTMLInputElement; workspaceId: string }>();
-    const byHouse = new Map<string, { label: string; panes: string[] }>();
+    interface Pick {
+      check: HTMLInputElement;
+      roleInput: HTMLInputElement;
+      name: HTMLElement;
+      sub: HTMLElement;
+      el: HTMLElement;
+    }
+    const picks = new Map<string, Pick>();
     const list = h("div", { class: "proj-pick-list" });
-    for (const a of candidates) {
+    const chips = h("div", { class: "proj-chips" });
+    // 집(워크스페이스) 단위 원클릭 일괄 선택 칩
+    const houseChips = h("div", { class: "proj-chips-wrap" }, h("span", { class: "proj-chips-label" }, t("집 단위로 고르기:")), chips);
+    let houseSig = "";
+
+    const addPick = (a: AgentView): Pick => {
       const check = h("input", { type: "checkbox" });
       const roleInput = h("input", { type: "text", class: "proj-role-in", maxlength: "80", placeholder: t("역할 (선택)") });
       roleInput.hidden = true;
-      picks.set(a.paneId!, { checked: false, check, roleInput, workspaceId: a.workspaceId });
-      const house = byHouse.get(a.workspaceId) ?? { label: a.workspaceLabel, panes: [] };
-      house.panes.push(a.paneId!);
-      byHouse.set(a.workspaceId, house);
       check.addEventListener("change", () => {
-        const p = picks.get(a.paneId!);
-        if (p) p.checked = check.checked;
         roleInput.hidden = !check.checked;
       });
-      const label = h(
-        "label",
-        { class: "proj-pick-row" },
-        check,
-        brandTile(a.vendor, 20, false, a),
-        h("span", { class: "proj-pick-name" }, h("b", {}, a.title), h("small", {}, `${a.workspaceLabel}${a.branch ? ` · ${a.branch}` : ""}`)),
-      );
-      list.append(h("div", { class: "proj-pick-item" }, label, roleInput));
-    }
+      const name = h("b", {});
+      const sub = h("small", {});
+      const label = h("label", { class: "proj-pick-row" }, check, brandTile(a.vendor, 20, false, a), h("span", { class: "proj-pick-name" }, name, sub));
+      return { check, roleInput, name, sub, el: h("div", { class: "proj-pick-item" }, label, roleInput) };
+    };
 
-    // 집(워크스페이스) 단위 원클릭 일괄 선택 칩
-    const houseChips =
-      byHouse.size > 0
-        ? h(
-            "div",
-            { class: "proj-chips-wrap" },
-            h("span", { class: "proj-chips-label" }, t("집 단위로 고르기:")),
-            h(
-              "div",
-              { class: "proj-chips" },
-              ...[...byHouse.values()].map((house) => {
-                const btn = h("button", { class: "proj-chip", type: "button", "aria-pressed": "false" }, t("{name} ({n}명)", { name: house.label, n: house.panes.length }));
-                btn.addEventListener("click", () => {
-                  const allSelected = house.panes.every((id) => picks.get(id)?.checked);
-                  const next = !allSelected;
-                  for (const id of house.panes) {
-                    const p = picks.get(id);
-                    if (!p) continue;
-                    p.checked = next;
-                    p.check.checked = next;
-                    p.roleInput.hidden = !next;
-                  }
-                  btn.setAttribute("aria-pressed", String(next));
-                });
-                return btn;
-              }),
-            ),
-          )
-        : null;
+    const update = (next: readonly AgentView[]) => {
+      const alive = new Set<string>();
+      const byHouse = new Map<string, { label: string; panes: string[] }>();
+      for (const a of next) {
+        const id = a.paneId!;
+        alive.add(id);
+        let p = picks.get(id);
+        if (!p) {
+          p = addPick(a);
+          picks.set(id, p);
+          list.append(p.el);
+        }
+        const sub = `${a.workspaceLabel}${a.branch ? ` · ${a.branch}` : ""}`;
+        if (p.name.textContent !== a.title) p.name.textContent = a.title;
+        if (p.sub.textContent !== sub) p.sub.textContent = sub;
+        const house = byHouse.get(a.workspaceId) ?? { label: a.workspaceLabel, panes: [] };
+        house.panes.push(id);
+        byHouse.set(a.workspaceId, house);
+      }
+      for (const [id, p] of picks) {
+        if (alive.has(id)) continue;
+        p.el.remove();
+        picks.delete(id);
+      }
+      const sig = [...byHouse].map(([id, house]) => `${id}\0${house.label}\0${house.panes.join(",")}`).join("\x01");
+      if (sig === houseSig) return;
+      houseSig = sig;
+      chips.replaceChildren(
+        ...[...byHouse.values()].map((house) => {
+          const allPicked = () => house.panes.every((id) => picks.get(id)?.check.checked);
+          const btn = h("button", { class: "proj-chip", type: "button", "aria-pressed": String(allPicked()) }, t("{name} ({n}명)", { name: house.label, n: house.panes.length }));
+          btn.addEventListener("click", () => {
+            const on = !allPicked();
+            for (const id of house.panes) {
+              const p = picks.get(id);
+              if (!p) continue;
+              p.check.checked = on;
+              p.roleInput.hidden = !on;
+            }
+            btn.setAttribute("aria-pressed", String(on));
+          });
+          return btn;
+        }),
+      );
+    };
+    update(candidates);
+    this.attachUpdate = update;
 
     const briefCheck = h("input", { type: "checkbox" });
     briefCheck.checked = false;
@@ -1526,7 +1692,7 @@ export class ProjectsModal {
     submitBtn.addEventListener("click", async () => {
       const members: Array<{ paneId: string; role?: string }> = [];
       for (const [paneId, info] of picks) {
-        if (!info.checked) continue;
+        if (!info.check.checked) continue;
         const role = info.roleInput.value.trim();
         members.push({ paneId, ...(role ? { role } : {}) });
       }
@@ -1689,92 +1855,167 @@ export class ProjectsModal {
 
   // ── 지침 / 메모리 편집기 ───────────────────────────────────────────────────────────────────────
 
-  private buildDocEditor(project: ProjectSummary, kind: "instructions" | "memory"): HTMLElement {
-    const detail = this.detailCache.get(project.id);
+  private setDraft(id: string, kind: DocKind, draft: DocDraft | undefined): void {
+    const all = this.docsDraft.get(id) ?? {};
+    if (draft) all[kind] = draft;
+    else delete all[kind];
+    if (all.instructions || all.memory) this.docsDraft.set(id, all);
+    else this.docsDraft.delete(id);
+  }
+
+  private buildDocEditor(project: ProjectSummary, kind: DocKind): HTMLElement {
+    const id = project.id;
     const max = kind === "instructions" ? INSTRUCTIONS_MAX : MEMORY_MAX;
     const isMemory = kind === "memory";
-    const draft = this.docsDraft.get(project.id);
-    const initial = draft?.[kind] ?? (detail ? (isMemory ? detail.memory : detail.instructions) : "");
-    const filePath = detail ? (isMemory ? detail.memoryPath : detail.instructionsPath) : "";
+    const fileName = isMemory ? "MEMORY.md" : "INSTRUCTIONS.md";
     const control = this.canControl();
+    const draftOf = () => this.docsDraft.get(id)?.[kind];
 
-    const counter = h("span", { class: "proj-counter" }, `${initial.length.toLocaleString()} / ${max.toLocaleString()}`);
-    const headRow = h("div", { class: "proj-doc-head" });
-    headRow.append(
-      h("div", { class: "proj-doc-title" }, h("b", {}, isMemory ? "MEMORY.md" : "INSTRUCTIONS.md"), filePath ? h("span", { class: "mono", title: filePath }, shortPath(filePath)) : null),
-      counter,
-    );
+    /** 화면의 글이 딛고 있는 서버 본문. 새 초안은 이것을 기준으로 삼는다. */
+    let base = this.detailCache.get(id)?.[kind] ?? "";
+    let shown: string | undefined;
 
+    const counter = h("span", { class: "proj-counter" });
+    const badge = h("span", { class: "proj-unsaved" }, t("미저장"));
+    const pathEl = h("span", { class: "mono" });
     const viewActions = h("div", { class: "proj-actions" });
-    if (isMemory) {
-      const toggleBtn = h("button", { class: "btn sm", type: "button" }, this.memoryPreview ? t("편집") : t("미리보기"));
-      toggleBtn.addEventListener("click", () => {
-        this.memoryPreview = !this.memoryPreview;
-        this.renderBody();
-      });
-      const reloadBtn = h("button", { class: "btn sm", type: "button", title: t("반장이 적어 둔 최신 수첩을 다시 읽습니다") }, icon("refresh"));
-      reloadBtn.addEventListener("click", async () => {
-        this.docsDraft.get(project.id) && delete this.docsDraft.get(project.id)!.memory;
-        await this.ensureDetail(true);
-        this.renderBody();
-      });
-      viewActions.append(reloadBtn, toggleBtn);
-    }
-    headRow.append(viewActions);
+    const headRow = h("div", { class: "proj-doc-head" }, h("div", { class: "proj-doc-title" }, h("b", {}, fileName), pathEl), badge, counter, viewActions);
 
-    if (!detail && this.loadingDetail) {
-      return h("div", { class: "proj-doc-wrap" }, headRow, h("p", { class: "proj-hint" }, t("불러오는 중…")));
-    }
+    const loadBtn = h("button", { class: "btn sm", type: "button" }, t("최신본 불러오기"));
+    const overBtn = h("button", { class: "btn sm danger", type: "button" }, t("덮어쓰기"));
+    const conflictText = t("작성하는 사이 문서가 바뀌었습니다. 최신본을 불러오면 지금 적은 글은 사라지고, 덮어쓰면 새로 기록된 내용이 사라집니다.");
+    const conflict = h("div", { class: "proj-alert proj-conflict", role: "alert" }, icon("info"), h("span", {}, conflictText), h("div", { class: "proj-actions" }, loadBtn, ...(control ? [overBtn] : [])));
 
-    if (isMemory && this.memoryPreview) {
-      const box = initial.trim()
-        ? h("div", { class: "prose proj-mem-view" }, prose(initial))
-        : h("p", { class: "proj-hint" }, t("아직 수첩에 적힌 내용이 없습니다. 반장이 결정사항을 쌓거나 '편집'을 눌러 직접 적어 두세요."));
-      return h("div", { class: "proj-doc-wrap" }, headRow, box);
-    }
+    const preview = isMemory && this.memoryPreview ? h("div", { class: "proj-mem-slot" }) : undefined;
+    const area = preview
+      ? undefined
+      : h("textarea", {
+          class: "proj-doc-area",
+          maxlength: String(max),
+          placeholder: isMemory
+            ? t("여러 집 사이의 API 계약, 아키텍처 합의, 반복 실수 방지 메모 등을 적어 두세요.")
+            : t("마을 목표, 코딩 기준, 협업 규칙, 검증 방법 등을 적어 두세요. 반장과 새 주민에게 자동 공유됩니다."),
+        });
 
-    const area = h("textarea", {
-      class: "proj-doc-area",
-      maxlength: String(max),
-      placeholder: isMemory
-        ? t("여러 집 사이의 API 계약, 아키텍처 합의, 반복 실수 방지 메모 등을 적어 두세요.")
-        : t("마을 목표, 코딩 기준, 협업 규칙, 검증 방법 등을 적어 두세요. 반장과 새 주민에게 자동 공유됩니다."),
-    });
-    area.value = initial;
-    area.readOnly = !control;
-    area.addEventListener("input", () => {
-      counter.textContent = `${area.value.length.toLocaleString()} / ${max.toLocaleString()}`;
-      const d = this.docsDraft.get(project.id) ?? {};
-      d[kind] = area.value;
-      this.docsDraft.set(project.id, d);
-    });
+    const count = (n: number) => {
+      counter.textContent = `${n.toLocaleString()} / ${max.toLocaleString()}`;
+    };
+    const show = (text: string) => {
+      const loading = !this.detailCache.has(id) && this.detailLoads.has(id);
+      // 빈 수첩의 안내는 '불러오는 중'과 갈리므로 글이 같아도 다시 그린다.
+      if (text === shown && text.trim()) return;
+      if (preview) {
+        preview.replaceChildren(
+          text.trim()
+            ? h("div", { class: "prose proj-mem-view" }, prose(text))
+            : h("p", { class: "proj-hint" }, loading ? t("불러오는 중…") : t("아직 수첩에 적힌 내용이 없습니다. 반장이 결정사항을 쌓거나 '편집'을 눌러 직접 적어 두세요.")),
+        );
+      } else if (area && text !== shown) {
+        // 초점만 두고 아직 쓰지 않은 칸은 커서 자리를 지킨 채 글만 바꾼다.
+        const caret = document.activeElement === area ? area.selectionStart : null;
+        area.value = text;
+        if (caret !== null) area.setSelectionRange(caret, caret);
+      }
+      shown = text;
+      count(text.length);
+    };
+
+    const refresh = () => {
+      const detail = this.detailCache.get(id);
+      const latest = detail?.[kind];
+      let draft = draftOf();
+      if (draft && draft.text === latest) {
+        this.setDraft(id, kind, undefined);
+        draft = undefined;
+      }
+      if (!draft && latest !== undefined) base = latest;
+      show(draft?.text ?? base);
+      const path = detail?.[isMemory ? "memoryPath" : "instructionsPath"] ?? "";
+      pathEl.textContent = path ? shortPath(path) : "";
+      pathEl.title = path;
+      badge.hidden = !draft;
+      conflict.hidden = !(draft && latest !== undefined && latest !== draft.base);
+    };
 
     const saveBtn = h("button", { class: "btn primary", type: "button" }, t("저장"));
     saveBtn.hidden = !control;
     const doSave = async () => {
       if (!control || saveBtn.disabled) return;
-      saveBtn.disabled = true;
+      const draft = draftOf();
+      const text = draft?.text ?? base;
+      const against = draft?.base ?? base;
+      saveBtn.disabled = overBtn.disabled = loadBtn.disabled = true;
       try {
-        await post("/api/projects/docs", { id: project.id, kind, text: area.value });
-        const d = this.docsDraft.get(project.id);
-        if (d) delete d[kind];
-        await this.ensureDetail(true);
-        this.deps.toast(t("저장했습니다"), isMemory ? "MEMORY.md" : "INSTRUCTIONS.md", "var(--accent)");
+        // 화면이 아직 모르는 기록(반장의 memory-append)이 있을 수 있으니 쓰기 직전의 본문과 맞춰 본다.
+        const latest = await get<ProjectDetailPayload>(`/api/projects/detail?id=${encodeURIComponent(id)}`);
+        if (latest[kind] !== against && latest[kind] !== text) {
+          this.docsEpoch += 1;
+          this.detailCache.set(id, latest);
+          this.deps.toast(t("저장하지 않았습니다"), conflictText, "var(--working)");
+          return;
+        }
+        const res = await post<{ project?: ProjectSummary }>("/api/projects/docs", { id, kind, text });
+        this.docsEpoch += 1;
+        this.detailCache.set(id, { ...latest, [kind]: text, project: res.project ?? latest.project });
+        // 저장하는 사이 더 적은 글은 방금 저장한 본문 위의 새 초안이다.
+        const now = draftOf();
+        if (now) this.setDraft(id, kind, now.text === text ? undefined : { text: now.text, base: text });
+        this.deps.toast(t("저장했습니다"), fileName, "var(--accent)");
       } catch (e) {
         this.deps.toast(t("저장하지 못했습니다"), (e as Error).message, "var(--blocked)");
       } finally {
-        saveBtn.disabled = false;
+        saveBtn.disabled = overBtn.disabled = loadBtn.disabled = false;
+        this.refreshDetail(id);
       }
     };
     saveBtn.addEventListener("click", () => void doSave());
-    area.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        void doSave();
-      }
+
+    loadBtn.addEventListener("click", () => {
+      this.setDraft(id, kind, undefined);
+      refresh();
+    });
+    overBtn.addEventListener("click", () => {
+      const draft = draftOf();
+      const latest = this.detailCache.get(id)?.[kind];
+      if (!draft || latest === undefined) return;
+      // 지금 본 최신본까지만 덮는다. 그 사이 또 바뀌었으면 저장 직전 검사에서 다시 묻는다.
+      this.setDraft(id, kind, { text: draft.text, base: latest });
+      void doSave();
     });
 
-    return h("div", { class: "proj-doc-wrap" }, headRow, area, h("div", { class: "dlg-actions" }, saveBtn));
+    if (isMemory) {
+      const toggleBtn = h("button", { class: "btn sm", type: "button" }, preview ? t("편집") : t("미리보기"));
+      toggleBtn.addEventListener("click", () => {
+        this.memoryPreview = !this.memoryPreview;
+        this.renderBody();
+      });
+      const reloadBtn = h("button", { class: "btn sm", type: "button", title: t("반장이 적어 둔 최신 수첩을 다시 읽습니다") }, icon("refresh"));
+      reloadBtn.addEventListener("click", () => {
+        this.setDraft(id, kind, undefined);
+        void this.ensureDetail(true);
+      });
+      viewActions.append(reloadBtn, toggleBtn);
+    }
+
+    if (area) {
+      area.readOnly = !control;
+      area.addEventListener("input", () => {
+        shown = area.value;
+        this.setDraft(id, kind, { text: area.value, base: draftOf()?.base ?? base });
+        count(area.value.length);
+        refresh();
+      });
+      area.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          void doSave();
+        }
+      });
+    }
+
+    refresh();
+    this.detailRefresh = refresh;
+    return h("div", { class: "proj-doc-wrap" }, headRow, conflict, preview ?? area!, ...(preview ? [] : [h("div", { class: "dlg-actions" }, saveBtn)]));
   }
 
   // ── 설정 & 저장소 탭 ───────────────────────────────────────────────────────────────────────────
@@ -1856,33 +2097,46 @@ export class ProjectsModal {
       pushRepo(pathInput.value, labelInput.value);
       pathInput.value = "";
       labelInput.value = "";
+      pathInput.focus();
     });
+    enterAdds(pathInput, addBtn);
+    enterAdds(labelInput, addBtn);
 
-    const detail = this.detailCache.get(project.id);
-    const mcpBox = detail?.mcpPath
-      ? (() => {
-          const bunBin = detail.bunPath || "bun";
-          const codexCmd = `codex mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
-          const agyCmd = `agy mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
-          const copyCmd = (label: string, cmd: string) => {
-            const btn = h("button", { class: "btn sm", type: "button" }, icon("copy"), h("span", {}, label));
-            btn.addEventListener("click", () => {
-              void navigator.clipboard.writeText(cmd).then(
-                () => this.deps.toast(t("복사했습니다"), label, "var(--accent)"),
-                () => this.deps.toast(t("복사하지 못했습니다"), label, "var(--blocked)"),
-              );
-            });
-            return btn;
-          };
-          return h(
-            "details",
-            { class: "proj-mcp-details" },
-            h("summary", {}, t("반장 MCP 연결 안내 (선택)")),
-            h("p", { class: "proj-hint" }, t("Claude Code 새 반장은 전역 설정을 건드리지 않고 세션 전용 --mcp-config 로 자동 연결됩니다. Codex·Antigravity 도 원하시면 아래 명령으로 MCP 를 등록하거나, 등록 없이 기본 CLI 를 그대로 쓰실 수 있습니다.")),
-            h("div", { class: "proj-actions" }, copyCmd(t("Codex 등록 명령 복사"), codexCmd), copyCmd(t("AGY 등록 명령 복사"), agyCmd)),
+    // 상세 응답에 기대는 것은 이 안내뿐이다. 늦게 와도 폼은 그대로 두고 이 자리만 채운다.
+    const mcpSlot = h("div", {});
+    let mcpKey = "";
+    const buildMcp = (detail: ProjectDetailPayload) => {
+      const bunBin = detail.bunPath || "bun";
+      const codexCmd = `codex mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
+      const agyCmd = `agy mcp add agent-world-project --env AGENT_WORLD_PROJECT_ID=${project.id} -- ${bunBin} ${detail.mcpPath}`;
+      const copyCmd = (label: string, cmd: string) => {
+        const btn = h("button", { class: "btn sm", type: "button" }, icon("copy"), h("span", {}, label));
+        btn.addEventListener("click", () => {
+          void navigator.clipboard.writeText(cmd).then(
+            () => this.deps.toast(t("복사했습니다"), label, "var(--accent)"),
+            () => this.deps.toast(t("복사하지 못했습니다"), label, "var(--blocked)"),
           );
-        })()
-      : null;
+        });
+        return btn;
+      };
+      return h(
+        "details",
+        { class: "proj-mcp-details" },
+        h("summary", {}, t("반장 MCP 연결 안내 (선택)")),
+        h("p", { class: "proj-hint" }, t("Claude Code 새 반장은 전역 설정을 건드리지 않고 세션 전용 --mcp-config 로 자동 연결됩니다. Codex·Antigravity 도 원하시면 아래 명령으로 MCP 를 등록하거나, 등록 없이 기본 CLI 를 그대로 쓰실 수 있습니다.")),
+        h("div", { class: "proj-actions" }, copyCmd(t("Codex 등록 명령 복사"), codexCmd), copyCmd(t("AGY 등록 명령 복사"), agyCmd)),
+      );
+    };
+    const refreshMcp = () => {
+      const detail = this.detailCache.get(project.id);
+      const nextKey = detail?.mcpPath ? `${detail.mcpPath}\0${detail.bunPath ?? ""}` : "";
+      mcpSlot.hidden = !nextKey;
+      if (!detail || !nextKey || nextKey === mcpKey) return;
+      mcpKey = nextKey;
+      mcpSlot.replaceChildren(buildMcp(detail));
+    };
+    refreshMcp();
+    this.detailRefresh = refreshMcp;
 
     const suggestions = suggestedFolders(snap);
     const chips =
@@ -1950,7 +2204,7 @@ export class ProjectsModal {
         control ? settingsCombo.list : null,
         chips,
       ),
-      mcpBox,
+      mcpSlot,
       errEl,
       h("div", { class: "dlg-actions proj-settings-foot" }, deleteBtn, saveBtn),
     );

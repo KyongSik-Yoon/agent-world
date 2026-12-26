@@ -5556,6 +5556,11 @@ button.aq-opt:focus-visible {
   cursor: pointer;
 }
 
+.combo-list .combo-note {
+  color: var(--ink-3);
+  cursor: default;
+}
+
 .combo-list [role="option"].active {
   background: var(--soft-2);
 }
@@ -8178,6 +8183,12 @@ dialog.dlg.plan-dlg.proj-dlg {
   font-size: 12px;
 }
 
+.proj-alert[hidden],
+.proj-unsaved[hidden],
+.proj-member-edit select[hidden] {
+  display: none;
+}
+
 .proj-alert > .ico {
   flex: none;
   color: var(--blocked);
@@ -8690,7 +8701,7 @@ dialog.dlg.plan-dlg.proj-dlg {
   gap: 6px;
 }
 
-.proj-repo-add .dir-combo {
+.proj-repo-add .combo {
   min-width: 0;
 }
 
@@ -8800,6 +8811,10 @@ dialog.dlg.plan-dlg.proj-dlg {
   min-height: 0;
 }
 
+.proj-mem-slot {
+  display: contents;
+}
+
 .proj-doc-head {
   display: flex;
   flex-wrap: wrap;
@@ -8821,6 +8836,16 @@ dialog.dlg.plan-dlg.proj-dlg {
   font: 11px var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.proj-unsaved {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--working) 16%, transparent);
+  color: var(--working);
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .proj-counter {

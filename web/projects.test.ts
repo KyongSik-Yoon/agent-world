@@ -262,7 +262,12 @@ class ProjMiniNode {
         this.listeners[type] = (this.listeners[type] ?? []).filter((x) => x !== entry);
       }
       entry.fn(event);
+      if ((event as { stopped?: boolean }).stopped) break;
     }
+  }
+  selectionStart = 0;
+  setSelectionRange(start: number): void {
+    this.selectionStart = start;
   }
   matches(sel: string): boolean {
     if (sel === ":popover-open") return this.popoverOpen;
@@ -773,4 +778,405 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
       env.restore();
     }
   });
+});
+
+function keyEvent(key: string) {
+  return {
+    key,
+    isComposing: false,
+    prevented: false,
+    stopped: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+    stopImmediatePropagation() {
+      this.stopped = true;
+    },
+  };
+}
+
+const byText = (root: ProjMiniNode, text: string) => root.querySelectorAll("button").find((b) => b.textContent.includes(text))!;
+const settle = () => Bun.sleep(5);
+
+async function openModal(env: ReturnType<typeof setupProjectsDomEnv>, first: WorldSnapshot) {
+  const { ProjectsModal } = await import("./projects.ts");
+  let snap = first;
+  const toasts: string[] = [];
+  const modal = new ProjectsModal({
+    snapshot: () => snap,
+    selectAgent: () => {},
+    openTerminal: () => {},
+    openDiff: () => {},
+    toast: (title) => toasts.push(title),
+  });
+  modal.open("p-1");
+  await settle();
+  return {
+    modal,
+    toasts,
+    dlg: env.body.querySelector("dialog")!,
+    push(next: WorldSnapshot) {
+      snap = next;
+      modal.sync(next);
+    },
+  };
+}
+
+/** 노드가 DOM 에서 빠지거나 자리를 옮긴 횟수를 센다(그때마다 초점과 휴대폰 자판이 풀린다). */
+function countDetach(node: ProjMiniNode): () => number {
+  let n = 0;
+  const remove = node.remove.bind(node);
+  node.remove = () => {
+    n += 1;
+    remove();
+  };
+  return () => n;
+}
+
+describe("스냅샷 갱신 중 입력 유지", () => {
+  test("관리 패널이 열린 주민의 활동·시간·상태·제목이 바뀌어도 입력 칸은 같은 자리의 같은 DOM 이다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const base = makeRichSnapshot();
+      const p2: ProjectSummary = { ...base.projects![0]!, id: "p-2", name: "빌드 마을", members: [] };
+      const withW1 = (patch: Partial<AgentView>, projects = [base.projects![0]!, p2]): WorldSnapshot => ({
+        ...base,
+        projects,
+        agents: base.agents.map((a) => (a.id === "w-1" ? { ...a, branch: "feat/w", ...patch } : a)),
+      });
+      const { modal, dlg, push } = await openModal(env, withW1({}));
+      byText(dlg.querySelectorAll(".proj-worker")[0]!, "관리").click();
+
+      const row = dlg.querySelectorAll(".proj-worker")[0]!;
+      const panel = row.querySelector(".proj-member-edit")!;
+      const input = panel.querySelector("input")!;
+      const select = panel.querySelector("select")!;
+      const closeBtn = byText(row, "닫기");
+      input.value = "작성 중인 역할";
+      select.value = "p-2";
+      const moved = [row, panel, input].map(countDetach);
+
+      push(withW1({ activity: { kind: "tool", name: "Bash", text: "bun test --watch", at: "2026-12-24T00:00:01Z" }, statusSince: 5, title: "새 제목", branch: "feat/x" }));
+      expect(row.textContent).toContain("bun test --watch");
+      expect(row.textContent).toContain("새 제목");
+      expect(row.textContent).toContain("feat/x");
+      expect(byText(row, "닫기")).toBe(closeBtn);
+
+      // idle 은 정렬에서 뒤로 가지만, 편집하는 동안에는 줄이 움직이지 않는다.
+      push(withW1({ status: "idle" }));
+      push({ ...withW1({}), agents: base.agents.filter((a) => a.id !== "w-1") });
+      expect(row.textContent).toContain("종료됨");
+      push(withW1({}, [base.projects![0]!, { ...p2, name: "빌드 마을 2" }]));
+
+      expect(dlg.querySelectorAll(".proj-worker")[0]).toBe(row);
+      expect(row.querySelector("input")).toBe(input);
+      expect(input.value).toBe("작성 중인 역할");
+      expect(select.value).toBe("p-2");
+      expect(select.textContent).toContain("빌드 마을 2");
+      expect(moved.map((n) => n())).toEqual([0, 0, 0]);
+
+      // 조작이 잠깐 끊겼다 돌아와도 적던 값이 남는다.
+      push({ ...withW1({}), control: false });
+      expect(dlg.querySelector(".proj-member-edit")).toBeNull();
+      push(withW1({}));
+      expect(dlg.querySelector(".proj-member-edit")!.querySelector("input")!.value).toBe("작성 중인 역할");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("합류 폼은 후보의 제목·브랜치가 바뀌거나 후보가 드나들어도 고른 것과 적던 역할을 지킨다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const base = makeRichSnapshot();
+      const x1 = { ...makeAgent("x-1", "idle"), title: "후보 하나" };
+      const x2 = { ...makeAgent("x-2", "idle"), title: "후보 둘" };
+      const { modal, dlg, push } = await openModal(env, { ...base, agents: [...base.agents, x1, x2] });
+      byText(dlg, "합류").click();
+      const form = dlg.querySelector(".proj-subpanel")!;
+      const [item1] = form.querySelectorAll(".proj-pick-item");
+      const check = item1!.querySelector("input")!;
+      const role = item1!.querySelector(".proj-role-in")!;
+      check.checked = true;
+      check.dispatch("change");
+      role.value = "리뷰어";
+      const moved = [form, item1!, role].map(countDetach);
+
+      const x3 = { ...makeAgent("x-3", "idle"), title: "후보 셋" };
+      push({ ...base, agents: [...base.agents, { ...x1, title: "바뀐 제목", branch: "feat/y", status: "working" }, x3] });
+      expect(dlg.querySelector(".proj-subpanel")).toBe(form);
+      const items = form.querySelectorAll(".proj-pick-item");
+      expect(items.length).toBe(2);
+      expect(items[0]).toBe(item1);
+      expect(items[0]!.textContent).toContain("바뀐 제목");
+      expect(items[0]!.textContent).toContain("feat/y");
+      expect(items[1]!.textContent).toContain("후보 셋");
+      expect([check.checked, role.value, role.hidden]).toEqual([true, "리뷰어", false]);
+      expect(moved.map((n) => n())).toEqual([0, 0, 0]);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("반장 승격 폼은 후보 제목이 바뀌거나 후보가 늘어도 고른 주민과 체크를 지킨다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const rich = makeRichSnapshot();
+      const base: WorldSnapshot = { ...rich, projects: [{ ...rich.projects![0]!, coordinatorPaneId: undefined }] };
+      const { modal, dlg, push } = await openModal(env, base);
+      const row = dlg.querySelector(".proj-promote-row")!;
+      const select = row.querySelector("select")!;
+      const brief = row.querySelector("input")!;
+      select.value = "w-2";
+      brief.checked = false;
+      const moved = [row, select].map(countDetach);
+
+      push({ ...base, agents: [makeAgent("x-1", "idle"), ...base.agents.map((a) => (a.id === "w-2" ? { ...a, title: "UI 새 제목" } : a))] });
+      expect(dlg.querySelector(".proj-promote-row")).toBe(row);
+      expect([select.value, brief.checked]).toEqual(["w-2", false]);
+      expect(select.textContent).toContain("UI 새 제목");
+      expect(select.querySelectorAll("option").length).toBe(4);
+      expect(moved.map((n) => n())).toEqual([0, 0]);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("마을 문서 초안", () => {
+  function docServer() {
+    const state = { memory: "처음", at: 1, posts: [] as string[], details: 0 };
+    const project = (): ProjectSummary => ({ ...makeRichSnapshot().projects![0]!, memoryUpdatedAt: state.at });
+    const snap = (): WorldSnapshot => ({ ...makeRichSnapshot(), projects: [project()] });
+    const install = () => {
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        let data: unknown = { ok: true };
+        if (url.startsWith("/api/projects/detail")) {
+          state.details += 1;
+          // 실제 서버처럼 문서 시각은 파일 mtime 이라 요약의 시각과 조금 다르다.
+          data = { project: project(), instructions: "", memory: state.memory, instructionsPath: "/i", memoryPath: "/m", memoryUpdatedAt: state.at - 0.5, ctlPath: "/c", mcpPath: "/mcp" };
+        } else if (url === "/api/projects/docs") {
+          state.memory = (JSON.parse(String(init!.body)) as { text: string }).text;
+          state.at += 1;
+          state.posts.push(state.memory);
+          data = { ok: true, project: project() };
+        }
+        return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+    };
+    return { state, snap, install };
+  }
+
+  async function openMemory(env: ReturnType<typeof setupProjectsDomEnv>, server: ReturnType<typeof docServer>) {
+    server.install();
+    const m = await openModal(env, server.snap());
+    m.dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "수첩")!.click();
+    await settle();
+    byText(m.dlg, "편집").click();
+    const area = m.dlg.querySelector("textarea")!;
+    const type = (text: string) => {
+      area.value = text;
+      area.dispatch("input");
+    };
+    return { ...m, area, type, badge: m.dlg.querySelector(".proj-unsaved")!, alert: m.dlg.querySelector(".proj-conflict")! };
+  }
+
+  test("초안을 쓰는 사이 반장이 수첩에 덧붙이면 글 칸은 그대로 두고 충돌을 알리며, 덮어쓰기를 골라야 저장한다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = docServer();
+      const { modal, dlg, area, type, badge, alert, push } = await openMemory(env, server);
+      expect(area.value).toBe("처음");
+      expect([badge.hidden, alert.hidden]).toEqual([true, true]);
+      type("내 초안");
+      expect([badge.hidden, alert.hidden]).toEqual([false, true]);
+
+      server.state.memory = "처음\n반장 기록";
+      server.state.at = 9;
+      push(server.snap());
+      await settle();
+      expect(dlg.querySelector("textarea")).toBe(area);
+      expect(area.value).toBe("내 초안");
+      expect(alert.hidden).toBe(false);
+
+      byText(dlg, "저장").click();
+      await settle();
+      expect(server.state.posts).toEqual([]);
+
+      byText(alert, "덮어쓰기").click();
+      await settle();
+      expect(server.state.posts).toEqual(["내 초안"]);
+      expect([badge.hidden, alert.hidden, area.value]).toEqual([true, true, "내 초안"]);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("스냅샷이 아직 알리지 않은 기록도 저장 직전에 잡아내고, 최신본 불러오기는 초안을 버리고 최신 글을 보인다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = docServer();
+      const { modal, dlg, area, type, badge, alert, toasts } = await openMemory(env, server);
+      type("내 초안");
+      server.state.memory = "몰래 바뀐 글";
+      byText(dlg, "저장").click();
+      await settle();
+      expect(server.state.posts).toEqual([]);
+      expect(toasts).toContain("저장하지 않았습니다");
+      expect(alert.hidden).toBe(false);
+
+      byText(alert, "최신본 불러오기").click();
+      expect([area.value, badge.hidden, alert.hidden]).toEqual(["몰래 바뀐 글", true, true]);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("문서 시각이 그대로인 틱에는 본문을 다시 읽지 않고, 내가 저장한 것은 충돌로 보지 않는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = docServer();
+      const { modal, dlg, area, type, alert, push } = await openMemory(env, server);
+      const before = server.state.details;
+      for (let i = 0; i < 5; i += 1) push(server.snap());
+      await settle();
+      expect(server.state.details).toBe(before);
+
+      type("저장할 글");
+      byText(dlg, "저장").click();
+      await settle();
+      type("저장할 글 + 이어 쓴 글");
+      push(server.snap());
+      await settle();
+      expect(server.state.posts).toEqual(["저장할 글"]);
+      expect([area.value, alert.hidden]).toEqual(["저장할 글 + 이어 쓴 글", true]);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("설정 탭은 늦게 온 상세 응답에 폼을 새로 만들지 않고 MCP 안내만 채운다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = docServer();
+      server.install();
+      const { modal, dlg } = await openModal(env, server.snap());
+      (modal as unknown as { detailCache: Map<string, unknown> }).detailCache.clear();
+      dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "설정")!.click();
+      const form = dlg.querySelector("form")!;
+      const name = form.querySelector("input")!;
+      name.value = "고치는 중";
+      expect(dlg.querySelector(".proj-mcp-details")).toBeNull();
+      await settle();
+      expect(dlg.querySelector(".proj-mcp-details")).not.toBeNull();
+      expect(dlg.querySelector("form")).toBe(form);
+      expect(form.querySelector("input")).toBe(name);
+      expect(name.value).toBe("고치는 중");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("경로 콤보", () => {
+  const g = globalThis as Record<string, unknown>;
+  const focus = (node: unknown) => {
+    (g.document as { activeElement: unknown }).activeElement = node;
+  };
+  const rect = (top: number) => () => ({ left: 10, top, right: 210, bottom: top + 30, width: 200, height: 30 });
+
+  async function makeCombo() {
+    const { dirCombo } = await import("./dir-combo.ts");
+    const combo = dirCombo();
+    const input = combo.input as unknown as ProjMiniNode;
+    const list = combo.list as unknown as ProjMiniNode;
+    focus(input);
+    return { input, list };
+  }
+
+  test("가상 자판이 가린 만큼 빼고 자리를 잡는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const { input, list } = await makeCombo();
+      // 화면 800 중 자판이 400 을 가렸다. 아래가 남아 보이지만 실제로는 위로 펼쳐야 한다.
+      Object.assign(g.visualViewport as object, { height: 400, offsetTop: 0 });
+      input.getBoundingClientRect = rect(300);
+      input.dispatch("click");
+      await settle();
+      expect(list.popoverOpen).toBe(true);
+      expect([list.style.top, list.style.translate, list.style.maxHeight]).toEqual(["296px", "0 -100%", "288px"]);
+
+      // 화면이 밀려 올라가면 같은 칸도 아래로 펼칠 수 있다.
+      Object.assign(g.visualViewport as object, { offsetTop: 280 });
+      input.dispatch("input");
+      await settle();
+      expect([list.style.top, list.style.translate, list.style.maxHeight]).toEqual(["334px", "", "320px"]);
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("목록은 mousedown 만 막고, 빈 결과와 오류에는 고를 수 없는 한 줄을 띄운다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const { input, list } = await makeCombo();
+      expect(list.listeners.pointerdown).toBeUndefined();
+      const down = keyEvent("");
+      list.dispatch("mousedown", down);
+      expect(down.prevented).toBe(true);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ dirs: [] }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      input.dispatch("input");
+      await settle();
+      expect([list.popoverOpen, list.children.length, list.textContent]).toEqual([true, 1, "맞는 폴더가 없습니다"]);
+      input.dispatch("keydown", keyEvent("ArrowDown"));
+      const enter = keyEvent("Enter");
+      input.dispatch("keydown", enter);
+      expect([enter.stopped, list.popoverOpen]).toEqual([false, false]);
+
+      globalThis.fetch = (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch;
+      input.dispatch("input");
+      await settle();
+      expect([list.popoverOpen, list.textContent]).toEqual([true, "폴더 목록을 읽지 못했습니다"]);
+    } finally {
+      env.restore();
+    }
+  });
+
+  for (const where of ["새 마을", "설정"] as const) {
+    test(`${where}: 목록에서 고르는 Enter 는 고르기만 하고, 다음 Enter 가 폼 제출 없이 추가한다`, async () => {
+      const env = setupProjectsDomEnv();
+      try {
+        const { modal, dlg } = await openModal(env, makeRichSnapshot());
+        if (where === "설정") dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "설정")!.click();
+        else dlg.querySelector(".proj-new-btn")!.click();
+        const input = dlg.querySelector(".combo-input")!;
+        const repos = () => dlg.querySelectorAll(".proj-repo-item").length;
+        const before = repos();
+        focus(input);
+        globalThis.fetch = (async () => new Response(JSON.stringify({ dirs: ["/tmp/other"] }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+        input.dispatch("input");
+        await settle();
+        input.dispatch("keydown", keyEvent("ArrowDown"));
+        const pick = keyEvent("Enter");
+        input.dispatch("keydown", pick);
+        expect([pick.prevented, input.value, repos()]).toEqual([true, "/tmp/other", before]);
+
+        const add = keyEvent("Enter");
+        input.dispatch("keydown", add);
+        expect([add.prevented, input.value, repos()]).toEqual([true, "", before + 1]);
+        modal.close();
+      } finally {
+        env.restore();
+      }
+    });
+  }
 });
