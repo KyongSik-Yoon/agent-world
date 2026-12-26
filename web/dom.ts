@@ -86,6 +86,8 @@ const ICONS = {
   globe: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 1 0 0-17zM3.5 12h17M12 3.5c-4.5 5-4.5 12 0 17M12 3.5c4.5 5 4.5 12 0 17",
   // 목록 서랍 꺼내기(휴대폰 상태 창의 머리).
   menu: "M5 7h14M5 12h14M5 17h14",
+  // 거르기가 켜짐(깔때기).
+  filter: "M3.3 4.8h17.4L14.1 12.3v6.15l-4.2 1.8v-7.95z",
   list: "M9 6.5h10.5M9 12h10.5M9 17.5h10.5M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01",
   spark: "M12 4l2.2 5.3L19.5 12l-5.3 2.7L12 20l-2.2-5.3L4.5 12l5.3-2.7z",
   compass: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 1 0 0-17zM15.5 8.5l-2 5-5 2 2-5z",
@@ -113,6 +115,13 @@ export function icon(name: IconName): SVGSVGElement {
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
   path.setAttribute("d", ICONS[name]);
   svg.append(path);
+  return svg;
+}
+
+/** 거르기가 켜졌을 때만 보이는 깔때기. 보이고 숨는 것은 style.css 가 body[data-filtered] 로 정한다. */
+export function filterMark(): SVGSVGElement {
+  const svg = icon("filter");
+  svg.setAttribute("class", "ico filter-mark");
   return svg;
 }
 

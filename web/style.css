@@ -794,6 +794,11 @@ dialog.dlg.usage-dlg::backdrop {
   stroke-linejoin: round;
 }
 
+/* 거르기가 켜진 휴대폰 화면에서만 보인다(아래 휴대폰 배치의 data-filtered). */
+.ico.filter-mark {
+  display: none;
+}
+
 .btn.icon[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 18%, transparent);
@@ -6793,25 +6798,39 @@ dialog.dlg .warn {
     pointer-events: none;
   }
 
+  /* 목록이 접혀 있어도 거르기가 켜진 것을 알 수 있게, 목록을 여는 두 단추(숫자 묶음, 상태 창 머리)에 깔때기와 옅은 파란색을 입힌다.
+     상태 창 머리의 단추는 줄 셋 그림이 깔때기로 바뀐다. */
+  body[data-filtered] :is(#chips, .d-head .btn.roster-open) {
+    --rest-line: color-mix(in srgb, var(--accent) 52%, var(--line));
+    border-color: var(--rest-line);
+  }
+
+  body[data-filtered] #chips {
+    background: color-mix(in srgb, var(--accent) 10%, var(--soft));
+  }
+
+  body[data-filtered] .d-head .btn.roster-open {
+    background: color-mix(in srgb, var(--accent) 13%, var(--soft));
+    color: var(--accent);
+  }
+
+  body[data-filtered] :is(#chips, .roster-open) > .ico.filter-mark {
+    display: block;
+  }
+
+  body[data-filtered] .roster-open > .ico:not(.filter-mark) {
+    display: none;
+  }
+
+  #chips > .filter-mark {
+    flex: none;
+    width: 13px;
+    height: 13px;
+    color: var(--accent);
+  }
+
   body[data-roster="open"] #chips {
     border-color: var(--accent);
-  }
-
-  /* 목록이 접혀 있어도 거르기가 켜진 것을 알 수 있게, 목록을 여는 두 단추(숫자 묶음, 상태 창 머리)에 점을 찍는다. */
-  body[data-filtered] :is(#chips, .d-head .btn.roster-open) {
-    position: relative;
-  }
-
-  body[data-filtered] :is(#chips, .d-head .btn.roster-open)::after {
-    content: "";
-    position: absolute;
-    top: 3px;
-    right: 3px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-    pointer-events: none;
   }
 
   #btn-usage {
@@ -6876,7 +6895,7 @@ dialog.dlg .warn {
 
   /* 숫자 묶음의 "열림" 테두리도 놓는 순간에 내린다 — 끝에 가서 혼자 바뀌지 않게. */
   body.roster-leaving[data-roster="open"] #chips {
-    border-color: var(--line);
+    border-color: var(--rest-line, var(--line));
   }
 
   /* 알림은 화면 맨 위에 뜬다(hud.ts placeToasts) — 아래는 조작, 위는 알림. */

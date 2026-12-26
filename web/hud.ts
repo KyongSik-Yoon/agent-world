@@ -3,7 +3,7 @@ import type { AgentStatus, AgentView, UsageView, WorldSnapshot } from "../shared
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { setLogoActive } from "./logos.ts";
 import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
-import { STATUS_VAR, h } from "./dom.ts";
+import { STATUS_VAR, filterMark, h } from "./dom.ts";
 import { STATUS_LABEL, STATUS_ORDER, bubbleText, needsAttention, statusAge } from "./format.ts";
 import { lang, t } from "./i18n.ts";
 import { bindSearchInput, bindSearchKeys } from "./search.ts";
@@ -458,7 +458,7 @@ export class Hud {
     if (this.snapshot) this.render();
   }
 
-  /** 거르기가 켜져 있음을 알리는 표시들: 목록 위의 줄, 목록을 여는 단추의 점(style.css 의 data-filtered). */
+  /** 거르기가 켜져 있음을 알리는 표시들: 목록 위의 줄, 목록을 여는 단추의 깔때기와 색(style.css 의 data-filtered). */
   private renderFilterMark(shown: number, total: number): void {
     const on = this.filtering;
     if (this.filterBar.hidden === on) {
@@ -517,6 +517,7 @@ export class Hud {
     const agents = this.snapshot!.agents;
     const order: AgentStatus[] = ["blocked", "done", "working", "idle"];
     if (this.chipEls.size === 0) {
+      this.chips.append(filterMark());
       for (const status of order) {
         const count = h("b");
         const chip = h("button", { class: "chip", type: "button", title: STATUS_LABEL[status] }, h("i"), h("span", { class: "chip-label" }, STATUS_LABEL[status]), count);

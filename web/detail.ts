@@ -23,7 +23,7 @@ import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
 import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
-import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, store, stored } from "./dom.ts";
+import { type Child, type IconName, STATUS_VAR, filterMark, fitCompose, growCompose, h, icon, prose, selectBox, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
@@ -1710,7 +1710,7 @@ export class DetailPanel {
     close.addEventListener("click", () => this.callbacks.act({ type: "select", id: null }));
     // 휴대폰에서는 상태 창이 화면을 다 덮어 목록이 가려진다. 창을 닫지 않고 목록을 꺼내 다른 에이전트로 옮겨 가게 한다.
     // 가장자리·아래쪽에서 끌어내는 몸짓은 휴대폰의 뒤로 가기·홈 몸짓과 겹쳐 단추로 둔다. 넓은 화면에서는 숨는다.
-    const roster = h("button", { class: "btn icon roster-open", type: "button", title: t("에이전트 목록"), "aria-label": t("에이전트 목록") }, icon("menu"));
+    const roster = h("button", { class: "btn icon roster-open", type: "button", title: t("에이전트 목록"), "aria-label": t("에이전트 목록") }, icon("menu"), filterMark());
     roster.addEventListener("click", () => this.callbacks.act({ type: "roster" }));
     // 제목은 두 줄까지, 버금줄은 한 줄. 넘치는 글은 말풍선으로 다 보인다.
     this.headTitle = h("h2", { title }, title);

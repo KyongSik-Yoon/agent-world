@@ -514,7 +514,7 @@ describe("Hud 거르기 표시와 풀기", () => {
 
       search.value = "a";
       for (const fn of search.listeners.input!) fn();
-      click(byId.get("chips")!.children[2]); // 작업 중
+      click(byId.get("chips")!.children[3]); // 깔때기·확인 필요·완료 다음의 작업 중
       expect(bar.textContent).toContain("1/3명 보는 중");
       expect(hud.rosterOrder).toEqual(["a1"]);
 
