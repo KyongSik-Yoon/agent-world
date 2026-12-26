@@ -388,8 +388,11 @@ describe("projectRoutes 스코프 보안", () => {
     const p = await store.create({ name: "스폰 대기", repos: [repoA] });
 
     const sentPrompts: Array<{ paneId: string; prompt: string }> = [];
+    let briefFails = false;
     const bridge: ControlBridge = {
-      sendPrompt: async (paneId, prompt) => {
+      sendPrompt: async (paneId, prompt, opts) => {
+        expect(opts?.booting).toBe(true);
+        if (briefFails) throw new Error("아직 켜지는 중");
         sentPrompts.push({ paneId, prompt });
       },
       stopAgent: async () => {},
@@ -441,6 +444,14 @@ describe("projectRoutes 스코프 보안", () => {
     expect(freshCalls).toBe(1);
     expect(sentPrompts.length).toBe(1);
     expect(sentPrompts[0]?.paneId).toBe("w-spawned");
+
+    // 첫 지시가 끝내 안 들어가도 띄우기는 성공이고, 까닭을 함께 돌려준다.
+    briefFails = true;
+    const failed = await routes["/api/projects/ctl/spawn"]!.POST!(
+      new Request("http://127.0.0.1/api/projects/ctl/spawn", { method: "POST", body: JSON.stringify({ project: p.id, repo: repoA, prompt: "구현해 줘" }) }),
+    );
+    expect(failed.status).toBe(200);
+    expect(await failed.json()).toMatchObject({ briefed: false, briefError: "아직 켜지는 중" });
   });
 });
 

@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { controlRoutes, diffScreen, shellQuote, withTwinPrefix } from "./control.ts";
+import type { ControlBridge } from "./projects.ts";
 import { appendRecord } from "./record.ts";
 import type { ShellAgentMark } from "./seen.ts";
 import { sakanaTrustState, World } from "./world.ts";
@@ -54,7 +55,7 @@ async function startMockHerdr(
 
 function makeRoutes(
   worldOverrides: Partial<World> = {},
-  extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void; agents?: Array<Partial<AgentView>>; stillDone?: boolean } = {},
+  extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void; agents?: Array<Partial<AgentView>>; stillDone?: boolean; registerBridge?: (bridge: ControlBridge) => void; bootPromptMs?: number } = {},
 ) {
   const world = {
     hasPane: async () => true,
@@ -85,6 +86,8 @@ function makeRoutes(
     fresh: async () => (extra.agents ? ({ agents: extra.agents } as WorldSnapshot) : undefined),
     stillDone: () => extra.stillDone ?? true,
     registerScreenReader: extra.registerScreenReader,
+    registerBridge: extra.registerBridge,
+    bootPromptMs: extra.bootPromptMs,
   });
 }
 
@@ -1671,5 +1674,66 @@ describe("diffScreen 증분 shift 및 needSnap 캐시", () => {
     const nextRead = await routes["/api/seen"]!.POST!(new Request("http://localhost/api/seen", { method: "POST", body: JSON.stringify({ paneId: "p1" }) }));
     expect(nextRead.status).toBe(200);
     expect(snapCall).toBe(callsAfterMutate + 1);
+  });
+});
+
+describe("갓 띄운 에이전트의 첫 지시", () => {
+  const NOT_READY = { code: "agent_not_ready", message: "agent p1 is not an active named agent" };
+
+  /** replies: agent.prompt 에 차례로 줄 거절(없으면 받음). after: 첫 거절 뒤 스냅샷의 에이전트. */
+  async function boot(opts: { rejects: number; error?: { code: string; message: string }; after?: Record<string, unknown> | null; bootPromptMs?: number; asking?: () => boolean }) {
+    let prompts = 0;
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "agent.prompt") {
+        prompts += 1;
+        return prompts <= opts.rejects ? { error: opts.error ?? NOT_READY } : { result: {} };
+      }
+      const agent = prompts > 0 && opts.after !== undefined ? opts.after : { agent_status: "unknown", launch_pending: true };
+      const pane = { pane_id: "p1", workspace_id: "w1", tab_id: "t1", agent: "codex" };
+      return { result: { snapshot: { workspaces: [], tabs: [], panes: [pane], agents: agent ? [{ ...pane, ...agent }] : [] } } };
+    });
+    let bridge!: ControlBridge;
+    const sent: unknown[] = [];
+    makeRoutes(
+      { waitingOnCard: async () => prompts > 0 && (opts.asking?.() ?? false), promptSent: (_id: string, text?: string) => void sent.push(text) } as unknown as Partial<World>,
+      { registerBridge: (b) => (bridge = b), bootPromptMs: opts.bootPromptMs },
+    );
+    return { bridge, sent, tries: () => calls.filter((c) => c.method === "agent.prompt").length };
+  }
+  const codeOf = (p: Promise<void>) => p.then(() => "ok", (e: { code?: string; status?: number }) => e.code ?? e.status);
+
+  test("기동 중이라는 거절이 두 번 나도 다시 보내 한 번만 받아들여진다", async () => {
+    const { bridge, sent, tries } = await boot({ rejects: 2 });
+    expect(await codeOf(bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe("ok");
+    expect(tries()).toBe(3);
+    expect(sent).toEqual(["브리프"]);
+  });
+
+  test("상한을 넘기면 agent_not_ready 로 끝난다", async () => {
+    const { bridge, sent, tries } = await boot({ rejects: Infinity, bootPromptMs: 300 });
+    expect(await codeOf(bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe("agent_not_ready");
+    expect(tries()).toBe(2);
+    expect(sent).toEqual([]);
+  });
+
+  test("기다리는 사이 막히거나, 질문을 띄우거나, pane 이 사라지면 더 보내지 않는다", async () => {
+    const blocked = await boot({ rejects: Infinity, after: { agent_status: "blocked" } });
+    expect(await codeOf(blocked.bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe("agent_blocked");
+    expect(blocked.tries()).toBe(1);
+    const asking = await boot({ rejects: Infinity, asking: () => true });
+    expect(await codeOf(asking.bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe("agent_blocked");
+    expect(asking.tries()).toBe(1);
+    const gone = await boot({ rejects: Infinity, after: null });
+    expect(await codeOf(gone.bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe(404);
+    expect(gone.tries()).toBe(1);
+  });
+
+  test("다른 오류와, 갓 띄운 것이 아닌 평소 지시는 다시 보내지 않는다", async () => {
+    const other = await boot({ rejects: Infinity, error: { code: "internal", message: "boom" } });
+    expect(await codeOf(other.bridge.sendPrompt("p1", "브리프", { booting: true }))).toBe("internal");
+    expect(other.tries()).toBe(1);
+    const plain = await boot({ rejects: Infinity });
+    expect(await codeOf(plain.bridge.sendPrompt("p1", "지시"))).toBe("agent_not_ready");
+    expect(plain.tries()).toBe(1);
   });
 });

@@ -100,6 +100,13 @@ const IMAGE_MARK = /\[Image #\d+\]/g;
 /** 지시가 입력창에 나타나고 제출되기까지 기다리는 시간. 막 뜬 Claude 는 시작 10초 안팎에야 입력창을 채우기도 한다. */
 const SUBMIT_CHECK_MS = 20_000;
 const SUBMIT_POLL_MS = 100;
+/**
+ * 갓 띄운 에이전트에 첫 지시를 넣을 때, herdr 가 기동 중(launch_pending)이라 거절하는 동안 다시 해 보는 상한과 간격.
+ * agy 가 거절을 멈추기까지 4초쯤 걸렸다(herdr 0.9.5).
+ */
+const BOOT_PROMPT_MS = 12_000;
+const BOOT_RETRY_MS = 250;
+const BOOT_RETRY_MAX_MS = 1_000;
 /** 플랜 승인 키를 보낸 뒤 카드가 내려가기를(desk-plan 이 표식 파일을 지우기를) 기다리는 시간. */
 const PLAN_APPROVE_MS = 3_000;
 
@@ -126,6 +133,11 @@ export function pickFreeAgentName(kind: string, used: ReadonlySet<string>, prefe
     const candidate = `${base}-${i}`;
     if (!used.has(candidate)) return candidate;
   }
+}
+
+/** 아직 기동 중이라 받지 않은 것인지. herdr 가 글을 넣기 전에 거절한 것이라 다시 보내도 두 번 들어가지 않는다. */
+function isBootingError(e: unknown): boolean {
+  return e instanceof HerdrError && (e.code === "agent_not_ready" || /not an active named agent/i.test(e.message));
 }
 
 function isAgentNameUsedError(e: unknown): boolean {
@@ -188,6 +200,8 @@ export interface ControlDeps {
   registerScreenReader?(reader: (paneId: string) => string | undefined): void;
   /** 프로젝트 코디네이터·자동 보고가 같은 지시·중단·스폰 안전 경로를 재사용하도록 브리지를 등록한다. */
   registerBridge?(bridge: ControlBridge): void;
+  /** 갓 띄운 에이전트의 첫 지시를 다시 해 보는 상한(ms). 시험에서만 줄인다. */
+  bootPromptMs?: number;
 }
 
 // eslint-disable-next-line no-control-regex
@@ -610,7 +624,7 @@ class TermPoller implements Watcher {
 
 const ASK_GONE = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
 
-export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader, registerBridge }: ControlDeps): Record<string, Record<string, Handler>> {
+export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader, registerBridge, bootPromptMs = BOOT_PROMPT_MS }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
   registerScreenReader?.((paneId) => {
@@ -802,10 +816,38 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   };
 
   /**
+   * 갓 띄운 에이전트에 agent.prompt 를 넣는다. 기동 중이라는 거절에만 간격을 늘려 가며 다시 하고, 그 사이 pane 이
+   * 사라지거나 질문·신뢰 창이 뜨면 바로 그만둔다. 시간 초과는 이미 들어갔을 수 있어 다시 하지 않는다.
+   */
+  const promptBooting = async (paneId: string, prompt: string): Promise<void> => {
+    const until = Date.now() + bootPromptMs;
+    for (let wait = BOOT_RETRY_MS; ; wait = Math.min(wait * 2, BOOT_RETRY_MAX_MS)) {
+      try {
+        await herdrPrompt(paneId, prompt);
+        return;
+      } catch (e) {
+        if (!isBootingError(e)) throw e;
+      }
+      if (Date.now() + wait > until) {
+        throw new Reject(
+          L("에이전트가 아직 켜지는 중이라 지시를 보내지 못했습니다. 잠시 뒤 다시 보내 주세요.", "The agent is still starting, so the prompt was not sent. Try again in a moment."),
+          504,
+          "agent_not_ready",
+        );
+      }
+      await Bun.sleep(wait);
+      const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
+      if (!pane) throw new Reject(NO_PANE, 404);
+      if (pane.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+      await refuseIfAsking(paneId);
+    }
+  };
+
+  /**
    * 지시를 보낸다. herdr 가 제때 답하지 않은 것은 "못 보냈다"가 아니다 — 늦게라도 들어갔을 수 있어서,
    * 실패로만 알리면 다시 보내 같은 지시가 두 번 들어간다.
    */
-  const deliver = async (paneId: string, prompt: string, knownPane?: HerdrPane): Promise<void> => {
+  const deliver = async (paneId: string, prompt: string, knownPane?: HerdrPane, booting = false): Promise<void> => {
     await refuseIfAsking(paneId);
     try {
       const pane = knownPane ?? (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
@@ -818,7 +860,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       } else {
         // 위로 넘겨 둔 agy 는 지시를 받아도 그 자리에 머물러, 보낸 지시와 그 답이 pane 화면에도 미리보기에도 안 보인다.
         if (agy.matches(pane?.agent ?? "")) await agyToBottom(paneId).catch(() => {});
-        await herdrPrompt(paneId, prompt);
+        if (booting) await promptBooting(paneId, prompt);
+        else await herdrPrompt(paneId, prompt);
       }
     } catch (e) {
       if (e instanceof HerdrError && e.code === "timeout") {
@@ -934,7 +977,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     json({ error: e instanceof HerdrError ? say(e.text, langOf(req)) : (e as Error).message, code: (e as HerdrError).code }, 502);
 
   /** 에이전트 pane 에 평문 지시를 보낸다(긴 글 .txt 변환, Twin 접두사, blocked/asking 거부 포함). */
-  const sendPlainPrompt = async (paneId: string, rawPrompt: string): Promise<void> => {
+  const sendPlainPrompt = async (paneId: string, rawPrompt: string, booting = false): Promise<void> => {
     const snap = await needSnap("agent", paneId, true);
     const pane = snap.agents.find((p) => p.pane_id === paneId);
     let prompt = rawPrompt;
@@ -953,7 +996,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const resolved = await filePath(saved.id);
       if (resolved) {
         const textWithPath = split ? `${split.prefix} ${resolved.path}` : resolved.path;
-        await deliver(paneId, isTwin ? withTwinPrefix(textWithPath) : textWithPath, pane);
+        await deliver(paneId, isTwin ? withTwinPrefix(textWithPath) : textWithPath, pane, booting);
         world.markSeen(paneId, false);
         world.promptSent(paneId, undefined);
         poke(paneId);
@@ -961,7 +1004,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
     }
     const sentText = isTwin ? withTwinPrefix(prompt) : prompt;
-    await deliver(paneId, sentText, pane);
+    await deliver(paneId, sentText, pane, booting);
     world.markSeen(paneId, false);
     world.promptSent(paneId, sentText);
     poke(paneId);
@@ -1088,8 +1131,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
   };
 
   registerBridge?.({
-    sendPrompt: async (paneId, prompt) => {
-      await sendPlainPrompt(paneId, prompt);
+    sendPrompt: async (paneId, prompt, opts) => {
+      await sendPlainPrompt(paneId, prompt, opts?.booting === true);
       refresh();
     },
     stopAgent: async (paneId) => {

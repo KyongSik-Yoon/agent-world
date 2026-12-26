@@ -57,8 +57,9 @@ export interface ProjectDocs {
 }
 
 export interface ControlBridge {
-  /** 에이전트 pane 에 지시를 전달한다(긴 글 자동 .txt 변환, Claude 입력창 확인, blocked/asking 거부 포함). */
-  sendPrompt(paneId: string, prompt: string): Promise<void>;
+  /** 에이전트 pane 에 지시를 전달한다(긴 글 자동 .txt 변환, Claude 입력창 확인, blocked/asking 거부 포함).
+   *  booting: 갓 띄운 에이전트라, 아직 기동 중이라는 거절이면 몇 초까지 다시 해 본다. */
+  sendPrompt(paneId: string, prompt: string, opts?: { booting?: boolean }): Promise<void>;
   /** 작업 중인 에이전트 pane 의 현재 턴을 멈춘다(blocked/asking 이면 거절). */
   stopAgent(paneId: string): Promise<void>;
   /** 지정 폴더(또는 워크트리)에 새 에이전트를 띄운다. */
@@ -1078,7 +1079,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       const ready = await waitAgentReady(world, fresh, spawned.paneId);
       if (ready) {
         try {
-          await bridge.sendPrompt(spawned.paneId, brief);
+          await bridge.sendPrompt(spawned.paneId, brief, { booting: true });
           briefed = true;
           if (!opts.asCoordinator) updated = await store.markBriefed(project.id, spawned.paneId);
         } catch (e) {

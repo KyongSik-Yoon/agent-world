@@ -963,7 +963,7 @@ const listen = (at: number) =>
       store: projectStore,
       world,
       bridge: {
-        sendPrompt: (paneId, prompt) => controlBridge!.sendPrompt(paneId, prompt),
+        sendPrompt: (paneId, prompt, opts) => controlBridge!.sendPrompt(paneId, prompt, opts),
         stopAgent: (paneId) => controlBridge!.stopAgent(paneId),
         spawnAgent: (opts) => controlBridge!.spawnAgent(opts),
       },
