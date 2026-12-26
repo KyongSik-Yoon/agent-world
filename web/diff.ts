@@ -34,7 +34,7 @@ import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn
 import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
-import { escapeNote, noteEditor, noteRow, typedNote } from "./line-notes.ts";
+import { escapeNote, footHint, noteEditor, noteRow, typedNote } from "./line-notes.ts";
 import { moment } from "./format.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -1996,8 +1996,8 @@ export class DiffReader {
   // ── 보내기 ─────────────────────────────────────────────────────────
 
   private footer(a: AgentView): HTMLElement {
-    const note = h("textarea", { rows: "1", placeholder: t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다"), "aria-label": t("코멘트") });
-    const send = h("button", { class: "btn primary", type: "button", title: t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("코멘트 보내기")));
+    const note = h("textarea", { rows: "1", placeholder: footHint(t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다"), t("코멘트")), "aria-label": t("코멘트") });
+    const send = h("button", { class: "btn primary foot-send", type: "button", title: t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("코멘트 보내기")));
     const count = h("button", { class: "plan-count df-count", type: "button", hidden: "", title: t("누를 때마다 다음 댓글로 갑니다") });
     const slash = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
     const error = h("p", { class: "rv-error", role: "alert", hidden: "" });
@@ -2049,6 +2049,7 @@ export class DiffReader {
     this.tabs.about.replaceChildren(t("설명"), ...(said ? [h("span", { class: "df-notes" }, String(said))] : []));
     ui.count.hidden = n === 0;
     ui.count.textContent = t("줄 댓글 {n}개", { n });
+    ui.count.dataset.n = String(n);
     const slash = parseLeadingSlash(d?.text ?? "");
     ui.slash.hidden = !slash;
     if (slash) ui.slash.textContent = t("{cmd} 맨 앞 전송", { cmd: slash.command });

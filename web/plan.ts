@@ -25,7 +25,7 @@ import { type IconName, h, icon, prose } from "./dom.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
-import { blockAt, escapeNote, firstShown, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
+import { blockAt, escapeNote, firstShown, footHint, lineLabel, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, composeArtifactPrompt, composeNotes, lines, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -430,7 +430,10 @@ export class PlanReader {
       class: "rv-note",
       rows: "1",
       maxlength: String(MAX_REVISE),
-      placeholder: plan ? t("고칠 점 — 플랜 모드에 남아 고쳐 다시 묻습니다") : comment ? t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다") : t("고칠 점 — 글을 고쳐 다시 묻습니다"),
+      placeholder: footHint(
+        plan ? t("고칠 점 — 플랜 모드에 남아 고쳐 다시 묻습니다") : comment ? t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다") : t("고칠 점 — 글을 고쳐 다시 묻습니다"),
+        comment ? t("코멘트") : t("고칠 점"),
+      ),
       "aria-label": comment ? t("코멘트") : t("고칠 점"),
     });
     note.value = this.draft().text;
@@ -465,7 +468,7 @@ export class PlanReader {
     const send = h(
       "button",
       {
-        class: comment ? "btn primary" : "btn",
+        class: comment ? "btn primary foot-send" : "btn foot-send",
         type: "button",
         title: plan ? t("적은 것을 플랜 카드의 고칠 점으로 보냅니다 (Ctrl+Enter)") : comment ? t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") : t("적은 것을 고쳐 달라는 지시로 보냅니다 (Ctrl+Enter)"),
       },
@@ -522,6 +525,7 @@ export class PlanReader {
     const ready = this.mode === "plan" ? this.plan?.card !== undefined : this.plan !== undefined;
     ui.count.hidden = n === 0;
     ui.count.textContent = t("줄 댓글 {n}개", { n });
+    ui.count.dataset.n = String(n);
     const slash = this.mode !== "plan" ? parseLeadingSlash(d.text) : undefined;
     const promoted = slash !== undefined && (n > 0 || this.kind === "doc" || this.kind === "artifact");
     ui.slash.hidden = !promoted;

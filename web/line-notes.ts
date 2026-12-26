@@ -4,6 +4,20 @@ import { h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { type Range, span, unitAt } from "./plan-text.ts";
 
+const narrow = typeof matchMedia === "function" ? matchMedia("(max-width: 760px)") : undefined;
+const narrowOrTouch = typeof matchMedia === "function" ? matchMedia("(max-width: 760px), (pointer: coarse)") : undefined;
+
+/** 아래 글 칸의 안내 문구. 휴대폰 폭에서는 한 줄에 들어가는 짧은 것을 쓴다 — 빈 칸의 높이는 안내 문구의 줄 수를 따라간다. */
+export function footHint(full: string, short: string): string {
+  return narrow?.matches ? short : full;
+}
+
+/** 댓글 칸의 안내 문구. 휴대폰·손가락 기기에는 짧은 것을 쓴다. */
+function noteHint(where: string | undefined): string {
+  if (narrowOrTouch?.matches) return where ? t("{lines}줄 댓글", { lines: where }) : t("댓글 적기");
+  return where ? t("{lines} 줄에 댓글 — Enter 로 달기", { lines: where }) : t("이 글에 댓글 — Enter 로 달기");
+}
+
 /** 단 댓글 하나. where 는 줄 범위 — 줄 번호를 볼 수 없는 자리면 비운다. */
 export function noteRow(where: string | undefined, body: string, onDelete: () => void): HTMLElement {
   const del = h("button", { class: "btn icon", type: "button", title: t("댓글 지우기"), "aria-label": t("댓글 지우기") }, icon("trash"));
@@ -30,7 +44,7 @@ export function escapeNote(e: Event, edit: HTMLElement | undefined, home: HTMLEl
 
 /** 댓글을 적는 칸. 화면에 놓인 뒤 초점을 잡고, 놓이거나 글이 늘어 높이가 바뀔 때마다 onReveal 을 부른다. */
 export function noteEditor(where: string | undefined, on: { add: (body: string) => void; cancel: () => void; reveal: () => void }): HTMLElement {
-  const input = h("textarea", { class: "rv-note", rows: "1", placeholder: where ? t("{lines} 줄에 댓글 — Enter 로 달기", { lines: where }) : t("이 글에 댓글 — Enter 로 달기"), "aria-label": t("줄 댓글") });
+  const input = h("textarea", { class: "rv-note", rows: "1", placeholder: noteHint(where), "aria-label": t("줄 댓글") });
   const add = (): void => {
     const body = input.value.trim();
     if (body) on.add(body);

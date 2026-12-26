@@ -7560,6 +7560,114 @@ dialog.dlg .warn {
   display: none;
 }
 
+/* 휴대폰에서는 아래 글 칸과 단추를 한 줄에 둔다 — 두 줄이면 읽는 글이 그만큼 가린다. 댓글 수는 숫자만, 보내기는 그림만 보이고
+   읽어 주는 이름은 그대로다. 말이 긴 단추가 겹쳐 글 칸이 96px 도 못 얻을 때만 단추가 다음 줄로 내려간다. */
+@media (max-width: 760px) {
+  .plan-foot:is(.rv-foot, .df-foot) {
+    gap: 6px;
+    padding: 5px 8px;
+  }
+
+  .plan-foot.rv-foot .rv-note,
+  .df-foot .compose {
+    flex: 1 1 0;
+    min-width: 96px;
+  }
+
+  .plan-foot.rv-foot .rv-note {
+    padding-block: 7px;
+    line-height: 1.5;
+  }
+
+  .df-foot .compose {
+    --compose-in: 36px;
+    padding: 0;
+  }
+
+  .plan-foot .plan-acts {
+    gap: 6px;
+  }
+
+  .plan-foot .foot-send {
+    position: relative;
+    width: 40px;
+    padding-inline: 0;
+  }
+
+  .plan-foot .foot-send > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  /* 승인 단추는 글만 둔다 — 그림까지 두면 영어에서 글 칸의 안내가 잘린다. */
+  .plan-foot .foot-send + .btn > .ico {
+    display: none;
+  }
+
+  .plan-foot .plan-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    font-size: 0;
+  }
+
+  .plan-foot .plan-count[hidden] {
+    display: none;
+  }
+
+  .plan-foot .plan-count::before {
+    content: attr(data-n) / "";
+    font-size: 12.5px;
+  }
+
+  /* 댓글로 건너가는 단추라 손가락이 닿을 만큼 키운다. */
+  .plan-foot .df-count {
+    min-width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  .plan-foot .plan-slash {
+    max-width: 84px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* 줄에 다는 댓글 칸도 한 줄 높이로. */
+@media (max-width: 760px), (pointer: coarse) {
+  .plan-cmt.edit {
+    align-items: center;
+    gap: 6px;
+    padding: 4px 4px 4px 6px;
+  }
+
+  .plan-cmt.edit .rv-note {
+    padding-block: 7px;
+    line-height: 1.5;
+  }
+
+  .plan-cmt.edit .btn {
+    flex: none;
+    padding-inline: 9px;
+  }
+
+  .plan-foot .rv-note::placeholder,
+  .plan-cmt.edit .rv-note::placeholder {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
 /* 고칠 항목을 보낸 보고: 답은 했으니 테두리·바탕을 걷어 눈에 덜 띄게 둔다. */
 .review-card.sent {
   border-color: var(--line);

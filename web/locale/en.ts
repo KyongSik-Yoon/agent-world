@@ -135,6 +135,8 @@ export const en: Record<string, string> = {
   "댓글 지우기": "Delete comment",
   "{lines} 줄에 댓글 — Enter 로 달기": "Comment on line {lines} — Enter to add",
   "이 글에 댓글 — Enter 로 달기": "Comment on this text — Enter to add",
+  "{lines}줄 댓글": "Comment on line {lines}",
+  "댓글 적기": "Add a comment",
   "달기": "Add",
   "고칠 점이 너무 깁니다.": "That is too long.",
   "고칠 점을 보냈습니다": "Sent the changes",
