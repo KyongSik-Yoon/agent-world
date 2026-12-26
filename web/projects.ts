@@ -9,7 +9,7 @@ import type { AgentStatus, AgentView, ModelCatalog, ProjectRepo, ProjectSummary,
 import { ApiError, get, post, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
 import { type DirCombo, dirCombo } from "./dir-combo.ts";
-import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
 
@@ -72,25 +72,6 @@ const WORKER_STATUS_RANK: Record<AgentStatus | "offline", number> = {
   unknown: 4,
   offline: 5,
 };
-
-/**
- * appearance: base-select 를 지원하는 브라우저에서는 <button><selectedcontent> 를 넣어 긴 마을·항목 이름이
- * ::picker-icon 을 밀지 않고 말줄임되게 한다(web/build.ts 와 동일한 표준 패턴).
- */
-function selectBox(attrs: Record<string, string> = {}): HTMLSelectElement {
-  const sel = h("select", attrs);
-  if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("appearance", "base-select")) {
-    sel.append(h("button", { type: "button" }, document.createElement("selectedcontent")));
-  }
-  return sel;
-}
-
-/** selectBox 의 <button><selectedcontent> 는 보존한 채 <option> 만 교체한다. */
-function setSelectOptions(sel: HTMLSelectElement, options: HTMLOptionElement[]): void {
-  const first = sel.firstElementChild;
-  if (first?.tagName === "BUTTON") sel.replaceChildren(first, ...options);
-  else sel.replaceChildren(...options);
-}
 
 function repoDisplay(repo: ProjectRepo): string {
   if (repo.label) return repo.label;
@@ -493,7 +474,7 @@ export class ProjectsModal {
         sel.dataset.sig = sig;
         setSelectOptions(
           sel,
-          projects.map((p) => h("option", { value: p.id }, p.name)),
+          ...projects.map((p) => h("option", { value: p.id }, p.name)),
         );
       }
       if (this.selectedProjectId && sel.value !== this.selectedProjectId) {
@@ -1182,7 +1163,7 @@ export class ProjectsModal {
         const sel = selectBox({ class: "proj-inline-select" });
         setSelectOptions(
           sel,
-          candidates.map((a) => h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`)),
+          ...candidates.map((a) => h("option", { value: a.paneId! }, `${a.title} (${a.workspaceLabel} · ${brandFor(a.vendor).name})`)),
         );
         const briefCheck = h("input", { type: "checkbox" });
         briefCheck.checked = true;
@@ -1437,10 +1418,11 @@ export class ProjectsModal {
       roleInput.value = member.role ?? "";
       const moveSelect = otherProjects.length > 0 ? selectBox({}) : null;
       if (moveSelect) {
-        setSelectOptions(moveSelect, [
+        setSelectOptions(
+          moveSelect,
           h("option", { value: "" }, t("현재 마을 유지")),
           ...otherProjects.map((p) => h("option", { value: p.id }, t("{name}(으)로 이동", { name: p.name }))),
-        ]);
+        );
       }
       const saveBtn = h("button", { class: "btn sm primary", type: "button" }, t("저장"));
       saveBtn.addEventListener("click", () =>
@@ -1579,18 +1561,18 @@ export class ProjectsModal {
   // ── 새 워커 / 새 코디네이터 띄우기 폼 ──────────────────────────────────────────────────────────
 
   private buildSpawnForm(project: ProjectSummary, asCoordinator: boolean): HTMLElement {
-    const repoSelect = h("select", {});
-    for (const r of project.repos) {
-      repoSelect.append(h("option", { value: r.path }, `${repoDisplay(r)} (${shortPath(r.path)})`));
-    }
+    const repoSelect = selectBox(
+      {},
+      ...project.repos.map((r) => h("option", { value: r.path }, `${repoDisplay(r)} (${shortPath(r.path)})`)),
+    );
     const worktreeCheck = h("input", { type: "checkbox" });
     worktreeCheck.checked = !asCoordinator;
     const branchInput = h("input", { type: "text", maxlength: "120", placeholder: t("새 브랜치 이름 (비우면 자동)") });
     const baseInput = h("input", { type: "text", maxlength: "120", placeholder: t("기준 브랜치 (선택)") });
     const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 프론트 UI)") });
-    const kindSelect = h("select", {});
-    const modelSelect = h("select", {});
-    const effortSelect = h("select", {});
+    const kindSelect = selectBox({});
+    const modelSelect = selectBox({});
+    const effortSelect = selectBox({});
     const promptInput = h("textarea", {
       rows: "3",
       placeholder: asCoordinator
@@ -1608,13 +1590,19 @@ export class ProjectsModal {
 
     const loadModelsFor = async (kind: string) => {
       const cat = await this.catalog(kind);
-      modelSelect.replaceChildren(h("option", { value: "" }, t("기본 모델")));
-      for (const m of cat?.models ?? []) modelSelect.append(h("option", { value: m.id }, m.label));
+      setSelectOptions(
+        modelSelect,
+        h("option", { value: "" }, t("기본 모델")),
+        ...(cat?.models ?? []).map((m) => h("option", { value: m.id }, m.label)),
+      );
       const fillEfforts = () => {
         const chosen = cat?.models.find((m) => m.id === modelSelect.value);
         const levels = chosen ? chosen.efforts : (cat?.efforts ?? []);
-        effortSelect.replaceChildren(h("option", { value: "" }, t("기본 Effort")));
-        for (const lv of levels) effortSelect.append(h("option", { value: lv }, lv));
+        setSelectOptions(
+          effortSelect,
+          h("option", { value: "" }, t("기본 Effort")),
+          ...levels.map((lv) => h("option", { value: lv }, lv)),
+        );
       };
       modelSelect.onchange = fillEfforts;
       fillEfforts();
@@ -1623,7 +1611,7 @@ export class ProjectsModal {
     void this.loadKinds().then((kinds) => {
       const installed = kinds.filter((k) => k.installed);
       const list = installed.length > 0 ? installed : [{ kind: "claude", installed: true }];
-      kindSelect.replaceChildren(...list.map((k) => h("option", { value: k.kind }, brandFor(k.kind).name)));
+      setSelectOptions(kindSelect, ...list.map((k) => h("option", { value: k.kind }, brandFor(k.kind).name)));
       kindSelect.onchange = () => void loadModelsFor(kindSelect.value);
       void loadModelsFor(kindSelect.value);
     });

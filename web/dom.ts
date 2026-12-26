@@ -18,6 +18,26 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<s
   return el;
 }
 
+/**
+ * appearance: base-select 를 지원하는 브라우저에서는 <button><selectedcontent> 를 넣어 긴 항목이
+ * ::picker-icon 을 밀어내지 않고 말줄임되게 한다.
+ */
+export function selectBox(attrs: Record<string, string> = {}, ...options: HTMLOptionElement[]): HTMLSelectElement {
+  const sel = h("select", attrs);
+  if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("appearance", "base-select")) {
+    sel.append(h("button", { type: "button" }, document.createElement("selectedcontent")));
+  }
+  if (options.length > 0) sel.append(...options);
+  return sel;
+}
+
+/** selectBox 의 <button><selectedcontent> 는 보존한 채 <option> 만 교체한다. */
+export function setSelectOptions(sel: HTMLSelectElement, ...options: HTMLOptionElement[]): void {
+  const first = sel.firstElementChild;
+  if (first?.tagName === "BUTTON") sel.replaceChildren(first, ...options);
+  else sel.replaceChildren(...options);
+}
+
 /** 선으로 그린 아이콘(24×24 판). 글자 기호(↵ ✓ ⤢ ✕ ＋)는 기기의 글꼴마다 굵기와 자리가 달라서 쓰지 않는다. */
 const ICONS = {
   open: "M14 4h6v6M20 4l-8.5 8.5M18 14v5H5V6h5",

@@ -158,6 +158,9 @@ class ProjMiniNode {
   get firstChild(): ProjMiniNode | string | null {
     return this.childNodes[0] ?? null;
   }
+  get firstElementChild(): ProjMiniNode | null {
+    return this.children[0] ?? null;
+  }
   get nextSibling(): ProjMiniNode | string | null {
     if (!this.parentNode) return null;
     const idx = this.parentNode.childNodes.indexOf(this);
@@ -730,6 +733,43 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
 
       modal.close();
     } finally {
+      env.restore();
+    }
+  });
+
+  test("base-select 지원 환경에서 새 반장·주민 폼의 모든 콤보박스가 <button><selectedcontent> 를 유지하며 옵션을 교체한다", async () => {
+    const env = setupProjectsDomEnv();
+    const g = globalThis as Record<string, unknown>;
+    const prevCss = g.CSS;
+    g.CSS = { supports: (prop: string, val: string) => prop === "appearance" && val === "base-select" };
+    try {
+      const { ProjectsModal } = await import("./projects.ts");
+      const snap = makeRichSnapshot();
+      const modal = new ProjectsModal({
+        snapshot: () => snap,
+        selectAgent: () => {},
+        openTerminal: () => {},
+        openDiff: () => {},
+        toast: () => {},
+      });
+
+      modal.open("p-1", { subMode: "spawn-worker" });
+      await Bun.sleep(20);
+      const dlg = env.body.querySelector("dialog")!;
+      const form = dlg.querySelector(".proj-subpanel")!;
+      const selects = form.querySelectorAll("select");
+      expect(selects.length).toBe(4);
+      for (const sel of selects) {
+        const btn = sel.childNodes[0];
+        expect(btn instanceof ProjMiniNode && btn.tagName === "BUTTON").toBe(true);
+        expect((btn as ProjMiniNode).querySelector("selectedcontent")).not.toBeNull();
+        expect(sel.querySelectorAll("option").length).toBeGreaterThanOrEqual(1);
+      }
+
+      modal.close();
+    } finally {
+      if (prevCss === undefined) delete g.CSS;
+      else g.CSS = prevCss;
       env.restore();
     }
   });

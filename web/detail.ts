@@ -23,7 +23,7 @@ import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
 import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
-import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { type Child, type IconName, STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, store, stored } from "./dom.ts";
 import { STATUS_LABEL, activityParts, ago, bubbleParts, clock, effortLevel, fileSize, inRepo, shortPath, statusAge, tokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "./filepreview.ts";
@@ -1841,8 +1841,11 @@ export class DetailPanel {
         });
         wrap.append(addBtn);
       } else {
-        const sel = h("select", { class: "d-proj-sel", "aria-label": t("마을에 합류") }, h("option", { value: "" }, t("마을에 합류…")));
-        for (const p of avail) sel.append(h("option", { value: p.id }, p.name));
+        const sel = selectBox(
+          { class: "d-proj-sel", "aria-label": t("마을에 합류") },
+          h("option", { value: "" }, t("마을에 합류…")),
+          ...avail.map((p) => h("option", { value: p.id }, p.name)),
+        );
         sel.addEventListener("change", () => {
           const pid = sel.value;
           sel.value = "";
@@ -3396,7 +3399,10 @@ export class DetailPanel {
                   { icon: "compass", title: t("이 집의 실행 중인 주민들을 마을에 한꺼번에 합류시킵니다") },
                 );
               }
-              const sel = h("select", { class: "d-proj-sel", "aria-label": t("이 집 주민 마을에 합류") }, h("option", { value: "" }, t("마을에 한꺼번에 합류…")));
+              const sel = selectBox(
+                { class: "d-proj-sel", "aria-label": t("이 집 주민 마을에 합류") },
+                h("option", { value: "" }, t("마을에 한꺼번에 합류…")),
+              );
               let anyOption = false;
               for (const p of projectList) {
                 const unattached = housePaneIds.filter((id) => id !== p.coordinatorPaneId && !p.members.some((m) => m.paneId === id));

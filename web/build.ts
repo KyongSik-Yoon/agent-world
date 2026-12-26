@@ -7,7 +7,7 @@ import { holdBeat } from "./beat.ts";
 import { brandFor } from "./brands.ts";
 import { type TargetKind, workspaceKey } from "./detail.ts";
 import { dirCombo } from "./dir-combo.ts";
-import { type Child, growCompose, h } from "./dom.ts";
+import { type Child, growCompose, h, selectBox, setSelectOptions as setOptions } from "./dom.ts";
 import { STATUS_LABEL } from "./format.ts";
 import { t } from "./i18n.ts";
 
@@ -84,25 +84,6 @@ function disclosure(label: string, summary: () => string, body: HTMLElement): { 
   body.addEventListener("invalid", () => set(true), true);
   sync();
   return { btn, sync };
-}
-
-/**
- * appearance: base-select 를 지원하는 브라우저에서는 <button><selectedcontent> 를 넣어 긴 항목이
- * ::picker-icon 을 밀어내지 않고 말줄임되게 한다.
- */
-function selectBox(): HTMLSelectElement {
-  const sel = h("select", {});
-  if (typeof CSS !== "undefined" && CSS.supports("appearance", "base-select")) {
-    sel.append(h("button", { type: "button" }, document.createElement("selectedcontent")));
-  }
-  return sel;
-}
-
-/** selectBox 의 <button><selectedcontent> 는 보존한 채 <option> 만 교체한다. */
-function setOptions(sel: HTMLSelectElement, ...options: HTMLOptionElement[]): void {
-  const first = sel.firstElementChild;
-  if (first?.tagName === "BUTTON") sel.replaceChildren(first, ...options);
-  else sel.replaceChildren(...options);
 }
 
 /** 집 짓기·새 주민 창의 칸들. 창마다 있는 것만 채운다. */

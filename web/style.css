@@ -13,6 +13,7 @@
 }
 
 body[data-theme="day"] {
+  color-scheme: light;
   --sky: linear-gradient(180deg, #7cc4f1 0%, #b9e0f6 46%, #e9f4ee 100%);
   --ground: #e9f4ee;
   --panel: rgba(255, 255, 255, 0.8);
@@ -46,6 +47,7 @@ body[data-theme="day"] {
 }
 
 body[data-theme="night"] {
+  color-scheme: dark;
   --sky: radial-gradient(ellipse at 70% 12%, #2b3a78 0%, transparent 46%), linear-gradient(180deg, #080c1f 0%, #141a36 52%, #2a2648 100%);
   --ground: #2a2648;
   --panel: rgba(18, 21, 36, 0.78);
@@ -105,9 +107,16 @@ body {
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
   color: inherit;
+}
+
+:where(input, textarea)::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
 }
 
 /* 키보드 초점 테두리. 정하지 않으면 브라우저 기본(흰 줄)이 떠서 화면 색과 따로 논다 — 강조색으로 맞춘다. 스크롤 영역에 잘리지 않게
@@ -115,6 +124,26 @@ input {
 :where(button, a, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+/* 개별 :focus 규칙이 빠진 입력 칸·콤보박스에서도 브라우저 기본 흰 테두리가 뜨지 않도록 전역 강조색 초점을 깔아 둔다. */
+:where(input:not([type="checkbox"], [type="radio"]), textarea):focus {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+:where(select):focus {
+  outline: none;
+}
+
+:where(select):focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+:where(select option) {
+  background: var(--panel-solid);
+  color: var(--ink);
 }
 
 /* 강조색으로 칠한 단추는 안쪽 테두리가 묻히므로 바깥에 띄운다. */
@@ -6918,10 +6947,23 @@ dialog.dlg .warn {
   #search,
   .log-search-input,
   .compose textarea,
+  .rv-note,
   .field input[type="text"],
   .field select,
-  .field textarea {
+  .field textarea,
+  .proj-compose-in,
+  .proj-more textarea,
+  .proj-doc-area,
+  .proj-repo-add input,
+  .proj-role-in,
+  .proj-member-edit input {
     font-size: 16px;
+  }
+
+  .field textarea,
+  .proj-more textarea,
+  .proj-doc-area {
+    resize: none;
   }
 
   .log-toolbar {
@@ -7789,20 +7831,31 @@ dialog.dlg .warn {
 }
 
 .d-proj-sel {
+  appearance: none;
+  min-width: 0;
   max-width: 220px;
-  min-height: 28px;
-  padding: 4px 9px;
+  height: 28px;
+  padding: 0 26px 0 9px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: var(--soft);
+  background: var(--soft) var(--chevron) no-repeat right 8px center / 12px;
   color: var(--ink-2);
-  font: 12px var(--font);
+  font: 12px/1.2 var(--font);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 
+.d-proj-sel:hover:not(:disabled, :focus-visible) {
+  border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+  background-color: var(--soft-2);
+  color: var(--ink);
+}
+
 .actions .d-proj-sel {
-  min-height: 32px;
-  padding: 5px 10px;
+  height: 32px;
+  padding: 0 28px 0 10px;
   font-size: 12.5px;
 }
 
@@ -8341,13 +8394,16 @@ dialog.dlg.plan-dlg.proj-dlg {
   .proj-inline-select,
   .proj-inline-select::picker(select),
   .proj-member-edit select,
-  .proj-member-edit select::picker(select) {
+  .proj-member-edit select::picker(select),
+  .d-proj-sel,
+  .d-proj-sel::picker(select) {
     appearance: base-select;
   }
 
   .proj-select,
   .proj-inline-select,
-  .proj-member-edit select {
+  .proj-member-edit select,
+  .d-proj-sel {
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -8355,9 +8411,15 @@ dialog.dlg.plan-dlg.proj-dlg {
     background-image: none;
   }
 
+  .d-proj-sel {
+    gap: 6px;
+    padding-right: 8px;
+  }
+
   .proj-select > button,
   .proj-inline-select > button,
-  .proj-member-edit select > button {
+  .proj-member-edit select > button,
+  .d-proj-sel > button {
     display: flex;
     flex: 1;
     align-items: center;
@@ -8374,7 +8436,8 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-select selectedcontent,
   .proj-inline-select selectedcontent,
-  .proj-member-edit select selectedcontent {
+  .proj-member-edit select selectedcontent,
+  .d-proj-sel selectedcontent {
     display: block;
     flex: 1;
     min-width: 0;
@@ -8385,7 +8448,8 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-select::picker-icon,
   .proj-inline-select::picker-icon,
-  .proj-member-edit select::picker-icon {
+  .proj-member-edit select::picker-icon,
+  .d-proj-sel::picker-icon {
     content: "";
     flex: none;
     margin-left: auto;
@@ -8394,22 +8458,30 @@ dialog.dlg.plan-dlg.proj-dlg {
     background: var(--chevron) center / contain no-repeat;
   }
 
+  .d-proj-sel::picker-icon {
+    width: 12px;
+    height: 12px;
+  }
+
   .proj-select:open::picker-icon,
   .proj-inline-select:open::picker-icon,
-  .proj-member-edit select:open::picker-icon {
+  .proj-member-edit select:open::picker-icon,
+  .d-proj-sel:open::picker-icon {
     rotate: 180deg;
   }
 
   .proj-select:open,
   .proj-inline-select:open,
-  .proj-member-edit select:open {
+  .proj-member-edit select:open,
+  .d-proj-sel:open {
     border-color: var(--accent);
     outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
   }
 
   .proj-select::picker(select),
   .proj-inline-select::picker(select),
-  .proj-member-edit select::picker(select) {
+  .proj-member-edit select::picker(select),
+  .d-proj-sel::picker(select) {
     box-sizing: border-box;
     min-width: anchor-size(width);
     max-width: calc(100vw - 24px);
@@ -8426,7 +8498,8 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-select option,
   .proj-inline-select option,
-  .proj-member-edit select option {
+  .proj-member-edit select option,
+  .d-proj-sel option {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -8443,21 +8516,25 @@ dialog.dlg.plan-dlg.proj-dlg {
   .proj-inline-select option:hover,
   .proj-inline-select option:focus-visible,
   .proj-member-edit select option:hover,
-  .proj-member-edit select option:focus-visible {
+  .proj-member-edit select option:focus-visible,
+  .d-proj-sel option:hover,
+  .d-proj-sel option:focus-visible {
     background: var(--soft-2);
     outline: none;
   }
 
   .proj-select option:checked,
   .proj-inline-select option:checked,
-  .proj-member-edit select option:checked {
+  .proj-member-edit select option:checked,
+  .d-proj-sel option:checked {
     color: var(--accent);
     font-weight: 600;
   }
 
   .proj-select option::checkmark,
   .proj-inline-select option::checkmark,
-  .proj-member-edit select option::checkmark {
+  .proj-member-edit select option::checkmark,
+  .d-proj-sel option::checkmark {
     order: 1;
     width: 14px;
     margin-left: auto;
@@ -8467,7 +8544,8 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-select option:not(:checked)::checkmark,
   .proj-inline-select option:not(:checked)::checkmark,
-  .proj-member-edit select option:not(:checked)::checkmark {
+  .proj-member-edit select option:not(:checked)::checkmark,
+  .d-proj-sel option:not(:checked)::checkmark {
     visibility: hidden;
   }
 }
@@ -8664,22 +8742,52 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-more {
-  padding: 8px 10px;
+  padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--soft);
 }
 
 .proj-more summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   color: var(--ink-2);
   font-size: 12.5px;
   font-weight: 600;
+  list-style: none;
+  user-select: none;
   cursor: pointer;
 }
 
+.proj-more summary::-webkit-details-marker {
+  display: none;
+}
+
+.proj-more summary::before {
+  content: "";
+  flex: none;
+  width: 13px;
+  height: 13px;
+  background: var(--chevron) center / contain no-repeat;
+  rotate: -90deg;
+}
+
+.proj-more[open] summary::before {
+  rotate: 0deg;
+}
+
 .proj-more textarea {
+  display: block;
   width: 100%;
   margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font: 13px/1.5 var(--font);
+  resize: vertical;
 }
 
 .proj-doc-wrap {
