@@ -77,6 +77,7 @@ class HudMiniNode {
   );
   hidden = false;
   disabled = false;
+  innerHTML = "";
   title = "";
   value = "";
   placeholder = "";
@@ -198,6 +199,19 @@ class HudMiniNode {
   focus(): void {}
   blur(): void {}
   select(): void {}
+  cloneNode(deep = false): HudMiniNode {
+    const copy = new HudMiniNode(this.tagName);
+    copy.className = this.className;
+    copy.attrs = { ...this.attrs };
+    copy.dataset = { ...this.dataset };
+    copy.innerHTML = this.innerHTML;
+    if (deep) {
+      for (const c of this.childNodes) {
+        copy.append(c instanceof HudMiniNode ? c.cloneNode(true) : c);
+      }
+    }
+    return copy;
+  }
   get textContent(): string {
     return this.childNodes.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
   }
