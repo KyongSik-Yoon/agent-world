@@ -1293,7 +1293,7 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
       expect(env.store.has(ASK_DRAFTS_KEY)).toBe(false);
 
-      // 6) 카드가 스냅샷에서 사라지면(프루닝) 저장소에서도 정리한다.
+      // 6) herdr 일시 단절(!herdr && agents.length === 0) 스냅샷에서는 저장 초안을 지우지 않고 보호한다.
       const root4 = new MiniNode("aside");
       env.body.append(root4);
       const panel4 = new DetailPanel(root4 as unknown as HTMLElement, { act: () => {}, toast: () => {} });
@@ -1303,6 +1303,10 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       jest.advanceTimersByTime(400);
       expect(env.store.has(ASK_DRAFTS_KEY)).toBe(true);
 
+      panel4.render({ ...makeAskSnap(false), herdr: false, agents: [] }, null);
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(true);
+
+      // 7) 카드가 정상 스냅샷에서 사라지면(프루닝) 저장소에서도 정리한다.
       panel4.render(makeAskSnap(false), "a1");
       expect(env.store.has(ASK_DRAFTS_KEY)).toBe(false);
     } finally {
