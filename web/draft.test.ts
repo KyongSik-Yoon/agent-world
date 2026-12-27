@@ -6,10 +6,15 @@ import {
   ComposeDraftStore,
   type DraftStorage,
   PLAN_DRAFTS_KEY,
+  PROJECT_DRAFTS_KEY,
   PlanDraftStore,
+  ProjectDraftStore,
   type StoredAskDraft,
   type StoredPlanDraft,
+  type StoredProjectDraft,
+  projectDraftKey,
   remainingAfterSubmit,
+  splitProjectDraftKey,
 } from "./draft.ts";
 
 class MemoryStorage implements DraftStorage {
@@ -408,6 +413,75 @@ describe("PlanDraftStore", () => {
     const fb = new PlanDraftStore({ storage: blocked, ttlMs: 1_000, now: () => now });
     fb.saveAll(new Map([["a1:reply", { agentId: "a1", kind: "reply", note: "폴백", notes: [], at: now }]]));
     expect(fb.loadAll().get("a1:reply")?.note).toBe("폴백");
+    now += 1_000;
+    expect(fb.loadAll().size).toBe(0);
+  });
+});
+
+describe("ProjectDraftStore", () => {
+  const one = (key: string, draft: StoredProjectDraft | undefined) => new Map([[key, draft]]);
+
+  test("바뀐 초안만 얹어 저장하고 다른 탭이 적은 초안을 지키며, 뜻이 없는 초안은 남기지 않는다", () => {
+    const storage = new MemoryStorage();
+    const now = 1_000;
+    const a = new ProjectDraftStore({ storage, now: () => now });
+    const b = new ProjectDraftStore({ storage, now: () => now });
+    const compose = projectDraftKey("p-1", "compose");
+    const memory = projectDraftKey("p-1", "memory");
+    expect(splitProjectDraftKey(memory)).toEqual({ projectId: "p-1", kind: "memory" });
+    expect(splitProjectDraftKey("p-1:other")).toBeNull();
+
+    a.update(one(compose, { text: "지시", at: now }));
+    b.update(one(memory, { text: "", base: "원래 글", at: now }));
+    a.update(one(projectDraftKey("p-2", "instructions"), { text: "같음", base: "같음", at: now }));
+    a.update(one(projectDraftKey("p-2", "compose"), { text: "  \n", at: now }));
+    // 문서를 통째로 비운 초안은 남고, 기준 본문과 같은 문서와 빈 지시는 남지 않는다.
+    expect(Object.fromEntries(new ProjectDraftStore({ storage, now: () => now }).loadAll())).toEqual({
+      [compose]: { text: "지시", at: now },
+      [memory]: { text: "", base: "원래 글", at: now },
+    });
+
+    b.update(new Map([[compose, undefined], [memory, undefined]]));
+    expect(storage.data.has(PROJECT_DRAFTS_KEY)).toBe(false);
+  });
+
+  test("TTL·개수·글자 수 상한, 손상 데이터, QuotaExceededError, 메모리 폴백을 안전하게 처리한다", () => {
+    const storage = new MemoryStorage();
+    let now = 100_000;
+    const store = new ProjectDraftStore({ storage, ttlMs: 60_000, maxEntries: 3, maxChars: 30, now: () => now });
+
+    storage.data.set(PROJECT_DRAFTS_KEY, "{not-json");
+    expect(store.loadAll().size).toBe(0);
+    expect(storage.data.has(PROJECT_DRAFTS_KEY)).toBe(false);
+
+    storage.data.set(
+      PROJECT_DRAFTS_KEY,
+      JSON.stringify({
+        "a:compose": { text: "만료", at: now - 60_000 },
+        "b:memory": { text: "기준 없음", at: now },
+        "c:unknown": { text: "모르는 칸", at: now },
+        "d:compose": { text: "유효", at: now },
+      }),
+    );
+    expect([...store.loadAll().keys()]).toEqual(["d:compose"]);
+    expect(Object.keys(JSON.parse(storage.data.get(PROJECT_DRAFTS_KEY)!))).toEqual(["d:compose"]);
+
+    for (let i = 1; i <= 4; i += 1) store.update(one(`p${i}:compose`, { text: `글${i}`, at: now + i }));
+    expect([...store.loadAll().keys()]).toEqual(["p4:compose", "p3:compose", "p2:compose"]);
+    // 기준 본문도 글자 수에 든다(26 + 2 + 2 = 30 까지만 들어간다).
+    store.update(one("p5:memory", { text: "x".repeat(12), base: "y".repeat(14), at: now + 5 }));
+    expect([...store.loadAll().keys()]).toEqual(["p5:memory", "p4:compose", "p3:compose"]);
+
+    storage.maxBytes = 90;
+    store.update(one("p6:compose", { text: "최신", at: now + 6 }));
+    expect([...store.loadAll().keys()]).toEqual(["p6:compose"]);
+
+    const blocked = new MemoryStorage();
+    blocked.failGet = true;
+    blocked.failSet = true;
+    const fb = new ProjectDraftStore({ storage: blocked, ttlMs: 1_000, now: () => now });
+    fb.update(one("p1:compose", { text: "폴백", at: now }));
+    expect(fb.loadAll().get("p1:compose")?.text).toBe("폴백");
     now += 1_000;
     expect(fb.loadAll().size).toBe(0);
   });

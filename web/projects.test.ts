@@ -455,6 +455,10 @@ function setupProjectsDomEnv() {
   return {
     body,
     fetchUrls,
+    store,
+    emitWindow(type: string) {
+      emitBag(winListeners, type);
+    },
     get roCreated() {
       return roCreated;
     },
@@ -828,7 +832,7 @@ async function openModal(env: ReturnType<typeof setupProjectsDomEnv>, first: Wor
   return {
     modal,
     toasts,
-    dlg: env.body.querySelector("dialog")!,
+    dlg: env.body.querySelectorAll("dialog").at(-1)!,
     push(next: WorldSnapshot) {
       snap = next;
       modal.sync(next);
@@ -960,45 +964,45 @@ describe("스냅샷 갱신 중 입력 유지", () => {
   });
 });
 
+function docServer() {
+  const state = { memory: "처음", at: 1, posts: [] as string[], details: 0 };
+  const project = (): ProjectSummary => ({ ...makeRichSnapshot().projects![0]!, memoryUpdatedAt: state.at });
+  const snap = (): WorldSnapshot => ({ ...makeRichSnapshot(), projects: [project()] });
+  const install = () => {
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      let data: unknown = { ok: true };
+      if (url.startsWith("/api/projects/detail")) {
+        state.details += 1;
+        // 실제 서버처럼 문서 시각은 파일 mtime 이라 요약의 시각과 조금 다르다.
+        data = { project: project(), instructions: "", memory: state.memory, instructionsPath: "/i", memoryPath: "/m", memoryUpdatedAt: state.at - 0.5, ctlPath: "/c", mcpPath: "/mcp" };
+      } else if (url === "/api/projects/docs") {
+        state.memory = (JSON.parse(String(init!.body)) as { text: string }).text;
+        state.at += 1;
+        state.posts.push(state.memory);
+        data = { ok: true, project: project() };
+      }
+      return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+  };
+  return { state, snap, install };
+}
+
+async function openMemory(env: ReturnType<typeof setupProjectsDomEnv>, server: ReturnType<typeof docServer>) {
+  server.install();
+  const m = await openModal(env, server.snap());
+  m.dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "수첩")!.click();
+  await settle();
+  byText(m.dlg, "편집").click();
+  const area = m.dlg.querySelector("textarea")!;
+  const type = (text: string) => {
+    area.value = text;
+    area.dispatch("input");
+  };
+  return { ...m, area, type, badge: m.dlg.querySelector(".proj-unsaved")!, alert: m.dlg.querySelector(".proj-conflict")! };
+}
+
 describe("마을 문서 초안", () => {
-  function docServer() {
-    const state = { memory: "처음", at: 1, posts: [] as string[], details: 0 };
-    const project = (): ProjectSummary => ({ ...makeRichSnapshot().projects![0]!, memoryUpdatedAt: state.at });
-    const snap = (): WorldSnapshot => ({ ...makeRichSnapshot(), projects: [project()] });
-    const install = () => {
-      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-        const url = String(input);
-        let data: unknown = { ok: true };
-        if (url.startsWith("/api/projects/detail")) {
-          state.details += 1;
-          // 실제 서버처럼 문서 시각은 파일 mtime 이라 요약의 시각과 조금 다르다.
-          data = { project: project(), instructions: "", memory: state.memory, instructionsPath: "/i", memoryPath: "/m", memoryUpdatedAt: state.at - 0.5, ctlPath: "/c", mcpPath: "/mcp" };
-        } else if (url === "/api/projects/docs") {
-          state.memory = (JSON.parse(String(init!.body)) as { text: string }).text;
-          state.at += 1;
-          state.posts.push(state.memory);
-          data = { ok: true, project: project() };
-        }
-        return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
-      }) as unknown as typeof fetch;
-    };
-    return { state, snap, install };
-  }
-
-  async function openMemory(env: ReturnType<typeof setupProjectsDomEnv>, server: ReturnType<typeof docServer>) {
-    server.install();
-    const m = await openModal(env, server.snap());
-    m.dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === "수첩")!.click();
-    await settle();
-    byText(m.dlg, "편집").click();
-    const area = m.dlg.querySelector("textarea")!;
-    const type = (text: string) => {
-      area.value = text;
-      area.dispatch("input");
-    };
-    return { ...m, area, type, badge: m.dlg.querySelector(".proj-unsaved")!, alert: m.dlg.querySelector(".proj-conflict")! };
-  }
-
   test("초안을 쓰는 사이 반장이 수첩에 덧붙이면 글 칸은 그대로 두고 충돌을 알리며, 덮어쓰기를 골라야 저장한다", async () => {
     const env = setupProjectsDomEnv();
     try {
@@ -1093,6 +1097,117 @@ describe("마을 문서 초안", () => {
       expect(dlg.querySelector("form")).toBe(form);
       expect(form.querySelector("input")).toBe(name);
       expect(name.value).toBe("고치는 중");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("마을 창 초안 영속화", () => {
+  const KEY = "agent-world.project-drafts";
+  type Env = ReturnType<typeof setupProjectsDomEnv>;
+  const saved = (env: Env) => JSON.parse(env.store.get(KEY) ?? "{}") as Record<string, { text: string; base?: string }>;
+  const tab = (dlg: ProjMiniNode, name: string) => dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === name)!;
+  const type = (el: ProjMiniNode, text: string) => {
+    el.value = text;
+    el.dispatch("input");
+  };
+
+  test("반장에게 적던 지시는 400ms 뒤·pagehide·닫을 때 저장되고, 새로 연 창에서 되살아나며, 보내면 지워진다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const first = await openModal(env, makeRichSnapshot());
+      const input = first.dlg.querySelector(".proj-compose-in")!;
+      type(input, "하나");
+      expect(env.store.has(KEY)).toBe(false);
+      await Bun.sleep(450);
+      expect(saved(env)["p-1:compose"]?.text).toBe("하나");
+      type(input, "하나 둘");
+      env.emitWindow("pagehide");
+      expect(saved(env)["p-1:compose"]?.text).toBe("하나 둘");
+      type(input, "하나 둘 셋");
+      first.modal.close();
+      expect(saved(env)["p-1:compose"]?.text).toBe("하나 둘 셋");
+
+      const again = await openModal(env, makeRichSnapshot());
+      const { dlg } = again;
+      const box = dlg.querySelector(".proj-compose-in")!;
+      expect(box.value).toBe("하나 둘 셋");
+      // 탭을 옮겼다 와도, 스냅샷이 새로 와도 그대로다.
+      tab(dlg, "설정").click();
+      tab(dlg, "개요 · 반장").click();
+      const live = dlg.querySelector(".proj-compose-in")!;
+      again.push(makeRichSnapshot({ w1Activity: "다른 일" }));
+      expect(dlg.querySelector(".proj-compose-in")).toBe(live);
+      expect(live.value).toBe("하나 둘 셋");
+
+      // 보내는 사이 이어 쓴 글만 남는다.
+      dlg.querySelector(".proj-compose")!.querySelectorAll("button").at(-1)!.click();
+      type(live, "하나 둘 셋 넷");
+      await settle();
+      expect(live.value).toBe(" 넷");
+      again.modal.close();
+      expect(saved(env)["p-1:compose"]?.text).toBe(" 넷");
+      again.modal.open("p-1");
+      const last = env.body.querySelectorAll("dialog").at(-1)!;
+      last.querySelector(".proj-compose")!.querySelectorAll("button").at(-1)!.click();
+      await settle();
+      expect(env.store.has(KEY)).toBe(false);
+      again.modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("새로 연 창의 수첩 초안은 기준 본문을 기억해 그사이 바뀐 것을 충돌로 알리고, 최신본을 불러오면 지워진다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = docServer();
+      const first = await openMemory(env, server);
+      first.type("내 초안");
+      first.modal.close();
+      expect(saved(env)["p-1:memory"]).toMatchObject({ text: "내 초안", base: "처음" });
+
+      server.state.memory = "반장이 고친 글";
+      server.state.at = 9;
+      const { modal, area, badge, alert } = await openMemory(env, server);
+      expect([area.value, badge.hidden, alert.hidden]).toEqual(["내 초안", false, false]);
+      byText(alert, "최신본 불러오기").click();
+      expect(area.value).toBe("반장이 고친 글");
+      expect(env.store.has(KEY)).toBe(false);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("저장을 마치거나 마을을 없애면 그 마을의 초안을 지운다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const other = { text: "남의 초안", at: Date.now() };
+      env.store.set(KEY, JSON.stringify({ "p-9:compose": other }));
+      const server = docServer();
+      const { modal, dlg, type: write } = await openMemory(env, server);
+      write("저장할 글");
+      env.emitWindow("pagehide");
+      expect(Object.keys(saved(env)).sort()).toEqual(["p-1:memory", "p-9:compose"]);
+      byText(dlg, "저장").click();
+      await settle();
+      expect(server.state.posts).toEqual(["저장할 글"]);
+      expect(saved(env)).toEqual({ "p-9:compose": other });
+
+      write("또 적은 글");
+      tab(dlg, "개요 · 반장").click();
+      type(dlg.querySelector(".proj-compose-in")!, "적던 지시");
+      env.emitWindow("pagehide");
+      expect(Object.keys(saved(env)).length).toBe(3);
+      tab(dlg, "설정").click();
+      const remove = byText(dlg, "마을 없애기");
+      remove.click();
+      remove.click();
+      await settle();
+      expect(saved(env)).toEqual({ "p-9:compose": other });
       modal.close();
     } finally {
       env.restore();

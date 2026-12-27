@@ -9,6 +9,7 @@ import type { AgentStatus, AgentView, ModelCatalog, ProjectRepo, ProjectSummary,
 import { ApiError, get, post, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
 import { type DirCombo, dirCombo } from "./dir-combo.ts";
+import { type ProjectDraftKind, ProjectDraftStore, type StoredProjectDraft, projectDraftKey, remainingAfterSubmit, splitProjectDraftKey } from "./draft.ts";
 import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
@@ -62,6 +63,8 @@ type SubMode = null | "attach" | "spawn-worker" | "spawn-coord";
 const LAST_PROJECT_KEY = "agent-world.project-last";
 const INSTRUCTIONS_MAX = 16_000;
 const MEMORY_MAX = 32_000;
+/** 초안을 적다 멈춘 뒤 localStorage 에 쓰기까지의 시간. */
+const DRAFT_DEBOUNCE_MS = 400;
 const touchFirst = typeof matchMedia !== "undefined" ? matchMedia("(pointer: coarse)") : { matches: false };
 
 const WORKER_STATUS_RANK: Record<AgentStatus | "offline", number> = {
@@ -343,6 +346,17 @@ export class ProjectsModal {
   private pendingFiles: PendingAttachment[] = [];
   private activeCombos: DirCombo[] = [];
   private docsDraft = new Map<string, { instructions?: DocDraft; memory?: DocDraft }>();
+  /** 마을마다 반장에게 적다 만 지시. */
+  private readonly composeDrafts = new Map<string, string>();
+  private readonly draftStore = new ProjectDraftStore();
+  private draftsLoaded = false;
+  /** 아직 localStorage 에 쓰지 않은 초안의 열쇠와 마지막으로 고친 시각. */
+  private readonly dirtyDrafts = new Map<string, number>();
+  private draftTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly onPageHide = () => this.flushDrafts();
+  private readonly onVisChange = () => {
+    if (document.visibilityState === "hidden") this.flushDrafts();
+  };
 
   constructor(private readonly deps: ProjectsCallbacks) {}
 
@@ -390,6 +404,75 @@ export class ProjectsModal {
     this.composePaneId = undefined;
   }
 
+  // ── 초안 보관 ─────────────────────────────────────────────────────────────────────────────────
+
+  /** 지난번에 적다 만 것을 처음 열 때 한 번 되살린다. */
+  private loadDraftsOnce(): void {
+    if (this.draftsLoaded) return;
+    this.draftsLoaded = true;
+    for (const [key, saved] of this.draftStore.loadAll()) {
+      const parts = splitProjectDraftKey(key);
+      if (!parts) continue;
+      const { projectId, kind } = parts;
+      if (kind === "compose") this.composeDrafts.set(projectId, saved.text);
+      else if (saved.base !== undefined) this.docsDraft.set(projectId, { ...this.docsDraft.get(projectId), [kind]: { text: saved.text, base: saved.base } });
+    }
+  }
+
+  /** 초안 하나가 바뀌었다. 적는 중에는 멎은 뒤에 쓰고, 지운 것(now)은 되살아나지 않게 곧바로 쓴다. */
+  private markDraft(projectId: string, kind: ProjectDraftKind, now: boolean): void {
+    this.dirtyDrafts.set(projectDraftKey(projectId, kind), Date.now());
+    if (now) {
+      this.flushDrafts();
+      return;
+    }
+    if (this.draftTimer === undefined) {
+      // 쓸 것이 남아 있는 동안만 듣는다.
+      window.addEventListener?.("pagehide", this.onPageHide);
+      document.addEventListener?.("visibilitychange", this.onVisChange);
+    }
+    clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => this.flushDrafts(), DRAFT_DEBOUNCE_MS);
+  }
+
+  private flushDrafts(): void {
+    if (this.draftTimer !== undefined) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = undefined;
+      window.removeEventListener?.("pagehide", this.onPageHide);
+      document.removeEventListener?.("visibilitychange", this.onVisChange);
+    }
+    if (this.dirtyDrafts.size === 0) return;
+    const changes = new Map<string, StoredProjectDraft | undefined>();
+    for (const [key, at] of this.dirtyDrafts) {
+      const { projectId, kind } = splitProjectDraftKey(key)!;
+      if (kind === "compose") {
+        const text = this.composeDrafts.get(projectId);
+        changes.set(key, text === undefined ? undefined : { text, at });
+      } else {
+        const draft = this.docsDraft.get(projectId)?.[kind];
+        changes.set(key, draft && { ...draft, at });
+      }
+    }
+    this.dirtyDrafts.clear();
+    this.draftStore.update(changes);
+  }
+
+  private setComposeDraft(projectId: string, text: string): void {
+    const had = this.composeDrafts.has(projectId);
+    if (text.trim()) this.composeDrafts.set(projectId, text);
+    else if (had) this.composeDrafts.delete(projectId);
+    else return;
+    this.markDraft(projectId, "compose", !text.trim());
+  }
+
+  /** 없앤 마을의 초안을 모두 지운다. */
+  private dropDrafts(projectId: string): void {
+    this.setComposeDraft(projectId, "");
+    this.setDraft(projectId, "instructions", undefined);
+    this.setDraft(projectId, "memory", undefined);
+  }
+
   private refreshOverview(): void {
     const snap = this.deps.snapshot();
     const project = this.currentProject(snap);
@@ -427,6 +510,7 @@ export class ProjectsModal {
   }
 
   open(projectId?: string, opts?: { subMode?: SubMode }): void {
+    this.loadDraftsOnce();
     const snap = this.deps.snapshot();
     const projects = snap?.projects ?? [];
     if (projectId && projects.some((p) => p.id === projectId)) {
@@ -494,6 +578,7 @@ export class ProjectsModal {
       if (e.target === dlg) this.close();
     });
     dlg.addEventListener("close", () => {
+      this.flushDrafts();
       this.clearCombos();
       this.resetOverviewCaches();
       this.detailRefresh = undefined;
@@ -1232,10 +1317,14 @@ export class ProjectsModal {
               ? t("반장에게 조언을 구하거나 목표를 지시하세요…")
               : t("반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)"),
           });
+          const draftId = project.id;
+          input.value = this.composeDrafts.get(draftId) ?? "";
           growCompose(input);
+          input.addEventListener("input", () => this.setComposeDraft(draftId, input.value));
           const sendBtn = h("button", { class: "btn primary", type: "button" }, t("보내기"));
           const doSend = async () => {
-            const text = input.value.trim();
+            const sent = input.value;
+            const text = sent.trim();
             const curProject = this.currentProject();
             const curSnap = this.deps.snapshot();
             const curCoord = curProject?.coordinatorPaneId
@@ -1252,8 +1341,14 @@ export class ProjectsModal {
                 uploadedIds.push(savedId);
               }
               await post("/api/prompt", { paneId: targetPaneId, text, ...(uploadedIds.length > 0 ? { files: uploadedIds } : {}) });
-              input.value = "";
-              fitCompose(input);
+              // 보내는 사이 이어 쓴 글은 남긴다. 창을 닫았거나 탭을 옮겼다 왔으면 글 칸은 새것이거나 없다.
+              const box = this.composeKey.startsWith(`${draftId}\0`) ? this.composeInput : undefined;
+              const rest = remainingAfterSubmit(box?.value ?? this.composeDrafts.get(draftId) ?? "", sent);
+              this.setComposeDraft(draftId, rest);
+              if (box) {
+                box.value = rest.trim() ? rest : "";
+                fitCompose(box);
+              }
               if (this.pendingFiles.length > 0) {
                 this.clearPendingFiles();
                 this.refreshOverview();
@@ -1931,10 +2026,12 @@ export class ProjectsModal {
 
   private setDraft(id: string, kind: DocKind, draft: DocDraft | undefined): void {
     const all = this.docsDraft.get(id) ?? {};
+    if (!draft && !all[kind]) return;
     if (draft) all[kind] = draft;
     else delete all[kind];
     if (all.instructions || all.memory) this.docsDraft.set(id, all);
     else this.docsDraft.delete(id);
+    this.markDraft(id, kind, !draft);
   }
 
   private buildDocEditor(project: ProjectSummary, kind: DocKind): HTMLElement {
@@ -2246,6 +2343,7 @@ export class ProjectsModal {
       try {
         await post("/api/projects/delete", { id: project.id });
         this.detailCache.delete(project.id);
+        this.dropDrafts(project.id);
         this.selectedProjectId = null;
         store(LAST_PROJECT_KEY, null);
         this.deps.onActiveProjectChange?.(null);

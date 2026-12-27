@@ -684,3 +684,163 @@ export class PlanDraftStore {
     }
   }
 }
+
+// ── 마을 창(반장 빠른 지시·규칙·수첩) 초안 저장소 ──────────────────────────────────────────
+
+/** 마을 창 초안을 저장하는 localStorage 키. */
+export const PROJECT_DRAFTS_KEY = "agent-world.project-drafts";
+/** 마을 창 초안 보관 유효 시간(24시간). */
+export const PROJECT_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+/** 함께 보관하는 최대 마을 창 초안 개수. */
+export const PROJECT_DRAFT_MAX_ENTRIES = 24;
+/** 함께 보관하는 마을 창 초안 총 글자 수 상한. 수첩 하나가 글과 기준 본문으로 64,000자까지 든다. */
+export const PROJECT_DRAFT_MAX_CHARS = 300_000;
+
+export type ProjectDraftKind = "compose" | "instructions" | "memory";
+
+export interface StoredProjectDraft {
+  text: string;
+  /** 규칙·수첩만: 이 글을 쓰기 시작할 때의 서버 본문. 다시 열었을 때 그사이 바뀌었는지 이것으로 가린다. */
+  base?: string;
+  at: number;
+}
+
+export interface ProjectDraftStoreOptions {
+  storageKey?: string;
+  ttlMs?: number;
+  maxEntries?: number;
+  maxChars?: number;
+  storage?: DraftStorage | null;
+  now?: () => number;
+}
+
+const PROJECT_DRAFT_KEY_RE = /^(.+):(compose|instructions|memory)$/;
+
+export function projectDraftKey(projectId: string, kind: ProjectDraftKind): string {
+  return `${projectId}:${kind}`;
+}
+
+export function splitProjectDraftKey(key: string): { projectId: string; kind: ProjectDraftKind } | null {
+  const m = PROJECT_DRAFT_KEY_RE.exec(key);
+  return m ? { projectId: m[1]!, kind: m[2] as ProjectDraftKind } : null;
+}
+
+/** 문서를 통째로 비운 것도 초안이다 — 문서는 기준 본문과 다른지로, 지시는 글이 있는지로 가린다. */
+function cleanProjectDraft(key: string, raw: unknown): StoredProjectDraft | null {
+  const parts = splitProjectDraftKey(key);
+  if (!parts || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { text, base, at } = raw as { text?: unknown; base?: unknown; at?: unknown };
+  if (typeof text !== "string" || typeof at !== "number" || !Number.isFinite(at)) return null;
+  if (parts.kind === "compose") return text.trim() ? { text, at } : null;
+  return typeof base === "string" && text !== base ? { text, base, at } : null;
+}
+
+export class ProjectDraftStore {
+  private readonly storageKey: string;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly maxChars: number;
+  private readonly customStorage: DraftStorage | null | undefined;
+  private readonly now: () => number;
+  /** localStorage 를 못 쓸 때 쓰는 메모리 폴백. */
+  private fallback = new Map<string, StoredProjectDraft>();
+
+  constructor(opts: ProjectDraftStoreOptions = {}) {
+    this.storageKey = opts.storageKey ?? PROJECT_DRAFTS_KEY;
+    this.ttlMs = opts.ttlMs ?? PROJECT_DRAFT_TTL_MS;
+    this.maxEntries = opts.maxEntries ?? PROJECT_DRAFT_MAX_ENTRIES;
+    this.maxChars = opts.maxChars ?? PROJECT_DRAFT_MAX_CHARS;
+    this.customStorage = opts.storage;
+    this.now = opts.now ?? Date.now;
+  }
+
+  /** 만료되지 않은 초안 전체를 읽는다. 손상·만료 항목은 정리한다. */
+  loadAll(): Map<string, StoredProjectDraft> {
+    const { entries, storage, dirty } = this.read();
+    if (dirty) this.write(storage, entries);
+    return new Map(entries);
+  }
+
+  /**
+   * 바뀐 초안만 반영한다(undefined 는 삭제). 저장된 것을 다시 읽어 그 위에 얹으므로,
+   * 같은 브라우저의 다른 탭이 그사이 적어 둔 다른 초안을 덮어쓰지 않는다.
+   */
+  update(changes: ReadonlyMap<string, StoredProjectDraft | undefined>): void {
+    if (changes.size === 0) return;
+    const { entries, storage } = this.read();
+    for (const [key, draft] of changes) {
+      const clean = draft ? cleanProjectDraft(key, draft) : null;
+      if (clean) entries.set(key, clean);
+      else entries.delete(key);
+    }
+    this.write(storage, this.trim(entries));
+  }
+
+  private read(): { entries: Map<string, StoredProjectDraft>; storage: DraftStorage | null; dirty: boolean } {
+    let storage = this.customStorage !== undefined ? this.customStorage : defaultStorage();
+    let raw: string | null = null;
+    try {
+      raw = storage?.getItem(this.storageKey) ?? null;
+    } catch {
+      storage = null;
+    }
+    const entries = new Map<string, StoredProjectDraft>();
+    let found = 0;
+    if (!storage) {
+      for (const [k, v] of this.fallback) entries.set(k, v);
+      found = entries.size;
+    } else if (raw) {
+      // 읽을 수 없는 글이면 found 가 남아 아래에서 키를 지운다.
+      found = 1;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const items = Object.entries(parsed as Record<string, unknown>);
+          found = items.length;
+          for (const [k, v] of items) {
+            const clean = cleanProjectDraft(k, v);
+            if (clean) entries.set(k, clean);
+          }
+        }
+      } catch {
+        // 손상된 글은 버린다.
+      }
+    }
+    const kept = this.trim(entries);
+    return { entries: kept, storage, dirty: kept.size !== found };
+  }
+
+  /** 만료된 것을 빼고, 최신 순으로 개수·총 글자 수 상한까지만 남긴다. */
+  private trim(entries: ReadonlyMap<string, StoredProjectDraft>): Map<string, StoredProjectDraft> {
+    const now = this.now();
+    const kept = new Map<string, StoredProjectDraft>();
+    let chars = 0;
+    for (const [k, v] of [...entries].sort((a, b) => b[1].at - a[1].at)) {
+      const len = v.text.length + (v.base?.length ?? 0);
+      if (now - v.at >= this.ttlMs || kept.size >= this.maxEntries || chars + len > this.maxChars) continue;
+      kept.set(k, v);
+      chars += len;
+    }
+    return kept;
+  }
+
+  /** entries 는 최신 순이다. 저장소가 꽉 찼으면 오래된 것부터 덜어 내며 다시 쓴다. */
+  private write(storage: DraftStorage | null, entries: Map<string, StoredProjectDraft>): void {
+    this.fallback = entries;
+    if (!storage) return;
+    const list = [...entries];
+    for (; list.length > 0; list.pop()) {
+      try {
+        storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(list)));
+        return;
+      } catch {
+        // 하나 덜어 내고 다시 쓴다.
+      }
+    }
+    try {
+      storage.removeItem(this.storageKey);
+    } catch {
+      // 저장소를 쓸 수 없으면 메모리 폴백만 남는다.
+    }
+  }
+}
