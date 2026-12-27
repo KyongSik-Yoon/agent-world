@@ -1185,6 +1185,12 @@ export class DetailPanel {
     ctx.captured = { top, pin };
   }
 
+  /** 창이 덮인 동안 온 스냅샷: 그리지 않고 들고만 있되, 보낸 지시가 닿았는지는 이어서 살핀다. */
+  hold(snapshot: WorldSnapshot): void {
+    this.snapshot = snapshot;
+    this.confirmDeliveries(snapshot);
+  }
+
   /** force: 사용자가 창 안에서 한 일(펼치기, 보내기)에 따른 다시 그리기 — 미루지 않는다. */
   render(snapshot: WorldSnapshot, selectedId: string | null, force = false): void {
     // 창은 스냅샷마다 머리와 본문을 새로 짓는다. 사용자가 그 안의 글을 골라 두었거나 단추를 누르는 중이면, 다시 지으면
@@ -1455,6 +1461,8 @@ export class DetailPanel {
 
   /** 입력창 아래에 남겨 둘 말(고쳐야 할 것). 잘 됐다는 확인은 여기 두지 않고 알림으로 띄운다 — 자리를 계속 차지하지 않게. */
   private setNote(text: string, tone: "" | "err" | "wait"): void {
+    // 받은 흔적이 없다는 경고는 스냅샷마다 다시 온다 — 같은 말이면 DOM 을 건드리지 않는다.
+    if (this.note.textContent === text && this.note.dataset.tone === tone && this.note.hidden === (text === "")) return;
     this.note.textContent = text;
     this.note.dataset.tone = tone;
     this.note.hidden = text === "";

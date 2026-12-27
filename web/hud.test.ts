@@ -589,3 +589,27 @@ describe("Hud 연결 표시", () => {
       expect(conn.attrs).toEqual({});
     }));
 });
+
+describe("Hud 휴대폰에서 큰 창에 덮인 동안", () => {
+  test("온 스냅샷은 들고만 있어 목록을 고치지 않고, 다음 update 에서 한 번에 맞춘다", () =>
+    withHudDom(async (byId) => {
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      const snap = (status: AgentView["status"]): WorldSnapshot =>
+        ({ agents: [makeHudAgent("a1", status)], panes: [], workspaces: [], tabs: [], projects: [] }) as unknown as WorldSnapshot;
+      const rowStatus = (): string | undefined => {
+        const find = (n: HudMiniNode): HudMiniNode | undefined => (n.classList.contains("row") ? n : n.children.map(find).find(Boolean));
+        return find(byId.get("roster-list")!)?.dataset.status;
+      };
+      hud.update(snap("idle"));
+      expect(rowStatus()).toBe("idle");
+      hud.setVeiled(true);
+      const next = snap("working");
+      hud.hold(next);
+      expect(rowStatus()).toBe("idle");
+      expect(hud.latest).toBe(next);
+      hud.update(next);
+      hud.setVeiled(false);
+      expect(rowStatus()).toBe("working");
+    }));
+});

@@ -244,8 +244,9 @@ const SCENARIOS: Scenario[] = [
     name: "휴대폰·큰 읽기 창·배경 갱신",
     what: "390×844 터치 — 큰 읽기 창을 읽는 동안 다른 주민의 상태가 1초에 한 번 바뀐다",
     scene: [0, 0.2],
-    maxOut: 2.8,
-    quiet: { styles: 12, timers: 4 },
+    maxOut: 0.6,
+    // 뒤에 가려진 화면은 창이 닫힐 때 한 번만 고친다(web/cover-gate.ts). 갱신마다 고치면 8회/s 다.
+    quiet: { styles: 1, timers: 1 },
     run: async (p) => {
       await p.cdp.send("Network.enable");
       let patches = 0;

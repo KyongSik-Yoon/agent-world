@@ -851,6 +851,45 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     }
   });
 
+  test("받은 흔적이 없다는 경고가 이미 떠 있으면 스냅샷이 더 와도 DOM 을 다시 쓰지 않는다", async () => {
+    const env = setupDetailEnv();
+    const realNow = Date.now;
+    try {
+      const { panel, internal } = await setupSending(env);
+      const snap = makeSnapshot();
+      Object.assign(snap.agents[0]!, { hasLog: true, lastPrompt: "지시 1" });
+      panel.render(snap, "a1");
+      panel.trackSent("p1", "새 지시", snap.agents[0]);
+      Date.now = () => realNow() + 13_000;
+      panel.hold(snap);
+      expect(internal.note.textContent).toContain("아직 받은 흔적이 없습니다");
+      expect(internal.note.hidden).toBe(false);
+
+      let writes = 0;
+      const text = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(internal.note), "textContent")!;
+      Object.defineProperty(internal.note, "textContent", {
+        configurable: true,
+        get: () => text.get!.call(internal.note),
+        set: (v: string) => {
+          writes += 1;
+          text.set!.call(internal.note, v);
+        },
+      });
+      panel.hold(snap);
+      panel.render(snap, "a1", true);
+      expect(writes).toBe(0);
+
+      // 덮인 동안에도 닿은 것은 알아채고 경고를 거둔다.
+      panel.hold({ ...snap, agents: [{ ...snap.agents[0]!, lastPrompt: "새 지시" }, ...snap.agents.slice(1)] });
+      expect(internal.sent.size).toBe(0);
+      expect(internal.note.hidden).toBe(true);
+      expect(writes).toBe(1);
+    } finally {
+      Date.now = realNow;
+      env.restore();
+    }
+  });
+
   test("사라진 주민과 오래 보지 않은 주민의 추적은 지운다", async () => {
     const env = setupDetailEnv();
     const realNow = Date.now;

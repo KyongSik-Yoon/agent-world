@@ -5,6 +5,7 @@ import { parseFileRef } from "../shared/file-ref.ts";
 import type { AgentStatus, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
 import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
+import { CoverGate } from "./cover-gate.ts";
 import { type Action, workspaceKey } from "./detail.ts";
 import { STATUS_VAR, codeCopyOf, h, icon, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, needsAttention } from "./format.ts";
@@ -325,6 +326,8 @@ function select(id: string | null, fly = true, history: "clear" | "push" | "pop"
     if (id) scene.select(id);
     return;
   }
+  // 덮인 창 위의 알림을 눌러 골랐으면, 장면이 그 주민을 이미 알고 있어야 한다.
+  if (id !== null) visuals.flush();
   if (id !== null) {
     if (history === "push" && selectedId !== null) {
       detailHistory.push({ id: selectedId, scrollTop: hud.detailScrollTop });
@@ -798,14 +801,16 @@ let latest: WorldSnapshot | undefined;
 /** 화면이 가려진 동안 새 스냅샷이 와서 시각 반영이 밀려 있는지. */
 let pendingVisual = false;
 
-function applyVisual(snapshot: WorldSnapshot): void {
+/** 연결 표시. 휴대폰에서는 끊김 띠가 큰 창 위에도 뜨므로, 덮인 동안에도 맞춘다. */
+function showConnection(snapshot: WorldSnapshot): void {
   // 이름 붙은 herdr 세션이면 그 이름을 함께 보여 준다 — 세션마다 띄운 화면이 여럿일 때 어느 것인지 알 수 있게.
   const session = snapshot.session ? ` (${snapshot.session})` : "";
   if (snapshot.herdr) hud.setConnection("live", t("herdr{session} 연결됨 · 에이전트 {n}", { session, n: snapshot.agents.length }), snapshot.session ? t("herdr 세션 {name}", { name: snapshot.session }) : "");
   else hud.setConnection("logs", t("herdr 없음 — 로그만으로 표시 · {n}", { n: snapshot.agents.length }), snapshot.herdrError?.[lang] ?? "");
-  scene.sync(snapshot);
-  hud.update(snapshot);
-  syncDetailBack(snapshot);
+}
+
+/** 화면을 덮는 창들을 새 스냅샷에 맞춘다: 대상이 사라졌으면 닫고, 읽던 글이 바뀌었으면 다시 읽는다. */
+function syncReaders(snapshot: WorldSnapshot): void {
   if (terminal.isOpen) {
     terminal.setPlan(snapshot.agents.some((a) => a.paneId === terminal.pane && hasReading(a)));
     // 보는 동안 pane 크기가 바뀌면(herdr 창을 나누거나 터미널 창을 키우면) 글자 크기를 다시 맞춘다.
@@ -817,6 +822,22 @@ function applyVisual(snapshot: WorldSnapshot): void {
   diffReader.sync(snapshot.agents);
   projectsModal.sync(snapshot);
   builder.observe(snapshot);
+}
+
+/** 휴대폰에서 화면을 다 덮는 창이 떠 있는 동안: 뒤의 장면·목록·상태 창은 그대로 두고, 보이는 것과 기다리는 일만 맞춘다. */
+function applyCovered(snapshot: WorldSnapshot): void {
+  showConnection(snapshot);
+  hud.hold(snapshot);
+  syncReaders(snapshot);
+  selectWanted(snapshot);
+}
+
+function applyVisual(snapshot: WorldSnapshot): void {
+  showConnection(snapshot);
+  scene.sync(snapshot);
+  hud.update(snapshot);
+  syncDetailBack(snapshot);
+  syncReaders(snapshot);
   restoreView(snapshot);
   selectWanted(snapshot);
   buildBtn.hidden = !snapshot.herdr || !snapshot.control;
@@ -827,6 +848,8 @@ function applyVisual(snapshot: WorldSnapshot): void {
   projCountEl.hidden = projectList.length === 0;
 }
 
+const visuals = new CoverGate<WorldSnapshot>(applyVisual, applyCovered);
+
 function show(snapshot: WorldSnapshot): void {
   latest = snapshot;
   announce(snapshot);
@@ -836,7 +859,7 @@ function show(snapshot: WorldSnapshot): void {
     return;
   }
   pendingVisual = false;
-  applyVisual(snapshot);
+  visuals.push(snapshot);
 }
 
 /** 이 문서를 받았을 때의 서버 화면 판. */
@@ -956,7 +979,7 @@ document.addEventListener("visibilitychange", () => {
   }
   if (pendingVisual && latest) {
     pendingVisual = false;
-    applyVisual(latest);
+    visuals.push(latest);
   }
 });
 
@@ -1139,10 +1162,15 @@ function syncDialog(): void {
 
 /**
  * 상태 창이 통째로 덮였는지 알린다 — 터미널 전체 화면이나, 휴대폰에서 화면을 다 쓰는 큰 읽기 대화상자가 떠 있을 때다. 덮인 동안
- * 미리보기는 받지도 그리지도 않는다. 넓은 화면의 대화상자는 가운데만 덮어 옆의 미리보기가 보이므로 세지 않는다.
+ * 미리보기는 받지도 그리지도 않고, 휴대폰에서는 스냅샷이 와도 뒤의 화면을 고치지 않는다(CoverGate). 넓은 화면의 대화상자는 가운데만 덮어 옆의 미리보기가 보이므로 세지 않는다.
  */
 function syncPanelCovered(): void {
-  hud.setCovered(terminal.isOpen || (dialogOpen && phoneLayout.matches));
+  const reading = terminal.isOpen || dialogOpen;
+  const phoneCovered = reading && phoneLayout.matches;
+  hud.setCovered(terminal.isOpen || phoneCovered);
+  // 휴대폰에서는 뒤의 화면 전체가 가려진다 — 걷힐 때 밀린 스냅샷을 한 번 반영하고, 그 뒤에 멈춰 둔 시간 문구를 맞춘다.
+  visuals.setCovered(phoneCovered);
+  hud.setVeiled(phoneCovered);
 }
 phoneLayout.addEventListener("change", syncPanelCovered);
 

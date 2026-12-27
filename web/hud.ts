@@ -293,6 +293,20 @@ export class Hud {
     if (this.toasts.childElementCount > 0) this.placeToasts();
   }
 
+  /** 휴대폰에서 큰 창이 목록과 상태 창을 다 덮었다. 덮인 동안 시간 문구를 쉬게 하고, 걷히면 바로 맞춘다. */
+  setVeiled(veiled: boolean): void {
+    if (veiled === this.veiled) return;
+    this.veiled = veiled;
+    if (!veiled) this.refreshAges();
+  }
+  private veiled = false;
+
+  /** 덮인 동안 온 스냅샷을 그리지 않고 들고만 있는다 — 열린 창이 묻는 최신 값(latest)과 보낸 지시의 수신 확인은 이어진다. */
+  hold(snapshot: WorldSnapshot): void {
+    this.snapshot = snapshot;
+    this.panel.hold(snapshot);
+  }
+
   focusComposer(): boolean {
     return this.panel.focusComposer();
   }
@@ -474,7 +488,7 @@ export class Hud {
 
   /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
   private refreshAges(): void {
-    if (document.hidden) return;
+    if (document.hidden || this.veiled) return;
     const snap = this.snapshot;
     if (!snap) return;
     for (const a of snap.agents) {
