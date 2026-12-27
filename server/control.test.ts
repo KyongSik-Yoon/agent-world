@@ -55,7 +55,7 @@ async function startMockHerdr(
 
 function makeRoutes(
   worldOverrides: Partial<World> = {},
-  extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void; agents?: Array<Partial<AgentView>>; stillDone?: boolean; registerBridge?: (bridge: ControlBridge) => void; bootPromptMs?: number } = {},
+  extra: { registerScreenReader?: (reader: (paneId: string) => string | undefined) => void; agents?: Array<Partial<AgentView>>; stillDone?: boolean; registerBridge?: (bridge: ControlBridge) => void; panesClosed?: (paneIds: string[]) => Promise<unknown>; bootPromptMs?: number } = {},
 ) {
   const world = {
     hasPane: async () => true,
@@ -87,6 +87,7 @@ function makeRoutes(
     stillDone: () => extra.stillDone ?? true,
     registerScreenReader: extra.registerScreenReader,
     registerBridge: extra.registerBridge,
+    panesClosed: extra.panesClosed,
     bootPromptMs: extra.bootPromptMs,
   });
 }
@@ -1735,5 +1736,64 @@ describe("갓 띄운 에이전트의 첫 지시", () => {
     const plain = await boot({ rejects: Infinity });
     expect(await codeOf(plain.bridge.sendPrompt("p1", "지시"))).toBe("agent_not_ready");
     expect(plain.tries()).toBe(1);
+  });
+});
+
+describe("닫은 pane 의 마을 정리", () => {
+  const wt = (linked: boolean, key = "repo") => ({ repo_key: key, repo_root: "/tmp", is_linked_worktree: linked });
+  const pane = (pane_id: string, workspace_id: string, tab_id: string) => ({ pane_id, workspace_id, tab_id });
+  const snapshot = {
+    workspaces: [
+      { workspace_id: "ws-main", number: 1, label: "main", worktree: wt(false) },
+      { workspace_id: "ws-link", number: 2, label: "link", worktree: wt(true) },
+      { workspace_id: "ws-other", number: 3, label: "other", worktree: wt(true, "elsewhere") },
+    ],
+    tabs: [
+      { tab_id: "t1", workspace_id: "ws-main" },
+      { tab_id: "t2", workspace_id: "ws-main" },
+      { tab_id: "t3", workspace_id: "ws-link" },
+      { tab_id: "t4", workspace_id: "ws-other" },
+    ],
+    panes: [pane("p1", "ws-main", "t1"), pane("p2", "ws-main", "t1"), pane("p3", "ws-main", "t2"), pane("p4", "ws-link", "t3"), pane("p5", "ws-other", "t4")],
+    agents: [],
+  };
+
+  async function close(body: Record<string, unknown>, opts: { refuse?: boolean; storeFails?: boolean } = {}) {
+    const order: string[] = [];
+    await startMockHerdr((method) => {
+      if (method === "session.snapshot") return { result: { snapshot } };
+      order.push(method);
+      return opts.refuse ? { error: { code: "worktree_dirty", message: "dirty" } } : { result: {} };
+    });
+    const closed: string[][] = [];
+    const routes = makeRoutes({}, {
+      panesClosed: async (ids) => {
+        order.push("panesClosed");
+        closed.push(ids);
+        if (opts.storeFails) throw new Error("disk full");
+      },
+    });
+    const res = await routes["/api/close"]!.POST!(new Request("http://localhost/api/close", { method: "POST", body: JSON.stringify(body) }));
+    return { status: res.status, closed, order };
+  }
+
+  test("pane·탭·스페이스·묶음 닫기마다 함께 사라지는 pane 만 알린다", async () => {
+    expect(await close({ kind: "pane", id: "p1" })).toEqual({ status: 200, closed: [["p1"]], order: ["pane.close", "panesClosed"] });
+    expect((await close({ kind: "tab", id: "t1" })).closed).toEqual([["p1", "p2"]]);
+    expect((await close({ kind: "workspace", id: "ws-main" })).closed).toEqual([["p1", "p2", "p3"]]);
+    expect((await close({ kind: "workspace", id: "ws-main", group: true })).closed).toEqual([["p1", "p2", "p3", "p4"]]);
+    expect(await close({ kind: "workspace", id: "ws-link", removeWorktree: true })).toEqual({ status: 200, closed: [["p4"]], order: ["worktree.remove", "panesClosed"] });
+  });
+
+  test("herdr 가 닫기를 거절하면 명단을 건드리지 않고, 명단 정리가 실패해도 닫기는 성공으로 답한다", async () => {
+    const refused = await close({ kind: "workspace", id: "ws-link", removeWorktree: true }, { refuse: true });
+    expect([refused.status, refused.closed]).toEqual([502, []]);
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      expect((await close({ kind: "pane", id: "p1" }, { storeFails: true })).status).toBe(200);
+    } finally {
+      console.error = quiet;
+    }
   });
 });

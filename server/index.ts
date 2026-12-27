@@ -972,6 +972,7 @@ const listen = (at: number) =>
       registerBridge: (bridge) => {
         controlBridge = bridge;
       },
+      panesClosed: (paneIds) => projectStore.removePanes(paneIds),
     }),
     ...projectRoutes({
       store: projectStore,

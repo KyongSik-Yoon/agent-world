@@ -134,6 +134,44 @@ describe("ProjectStore", () => {
     expect(store.get(p2.id)?.members.length).toBe(0);
   });
 
+  test("removePanes 는 닫힌 pane 을 모든 마을의 주민·반장에서 한 번의 쓰기로 빼고, 해당이 없으면 쓰지 않는다", async () => {
+    const storeDir = join(workDir, "state");
+    const store = new ProjectStore({ dir: storeDir });
+    const a = await store.create({ name: "가", repos: [{ path: repoA }] });
+    const b = await store.create({ name: "나", repos: [{ path: repoB }] });
+    const c = await store.create({ name: "다", repos: [{ path: repoB }] });
+    await store.assignCoordinator(a.id, "p-lead");
+    await store.addMembers(a.id, [{ paneId: "p-1" }, { paneId: "p-2", role: "UI" }]);
+    await store.addMembers(b.id, [{ paneId: "p-1" }, { paneId: "p-lead" }]);
+    await store.addMembers(c.id, [{ paneId: "p-9" }]);
+
+    let writes = 0;
+    const inner = store as unknown as { persist(): Promise<void> };
+    const persist = inner.persist.bind(store);
+    inner.persist = () => {
+      writes += 1;
+      return persist();
+    };
+
+    const before = store.list();
+    expect(await store.removePanes([])).toBe(0);
+    expect(await store.removePanes(["p-none"])).toBe(0);
+    expect(writes).toBe(0);
+    expect(store.list()).toBe(before);
+
+    const untouched = store.need(c.id);
+    expect(await store.removePanes(new Set(["p-1", "p-lead"]))).toBe(2);
+    expect(writes).toBe(1);
+    expect(store.need(c.id)).toBe(untouched);
+
+    const reloaded = new ProjectStore({ dir: storeDir });
+    await reloaded.load();
+    expect(reloaded.need(a.id).coordinatorPaneId).toBeUndefined();
+    expect(reloaded.need(a.id).members.map((m) => [m.paneId, m.role])).toEqual([["p-2", "UI"]]);
+    expect(reloaded.need(b.id).members).toEqual([]);
+    expect(reloaded.need(c.id).members.map((m) => m.paneId)).toEqual(["p-9"]);
+  });
+
   test("지침·메모리 길이 상한을 넘기면 거절하고, appendMemory 가 타임스탬프 섹션을 쌓는다", async () => {
     const store = new ProjectStore({ dir: join(workDir, "state") });
     const p = await store.create({ name: "한도 테스트", repos: [repoA] });

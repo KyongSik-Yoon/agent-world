@@ -564,6 +564,29 @@ export class ProjectStore {
     return next;
   }
 
+  /**
+   * 닫힌 pane 들을 모든 마을의 주민·반장 자리에서 한 번에 뺀다. 바뀐 마을 수를 돌려준다.
+   * 해당하는 마을이 없으면 디스크에 쓰지 않고 list() 의 참조도 그대로다.
+   */
+  async removePanes(paneIds: Iterable<string>): Promise<number> {
+    const gone = new Set(paneIds);
+    if (gone.size === 0) return 0;
+    await this.load();
+    const now = Date.now();
+    let changed = 0;
+    for (const [id, cur] of this.items) {
+      const members = cur.members.filter((m) => !gone.has(m.paneId));
+      const coordGone = cur.coordinatorPaneId !== undefined && gone.has(cur.coordinatorPaneId);
+      if (!coordGone && members.length === cur.members.length) continue;
+      const next: ProjectSummary = { ...cur, members, updatedAt: now };
+      if (coordGone) delete next.coordinatorPaneId;
+      this.items.set(id, next);
+      changed += 1;
+    }
+    if (changed > 0) await this.persist();
+    return changed;
+  }
+
   async markBriefed(id: string, paneId: string): Promise<ProjectSummary> {
     await this.load();
     const cur = this.need(id);

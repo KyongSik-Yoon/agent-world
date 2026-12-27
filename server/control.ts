@@ -200,6 +200,8 @@ export interface ControlDeps {
   registerScreenReader?(reader: (paneId: string) => string | undefined): void;
   /** 프로젝트 코디네이터·자동 보고가 같은 지시·중단·스폰 안전 경로를 재사용하도록 브리지를 등록한다. */
   registerBridge?(bridge: ControlBridge): void;
+  /** herdr 가 닫기를 받아들인 뒤, 그 닫기로 사라진 pane 들을 알린다(마을 명단 정리). */
+  panesClosed?(paneIds: string[]): Promise<unknown>;
   /** 갓 띄운 에이전트의 첫 지시를 다시 해 보는 상한(ms). 시험에서만 줄인다. */
   bootPromptMs?: number;
 }
@@ -624,7 +626,19 @@ class TermPoller implements Watcher {
 
 const ASK_GONE = L("그 질문은 이미 답했거나 닫혔습니다. Agent World 에서 확인해 주세요.", "That question was already answered or closed. Check it in Agent World.");
 
-export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader, registerBridge, bootPromptMs = BOOT_PROMPT_MS }: ControlDeps): Record<string, Record<string, Handler>> {
+/** 이 대상을 닫으면 함께 사라지는 pane 들. group 은 저장소 본채에 묶인 워크트리 스페이스까지 닫는다. */
+function closingPanes(snap: HerdrSnapshot, kind: Kind, id: string, group: boolean): string[] {
+  if (kind === "pane") return [id];
+  if (kind === "tab") return snap.panes.filter((p) => p.tab_id === id).map((p) => p.pane_id);
+  const spaces = new Set([id]);
+  const home = snap.workspaces.find((w) => w.workspace_id === id)?.worktree;
+  if (group && home?.repo_key && !home.is_linked_worktree) {
+    for (const w of snap.workspaces) if (w.worktree?.is_linked_worktree && w.worktree.repo_key === home.repo_key) spaces.add(w.workspace_id);
+  }
+  return snap.panes.filter((p) => spaces.has(p.workspace_id)).map((p) => p.pane_id);
+}
+
+export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, stillDone, registerScreenReader, registerBridge, panesClosed, bootPromptMs = BOOT_PROMPT_MS }: ControlDeps): Record<string, Record<string, Handler>> {
   const watchers = new Map<string, Set<Watcher>>();
   const pollers = new Map<string, TermPoller>();
   registerScreenReader?.((paneId) => {
@@ -1777,11 +1791,19 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     "/api/close": mutate(async (body) => {
       const kind = text(body, "kind") as Kind;
       if (!KINDS.has(kind) || kind === "agent") throw new Reject(L("kind 가 올바르지 않습니다.", "kind is not valid."), 400);
-      return await herdrClose(kind, await need(kind, text(body, "id")), {
-        group: body.group === true,
-        removeWorktree: body.removeWorktree === true,
-        force: body.force === true,
-      });
+      const id = text(body, "id");
+      const group = body.group === true;
+      const removeWorktree = body.removeWorktree === true;
+      // 닫고 나면 무엇이 들어 있었는지 알 수 없다. 방금 열린 pane 도 빠지지 않게 캐시를 거치지 않고 읽는다.
+      const doomed = closingPanes(await needSnap(kind, id, true), kind, id, group && !removeWorktree);
+      const result = await herdrClose(kind, id, { group, removeWorktree, force: body.force === true });
+      try {
+        await panesClosed?.(doomed);
+      } catch (e) {
+        // 이미 닫혔다. 명단을 못 고쳤다고 닫기가 실패한 것으로 알리지 않는다.
+        console.error(say(L("닫은 주민을 마을에서 빼지 못했습니다:", "Could not remove closed residents from their villages:")), e);
+      }
+      return result;
     }),
 
     // ── 폼에 쓰는 읽기 전용 목록 ─────────────────────────────────────────────────────────────────
