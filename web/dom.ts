@@ -365,6 +365,202 @@ function detailsEnd(lines: readonly string[], from: number): { line: number; at:
   return undefined;
 }
 
+/** 해당 줄이 최상위 마크다운 블록의 시작인지 판별한다(문단·목록 연속 중단 기준). */
+function startsProseBlock(line: string, next: string | undefined): boolean {
+  return (
+    FENCE.test(line) ||
+    DETAILS.test(line) ||
+    /^#{1,6}\s/.test(line) ||
+    LIST_ITEM.test(line) ||
+    /^\s*>/.test(line) ||
+    /^\s*([-*_])(\s*\1){2,}\s*$/.test(line) ||
+    (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next))
+  );
+}
+
+export type ProseBlockKind = "code" | "details" | "heading" | "hr" | "table" | "list" | "quote" | "para";
+
+export interface ProseBlock {
+  kind: ProseBlockKind;
+  /** 원문 시작 줄(1부터). */
+  startLine: number;
+  /** 원문 끝 줄(1부터, 포함). */
+  endLine: number;
+  /** 코드 펜스·`<details>` 등 짝이 필요한 블록이 닫혀 있는지. */
+  closed: boolean;
+  /** `<details>...</details> 뒤글`처럼 닫는 태그 같은 줄에 이어진 글이 있는지. */
+  splitRest: boolean;
+}
+
+export interface StableProseSplit {
+  /** DOM 에서 그대로 유지할 최상위 블록(자식 요소) 개수. */
+  keepBlocks: number;
+  /** 꼬리 재파싱을 시작할 원문 줄 번호(1부터). */
+  tailStartLine: number;
+  /** 꼬리 구간 원문(`prose(tailText, tailStartLine - 1, { ...opts, from: tailStartLine - 1 })` 입력). */
+  tailText: string;
+}
+
+/**
+ * `prose()` 와 동일한 규칙으로 최상위 마크다운 블록 목록과 줄 범위(1부터)를 스캔한다.
+ * 반환 배열 길이는 `prose()` 가 생성하는 최상위 DOM 자식 요소 수와 정확히 일치한다.
+ */
+export function scanProseBlocks(text: string, base = 0): ProseBlock[] {
+  const blocks: ProseBlock[] = [];
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    const fenceOpen = FENCE.exec(line);
+    if (fenceOpen) {
+      const start = i;
+      const end = fenceEnd(fenceOpen[2]!);
+      let to = i + 1;
+      while (to < lines.length && !end.test(lines[to]!)) to += 1;
+      const closed = to < lines.length;
+      i = Math.min(to + 1, lines.length);
+      blocks.push({ kind: "code", startLine: base + start + 1, endLine: base + i, closed, splitRest: false });
+      continue;
+    }
+
+    const open = DETAILS.exec(line);
+    if (open) {
+      const start = i;
+      const end = detailsEnd(lines, start);
+      const part = lines.slice(start, end ? end.line + 1 : undefined);
+      if (end) part.push(part.pop()!.slice(0, end.at));
+      part[0] = part[0]!.slice(open[0].length);
+      const src = part.join("\n");
+      const sum = SUMMARY.exec(src);
+      if (end || sum) {
+        const rest = end ? lines[end.line]!.slice(end.end) : "";
+        const hasRest = Boolean(rest.trim());
+        blocks.push({
+          kind: "details",
+          startLine: base + start + 1,
+          endLine: base + (end ? end.line : lines.length - 1) + 1,
+          closed: end !== undefined,
+          splitRest: hasRest,
+        });
+        i = end ? end.line : lines.length;
+        if (hasRest) lines[i] = rest;
+        else i += 1;
+        continue;
+      }
+    }
+
+    if (/^(#{1,6})\s+(.*?)\s*#*$/.test(line)) {
+      blocks.push({ kind: "heading", startLine: base + i + 1, endLine: base + i + 1, closed: true, splitRest: false });
+      i += 1;
+      continue;
+    }
+
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      blocks.push({ kind: "hr", startLine: base + i + 1, endLine: base + i + 1, closed: true, splitRest: false });
+      i += 1;
+      continue;
+    }
+
+    const next = lines[i + 1];
+    if (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next)) {
+      const start = i;
+      i += 2;
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) i += 1;
+      blocks.push({ kind: "table", startLine: base + start + 1, endLine: base + i, closed: true, splitRest: false });
+      continue;
+    }
+
+    if (LIST_ITEM.test(line)) {
+      const start = i;
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i]!;
+        if (LIST_ITEM.test(cur)) {
+          i += 1;
+          continue;
+        }
+        if (!cur.trim() || !/^\s/.test(cur) || startsProseBlock(cur, lines[i + 1])) break;
+        i += 1;
+      }
+      blocks.push({ kind: "list", startLine: base + start + 1, endLine: base + i, closed: true, splitRest: false });
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      const start = i;
+      while (i < lines.length && /^\s*>/.test(lines[i]!)) i += 1;
+      blocks.push({ kind: "quote", startLine: base + start + 1, endLine: base + i, closed: true, splitRest: false });
+      continue;
+    }
+
+    const start = i;
+    i += 1;
+    while (i < lines.length && lines[i]!.trim() && !startsProseBlock(lines[i]!, lines[i + 1])) i += 1;
+    blocks.push({ kind: "para", startLine: base + start + 1, endLine: base + i, closed: true, splitRest: false });
+  }
+
+  return blocks;
+}
+
+/** 다음 줄이 리스트·표·인용·setext·들여쓰기 연속 등 경계 분할에 보수적으로 피해야 할 시작 줄인지 판별한다. */
+function isUnsafeTailStart(line: string, nextLine: string | undefined): boolean {
+  if (!line.trim()) return true;
+  if (/^\s+\S/.test(line)) return true;
+  if (/^\s*(=+|-+)\s*$/.test(line)) return true;
+  if (LIST_ITEM.test(line)) return true;
+  if (/^\s*>/.test(line)) return true;
+  if (/^\s*\|/.test(line)) return true;
+  if (line.includes("|") && nextLine !== undefined && nextLine.includes("-") && nextLine.includes("|") && TABLE_RULE.test(nextLine)) return true;
+  return false;
+}
+
+/**
+ * 스트리밍 응답 증분 갱신 시 앞선 최상위 블록 DOM 을 그대로 유지할 수 있는 안전한 분할 지점을 찾는다.
+ * - 이전 렌더의 마지막 최상위 블록은 항상 재파싱 대상에 남기고, 꼬리 시작이 리스트·표·인용·setext·들여쓰기면 한 블록 더 보수적으로 물러난다.
+ * - prefix 불일치이거나 빈 줄·코드펜스·`<details>` 닫힘 경계를 보장할 수 없으면 `undefined` 를 반환해 전체 렌더로 폴백한다.
+ */
+export function findStableProseSplit(
+  prevText: string,
+  nextText: string,
+  prevBlocks: readonly ProseBlock[] = scanProseBlocks(prevText),
+): StableProseSplit | undefined {
+  if (!prevText || prevText.endsWith("\r") || prevBlocks.length < 2) return undefined;
+  const prevNorm = prevText.replace(/\r\n?/g, "\n");
+  const nextNorm = nextText.replace(/\r\n?/g, "\n");
+  if (!nextNorm.startsWith(prevNorm) || nextNorm === prevNorm) return undefined;
+
+  const prevLines = prevNorm.split("\n");
+  const nextLines = nextNorm.split("\n");
+
+  for (let keep = prevBlocks.length - 1; keep >= 1; keep -= 1) {
+    const lastKept = prevBlocks[keep - 1]!;
+    const tailBlock = prevBlocks[keep]!;
+    if (!lastKept.closed || lastKept.splitRest) continue;
+    const splitLine0 = tailBlock.startLine - 1;
+    if (splitLine0 < 1 || splitLine0 >= prevLines.length) continue;
+    const blankLine0 = splitLine0 - 1;
+    // 경계 직전 빈 줄은 개행으로 확정된 줄이어야 하며, 유지할 마지막 블록은 그 이전에 끝나야 한다.
+    if (blankLine0 >= prevLines.length - 1) continue;
+    if (lastKept.endLine > blankLine0) continue;
+    if (prevLines[blankLine0]!.trim() !== "") continue;
+    if (nextLines[blankLine0] !== prevLines[blankLine0]) continue;
+    const tailFirst = nextLines[splitLine0] ?? "";
+    if (isUnsafeTailStart(tailFirst, nextLines[splitLine0 + 1])) continue;
+    return {
+      keepBlocks: keep,
+      tailStartLine: splitLine0 + 1,
+      tailText: nextLines.slice(splitLine0).join("\n"),
+    };
+  }
+  return undefined;
+}
+
 /**
  * 응답 글(마크다운)을 그린다: 제목, 문단, 목록, 표, 코드 블록, 인용, 가로줄, 접는 글(`<details>`).
  * innerHTML 을 쓰지 않고 노드로만 만든다 — 에이전트가 쓴 글이 그대로 들어오기 때문이다.
@@ -386,8 +582,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
     }
     return el;
   };
-  const startsBlock = (line: string, next: string | undefined): boolean =>
-    FENCE.test(line) || DETAILS.test(line) || /^#{1,6}\s/.test(line) || LIST_ITEM.test(line) || /^\s*>/.test(line) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line) || (line.includes("|") && next !== undefined && next.includes("-") && next.includes("|") && TABLE_RULE.test(next));
+  const startsBlock = startsProseBlock;
 
   while (i < lines.length) {
     const line = lines[i]!;
@@ -632,23 +827,55 @@ export function fitCompose(input: HTMLTextAreaElement, force = false): void {
   composeState.set(input, { len: val.length, newlines, border, maxed: hPx >= capPx, capPx, width });
 }
 
+/** growCompose 가 관찰하는 각 textarea 의 마지막 폭(px). 요소가 GC 되면 자동 정리된다. */
+const composeSeenWidth = new WeakMap<HTMLTextAreaElement, number>();
+/** 모듈 단일 공유 ResizeObserver 와 생성 당시 생성자 참조(테스트에서 목 클래스 교체 시 자동 재초기화). */
+let composeObserver: ResizeObserver | undefined;
+let composeObserverCtor: typeof ResizeObserver | undefined;
+let composeObserved = new WeakSet<HTMLTextAreaElement>();
+let composeObservedCount = 0;
+/** entry.target 을 생략하는 구 목 테스트와의 호환용 단일 등록 약참조. */
+let composeFallbackTarget: WeakRef<HTMLTextAreaElement> | undefined;
+
+function getComposeObserver(): ResizeObserver {
+  if (composeObserver && composeObserverCtor === ResizeObserver) return composeObserver;
+  composeObserverCtor = ResizeObserver;
+  composeObserved = new WeakSet();
+  composeObservedCount = 0;
+  composeFallbackTarget = undefined;
+  composeObserver = new ResizeObserver((entries) => {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const input = (entry.target as HTMLTextAreaElement | undefined) ?? (composeObservedCount === 1 ? composeFallbackTarget?.deref() : undefined);
+      if (!input) continue;
+      const width = entry.contentRect?.width ?? 0;
+      const prevWidth = composeSeenWidth.get(input) ?? 0;
+      if (width === prevWidth) continue;
+      composeSeenWidth.set(input, width);
+      const state = composeState.get(input);
+      if (state) state.width = width;
+      // 폭이 줄어들거나 같을 때만 maxed 스킵을 허용한다 — 폭이 넓어지면 줄바꿈이 줄어 상한 아래로 내려갈 수 있으므로
+      // 명백히 상한 줄 수를 넘는 경우를 제외하면 다시 잰다.
+      if (state?.maxed && (width <= prevWidth || countNewlines(input.value, COMPOSE_MAX_LINES) >= COMPOSE_MAX_LINES)) continue;
+      // perf-ok: 글 칸 폭이 바뀐 때 한 번 — 도는 것이 아니다
+      requestAnimationFrame(() => fitCompose(input, true));
+    }
+  });
+  return composeObserver;
+}
+
 /** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */
 export function growCompose(input: HTMLTextAreaElement): void {
   input.addEventListener("input", () => fitCompose(input));
   // 폭이 바뀌면 줄바꿈이 달라지므로 높이를 다시 맞춘다(높이 변화에는 반응하지 않는다). 화면에 처음 놓일 때도 여기로 온다.
   // 관찰 콜백 안에서 크기를 바꾸면 관찰 고리 오류가 나므로 다음 프레임에 맞춘다.
-  let seen = 0;
-  new ResizeObserver(([entry]) => {
-    const width = entry?.contentRect.width ?? 0;
-    if (width === seen) return;
-    const prevWidth = seen;
-    seen = width;
-    const state = composeState.get(input);
-    if (state) state.width = width;
-    // 폭이 줄어들거나 같을 때만 maxed 스킵을 허용한다 — 폭이 넓어지면 줄바꿈이 줄어 상한 아래로 내려갈 수 있으므로
-    // 명백히 상한 줄 수를 넘는 경우를 제외하면 다시 잰다.
-    if (state?.maxed && (width <= prevWidth || countNewlines(input.value, COMPOSE_MAX_LINES) >= COMPOSE_MAX_LINES)) return;
-    // perf-ok: 글 칸 폭이 바뀐 때 한 번 — 도는 것이 아니다
-    requestAnimationFrame(() => fitCompose(input, true));
-  }).observe(input);
+  const observer = getComposeObserver();
+  if (!composeObserved.has(input)) {
+    composeObserved.add(input);
+    composeObservedCount += 1;
+    composeFallbackTarget = composeObservedCount === 1 && typeof WeakRef === "function" ? new WeakRef(input) : undefined;
+  }
+  if (!composeSeenWidth.has(input)) composeSeenWidth.set(input, 0);
+  observer.observe(input);
 }

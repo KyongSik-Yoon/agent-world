@@ -266,11 +266,13 @@ const SCENARIOS: Scenario[] = [
         });
         // 갱신이 정말 닿았는지 — 아니면 앞 시나리오와 같은 것을 잰다.
         if (patches < flips * 0.6) throw new Error(`배경 갱신이 화면에 닿지 않았다(바꿈 ${flips}회, 받은 patch ${patches}건)`);
-        // 창을 닫으면 밀린 상태가 목록에 반영돼야 한다.
-        const want = flipOther(flips);
+        // 창을 닫고 목록 서랍을 열면 밀린 상태가 목록에 반영돼야 한다(짝수 인자로 기본 상태와 다른 수를 강제한다).
+        const want = flipOther(0);
         await Bun.sleep(2500);
         await p.cdp.eval(`document.querySelector("dialog.plan-dlg[open]")?.close()`);
         await Bun.sleep(300);
+        await p.cdp.eval(`document.querySelector("#detail .btn.roster-open")?.click()`);
+        await Bun.sleep(200);
         const shown = await p.cdp.eval<number>(`document.querySelectorAll('#roster button.row[data-status="working"]').length`);
         if (shown !== want) throw new Error(`큰 읽기 창을 닫은 뒤 목록이 최신 상태가 아니다(작업 중 ${shown}명, 실제 ${want}명)`);
         return s;

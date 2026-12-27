@@ -17,11 +17,11 @@
 // 지시로 보낸다(/api/prompt, 받음 확인까지). 승인도 누를 키가 없어 승인한다는 지시를 보낸다. 적은 것이 있으면 그것을 반영해
 // 진행하라고 함께 싣는다. 보고서·답한 아티팩트·desk-look 문서·마지막 응답은 승인 없이 줄 댓글과 코멘트만 지시로 보낸다.
 import type { ActivityPageItem } from "../shared/activity.ts";
-import { extractReplyFiles } from "../shared/reply-files.ts";
+import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
-import { type IconName, h, icon, prose } from "./dom.ts";
+import { type IconName, type ProseBlock, findStableProseSplit, h, icon, prose, scanProseBlocks } from "./dom.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
@@ -132,6 +132,8 @@ export class PlanReader {
   private replyTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingReply: string | undefined;
   private replyRenderedAt = 0;
+  /** 직전 렌더(마지막 응답 그린 글)의 원문·검증 링크·최상위 블록 스냅샷 — 스트리밍 증분 갱신에 쓴다. */
+  private renderedProse: { text: string; verified: ReplyFiles | undefined; repo: AgentView["repo"]; blocks: ProseBlock[] } | undefined;
   private sending = false;
   /**
    * 답을 적던 AGY 의 승인 요청 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은
@@ -211,6 +213,7 @@ export class PlanReader {
     this.cmtEls = [];
     this.clearReplyTimer();
     this.replyRenderedAt = 0;
+    this.renderedProse = undefined;
     this.sending = false;
     this.locked = false;
     const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
@@ -396,6 +399,7 @@ export class PlanReader {
       this.copyTimer = undefined;
       this.clearReplyTimer();
       this.replyRenderedAt = 0;
+      this.renderedProse = undefined;
       this.unitEls = [];
       this.unitRanges = [];
       this.painted = [];
@@ -716,8 +720,10 @@ export class PlanReader {
     const typing = this.typing();
     body.classList.toggle("plan-src", this.lines);
     if (this.lines) {
+      this.renderedProse = undefined;
       body.replaceChildren(this.sourceView(plan.text));
     } else if (this.activityPlain) {
+      this.renderedProse = undefined;
       const src = lines(plan.text);
       if (src.at(-1) === "") src.pop();
       const count = Math.max(1, src.length);
@@ -731,8 +737,60 @@ export class PlanReader {
         if (found === undefined && (!keep || this.agentStatus !== "working")) {
           this.verifyReplyFiles(this.agentId, plan.text);
         }
-        body.replaceChildren(prose(plan.text, 0, { ...replyLinks(found), repo }));
+        const opts = { ...replyLinks(found), repo };
+        const prev = this.renderedProse;
+        const canIncremental =
+          keep &&
+          this.agentStatus === "working" &&
+          prev !== undefined &&
+          prev.verified === found &&
+          prev.repo === repo;
+        if (canIncremental) {
+          const split = findStableProseSplit(prev.text, plan.text, prev.blocks);
+          if (split) {
+            const hadDecorations = this.cmtEls.length > 0 || this.onEls.length > 0;
+            const preservedEdit = hadDecorations ? this.clearDecorations() : undefined;
+            if (body.children.length === prev.blocks.length) {
+              const tailBase = split.tailStartLine - 1;
+              const drop = [...body.children].slice(split.keepBlocks);
+              for (const el of drop) el.remove();
+              body.append(prose(split.tailText, tailBase, { ...opts, from: tailBase }));
+              let keepUnits = this.unitEls.length;
+              while (keepUnits > 0 && this.unitRanges[keepUnits - 1]!.from >= split.tailStartLine) keepUnits -= 1;
+              this.unitEls.length = keepUnits;
+              this.unitRanges.length = keepUnits;
+              for (let i = split.keepBlocks; i < body.children.length; i += 1) {
+                const child = body.children[i] as HTMLElement;
+                if (child.dataset.l !== undefined) {
+                  this.unitEls.push(child);
+                  this.unitRanges.push(rangeOf(child));
+                }
+                for (const sub of child.querySelectorAll<HTMLElement>("[data-l]")) {
+                  this.unitEls.push(sub);
+                  this.unitRanges.push(rangeOf(sub));
+                }
+              }
+              const tailBlocks = scanProseBlocks(split.tailText, tailBase);
+              this.renderedProse = {
+                text: plan.text,
+                verified: found,
+                repo,
+                blocks: [...prev.blocks.slice(0, split.keepBlocks), ...tailBlocks],
+              };
+              const needDecorate = this.mode !== "readonly" && (Boolean(this.pick) || this.draft().notes.length > 0);
+              if (needDecorate) this.decorate(typing, preservedEdit);
+              this.paintCursor();
+              body.scrollTop = top;
+              return;
+            }
+            // DOM 자식 개수가 예상과 다르면 전체 렌더로 안전 폴백한다(떼어 둔 편집 줄은 아래에서 복원).
+            if (preservedEdit) this.editRow = preservedEdit;
+          }
+        }
+        body.replaceChildren(prose(plan.text, 0, opts));
+        this.renderedProse = { text: plan.text, verified: found, repo, blocks: scanProseBlocks(plan.text) };
       } else {
+        this.renderedProse = undefined;
         body.replaceChildren(prose(plan.text, 0, { repo }));
       }
     }
@@ -741,19 +799,29 @@ export class PlanReader {
     this.painted = [];
     this.onEls = [];
     this.cmtEls = [];
-    this.decorate(typing);
+    if (this.mode !== "readonly" && (Boolean(this.pick) || this.draft().notes.length > 0)) {
+      this.decorate(typing);
+    } else {
+      this.editRow = undefined;
+    }
     this.paintCursor();
     body.scrollTop = keep ? top : 0;
   }
 
-  /** 그린 글·줄 보기에 줄 댓글을 증분 반영한다: 기존 `.plan-cmt` 와 `.on` 만 갱신해 본문 DOM 전체 재구축을 피한다. */
-  private decorate(typing = this.typing()): void {
-    const edit = this.pick && this.editRow;
+  /** 본문에 삽입된 줄 댓글(`.plan-cmt`)과 강조(`.on`)를 떼어 내고, 열려 있던 편집 칸 참조를 돌려준다. */
+  private clearDecorations(): HTMLElement | undefined {
+    const edit = this.pick ? this.editRow : undefined;
     for (const el of this.cmtEls) el.remove();
     this.cmtEls = [];
     this.editRow = undefined;
     for (const el of this.onEls) el.classList.remove("on");
     this.onEls = [];
+    return edit;
+  }
+
+  /** 그린 글·줄 보기에 줄 댓글을 증분 반영한다: 기존 `.plan-cmt` 와 `.on` 만 갱신해 본문 DOM 전체 재구축을 피한다. */
+  private decorate(typing = this.typing(), preservedEdit?: HTMLElement): void {
+    const edit = preservedEdit ?? this.clearDecorations();
     if (this.mode === "readonly") return;
     const d = this.draft();
     const pick = this.pick;

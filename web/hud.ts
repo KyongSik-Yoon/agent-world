@@ -237,7 +237,13 @@ export class Hud {
       this.query = query;
       this.queryTokens = splitQuery(query);
       this.applyFilter();
-      if (fromEvent && this.snapshot) this.renderRoster();
+      if (fromEvent && this.snapshot) {
+        if (this.rosterVisible) this.renderRoster();
+        else {
+          this.rosterDirty = true;
+          this.syncFilterAttrs();
+        }
+      }
     });
     bindSearchKeys(this.search, {
       first: () => this.pickRow(this.rosterOrder[0]),
@@ -300,6 +306,23 @@ export class Hud {
     if (!veiled) this.refreshAges();
   }
   private veiled = false;
+  /** 목록 서랍(#roster)이 화면에 보이는지. 모바일에서 접혀 있는 동안 숨겨진 목록 DOM 갱신을 보류한다. */
+  private rosterVisible = true;
+  /** 목록이 숨겨진 동안 스냅샷·필터·선택 변경으로 목록·프로젝트 바 재렌더가 밀려 있는지. */
+  private rosterDirty = false;
+
+  /** 목록 서랍이 열리거나 데스크톱 폭으로 바뀔 때 보류된 목록·프로젝트 바·경과 시간을 즉시 1회 동기화한다. */
+  setRosterVisible(visible: boolean): void {
+    if (visible === this.rosterVisible) return;
+    this.rosterVisible = visible;
+    if (!visible || !this.snapshot) return;
+    if (this.rosterDirty) {
+      this.rosterDirty = false;
+      this.renderProjectBar();
+      this.renderRoster();
+    }
+    this.refreshRosterAges(this.snapshot);
+  }
 
   /** 덮인 동안 온 스냅샷을 그리지 않고 들고만 있는다 — 열린 창이 묻는 최신 값(latest)과 보낸 지시의 수신 확인은 이어진다. */
   hold(snapshot: WorldSnapshot): void {
@@ -472,18 +495,34 @@ export class Hud {
     if (this.snapshot) this.render();
   }
 
-  /** 거르기가 켜져 있음을 알리는 표시들: 목록 위의 줄, 목록을 여는 단추의 깔때기와 색(style.css 의 data-filtered). */
-  private renderFilterMark(shown: number, total: number): void {
+  /** 거르기가 켜져 있음을 알리는 바깥 표시(목록을 여는 단추의 깔때기와 색·설명)를 맞춘다. */
+  private syncFilterAttrs(): void {
     const on = this.filtering;
-    if (this.filterBar.hidden === on) {
-      this.filterBar.hidden = !on;
+    if (document.body.hasAttribute("data-filtered") !== on) {
       document.body.toggleAttribute("data-filtered", on);
       if (on) this.chips.setAttribute("aria-description", t("필터가 켜져 있습니다"));
       else this.chips.removeAttribute("aria-description");
     }
+  }
+
+  /** 거르기가 켜져 있음을 알리는 표시들: 목록 위의 줄, 목록을 여는 단추의 깔때기와 색(style.css 의 data-filtered). */
+  private renderFilterMark(shown: number, total: number): void {
+    this.syncFilterAttrs();
+    const on = this.filtering;
+    if (this.filterBar.hidden === on) this.filterBar.hidden = !on;
     if (!on) return;
     const text = t("{n}/{total}명 보는 중", { n: shown, total });
     if (this.filterCount.data !== text) this.filterCount.data = text;
+  }
+
+  /** 목록 행의 경과 시간 문구만 제자리에서 갱신한다. */
+  private refreshRosterAges(snap: WorldSnapshot): void {
+    for (const a of snap.agents) {
+      const entry = this.rows.get(a.id);
+      if (!entry) continue;
+      const ageText = statusAge(a);
+      if (entry.age.textContent !== ageText) entry.age.textContent = ageText;
+    }
   }
 
   /** 경과 시간 문구("3분 전")만 제자리에서 갱신한다 — 15초마다 DOM 전체를 다시 짓고 리플로우하지 않게. */
@@ -491,12 +530,7 @@ export class Hud {
     if (document.hidden || this.veiled) return;
     const snap = this.snapshot;
     if (!snap) return;
-    for (const a of snap.agents) {
-      const entry = this.rows.get(a.id);
-      if (!entry) continue;
-      const ageText = statusAge(a);
-      if (entry.age.textContent !== ageText) entry.age.textContent = ageText;
-    }
+    if (this.rosterVisible) this.refreshRosterAges(snap);
     this.panel.refreshAges();
   }
 
@@ -504,8 +538,14 @@ export class Hud {
     if (!this.snapshot) return;
     this.searchSync.sync(false);
     const waiting = this.renderChips();
-    this.renderProjectBar();
-    this.renderRoster();
+    if (this.rosterVisible) {
+      this.rosterDirty = false;
+      this.renderProjectBar();
+      this.renderRoster();
+    } else {
+      this.rosterDirty = true;
+      this.syncFilterAttrs();
+    }
     this.panel.render(this.snapshot, this.selectedId);
     const waitingText = String(waiting);
     if (this.nextCount.textContent !== waitingText) this.nextCount.textContent = waitingText;
@@ -574,6 +614,11 @@ export class Hud {
 
   /** 목록에서 지금 고른 줄의 아래(1)·위(-1) 줄. 고른 것이 목록에 없으면 맨 위(아래로)나 맨 아래(위로)에서 시작하고, 끝에서는 멈춘다. */
   rosterStep(dir: 1 | -1): string | undefined {
+    if (this.rosterDirty && this.snapshot) {
+      this.rosterDirty = false;
+      this.renderProjectBar();
+      this.renderRoster();
+    }
     const order = this.rosterOrder;
     const at = this.selectedId === null ? -1 : order.indexOf(this.selectedId);
     if (at < 0) return dir > 0 ? order[0] : order.at(-1);

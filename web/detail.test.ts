@@ -913,3 +913,207 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     }
   });
 });
+
+describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성", () => {
+  test("clampStreamingMarkdown 은 상단 32줄 또는 2,400자에서 안정적으로 자르고 열린 코드 펜스를 안전하게 닫는다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevMM = g.matchMedia;
+    g.matchMedia = () => ({ matches: false, addEventListener: () => {} });
+    try {
+      const { clampStreamingMarkdown } = await import("./detail.ts");
+
+      // 1) 32줄·2,400자 이하는 원문을 그대로 돌려준다.
+      const shortMd = "줄 1\n줄 2\n줄 3";
+      expect(clampStreamingMarkdown(shortMd)).toBe(shortMd);
+
+      // 2) 32줄 초과는 정확히 상단 32줄만 남기고, 뒤에 토큰이 계속 붙어도 결과가 완전히 동일하다.
+      const lines40 = Array.from({ length: 40 }, (_, i) => `라인 ${i + 1}`).join("\n");
+      const lines80 = `${lines40}\n${Array.from({ length: 40 }, (_, i) => `추가 ${i + 41}`).join("\n")}`;
+      const cut40 = clampStreamingMarkdown(lines40);
+      const cut80 = clampStreamingMarkdown(lines80);
+      expect(cut40.split("\n").length).toBe(32);
+      expect(cut40).toBe(cut80);
+
+      // 3) 한 줄이 2,400자를 넘으면 2,400자에서 자르고 꼬리 추가에도 불변이다.
+      const longLine1 = "가".repeat(2600);
+      const longLine2 = `${longLine1}나나다라`;
+      const charCut1 = clampStreamingMarkdown(longLine1);
+      const charCut2 = clampStreamingMarkdown(longLine2);
+      expect(charCut1.length).toBe(2400);
+      expect(charCut1).toBe(charCut2);
+
+      // 4) 잘린 위치에 열린 ```ts 펜스가 있으면 자동으로 ``` 를 붙여 닫는다.
+      const openBacktick = [...Array.from({ length: 28 }, (_, i) => `설명 ${i + 1}`), "```ts", "const a = 1;", "const b = 2;", "const c = 3;", "const d = 4;", "```"].join("\n");
+      const clampedCode = clampStreamingMarkdown(openBacktick);
+      expect(clampedCode.endsWith("\n```")).toBe(true);
+      expect(clampedCode).toBe(clampStreamingMarkdown(`${openBacktick}\n꼬리 문장`));
+
+      // 5) ~~~ 및 ````(내부 ``` 포함) 펜스도 짝에 맞게 닫고, 이미 닫힌 펜스에는 덧붙이지 않는다.
+      const openTilde = [...Array.from({ length: 29 }, (_, i) => `줄 ${i + 1}`), "~~~~python", "x = 1", "y = 2", "z = 3", "~~~~"].join("\n");
+      expect(clampStreamingMarkdown(openTilde).endsWith("\n~~~~")).toBe(true);
+
+      const nestedFence = [...Array.from({ length: 26 }, (_, i) => `줄 ${i + 1}`), "````md", "```ts", "const x = 1;", "```", "계속", "더", "````"].join("\n");
+      expect(clampStreamingMarkdown(nestedFence).endsWith("\n````")).toBe(true);
+
+      const closedFence = ["```ts", "const a = 1;", "```", ...Array.from({ length: 35 }, (_, i) => `본문 ${i + 1}`)].join("\n");
+      expect(clampStreamingMarkdown(closedFence).endsWith("\n```")).toBe(false);
+    } finally {
+      g.matchMedia = prevMM;
+    }
+  });
+
+  test("접힌 working 스트리밍 중 상단이 굳으면 섹션 DOM 을 재사용하고, 복사 버튼은 최신 원문 전체를 복사하며, 완료·펼치기 시 전체를 렌더한다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevNav = g.navigator;
+    const copied: string[] = [];
+    g.navigator = {
+      clipboard: {
+        writeText: (text: string) => {
+          copied.push(text);
+          return Promise.resolve();
+        },
+      },
+    };
+    // 위 describe 의 setupDetailEnv 를 재사용하기 위해 최소 DOM 환경을 구성한다.
+    const prev = {
+      document: g.document,
+      window: g.window,
+      localStorage: g.localStorage,
+      fetch: g.fetch,
+      location: g.location,
+      ResizeObserver: g.ResizeObserver,
+      IntersectionObserver: g.IntersectionObserver,
+      matchMedia: g.matchMedia,
+      getComputedStyle: g.getComputedStyle,
+      addEventListener: g.addEventListener,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      HTMLElement: g.HTMLElement,
+    };
+    const body = new MiniNode("body");
+    g.HTMLElement = MiniNode;
+    g.document = {
+      documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
+      head: new MiniNode("head"),
+      body,
+      hidden: false,
+      visibilityState: "visible",
+      activeElement: null,
+      createElement: (tag: string) => new MiniNode(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniNode(tag),
+      createDocumentFragment: () => new MiniNode("#fragment"),
+      createTextNode: (text: string) => text,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: () => null,
+      hasFocus: () => true,
+    };
+    g.window = { getSelection: () => null, addEventListener: () => {}, removeEventListener: () => {} };
+    g.addEventListener = () => {};
+    g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.ResizeObserver = class {
+      observe(): void {}
+      disconnect(): void {}
+    };
+    g.IntersectionObserver = class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    };
+    g.matchMedia = () => ({ matches: false, addEventListener: () => {} });
+    g.getComputedStyle = () => ({ paddingTop: "10px", paddingBottom: "10px", lineHeight: "20px" });
+    g.requestAnimationFrame = () => 1;
+    g.cancelAnimationFrame = () => {};
+    g.fetch = (async () => new Response(JSON.stringify({ files: [], skills: [] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const internal = panel as unknown as {
+        open: { prompt: boolean; reply: boolean; screen: boolean };
+        sectionOf: { reply?: { el: MiniNode; displayText: string; renderText: string } };
+      };
+      const makeSnap = (status: "working" | "done", lastReply: string): WorldSnapshot =>
+        ({
+          control: true,
+          agents: [
+            {
+              id: "a1",
+              paneId: "p1",
+              workspaceId: "w1",
+              workspaceLabel: "repo",
+              workspaceNumber: 1,
+              title: "에이전트 1",
+              vendor: "claude",
+              status,
+              cwd: "/tmp/repo",
+              lastPrompt: "",
+              lastReply,
+              recent: [],
+              hasLog: false,
+            },
+          ],
+          panes: [],
+          tabs: [],
+          workspaces: [],
+        }) as unknown as WorldSnapshot;
+
+      // 1) 초기 렌더(기본 펼침 상태) 후 사용자가 '접기' 단추를 눌러 접은 상태(.prose.clamp)로 만든다.
+      const reply40 = Array.from({ length: 40 }, (_, i) => `응답 줄 ${i + 1}`).join("\n");
+      const reply60 = `${reply40}\n${Array.from({ length: 20 }, (_, i) => `꼬리 토큰 ${i + 41}`).join("\n")}`;
+
+      panel.render(makeSnap("working", reply40), "a1");
+      const openSection = internal.sectionOf.reply!.el;
+      const collapseBtn = openSection.children[0]!.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("접기"))!;
+      collapseBtn.dispatch("click");
+      expect(internal.open.reply).toBe(false);
+
+      const firstSection = internal.sectionOf.reply!.el;
+      expect(firstSection.textContent).not.toContain("응답 줄 40");
+
+      // 꼬리에 20줄이 더 붙어도 상단 32줄이 동일하므로 <section> DOM 이 그대로 재사용된다.
+      panel.render(makeSnap("working", reply60), "a1");
+      expect(internal.sectionOf.reply!.el).toBe(firstSection);
+      expect(internal.sectionOf.reply!.displayText).toBe(reply60);
+
+      // 재사용된 섹션의 복사 버튼을 눌러도 최신 원문(60줄 전체)이 복사된다.
+      const head = firstSection.children[0]!;
+      const copyBtn = head.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("복사"))!;
+      copyBtn.dispatch("click");
+      expect(copied).toEqual([reply60]);
+
+      // working → done 전환 시 전체 60줄이 즉시 렌더된다.
+      panel.render(makeSnap("done", reply60), "a1");
+      expect(internal.sectionOf.reply!.el).not.toBe(firstSection);
+      expect(internal.sectionOf.reply!.el.textContent).toContain("꼬리 토큰 60");
+
+      // 다시 working 스트리밍에서 펼치기 버튼 클릭 시에도 전체 원문이 즉시 렌더된다.
+      const reply80 = `${reply60}\n${Array.from({ length: 20 }, (_, i) => `후속 토큰 ${i + 61}`).join("\n")}`;
+      panel.render(makeSnap("working", reply80), "a1");
+      const clampedSection = internal.sectionOf.reply!.el;
+      expect(clampedSection.textContent).not.toContain("후속 토큰 80");
+      const expandBtn = clampedSection.children[0]!.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("펼치기"))!;
+      expandBtn.dispatch("click");
+      expect(internal.open.reply).toBe(true);
+      expect(internal.sectionOf.reply!.el.textContent).toContain("후속 토큰 80");
+    } finally {
+      g.navigator = prevNav;
+      g.document = prev.document;
+      g.window = prev.window;
+      g.localStorage = prev.localStorage;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.ResizeObserver = prev.ResizeObserver;
+      g.IntersectionObserver = prev.IntersectionObserver;
+      g.matchMedia = prev.matchMedia;
+      g.getComputedStyle = prev.getComputedStyle;
+      g.addEventListener = prev.addEventListener;
+      g.requestAnimationFrame = prev.requestAnimationFrame;
+      g.cancelAnimationFrame = prev.cancelAnimationFrame;
+      g.HTMLElement = prev.HTMLElement;
+    }
+  });
+});

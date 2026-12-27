@@ -469,3 +469,356 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
     });
   });
 });
+
+describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", () => {
+  class RichEl {
+    tagName: string;
+    className = "";
+    attrs: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    childNodes: Array<RichEl | string> = [];
+    parentNode: RichEl | null = null;
+    style: { maxHeight?: string; setProperty: (k: string, v: string) => void } = { setProperty() {} };
+    scrollTop = 0;
+    clientHeight = 400;
+    disabled = false;
+    hidden = false;
+    value = "";
+    open = false;
+    replaceCount = 0;
+    listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    classList = {
+      add: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.add(c);
+        this.className = [...set].join(" ");
+      },
+      remove: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.delete(c);
+        this.className = [...set].join(" ");
+      },
+      toggle: (c: string, force?: boolean) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        const on = force ?? !set.has(c);
+        if (on) set.add(c);
+        else set.delete(c);
+        this.className = [...set].join(" ");
+        return on;
+      },
+      contains: (c: string) => this.className.split(" ").includes(c),
+    };
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    get parentElement(): RichEl | null {
+      return this.parentNode;
+    }
+    get children(): RichEl[] {
+      return this.childNodes.filter((c): c is RichEl => c instanceof RichEl);
+    }
+    get lastElementChild(): RichEl | undefined {
+      return this.children.at(-1);
+    }
+    get isConnected(): boolean {
+      let cur: RichEl | null = this;
+      while (cur) {
+        if (cur.tagName === "BODY") return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    setAttribute(k: string, v: string): void {
+      this.attrs[k] = v;
+      if (k === "hidden") this.hidden = true;
+      if (k === "open") this.open = true;
+      if (k.startsWith("data-")) {
+        const prop = k.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+        this.dataset[prop] = v;
+      }
+    }
+    append(...nodes: Array<RichEl | string>): void {
+      for (const n of nodes) {
+        if (n instanceof RichEl) {
+          if (n.tagName === "#FRAGMENT") {
+            for (const sub of [...n.childNodes]) this.append(sub);
+            n.childNodes = [];
+          } else {
+            n.remove();
+            n.parentNode = this;
+            this.childNodes.push(n);
+          }
+        } else {
+          this.childNodes.push(n);
+        }
+      }
+    }
+    appendChild<T extends RichEl | string>(node: T): T {
+      this.append(node);
+      return node;
+    }
+    replaceChildren(...nodes: Array<RichEl | string>): void {
+      this.replaceCount += 1;
+      for (const c of this.childNodes) if (c instanceof RichEl) c.parentNode = null;
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    after(...nodes: Array<RichEl | string>): void {
+      const parent = this.parentNode;
+      if (!parent) return;
+      let idx = parent.childNodes.indexOf(this) + 1;
+      for (const n of nodes) {
+        if (n instanceof RichEl) {
+          n.remove();
+          n.parentNode = parent;
+        }
+        parent.childNodes.splice(idx++, 0, n);
+      }
+    }
+    before(...nodes: Array<RichEl | string>): void {
+      const parent = this.parentNode;
+      if (!parent) return;
+      let idx = parent.childNodes.indexOf(this);
+      for (const n of nodes) {
+        if (n instanceof RichEl) {
+          n.remove();
+          n.parentNode = parent;
+        }
+        parent.childNodes.splice(idx++, 0, n);
+      }
+    }
+    remove(): void {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type: string, fn: (e?: unknown) => void): void {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    getBoundingClientRect(): { top: number; bottom: number } {
+      return { top: 0, bottom: 20 };
+    }
+    focus(): void {}
+    showModal(): void {}
+    close(): void {
+      for (const fn of this.listeners.close ?? []) fn();
+    }
+    contains(node: unknown): boolean {
+      if (node === this) return true;
+      return this.childNodes.some((c) => c instanceof RichEl && c.contains(node));
+    }
+    closest(sel: string): RichEl | null {
+      const cls = sel.startsWith(".") ? sel.slice(1) : "";
+      const tag = cls ? "" : sel.toUpperCase();
+      let cur: RichEl | null = this;
+      while (cur) {
+        if (cls ? cur.classList.contains(cls) : cur.tagName === tag) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(sel: string): RichEl[] {
+      const out: RichEl[] = [];
+      const walk = (node: RichEl): void => {
+        for (const c of node.children) {
+          if (sel === "[data-l]" && c.dataset.l !== undefined) out.push(c);
+          else if (sel === ":scope > ul, :scope > ol" && node === this && (c.tagName === "UL" || c.tagName === "OL")) out.push(c);
+          else if (sel.startsWith(".") && c.classList.contains(sel.slice(1))) out.push(c);
+          else if (c.tagName === sel.toUpperCase()) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): RichEl | null {
+      if (sel === ":scope > .ln") return this.children.find((c) => c.classList.contains("ln")) ?? null;
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    get textContent(): string {
+      return this.childNodes.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+    }
+    set textContent(text: string) {
+      this.childNodes = [text];
+    }
+  }
+
+  const shapeOf = (el: RichEl): string => {
+    const cls = el.className.split(" ").filter((c) => c && c !== "cur" && c !== "on").join(" ");
+    const meta = [cls && `c=${cls}`, el.dataset.l && `l=${el.dataset.l}`, el.dataset.e && `e=${el.dataset.e}`].filter(Boolean).join(",");
+    const inner = el.childNodes.map((c) => (typeof c === "string" ? c : shapeOf(c))).join("");
+    return `<${el.tagName}${meta ? `[${meta}]` : ""}>${inner}</${el.tagName}>`;
+  };
+
+  function setupRichEnv(fetchMock: (url: string) => Promise<Response>) {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      fetch: g.fetch,
+      ResizeObserver: g.ResizeObserver,
+      window: g.window,
+      location: g.location,
+      visualViewport: g.visualViewport,
+      hasVv: "visualViewport" in g,
+    };
+    const body = new RichEl("body");
+    g.document = {
+      documentElement: { lang: "ko" },
+      visibilityState: "visible",
+      activeElement: null,
+      body,
+      createElement: (tag: string) => new RichEl(tag),
+      createElementNS: (_ns: string, tag: string) => new RichEl(tag),
+      createDocumentFragment: () => new RichEl("#fragment"),
+      createTextNode: (text: string) => text,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    g.window = { getSelection: () => null, addEventListener: () => {} };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.visualViewport = undefined;
+    g.ResizeObserver = class {
+      observe(): void {}
+      disconnect(): void {}
+    };
+    g.fetch = (input: unknown) => fetchMock(String(input));
+    return {
+      body,
+      restore() {
+        g.document = prev.document;
+        g.fetch = prev.fetch;
+        g.ResizeObserver = prev.ResizeObserver;
+        g.window = prev.window;
+        g.location = prev.location;
+        if (prev.hasVv) g.visualViewport = prev.visualViewport;
+        else delete g.visualViewport;
+      },
+    };
+  }
+
+  const makeAgent = (over: Record<string, unknown>) =>
+    ({
+      id: "agent-inc",
+      paneId: "p-inc",
+      title: "스트리밍",
+      vendor: "claude",
+      status: "working",
+      cwd: "/tmp",
+      lastReply: "",
+      ...over,
+    }) as unknown as import("../shared/types.ts").AgentView;
+
+  test("working 스트리밍 증분 갱신 시 앞선 최상위 DOM 노드를 유지하고, unitEls·줄 범위·댓글·커서·스크롤이 전체 렌더와 100% 동치다", async () => {
+    const env = setupRichEnv(async () => new Response(JSON.stringify({ files: [] }), { status: 200, headers: { "content-type": "application/json" } }));
+    try {
+      const { clearReplyCachesForTest } = await import("./filepreview.ts");
+      const { prose } = await import("./dom.ts");
+      const { PlanReader } = await import("./plan.ts");
+      clearReplyCachesForTest();
+
+      const reader = new PlanReader();
+      reader.canApprove = () => true;
+      reader.onArtifactSend = async () => {};
+
+      const step1 = ["# 제목", "", "완료된 첫 문단", "", "```ts", "const a = 1;", "```", "", "작성 중인 꼬리"].join("\n");
+      const step2 = `${step1} 계속 입력`;
+      const step3 = `${step2}\n\n새 마지막 문단`;
+
+      reader.open(makeAgent({ status: "working", lastReply: step1 }), "reply");
+      const internal = reader as unknown as {
+        body: RichEl;
+        unitEls: RichEl[];
+        unitRanges: Array<{ from: number; to: number }>;
+        cur: number | undefined;
+        replyRenderedAt: number;
+        draft: () => { notes: Array<{ from: number; to: number; body: string }> };
+        decorate: (typing?: boolean, preservedEdit?: HTMLElement) => void;
+        paintCursor: () => void;
+      };
+      const bodyEl = internal.body;
+      const keptHeading = bodyEl.children[0]!;
+      const keptPara = bodyEl.children[1]!;
+      const keptCode = bodyEl.children[2]!;
+      const replaceBefore = bodyEl.replaceCount;
+      bodyEl.scrollTop = 123;
+      internal.cur = 3;
+      internal.paintCursor();
+
+      // 댓글이 없는 상태에서는 decorate() 를 호출하지 않고 앞선 3개 노드를 그대로 유지한다.
+      let decorateCalls = 0;
+      const origDecorate = internal.decorate.bind(reader);
+      internal.decorate = ((...args: [boolean?, HTMLElement?]) => {
+        decorateCalls += 1;
+        return origDecorate(...args);
+      }) as typeof internal.decorate;
+
+      internal.replyRenderedAt = -1000;
+      reader.sync([makeAgent({ status: "working", lastReply: step2 })]);
+      expect(bodyEl.replaceCount).toBe(replaceBefore);
+      expect(decorateCalls).toBe(0);
+      expect(bodyEl.children[0]).toBe(keptHeading);
+      expect(bodyEl.children[1]).toBe(keptPara);
+      expect(bodyEl.children[2]).toBe(keptCode);
+      expect(bodyEl.scrollTop).toBe(123);
+      expect(keptPara.classList.contains("cur")).toBe(true);
+
+      // 줄 댓글을 3번 줄에 추가한 뒤 다음 청크가 와도 앞선 노드 유지 + 댓글·강조가 보존된다.
+      internal.draft().notes.push({ from: 3, to: 3, body: "좋은 설명" });
+      origDecorate(false);
+      decorateCalls = 0;
+
+      internal.replyRenderedAt = -1000;
+      reader.sync([makeAgent({ status: "working", lastReply: step3 })]);
+      expect(bodyEl.replaceCount).toBe(replaceBefore);
+      expect(decorateCalls).toBe(1);
+      expect(bodyEl.children[0]).toBe(keptHeading);
+      expect(bodyEl.children[1]).toBe(keptPara);
+      expect(keptPara.classList.contains("on")).toBe(true);
+      expect(bodyEl.children[2]!.classList.contains("plan-cmt")).toBe(true);
+      expect(bodyEl.children[2]!.textContent).toContain("좋은 설명");
+      expect(bodyEl.scrollTop).toBe(123);
+
+      // unitEls·unitRanges·블록 구조가 전체 prose(step3, 0) 와 100% 동치인지 확인한다.
+      const fullBox = new RichEl("div");
+      fullBox.replaceChildren(prose(step3, 0) as unknown as RichEl);
+      const fullUnits = fullBox.querySelectorAll("[data-l]");
+      expect(internal.unitRanges).toEqual(fullUnits.map((el) => ({ from: Number(el.dataset.l), to: Number(el.dataset.e) })));
+      expect(internal.unitEls.map((el) => [el.tagName, el.dataset.l, el.dataset.e, el.textContent])).toEqual(
+        fullUnits.map((el) => [el.tagName, el.dataset.l, el.dataset.e, el.textContent]),
+      );
+
+      // prefix 불일치(앞부분 변경) 시 전체 렌더로 깔끔히 폴백한다.
+      const replaceBeforeFallback = bodyEl.replaceCount;
+      internal.replyRenderedAt = -1000;
+      const altText = "# 완전히 다른 응답\n\n새 본문 `src/main.ts`";
+      reader.sync([makeAgent({ status: "working", lastReply: altText })]);
+      expect(bodyEl.replaceCount).toBe(replaceBeforeFallback + 1);
+      expect(bodyEl.children[0]).not.toBe(keptHeading);
+      const fullAfter = new RichEl("div");
+      fullAfter.replaceChildren(prose(altText, 0) as unknown as RichEl);
+      expect(bodyEl.children.filter((c) => !c.classList.contains("plan-cmt")).map(shapeOf)).toEqual(fullAfter.children.map(shapeOf));
+
+      // working 종료 시에도 파일 링크가 검증되면 전체 렌더 경로로 폴백해 링크를 반영한다.
+      const envFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({ files: [{ path: "src/main.ts", name: "main.ts", rel: "src/main.ts", ext: "ts", kind: "text", size: 10, mtime: 1 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch;
+      try {
+        const replaceBeforeDone = bodyEl.replaceCount;
+        reader.sync([makeAgent({ status: "done", lastReply: altText })]);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(bodyEl.replaceCount).toBe(replaceBeforeDone + 1);
+        expect(bodyEl.querySelector(".file-ref")?.textContent).toBe("src/main.ts");
+      } finally {
+        globalThis.fetch = envFetch;
+      }
+
+      reader.close();
+    } finally {
+      env.restore();
+    }
+  });
+});

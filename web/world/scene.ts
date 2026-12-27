@@ -186,6 +186,13 @@ export class WorldScene {
   private raf = 0;
   /** 다른 화면(터미널 전체 화면)에 덮여 보이지 않는다 — 그리지 않는다. */
   private covered = false;
+  /** 덮여 있는 동안 들어온 최신 스냅샷 — 걷힐 때 1회만 장면에 반영한다. */
+  private pendingSnapshot: WorldSnapshot | null = null;
+  /** 덮여 있는 동안 선택(fly=true)이 들어와 복귀 시 카메라 이동을 맞춰야 하는지. */
+  private pendingSelectFly = false;
+  /** 현재 로스터 필터 함수와 덮인 동안 필터가 바뀌어 복귀 시 재적용이 필요한지. */
+  private filterPass: ((view: AgentView) => boolean) | null = null;
+  private filterDirty = false;
   /** 큰 모달 대화상자(플랜·리뷰·빌더 등)가 열려 있다 — 장면은 곁눈질(초당 3장)으로 낮춘다. */
   private dialogOpen = false;
   /** 덮여 있어 다음 프레임을 걸지 않고 멈춰 있다. */
@@ -339,6 +346,7 @@ export class WorldScene {
     // 그림자 지도는 다음 프레임에 새로 잡아 그린다. 돌아온 첫 화면에 빈 캔버스가 비치지 않게 여기서 바로 한 장 그린다.
     this.shadowAt = 0;
     if (!this.covered) {
+      this.flushPending();
       this.parked = false;
       this.clock.getDelta();
       this.frame();
@@ -418,6 +426,12 @@ export class WorldScene {
 
   /** 스냅샷을 장면에 반영한다: 배치가 바뀌었으면 무대를 다시 짓고, 배우를 만들고 치우고 갱신한다. */
   sync(snapshot: WorldSnapshot): void {
+    // 장면이 덮여 있고 초기 무대가 이미 지어졌다면, 매초 3D/이름표 DOM 을 갱신하지 않고 최신 스냅샷만 보관한다.
+    if (this.covered && this.layoutKey !== null) {
+      this.pendingSnapshot = snapshot;
+      return;
+    }
+    this.pendingSnapshot = null;
     // 집터의 구성(어느 스페이스가 어느 저장소의 본채·별채인지)이 바뀔 때만 무대를 다시 짓는다.
     const lots = groupLots(snapshot.workspaces);
     const key = lotsKey(lots);
@@ -491,6 +505,15 @@ export class WorldScene {
       }
     }
     this.place(snapshot.agents);
+    if (this.filterPass) {
+      for (const actor of this.actors.values()) {
+        const muted = !this.filterPass(actor.view);
+        if (muted !== actor.muted) {
+          actor.muted = muted;
+          labelsChanged = true;
+        }
+      }
+    }
     if (labelsChanged) this.labelsDirty = 3;
     const blocked = snapshot.agents.filter((a) => a.status === "blocked").length;
     const done = snapshot.agents.filter((a) => a.status === "done").length;
@@ -625,7 +648,11 @@ export class WorldScene {
       this.home = null;
     }
     for (const [actorId, actor] of this.actors) actor.selected = actorId === id;
-    const actor = id ? this.actors.get(id) : undefined;
+    if (this.covered && this.layoutKey !== null) {
+      this.pendingSelectFly = Boolean(id && fly);
+      return;
+    }
+    this.pendingSelectFly = false;
     if (id && fly) this.restage();
   }
 
@@ -756,6 +783,18 @@ export class WorldScene {
 
   /** 로스터 필터: 통과하지 못한 배우를 흐리게 한다. null 이면 모두 또렷하게. */
   setFilter(pass: ((view: AgentView) => boolean) | null): void {
+    this.filterPass = pass;
+    if (this.covered && this.layoutKey !== null) {
+      this.filterDirty = true;
+      return;
+    }
+    this.filterDirty = false;
+    this.applyFilterToActors(true);
+  }
+
+  /** 저장된 로스터 필터를 현재 배우들에게 반영한다. */
+  private applyFilterToActors(easeOnChange: boolean): void {
+    const pass = this.filterPass;
     let changed = false;
     for (const actor of this.actors.values()) {
       const muted = pass ? !pass(actor.view) : false;
@@ -765,7 +804,27 @@ export class WorldScene {
     // 걸러진 이름표는 자리 차례에서 밀린다 — 아무도 걷지 않는 화면에서도 바로 다시 놓는다.
     this.labelsDirty = 3;
     // 검색어를 치는 동안 걸러지는 캐릭터가 그대로면 장면에는 바뀌는 것이 없다.
-    if (changed) this.ease();
+    if (changed && easeOnChange) this.ease();
+  }
+
+  /** 덮여 있던 동안 미뤄 둔 스냅샷·필터·선택 카메라 이동을 한 번에 맞춘다. */
+  private flushPending(): void {
+    const snapshot = this.pendingSnapshot;
+    this.pendingSnapshot = null;
+    if (snapshot) this.sync(snapshot);
+    if (this.filterDirty) {
+      this.filterDirty = false;
+      this.applyFilterToActors(false);
+    }
+    if (this.pendingSelectFly) {
+      this.pendingSelectFly = false;
+      if (this.selectedId) {
+        this.lastInputAt = performance.now();
+        this.restage();
+      }
+    } else if (this.flight) {
+      this.flight.at = performance.now();
+    }
   }
 
   setExternalHover(id: string | null): void {
@@ -827,6 +886,7 @@ export class WorldScene {
   /** 처음 화면으로 돌아간다: 마을 전체가 보이는 자리·배율·각도. */
   overview(animate = true): void {
     this.home = null;
+    this.pendingSelectFly = false;
     // 세로로 긴 화면(휴대폰)은 가로 시야가 좁아 같은 거리에서는 섬의 양옆이 잘린다. 좁은 만큼 물러서되,
     // 캐릭터가 점이 되지 않을 만큼만.
     const narrow = Math.min(Math.max(1, 1.6 / this.freeAspect()), 1.9);
@@ -920,6 +980,7 @@ export class WorldScene {
       this.pauseLoop();
       return;
     }
+    if (!this.released) this.flushPending();
     if (!this.parked || this.released) return;
     this.parked = false;
     this.clock.getDelta(); // 덮여 있던 동안은 흐르지 않은 것으로 친다 — 걷히는 순간 캐릭터가 건너뛰지 않게.

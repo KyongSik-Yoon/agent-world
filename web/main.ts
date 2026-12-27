@@ -1023,7 +1023,9 @@ function setRoster(open: boolean, still = false): void {
   document.body.classList.remove("roster-leaving");
   document.body.dataset.roster = open ? "open" : "closed";
   if (chipsEl.hasAttribute("aria-expanded")) chipsEl.setAttribute("aria-expanded", String(open));
-  setRosterVisible(!phoneLayout.matches || open);
+  const visible = !phoneLayout.matches || open;
+  setRosterVisible(visible);
+  hud.setRosterVisible(visible);
   syncBack();
 }
 const toggleRoster = (): void => setRoster(document.body.dataset.roster !== "open");
@@ -1095,14 +1097,17 @@ function syncChipsRole(): void {
     chipsEl.setAttribute("role", "button");
     chipsEl.tabIndex = 0;
     chipsEl.setAttribute("aria-label", t("에이전트 목록"));
-    chipsEl.setAttribute("aria-expanded", String(document.body.dataset.roster === "open"));
-    setRosterVisible(document.body.dataset.roster === "open");
+    const open = document.body.dataset.roster === "open";
+    chipsEl.setAttribute("aria-expanded", String(open));
+    setRosterVisible(open);
+    hud.setRosterVisible(open);
   } else {
     chipsEl.setAttribute("role", "group");
     chipsEl.removeAttribute("tabindex");
     chipsEl.setAttribute("aria-label", t("상태별 에이전트 수"));
     chipsEl.removeAttribute("aria-expanded");
     setRosterVisible(true);
+    hud.setRosterVisible(true);
   }
 }
 phoneLayout.addEventListener("change", syncChipsRole);

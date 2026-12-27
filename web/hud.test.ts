@@ -613,3 +613,104 @@ describe("Hud 휴대폰에서 큰 창에 덮인 동안", () => {
       expect(rowStatus()).toBe("working");
     }));
 });
+
+describe("Hud 모바일 접힌 목록(setRosterVisible) 갱신 보류 및 복귀 동기화", () => {
+  test("rosterVisible=false 인 동안 칩·알림수·제목·필터 표시는 갱신하되 숨겨진 목록·프로젝트 바·경과 시간은 건너뛰고, 열릴 때 1회 동기화한다", () =>
+    withHudDom(async (byId, page) => {
+      const realNow = Date.now;
+      let now = 60_000;
+      Date.now = () => now;
+      try {
+        const { Hud } = await import("./hud.ts");
+        const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+        const projects: ProjectSummary[] = [
+          {
+            id: "p1",
+            name: "마을1",
+            repos: [],
+            members: [{ paneId: "a1", joinedAt: 1 }],
+            autoReport: true,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ];
+        const snap1 = snapOf([makeHudAgent("a1", "idle")], { projects, session: "main" });
+        hud.update(snap1);
+
+        const list = byId.get("roster-list")!;
+        const bar = byId.get("project-bar")!;
+        const chips = byId.get("chips")!;
+        const nextCount = byId.get("next-count")!;
+        const nextBtn = byId.get("btn-next")!;
+        const findRow = (id: string): HudMiniNode | undefined =>
+          list.children.find((n) => n.classList.contains("row") && n.textContent.includes(id));
+
+        expect(findRow("a1")?.dataset.status).toBe("idle");
+        expect(bar.children.length).toBe(2); // 전체 + 마을1
+        const barBtnBefore = bar.children[1];
+
+        // 1) 모바일에서 목록 서랍을 접는다(rosterVisible = false).
+        hud.setRosterVisible(false);
+
+        // 2) 스냅샷이 갱신(a1=done, a2=blocked 추가, 마을2 추가)되고 프로젝트 필터도 켠다.
+        const projects2: ProjectSummary[] = [
+          ...projects,
+          { id: "p2", name: "마을2", repos: [], members: [{ paneId: "a2", joinedAt: 2 }], autoReport: true, createdAt: 2, updatedAt: 2 },
+        ];
+        const snap2 = snapOf(
+          [makeHudAgent("a1", "done"), makeHudAgent("a2", "blocked")],
+          { projects: projects2, session: "main" },
+        );
+        hud.update(snap2);
+        hud.setProjectFilter("p1");
+
+        // 바깥에 드러나는 칩 수·다음 확인·제목·필터 속성은 즉시 최신값이어야 한다.
+        expect(nextCount.textContent).toBe("2");
+        expect(nextBtn.dataset.hot).toBe("true");
+        expect(document.title).toBe("(2) Agent World — main");
+        expect(page.hasAttribute("data-filtered")).toBe(true);
+        expect(chips.getAttribute("aria-description")).toBeTruthy();
+
+        // 숨겨진 #roster 내부(#roster-list, #project-bar)는 건드리지 않아 직전 상태가 그대로 남아야 한다.
+        expect(findRow("a1")?.dataset.status).toBe("idle");
+        expect(findRow("a2")).toBeUndefined();
+        expect(bar.children.length).toBe(2);
+        expect(bar.children[1]).toBe(barBtnBefore);
+
+        // 3) 15초 경과 타이머(refreshAges)가 돌아도 숨겨진 목록 행의 경과 시간은 갱신하지 않는다.
+        const ageEl = findRow("a1")!.children.find((c) => c.classList.contains("age"))!;
+        const ageBefore = ageEl.textContent;
+        now += 5 * 60_000;
+        jest.advanceTimersByTime(15_000);
+        expect(ageEl.textContent).toBe(ageBefore);
+
+        // 4) 서랍이 열리면(setRosterVisible(true)) 보류된 프로젝트 바·목록·경과 시간이 즉시 1회 동기화된다.
+        hud.setRosterVisible(true);
+        expect(bar.children.length).toBe(3); // 전체 + 마을1 + 마을2
+        expect(findRow("a1")?.dataset.status).toBe("done");
+        expect(findRow("a2")).toBeUndefined(); // p1 필터가 켜져 있으므로 a1 만 표시
+        expect(byId.get("filter-bar")!.hidden).toBe(false);
+        expect(byId.get("filter-bar")!.textContent).toContain("1/2명 보는 중");
+        expect(ageEl.textContent).not.toBe(ageBefore);
+      } finally {
+        Date.now = realNow;
+      }
+    }));
+
+  test("rosterVisible=false 로 rosterDirty 가 켜진 상태에서 rosterStep() 을 호출하면 먼저 목록을 동기화해 최신 순서를 반환한다", () =>
+    withHudDom(async () => {
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      hud.update(snapOf([makeHudAgent("a1", "idle")]));
+      expect(hud.rosterOrder).toEqual(["a1"]);
+
+      hud.setRosterVisible(false);
+      hud.update(snapOf([makeHudAgent("a1", "idle"), makeHudAgent("a2", "blocked")]));
+      // 아직 보류 중이라 rosterOrder 는 묵은 상태
+      expect(hud.rosterOrder).toEqual(["a1"]);
+
+      // rosterStep(1) 호출 시 즉시 renderRoster() 를 반영해 blocked 우선순위인 a2 를 먼저 돌려준다.
+      expect(hud.rosterStep(1)).toBe("a2");
+      expect(hud.rosterOrder).toEqual(["a2", "a1"]);
+    }));
+});

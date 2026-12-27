@@ -14,6 +14,7 @@ import {
   type ActivityPageItem,
   type ToolCategory,
 } from "../shared/activity.ts";
+import { FENCE, fenceEnd } from "../shared/code-box.ts";
 import { isLargeText } from "../shared/paste.ts";
 import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
@@ -222,11 +223,70 @@ interface LogCache {
 /** 응답 파일이 없는 경우 매 틱 새 배열을 만들지 않도록 공유하는 빈 목록. */
 const NO_REPLY_FILES: ReplyFiles = { files: [] };
 
+/** 접힌 스트리밍 응답(.prose.clamp) 렌더링 상한: 상단 32줄 또는 2,400자 중 먼저 도달하는 지점까지만 파싱한다. */
+const STREAM_CLAMP_MAX_LINES = 32;
+const STREAM_CLAMP_MAX_CHARS = 2_400;
+
+/**
+ * 접힌 스트리밍 응답(.prose.clamp)에 표시할 상단 마크다운 조각을 만든다.
+ * 상단 32줄 또는 2,400자(둘 중 먼저 도달)에서 안전하게 자르고, 열린 코드 펜스(```` ``` ```` / `~~~`)가 있으면 닫아 깨짐을 막는다.
+ */
+export function clampStreamingMarkdown(text: string): string {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const limit = Math.min(normalized.length, STREAM_CLAMP_MAX_CHARS);
+  let lineCount = 0;
+  let cut = -1;
+  for (let i = 0; i < limit; i += 1) {
+    if (normalized.charCodeAt(i) === 10) {
+      lineCount += 1;
+      if (lineCount >= STREAM_CLAMP_MAX_LINES) {
+        cut = i;
+        break;
+      }
+    }
+  }
+  if (cut === -1) {
+    if (normalized.length <= STREAM_CLAMP_MAX_CHARS) return text;
+    cut = STREAM_CLAMP_MAX_CHARS;
+    const code = normalized.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  const slice = normalized.slice(0, cut);
+  let openFence: { mark: string; end: RegExp } | undefined;
+  const sliceLines = slice.split("\n");
+  for (let i = 0; i < sliceLines.length; i += 1) {
+    const line = sliceLines[i]!;
+    if (openFence) {
+      if (openFence.end.test(line)) openFence = undefined;
+    } else {
+      const mark = FENCE.exec(line)?.[2];
+      if (mark) openFence = { mark, end: fenceEnd(mark) };
+    }
+  }
+  return openFence ? `${slice}\n${openFence.mark}` : slice;
+}
+
+/** 줄바꿈(`\n`)이 `minNewlines` 개 이상 있는지 문자열 분할 없이 판별한다. */
+function hasAtLeastNewlines(text: string, minNewlines: number): boolean {
+  let count = 0;
+  for (let pos = -1; (pos = text.indexOf("\n", pos + 1)) !== -1; ) {
+    count += 1;
+    if (count >= minNewlines) return true;
+  }
+  return false;
+}
+
 interface TextSectionCache {
   agentId: string;
   title: string;
   open: boolean;
+  /** 최신 전체 표시 텍스트 — 클램프 스트리밍 재사용 시에도 복사 버튼이 항상 최신 원문을 읽도록 갱신한다. */
   displayText: string;
+  /** 실제 DOM(`prose()`)에 그린 텍스트 — 클램프 스트리밍 중에는 상단 절단본, 그 외에는 `displayText`. */
+  renderText: string;
+  rawText: string;
+  truncated: boolean;
+  fullLoaded: boolean;
   verified: ReplyFiles | undefined;
   verifiedSig: string;
   /** 글 속 MR·PR 을 견준 저장소(주소). */
@@ -2298,11 +2358,14 @@ export class DetailPanel {
     const still = (): boolean => agent !== undefined && this.selectedId === agentId && this.latestAgent(agent).lastReply === text;
     if (truncated && fullReply === undefined && (isOpen || agent.status !== "working")) void awaitFullReply(this, agentId, text, still, () => this.rerender());
     const displayText = fullReply ?? text;
+    const long = displayText.length > 420 || hasAtLeastNewlines(displayText, 8);
+    const clampStreaming = isReply && agent.status === "working" && long && !isOpen;
+    const renderText = clampStreaming ? clampStreamingMarkdown(displayText) : displayText;
     const replyReady = !truncated || fullReply !== undefined;
     let verified: ReplyFiles | undefined = isReply ? getCachedReplyFiles(agentId, displayText) : undefined;
     let noFiles = false;
     let hasCandidates: boolean | undefined;
-    if (isReply && verified === undefined && replyReady) {
+    if (isReply && verified === undefined && replyReady && !clampStreaming) {
       const sameReply = made !== undefined && made.agentId === agentId && made.displayText === displayText;
       if (sameReply && (made.noFiles || made.hasCandidates === false)) {
         verified = NO_REPLY_FILES;
@@ -2325,19 +2388,34 @@ export class DetailPanel {
       }
     }
     const repo = isReply && agent.repo ? `${agent.repo.host}/${agent.repo.path}` : "";
-    // 스냅샷이 올 때마다 다시 그리지만 글은 거의 그대로다. 같은 글이면 큰 문자열 결합·분할 없이 섹션을 그대로
-    // 재사용한다 — setBody 가 그 노드를 떼지 않고 두므로, 옆으로 민 표·코드 블록의 스크롤과 밀던 손가락이 그대로 남는다.
-    const sameBase = made !== undefined && made.agentId === agentId && made.title === title && made.open === isOpen && made.displayText === displayText && made.repo === repo;
-    if (sameBase && made.verified === verified) return made.el;
+    // 스냅샷이 올 때마다 다시 그리지만 글(또는 접힌 스트리밍 상단)은 거의 그대로다. 같은 내용이면 큰 문자열 결합·분할 없이
+    // 섹션을 그대로 재사용하되, 복사 버튼이 최신 원문을 읽을 수 있게 displayText 등 메타데이터는 항상 최신으로 맞춘다.
+    const sameBase =
+      made !== undefined &&
+      made.agentId === agentId &&
+      made.title === title &&
+      made.open === isOpen &&
+      made.renderText === renderText &&
+      made.repo === repo;
+    if (sameBase && made.verified === verified) {
+      made.displayText = displayText;
+      made.rawText = text;
+      made.truncated = truncated;
+      made.fullLoaded = fullReply !== undefined;
+      return made.el;
+    }
     const verifiedSig = isReply ? (verified === undefined ? "pending" : JSON.stringify([verified.mr, verified.added, verified.files.map((f) => [f.path, f.diff, f.gone])])) : "";
     if (sameBase && made.verifiedSig === verifiedSig) {
+      made.displayText = displayText;
+      made.rawText = text;
+      made.truncated = truncated;
+      made.fullLoaded = fullReply !== undefined;
       made.verified = verified;
       made.noFiles = noFiles;
       if (hasCandidates !== undefined) made.hasCandidates = hasCandidates;
       return made.el;
     }
-    const long = displayText.length > 420 || displayText.split("\n").length > 8;
-    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(displayText, undefined, isReply ? { ...replyLinks(verified), repo: agent.repo } : undefined));
+    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(renderText, undefined, isReply ? { ...replyLinks(verified), repo: agent.repo } : undefined));
     if (isReply) box.dataset.fileAgent = agentId;
     const head = h("h3", {}, title);
     if (isReply) {
@@ -2363,11 +2441,16 @@ export class DetailPanel {
       this.button(
         t("복사"),
         () => {
-          if (truncated && fullReply === undefined) {
-            void ensureFullReply(agentId, text).then((loaded) => this.copy(loaded ?? text, title));
+          const cur = this.sectionOf[key];
+          const curRaw = cur?.rawText ?? text;
+          const curDisplay = cur?.displayText ?? displayText;
+          const curTruncated = cur?.truncated ?? truncated;
+          const curFullLoaded = cur?.fullLoaded ?? fullReply !== undefined;
+          if (curTruncated && !curFullLoaded) {
+            void ensureFullReply(agentId, curRaw).then((loaded) => this.copy(loaded ?? curRaw, title));
             return;
           }
-          this.copy(displayText, title);
+          this.copy(curDisplay, title);
         },
         { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") },
       ),
@@ -2381,7 +2464,22 @@ export class DetailPanel {
       );
     }
     const el = h("section", {}, head, box);
-    this.sectionOf[key] = { agentId, title, open: isOpen, displayText, verified, verifiedSig, repo, noFiles, hasCandidates, el };
+    this.sectionOf[key] = {
+      agentId,
+      title,
+      open: isOpen,
+      displayText,
+      renderText,
+      rawText: text,
+      truncated,
+      fullLoaded: fullReply !== undefined,
+      verified,
+      verifiedSig,
+      repo,
+      noFiles,
+      hasCandidates,
+      el,
+    };
     return el;
   }
 

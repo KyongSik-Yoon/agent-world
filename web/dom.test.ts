@@ -400,10 +400,10 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
     const prevRO = g.ResizeObserver;
     const prevRaf = g.requestAnimationFrame;
     const prevGcs = g.getComputedStyle;
-    let onResize: ((entries: Array<{ contentRect: { width: number } }>) => void) | undefined;
+    let onResize: ((entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) | undefined;
     let rafCount = 0;
     g.ResizeObserver = class {
-      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+      constructor(cb: (entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) {
         onResize = cb;
       }
       observe() {}
@@ -418,8 +418,8 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
       const { fitCompose, growCompose } = await import("./dom.ts");
       const fx = makeComposeFixture();
       growCompose(fx.input);
-      // 초기 폭 300px 기록
-      onResize!([{ contentRect: { width: 300 } }]);
+      // 초기 폭 300px 기록(target 명시 및 생략 호환 모두 검증)
+      onResize!([{ target: fx.input, contentRect: { width: 300 } }]);
 
       // 줄바꿈은 적지만 좁은 폭에서 상한 높이(220px)에 도달한 상태
       fx.input.value = "가".repeat(200);
@@ -429,12 +429,12 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
 
       // 폭이 300 -> 240 으로 줄어들면 maxed 스킵(rAF 예약 없음)
       rafCount = 0;
-      onResize!([{ contentRect: { width: 240 } }]);
+      onResize!([{ target: fx.input, contentRect: { width: 240 } }]);
       expect(rafCount).toBe(0);
 
       // 폭이 240 -> 500 으로 넓어지면 줄바꿈이 줄어들 수 있으므로 재측정한다.
       fx.setHeights(100, 100, 102);
-      onResize!([{ contentRect: { width: 500 } }]);
+      onResize!([{ target: fx.input, contentRect: { width: 500 } }]);
       expect(rafCount).toBe(1);
       expect(fx.style.height).toBe("102px");
 
@@ -442,12 +442,197 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
       fx.input.value = Array.from({ length: 14 }, (_, i) => `줄 ${i}`).join("\n");
       fitCompose(fx.input);
       rafCount = 0;
-      onResize!([{ contentRect: { width: 700 } }]);
+      onResize!([{ target: fx.input, contentRect: { width: 700 } }]);
       expect(rafCount).toBe(0);
     } finally {
       g.ResizeObserver = prevRO;
       g.requestAnimationFrame = prevRaf;
       g.getComputedStyle = prevGcs;
+    }
+  });
+
+  test("growCompose 는 여러 textarea 에 대해 단일 공유 ResizeObserver 만 생성하고 각각 독립 동작하며, 목 교체 시 재초기화한다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevRO = g.ResizeObserver;
+    const prevRaf = g.requestAnimationFrame;
+    const prevGcs = g.getComputedStyle;
+    let ctorCalls = 0;
+    const observed: unknown[] = [];
+    let onResize: ((entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) | undefined;
+    let rafCount = 0;
+
+    g.ResizeObserver = class {
+      constructor(cb: (entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) {
+        ctorCalls += 1;
+        onResize = cb;
+      }
+      observe(target: unknown) {
+        observed.push(target);
+      }
+    };
+    g.requestAnimationFrame = (cb: () => void) => {
+      rafCount += 1;
+      cb();
+      return rafCount;
+    };
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
+
+    try {
+      const { growCompose } = await import("./dom.ts");
+      const fxA = makeComposeFixture();
+      const fxB = makeComposeFixture();
+      fxA.input.value = "첫 줄\n둘째 줄";
+      fxB.input.value = "다른 글\n둘째 줄";
+      fxA.setHeights(80, 80, 82);
+      fxB.setHeights(60, 60, 62);
+
+      growCompose(fxA.input);
+      growCompose(fxB.input);
+      // 여러 textarea 여도 ResizeObserver 는 1번만 생성된다.
+      expect(ctorCalls).toBe(1);
+      expect(observed).toEqual([fxA.input, fxB.input]);
+
+      // fxA 만 폭이 바뀌면 fxA 만 갱신되고 fxB 는 건드리지 않는다.
+      rafCount = 0;
+      onResize!([{ target: fxA.input, contentRect: { width: 320 } }]);
+      expect(rafCount).toBe(1);
+      expect(fxA.style.height).toBe("82px");
+      expect(fxB.style.height).toBe("");
+
+      // 같은 폭이 다시 오면 스킵하고, 한 콜백에 여러 entry 가 와도 각 textarea 를 독립 처리한다.
+      rafCount = 0;
+      fxA.setHeights(100, 100, 102);
+      onResize!([
+        { target: fxA.input, contentRect: { width: 320 } },
+        { target: fxB.input, contentRect: { width: 400 } },
+      ]);
+      expect(rafCount).toBe(1);
+      expect(fxA.style.height).toBe("82px");
+      expect(fxB.style.height).toBe("62px");
+
+      // globalThis.ResizeObserver 를 새 목 클래스로 교체하면 새 공유 옵저버를 생성해 테스트 격리를 보장한다.
+      let ctorCalls2 = 0;
+      let onResize2: ((entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) | undefined;
+      g.ResizeObserver = class {
+        constructor(cb: (entries: Array<{ target?: unknown; contentRect: { width: number } }>) => void) {
+          ctorCalls2 += 1;
+          onResize2 = cb;
+        }
+        observe() {}
+      };
+      const fxC = makeComposeFixture();
+      fxC.input.value = "단일 폴백\n둘째 줄";
+      fxC.setHeights(70, 70, 72);
+      growCompose(fxC.input);
+      expect(ctorCalls2).toBe(1);
+      // 단일 등록 시 target 이 없는 구 목 엔트리도 호환된다.
+      rafCount = 0;
+      onResize2!([{ contentRect: { width: 280 } }]);
+      expect(rafCount).toBe(1);
+      expect(fxC.style.height).toBe("72px");
+    } finally {
+      g.ResizeObserver = prevRO;
+      g.requestAnimationFrame = prevRaf;
+      g.getComputedStyle = prevGcs;
+    }
+  });
+});
+
+describe("prose 최상위 블록 스캔 및 증분 분할 동치성", () => {
+  const serialize = (el: FakeEl): string => {
+    const attrs = [el.className && `c=${el.className}`, el.dataset.l && `l=${el.dataset.l}`, el.dataset.e && `e=${el.dataset.e}`].filter(Boolean).join(",");
+    const inner = el.children.map((c) => (typeof c === "string" ? c : serialize(c))).join("");
+    return `<${el.tagName}${attrs ? `[${attrs}]` : ""}>${inner}</${el.tagName}>`;
+  };
+
+  test("scanProseBlocks 는 복합 마크다운에서 prose 최상위 자식 개수와 정확히 일치한다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { prose, scanProseBlocks } = await import("./dom.ts");
+      const md = [
+        "# 제목",
+        "",
+        "첫 번째 문단",
+        "이어진 줄",
+        "",
+        "---",
+        "",
+        "- 항목 1",
+        "  연속 줄",
+        "  - 하위 항목",
+        "- [x] 완료 항목",
+        "",
+        "| 이름 | 값 |",
+        "| --- | ---: |",
+        "| a | 1 |",
+        "",
+        "> 인용 첫 줄",
+        "> 인용 둘째 줄",
+        "",
+        "```ts",
+        "// src/a.ts",
+        "10 const x = 1;",
+        "```",
+        "",
+        "<details><summary>접힘</summary>",
+        "",
+        "속 문단",
+        "</details> 같은 줄 뒤글",
+        "",
+        "마지막 문단",
+      ].join("\n");
+      const frag = prose(md, 0) as unknown as FakeEl;
+      const blocks = scanProseBlocks(md);
+      expect(blocks.length).toBe(frag.children.length);
+      expect(blocks.map((b) => b.kind)).toEqual(["heading", "para", "hr", "list", "table", "quote", "code", "details", "para", "para"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("findStableProseSplit 은 안전한 빈 줄 경계에서만 분할하고, 분할+꼬리 prose 결과가 전체 prose 와 100% 동치다", async () => {
+    const restore = installFakeDom();
+    try {
+      const { findStableProseSplit, prose } = await import("./dom.ts");
+
+      // 미확정 개행("A\n" -> "A\nB"), 열린 코드펜스, 열린 details, prefix 불일치에서는 분할하지 않는다.
+      expect(findStableProseSplit("A\n", "A\nB")).toBeUndefined();
+      expect(findStableProseSplit("앞\n\n```ts\nconst x = 1;", "앞\n\n```ts\nconst x = 1;\nconst y = 2;")).not.toBeUndefined();
+      expect(findStableProseSplit("```ts\nconst x = 1;", "```ts\nconst x = 1;\nconst y = 2;")).toBeUndefined();
+      expect(findStableProseSplit("<details><summary>가</summary>\n속", "<details><summary>가</summary>\n속\n더")).toBeUndefined();
+      expect(findStableProseSplit("A\n\nB", "X\n\nB 추가")).toBeUndefined();
+
+      // 꼬리가 리스트/표/인용/setext/들여쓰기로 시작하면 그 앞의 안전한 경계로 물러난다.
+      const prevWithList = ["첫 문단", "", "둘째 문단", "", "- 항목 1"].join("\n");
+      const nextWithList = `${prevWithList}\n- 항목 2`;
+      const splitList = findStableProseSplit(prevWithList, nextWithList)!;
+      expect(splitList.keepBlocks).toBe(1);
+      expect(splitList.tailStartLine).toBe(3);
+
+      // 복합 문서 스트리밍 증분 결과와 전체 prose(full, 0) 결과를 비교한다.
+      const steps = [
+        "# 요약\n\n첫 문단",
+        "# 요약\n\n첫 문단\n\n```ts\nconst a = 1;\n```\n\n중간 문단",
+        "# 요약\n\n첫 문단\n\n```ts\nconst a = 1;\n```\n\n중간 문단\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n꼬리 문단 시작",
+        "# 요약\n\n첫 문단\n\n```ts\nconst a = 1;\n```\n\n중간 문단\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n꼬리 문단 시작\n이어진 줄",
+      ];
+      let nodes = ((prose(steps[0]!, 0) as unknown as FakeEl).children as FakeEl[]).slice();
+      for (let s = 1; s < steps.length; s += 1) {
+        const prev = steps[s - 1]!;
+        const next = steps[s]!;
+        const split = findStableProseSplit(prev, next);
+        if (split) {
+          const tailBase = split.tailStartLine - 1;
+          const tailNodes = (prose(split.tailText, tailBase, { from: tailBase }) as unknown as FakeEl).children as FakeEl[];
+          nodes = [...nodes.slice(0, split.keepBlocks), ...tailNodes];
+        } else {
+          nodes = (prose(next, 0) as unknown as FakeEl).children as FakeEl[];
+        }
+        const fullNodes = (prose(next, 0) as unknown as FakeEl).children as FakeEl[];
+        expect(nodes.map(serialize)).toEqual(fullNodes.map(serialize));
+      }
+    } finally {
+      restore();
     }
   });
 });
