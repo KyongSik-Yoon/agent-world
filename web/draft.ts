@@ -264,3 +264,423 @@ export class ComposeDraftStore {
     }
   }
 }
+
+// ── 질문 카드(AskDraft) 초안 저장소 ────────────────────────────────────────────────────────
+
+/** 질문 카드 초안을 저장하는 localStorage 키. */
+export const ASK_DRAFTS_KEY = "agent-world.ask-drafts";
+/** 질문 카드 초안 보관 유효 시간(24시간). */
+export const ASK_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+/** 함께 보관하는 최대 질문 카드 초안 개수. */
+export const ASK_DRAFT_MAX_ENTRIES = 20;
+
+export interface StoredAskDraft {
+  picks: string[][];
+  text: string[];
+  at: number;
+}
+
+export interface AskDraftStoreOptions {
+  storageKey?: string;
+  ttlMs?: number;
+  maxEntries?: number;
+  storage?: DraftStorage | null;
+  now?: () => number;
+}
+
+function hasStoredAskContent(entry: Pick<StoredAskDraft, "picks" | "text">): boolean {
+  return entry.picks.some((p) => p.length > 0) || entry.text.some((s) => s.trim().length > 0);
+}
+
+function parseStoredAskDraft(raw: unknown): StoredAskDraft | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { picks, text, at } = raw as { picks?: unknown; text?: unknown; at?: unknown };
+  if (!Array.isArray(picks) || !Array.isArray(text) || picks.length !== text.length || picks.length === 0) return null;
+  if (typeof at !== "number" || !Number.isFinite(at)) return null;
+  const cleanPicks: string[][] = [];
+  const cleanText: string[] = [];
+  for (let i = 0; i < picks.length; i += 1) {
+    const p = picks[i];
+    const s = text[i];
+    if (!Array.isArray(p) || !p.every((x): x is string => typeof x === "string")) return null;
+    if (typeof s !== "string") return null;
+    cleanPicks.push([...p]);
+    cleanText.push(s);
+  }
+  const entry: StoredAskDraft = { picks: cleanPicks, text: cleanText, at };
+  return hasStoredAskContent(entry) ? entry : null;
+}
+
+export class AskDraftStore {
+  private readonly storageKey: string;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly customStorage: DraftStorage | null | undefined;
+  private readonly now: () => number;
+  /** localStorage 를 못 쓸 때 쓰는 메모리 폴백. */
+  private readonly fallback = new Map<string, StoredAskDraft>();
+
+  constructor(opts: AskDraftStoreOptions = {}) {
+    this.storageKey = opts.storageKey ?? ASK_DRAFTS_KEY;
+    this.ttlMs = opts.ttlMs ?? ASK_DRAFT_TTL_MS;
+    this.maxEntries = opts.maxEntries ?? ASK_DRAFT_MAX_ENTRIES;
+    this.customStorage = opts.storage;
+    this.now = opts.now ?? Date.now;
+  }
+
+  /** 저장소에서 만료되지 않은 유효한 질문 초안 전체를 읽는다. 손상·만료 항목은 정리한다. */
+  loadAll(): Map<string, StoredAskDraft> {
+    const now = this.now();
+    const storage = this.resolveStorage();
+    if (!storage) {
+      const entries = new Map(this.fallback);
+      if (this.pruneAndTrim(entries, now)) this.syncFallback(entries);
+      return entries;
+    }
+    let raw: string | null;
+    try {
+      raw = storage.getItem(this.storageKey);
+    } catch {
+      const entries = new Map(this.fallback);
+      if (this.pruneAndTrim(entries, now)) this.syncFallback(entries);
+      return entries;
+    }
+
+    const entries = new Map<string, StoredAskDraft>();
+    let dirty = false;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (!k) {
+              dirty = true;
+              continue;
+            }
+            const clean = parseStoredAskDraft(v);
+            if (!clean) {
+              dirty = true;
+              continue;
+            }
+            entries.set(k, clean);
+          }
+        } else {
+          dirty = true;
+        }
+      } catch {
+        dirty = true;
+      }
+    }
+
+    if (this.pruneAndTrim(entries, now)) dirty = true;
+    this.syncFallback(entries);
+    if (dirty) this.persist(storage, entries);
+    return entries;
+  }
+
+  /** 질문 초안 맵 전체를 TTL·개수 상한을 적용해 저장한다. 비어 있으면 키를 지운다. */
+  saveAll(input: ReadonlyMap<string, StoredAskDraft>): void {
+    const now = this.now();
+    const entries = new Map<string, StoredAskDraft>();
+    for (const [k, v] of input) {
+      if (!k) continue;
+      const clean = parseStoredAskDraft(v);
+      if (clean) entries.set(k, clean);
+    }
+    this.pruneAndTrim(entries, now);
+    this.syncFallback(entries);
+    const storage = this.resolveStorage();
+    if (storage) this.persist(storage, entries);
+  }
+
+  private resolveStorage(): DraftStorage | null {
+    return this.customStorage !== undefined ? this.customStorage : defaultStorage();
+  }
+
+  private pruneAndTrim(entries: Map<string, StoredAskDraft>, now: number): boolean {
+    let changed = false;
+    for (const [k, v] of entries) {
+      if (!hasStoredAskContent(v) || now - v.at >= this.ttlMs) {
+        entries.delete(k);
+        changed = true;
+      }
+    }
+    if (entries.size <= this.maxEntries) return changed;
+    const kept = [...entries.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, this.maxEntries);
+    entries.clear();
+    for (const [k, v] of kept) entries.set(k, v);
+    return true;
+  }
+
+  private syncFallback(entries: Map<string, StoredAskDraft>): void {
+    this.fallback.clear();
+    for (const [k, v] of entries) this.fallback.set(k, v);
+  }
+
+  private persist(storage: DraftStorage, entries: Map<string, StoredAskDraft>): void {
+    try {
+      if (entries.size === 0) {
+        storage.removeItem(this.storageKey);
+        return;
+      }
+      const list = [...entries.entries()].sort((a, b) => b[1].at - a[1].at);
+      while (list.length > 0) {
+        try {
+          storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(list)));
+          this.syncFallback(new Map(list));
+          return;
+        } catch {
+          // 저장소 용량 부족이면 가장 오래된 항목부터 덜어 내어 다시 쓴다.
+          list.pop();
+        }
+      }
+      storage.removeItem(this.storageKey);
+      this.syncFallback(new Map());
+    } catch {
+      // 저장소를 쓸 수 없는 환경에서는 메모리 폴백만 유지한다.
+    }
+  }
+}
+
+// ── 플랜·아티팩트·문서·응답(PlanReader) 초안 저장소 ────────────────────────────────────────
+
+/** 플랜·아티팩트·문서·응답 초안을 저장하는 localStorage 키. */
+export const PLAN_DRAFTS_KEY = "agent-world.plan-drafts";
+/** 플랜·문서 초안 보관 유효 시간(24시간). */
+export const PLAN_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+/** 함께 보관하는 최대 플랜·문서 초안 개수. */
+export const PLAN_DRAFT_MAX_ENTRIES = 24;
+/** 함께 보관하는 플랜·문서 초안 총 글자 수 상한. */
+export const PLAN_DRAFT_MAX_CHARS = 200_000;
+
+export type StoredPlanKind = "plan" | "artifact" | "doc" | "reply" | "activity";
+
+const VALID_PLAN_KINDS = new Set<string>(["plan", "artifact", "doc", "reply", "activity"]);
+
+export interface StoredPlanLineNote {
+  from: number;
+  to: number;
+  body: string;
+}
+
+export interface StoredPlanDraft {
+  agentId: string;
+  kind: StoredPlanKind;
+  stamp?: number | string;
+  note: string;
+  notes: StoredPlanLineNote[];
+  at: number;
+}
+
+export interface PlanDraftStoreOptions {
+  storageKey?: string;
+  ttlMs?: number;
+  maxEntries?: number;
+  maxChars?: number;
+  storage?: DraftStorage | null;
+  now?: () => number;
+}
+
+function hasStoredPlanContent(entry: Pick<StoredPlanDraft, "note" | "notes">): boolean {
+  return entry.note.trim().length > 0 || entry.notes.length > 0;
+}
+
+function planDraftChars(entry: Pick<StoredPlanDraft, "note" | "notes">): number {
+  let chars = entry.note.length;
+  for (const n of entry.notes) chars += n.body.length;
+  return chars;
+}
+
+function parseStoredPlanDraft(raw: unknown): StoredPlanDraft | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { agentId, kind, stamp, note, notes, at } = raw as {
+    agentId?: unknown;
+    kind?: unknown;
+    stamp?: unknown;
+    note?: unknown;
+    notes?: unknown;
+    at?: unknown;
+  };
+  if (typeof agentId !== "string" || !agentId) return null;
+  if (typeof kind !== "string" || !VALID_PLAN_KINDS.has(kind)) return null;
+  if (stamp !== undefined && typeof stamp !== "string" && (typeof stamp !== "number" || !Number.isFinite(stamp))) return null;
+  if (typeof note !== "string") return null;
+  if (!Array.isArray(notes)) return null;
+  if (typeof at !== "number" || !Number.isFinite(at)) return null;
+
+  const cleanNotes: StoredPlanLineNote[] = [];
+  for (const item of notes) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const { from, to, body } = item as { from?: unknown; to?: unknown; body?: unknown };
+    if (
+      typeof from !== "number" ||
+      typeof to !== "number" ||
+      !Number.isInteger(from) ||
+      !Number.isInteger(to) ||
+      from < 1 ||
+      to < from ||
+      typeof body !== "string" ||
+      !body.trim()
+    ) {
+      return null;
+    }
+    cleanNotes.push({ from, to, body });
+  }
+
+  const entry: StoredPlanDraft = {
+    agentId,
+    kind: kind as StoredPlanKind,
+    ...(stamp === undefined ? {} : { stamp }),
+    note,
+    notes: cleanNotes,
+    at,
+  };
+  return hasStoredPlanContent(entry) ? entry : null;
+}
+
+export class PlanDraftStore {
+  private readonly storageKey: string;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly maxChars: number;
+  private readonly customStorage: DraftStorage | null | undefined;
+  private readonly now: () => number;
+  /** localStorage 를 못 쓸 때 쓰는 메모리 폴백. */
+  private readonly fallback = new Map<string, StoredPlanDraft>();
+
+  constructor(opts: PlanDraftStoreOptions = {}) {
+    this.storageKey = opts.storageKey ?? PLAN_DRAFTS_KEY;
+    this.ttlMs = opts.ttlMs ?? PLAN_DRAFT_TTL_MS;
+    this.maxEntries = opts.maxEntries ?? PLAN_DRAFT_MAX_ENTRIES;
+    this.maxChars = opts.maxChars ?? PLAN_DRAFT_MAX_CHARS;
+    this.customStorage = opts.storage;
+    this.now = opts.now ?? Date.now;
+  }
+
+  /** 저장소에서 만료되지 않은 유효한 플랜·문서 초안 전체를 읽는다. 손상·만료 항목은 정리한다. */
+  loadAll(): Map<string, StoredPlanDraft> {
+    const now = this.now();
+    const storage = this.resolveStorage();
+    if (!storage) {
+      const entries = new Map(this.fallback);
+      if (this.pruneAndTrim(entries, now)) this.syncFallback(entries);
+      return entries;
+    }
+    let raw: string | null;
+    try {
+      raw = storage.getItem(this.storageKey);
+    } catch {
+      const entries = new Map(this.fallback);
+      if (this.pruneAndTrim(entries, now)) this.syncFallback(entries);
+      return entries;
+    }
+
+    const entries = new Map<string, StoredPlanDraft>();
+    let dirty = false;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (!k) {
+              dirty = true;
+              continue;
+            }
+            const clean = parseStoredPlanDraft(v);
+            if (!clean) {
+              dirty = true;
+              continue;
+            }
+            entries.set(k, clean);
+          }
+        } else {
+          dirty = true;
+        }
+      } catch {
+        dirty = true;
+      }
+    }
+
+    if (this.pruneAndTrim(entries, now)) dirty = true;
+    this.syncFallback(entries);
+    if (dirty) this.persist(storage, entries);
+    return entries;
+  }
+
+  /** 플랜·문서 초안 맵 전체를 TTL·개수·총 글자 수 상한을 적용해 저장한다. 비어 있으면 키를 지운다. */
+  saveAll(input: ReadonlyMap<string, StoredPlanDraft>): void {
+    const now = this.now();
+    const entries = new Map<string, StoredPlanDraft>();
+    for (const [k, v] of input) {
+      if (!k) continue;
+      const clean = parseStoredPlanDraft(v);
+      if (clean) entries.set(k, clean);
+    }
+    this.pruneAndTrim(entries, now);
+    this.syncFallback(entries);
+    const storage = this.resolveStorage();
+    if (storage) this.persist(storage, entries);
+  }
+
+  private resolveStorage(): DraftStorage | null {
+    return this.customStorage !== undefined ? this.customStorage : defaultStorage();
+  }
+
+  private pruneAndTrim(entries: Map<string, StoredPlanDraft>, now: number): boolean {
+    let changed = false;
+    for (const [k, v] of entries) {
+      if (!hasStoredPlanContent(v) || now - v.at >= this.ttlMs) {
+        entries.delete(k);
+        changed = true;
+      }
+    }
+    if (entries.size === 0) return changed;
+
+    const ordered = [...entries.entries()].sort((a, b) => b[1].at - a[1].at);
+    const kept: Array<[string, StoredPlanDraft]> = [];
+    let chars = 0;
+    for (const item of ordered) {
+      const len = planDraftChars(item[1]);
+      if (kept.length >= this.maxEntries || chars + len > this.maxChars) {
+        changed = true;
+        continue;
+      }
+      kept.push(item);
+      chars += len;
+    }
+    if (changed) {
+      entries.clear();
+      for (const [k, v] of kept) entries.set(k, v);
+    }
+    return changed;
+  }
+
+  private syncFallback(entries: Map<string, StoredPlanDraft>): void {
+    this.fallback.clear();
+    for (const [k, v] of entries) this.fallback.set(k, v);
+  }
+
+  private persist(storage: DraftStorage, entries: Map<string, StoredPlanDraft>): void {
+    try {
+      if (entries.size === 0) {
+        storage.removeItem(this.storageKey);
+        return;
+      }
+      const list = [...entries.entries()].sort((a, b) => b[1].at - a[1].at);
+      while (list.length > 0) {
+        try {
+          storage.setItem(this.storageKey, JSON.stringify(Object.fromEntries(list)));
+          this.syncFallback(new Map(list));
+          return;
+        } catch {
+          // 저장소 용량 부족이면 가장 오래된 항목부터 덜어 내어 다시 쓴다.
+          list.pop();
+        }
+      }
+      storage.removeItem(this.storageKey);
+      this.syncFallback(new Map());
+    } catch {
+      // 저장소를 쓸 수 없는 환경에서는 메모리 폴백만 유지한다.
+    }
+  }
+}

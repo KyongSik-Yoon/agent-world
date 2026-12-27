@@ -21,6 +21,72 @@ export function emptyDraft(questions: readonly AskQuestion[]): AskDraft {
   return { picks: questions.map(() => []), text: questions.map(() => ""), sending: false };
 }
 
+/** 질문 초안에 고른 선택지나 작성한 글이 하나라도 있는지 판별한다. */
+export function hasAskDraftContent(draft: Pick<AskDraft, "picks" | "text">): boolean {
+  return draft.picks.some((p) => p.length > 0) || draft.text.some((s) => s.trim().length > 0);
+}
+
+/**
+ * 저장소에서 읽은 질문 초안을 현재 질문 목록과 대조·정규화해 안전하게 복원한다.
+ * - 질문 수가 다르거나 자료형이 손상되었으면 null 을 돌려준다.
+ * - 선택지 질문은 현재 선택지 목록에 존재하는 항목만 남기고, 단일 선택은 텍스트 우선·최대 1개로 맞춘다.
+ * - sending 상태는 복원 시 항상 false 로 고정한다.
+ */
+export function restoreAskDraft(
+  questions: readonly AskQuestion[],
+  saved: { picks?: unknown; text?: unknown } | null | undefined,
+): { draft: AskDraft; sanitized: boolean } | null {
+  if (!saved || !Array.isArray(saved.picks) || !Array.isArray(saved.text)) return null;
+  if (saved.picks.length !== questions.length || saved.text.length !== questions.length) return null;
+
+  const picks: string[][] = [];
+  const text: string[] = [];
+  let sanitized = false;
+
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]!;
+    const rawPicks = saved.picks[i];
+    const rawText = saved.text[i];
+    if (!Array.isArray(rawPicks) || !rawPicks.every((v): v is string => typeof v === "string")) return null;
+    if (typeof rawText !== "string") return null;
+
+    text.push(rawText);
+    if (q.kind !== "choice") {
+      if (rawPicks.length > 0) sanitized = true;
+      picks.push([]);
+      continue;
+    }
+
+    const valid = new Set(q.options.map((o) => o.label));
+    const seen = new Set<string>();
+    const kept: string[] = [];
+    for (const label of rawPicks) {
+      if (!valid.has(label) || seen.has(label)) {
+        sanitized = true;
+        continue;
+      }
+      seen.add(label);
+      kept.push(label);
+    }
+
+    if (!q.multiSelect) {
+      if (rawText.trim()) {
+        if (kept.length > 0) sanitized = true;
+        picks.push([]);
+      } else {
+        if (kept.length > 1) sanitized = true;
+        picks.push(kept.slice(0, 1));
+      }
+    } else {
+      picks.push(kept);
+    }
+  }
+
+  const draft: AskDraft = { picks, text, sending: false };
+  if (!hasAskDraftContent(draft)) return null;
+  return { draft, sanitized };
+}
+
 /** 한 질문의 답. 아직 답하지 않았으면 빈 글. */
 export function answerOf(q: AskQuestion, picks: readonly string[], text: string): string {
   const typed = text.trim();
@@ -52,8 +118,15 @@ function ownHint(q: AskQuestion): string {
 /**
  * 질문 양식을 짓는다. send 는 질문 글 → 답으로 묶은 것을 받아 보내고, 끝나면(성공이든 실패든) 돌아온다 — 그동안 양식은 잠긴다.
  * canAnswer 가 아니면(보기 전용) 질문과 선택지를 읽기만 한다.
+ * onChange 가 주어지면 선택지 토글이나 텍스트 입력으로 초안이 바뀔 때마다 호출한다.
  */
-export function askForm(questions: readonly AskQuestion[], draft: AskDraft, canAnswer: boolean, send: (answers: Record<string, string>) => Promise<void>): HTMLElement {
+export function askForm(
+  questions: readonly AskQuestion[],
+  draft: AskDraft,
+  canAnswer: boolean,
+  send: (answers: Record<string, string>) => Promise<void>,
+  onChange?: () => void,
+): HTMLElement {
   const form = h("div", { class: "aq-form" });
   const note = h("p", { class: "hint aq-note" });
   const sendBtn = h("button", { class: "btn primary", type: "button" }, h("span", {}, t("답 보내기")));
@@ -132,6 +205,7 @@ export function askForm(questions: readonly AskQuestion[], draft: AskDraft, canA
                 return;
               }
             }
+            onChange?.();
             sync();
           });
           repaint.push(() => {
@@ -154,6 +228,7 @@ export function askForm(questions: readonly AskQuestion[], draft: AskDraft, canA
         draft.text[i] = field.value;
         // 하나만 고르는 질문에 글을 쓰면 그 글이 답이다 — 고른 표시를 지운다.
         if (q.kind === "choice" && !q.multiSelect && field.value.trim()) draft.picks[i] = [];
+        onChange?.();
         sync();
       });
       field.addEventListener("keydown", (e) => {

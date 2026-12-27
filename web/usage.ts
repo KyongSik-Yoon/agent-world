@@ -11,13 +11,58 @@ import { lang, t } from "./i18n.ts";
 const WARN_PCT = 70;
 const FULL_PCT = 90;
 
-const level = (pct: number): "ok" | "warn" | "full" => (pct >= FULL_PCT ? "full" : pct >= WARN_PCT ? "warn" : "ok");
+export type UsageLevel = "ok" | "warn" | "full";
+const LEVEL_RANK: Record<UsageLevel, number> = { ok: 0, warn: 1, full: 2 };
+
+const level = (pct: number): UsageLevel => (pct >= FULL_PCT ? "full" : pct >= WARN_PCT ? "warn" : "ok");
 const creditText = (usd: number): string => `$${usd.toFixed(2)}`;
-const creditLevel = (usd: number): "ok" | "warn" | "full" => (usd <= 0 ? "full" : usd < 2 ? "warn" : "ok");
+const creditLevel = (usd: number): UsageLevel => (usd <= 0 ? "full" : usd < 2 ? "warn" : "ok");
 
 /** 가장 많이 쓴 창. 단추에는 이것 하나만 보인다. */
 function tightest(view: UsageView): UsageWindow | undefined {
   return view.windows.reduce<UsageWindow | undefined>((top, w) => (!top || w.usedPct > top.usedPct ? w : top), undefined);
+}
+
+/** 하네스 사용량 심각도. 창 사용률과 종량제 잔액이 모두 있으면 더 높은 심각도를 택한다. */
+export function usageLevel(view: UsageView): UsageLevel {
+  const top = tightest(view);
+  const winLv = top !== undefined ? level(top.usedPct) : undefined;
+  const credLv = view.creditUsd !== undefined ? creditLevel(view.creditUsd) : undefined;
+  if (winLv && credLv) return LEVEL_RANK[credLv] > LEVEL_RANK[winLv] ? credLv : winLv;
+  return winLv ?? credLv ?? "ok";
+}
+
+/**
+ * 좁은 화면에서 대표로 노출할 하네스(`data-top`) 인덱스를 고른다.
+ * 1순위: 심각도(`full > warn > ok`), 2순위: 같은 심각도 내에서는 `usedPct`가 높은 쪽(둘 다 없으면 `creditUsd`가 낮은 쪽).
+ */
+export function pickTopUsageIndex(views: readonly UsageView[]): number {
+  if (views.length === 0) return -1;
+  let best = 0;
+  let bestRank = LEVEL_RANK[usageLevel(views[0]!)];
+  let bestPct = tightest(views[0]!)?.usedPct;
+  let bestCredit = views[0]!.creditUsd;
+  for (let i = 1; i < views.length; i += 1) {
+    const v = views[i]!;
+    const rank = LEVEL_RANK[usageLevel(v)];
+    const pct = tightest(v)?.usedPct;
+    const credit = v.creditUsd;
+    let better = false;
+    if (rank !== bestRank) {
+      better = rank > bestRank;
+    } else if (pct !== undefined || bestPct !== undefined) {
+      better = (pct ?? -1) > (bestPct ?? -1);
+    } else {
+      better = (credit ?? Infinity) < (bestCredit ?? Infinity);
+    }
+    if (better) {
+      best = i;
+      bestRank = rank;
+      bestPct = pct;
+      bestCredit = credit;
+    }
+  }
+  return best;
 }
 
 function spanLabel(minutes: number | undefined): string {
@@ -39,10 +84,23 @@ const windowLabel = (w: UsageWindow): string => (w.group ? `${groupLabel(w.group
 /** 요금제 이름은 하네스가 부르는 그대로. 소문자 한 낱말(Codex 의 free·plus)만 첫 글자를 세운다. */
 const planLabel = (plan: string): string => (/^[a-z]+$/.test(plan) ? plan[0]!.toUpperCase() + plan.slice(1) : plan);
 
-function resetText(w: UsageWindow, now: number): string {
+/** 초기화 절대 시각을 짧게 적는다: 같은 날이면 "19:00", 다른 날이면 "12/28 09:00". */
+export function resetClockShort(at: number, now: number): string {
+  const d = new Date(at);
+  const base = new Date(now);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const hm = `${hh}:${mm}`;
+  if (d.getFullYear() === base.getFullYear() && d.getMonth() === base.getMonth() && d.getDate() === base.getDate()) {
+    return hm;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+export function resetText(w: UsageWindow, now: number): string {
   if (w.reset) return t("초기화됨");
   if (w.resetsAt === undefined || w.resetsAt <= now) return "";
-  return t("{time} 뒤 초기화", { time: duration(now, w.resetsAt) });
+  return t("{time} 뒤 ({clock})", { time: duration(now, w.resetsAt), clock: resetClockShort(w.resetsAt, now) });
 }
 
 function resetClock(at: number): string {
@@ -76,22 +134,17 @@ export class UsageChip {
     this.drawn = stamp;
     this.views = views;
     this.btn.hidden = views.length === 0;
-    const most = Math.max(...views.map((v) => tightest(v)?.usedPct ?? -1));
-    let marked = false;
+    const topIndex = pickTopUsageIndex(views);
     this.btn.replaceChildren(
-      ...views.map((view) => {
+      ...views.map((view, index) => {
         const top = tightest(view);
         const pct = top?.usedPct;
         const text = pct !== undefined ? `${pct}%` : view.creditUsd !== undefined ? creditText(view.creditUsd) : "0%";
-        const lv = pct !== undefined ? level(pct) : view.creditUsd !== undefined ? creditLevel(view.creditUsd) : "ok";
         const seg = h("span", { class: "usage-seg" }, brandTile(view.vendor, 16), h("b", {}, text));
-        seg.dataset.level = lv;
+        seg.dataset.level = usageLevel(view);
         if (view.asOf !== undefined) seg.dataset.stale = "";
-        // 좁은 화면에는 가장 많이 쓴 하네스 하나만 남긴다.
-        if (!marked && (most >= 0 ? pct === most : true)) {
-          seg.dataset.top = "";
-          marked = true;
-        }
+        // 좁은 화면에는 가장 급한(심각도·사용률 우선) 하네스 하나만 남긴다.
+        if (index === topIndex) seg.dataset.top = "";
         return seg;
       }),
     );

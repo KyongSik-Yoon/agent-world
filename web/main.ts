@@ -53,9 +53,23 @@ document.getElementById("app-version")!.textContent = `Agent World v${version}`;
     [kbd("B"), " ", t("집 짓기")],
     [kbd("Enter"), " ", t("herdr 로")],
     [kbd("Esc"), " ", t("닫기")],
+    [kbd("?"), " ", t("단축키")],
   ];
   const help = document.getElementById("help")!;
   items.forEach((item, i) => help.append(...(i > 0 ? [" · "] : []), ...item));
+  help.setAttribute("role", "button");
+  help.tabIndex = 0;
+  help.setAttribute("aria-haspopup", "dialog");
+  const helpLabel = t("단축키 안내 열기 (?)");
+  help.title = helpLabel;
+  help.setAttribute("aria-label", helpLabel);
+  help.addEventListener("click", () => toggleHelpDialog());
+  help.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleHelpDialog();
+  });
 }
 
 let selectedId: string | null = null;
@@ -1357,6 +1371,84 @@ window.addEventListener("keyup", (e) => {
 });
 window.addEventListener("blur", () => scene.setPanMode(false));
 
+let helpDlg: HTMLDialogElement | undefined;
+
+/** 주요 단축키 안내 모달을 토글한다. 작은 자동 높이 모달로 띄우고 닫힐 때 DOM 을 정리한다. */
+function toggleHelpDialog(): void {
+  if (helpDlg) {
+    helpDlg.close();
+    return;
+  }
+  const kbd = (text: string) => h("kbd", {}, text);
+  const row = (keys: Array<Node | string>, desc: string) =>
+    h("div", { class: "help-row" }, h("dt", {}, ...keys), h("dd", {}, desc));
+  const group = (title: string, rows: HTMLElement[]) =>
+    h("section", { class: "help-group" }, h("h3", {}, title), h("dl", { class: "help-list" }, ...rows));
+
+  const grid = h(
+    "div",
+    { class: "help-grid" },
+    group(t("이동 · 선택"), [
+      row([kbd("J"), " ", kbd("K")], t("아래·위 주민")),
+      row([kbd("Alt"), "+", kbd("1–9")], t("주민 고르기")),
+      row([kbd("N")], t("다음 확인")),
+      row([kbd("/")], t("목록 검색")),
+      row([kbd("H")], t("처음 화면")),
+      row([kbd("Esc")], t("선택 해제 · 닫기")),
+    ]),
+    group(t("주민 동작"), [
+      row([kbd("C")], t("말 걸기")),
+      row([kbd("`")], t("터미널 전체 화면")),
+      row([kbd("Enter")], t("herdr 에서 열기")),
+      row([kbd("D")], t("확인 완료")),
+      row([kbd("G")], t("변경 읽기")),
+      row([kbd("A")], t("마지막 응답")),
+      row([kbd("R")], t("리뷰 읽기")),
+      row([kbd("M")], t("문서 읽기")),
+    ]),
+    group(t("화면 · 도구"), [
+      row([kbd("B")], t("집 짓기")),
+      row([kbd("P")], t("마을")),
+      row([kbd("T")], t("테마 바꾸기")),
+      row([kbd("Space"), "+", t("드래그")], t("화면 이동")),
+      row([kbd("?")], t("단축키 안내")),
+    ]),
+  );
+
+  const close = h("button", { class: "btn icon", type: "button", title: t("닫기"), "aria-label": t("닫기") }, icon("close"));
+  const note = h("p", { class: "help-note" }, t("한글 입력 상태에서도 같은 자판 자리로 동작하며, 글을 쓰는 중에도 Alt+1–9 로 주민을 바꿀 수 있습니다."));
+  const dlg = h(
+    "dialog",
+    { class: "dlg help-dlg", tabindex: "-1", "aria-label": t("단축키 안내") },
+    h("div", { class: "help-head" }, h("h2", {}, t("단축키 안내")), close),
+    grid,
+    note,
+  );
+  helpDlg = dlg;
+  close.addEventListener("click", () => dlg.close());
+  // 창 밖(배경)을 누르면 닫는다 — 창 안쪽 여백 클릭은 무시한다.
+  dlg.addEventListener("click", (e) => {
+    if (e.target !== dlg) return;
+    const box = dlg.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) dlg.close();
+  });
+  dlg.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (resolveGlobalShortcut(e) === "help") {
+      e.preventDefault();
+      dlg.close();
+    }
+  });
+  dlg.addEventListener("close", () => {
+    dlg.remove();
+    if (helpDlg === dlg) helpDlg = undefined;
+  });
+  document.body.append(dlg);
+  dlg.showModal();
+  dlg.focus();
+}
+
 window.addEventListener("keydown", (e) => {
   // 글을 치는 중이면(입력란, 터미널, 대화상자) 그 키는 월드의 단축키가 아니다.
   const target = e.target instanceof HTMLElement ? e.target : null;
@@ -1367,16 +1459,18 @@ window.addEventListener("keydown", (e) => {
     else select(null);
     return;
   }
-  // Alt+숫자: 목록에 지금 보이는 줄을 위에서부터 세어 그 번째 주민을 고른다(herdr 의 alt+1..9 와 같은 손버릇). 입력란에서 치던 중에도
-  // 듣는다 — 고르고, 말 걸고, 다음 주민으로 넘어가는 흐름이 끊기지 않게. 다만 말 걸기 칸에 쓰던 글이 있으면 듣지 않는다 — 주민을
-  // 바꾸면 그 글이 사라진다. Alt 와 한글 입력기가 key 를 바꾸므로 code 로 읽는다.
+  // Alt+숫자: 목록에 지금 보이는 줄을 위에서부터 세어 그 번째 주민을 고른다(herdr 의 alt+1..9 와 같은 손버릇).
+  // 대화·첨부·질문 초안이 주민별로 보존되므로 글을 치던 중에도 안전하게 다른 주민으로 옮겨 갈 수 있다.
+  // Alt 와 한글 입력기가 key 를 바꾸므로 code 로 읽는다.
   const digit = /^Digit([1-9])$/.exec(e.code);
-  const drafting = target instanceof HTMLTextAreaElement && target.value !== "";
-  if (digit && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !drafting && target?.closest("dialog") == null) {
+  if (digit && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && target?.closest("dialog") == null) {
     e.preventDefault();
     if (e.repeat) return;
-    const id = hud.rosterOrder[Number(digit[1]) - 1];
-    if (id) select(id);
+    const id = hud.rosterAt(Number(digit[1]) - 1);
+    if (id) {
+      select(id);
+      hud.revealRow(id);
+    }
     return;
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1455,6 +1549,10 @@ window.addEventListener("keydown", (e) => {
     case "search":
       e.preventDefault();
       hud.focusSearch();
+      break;
+    case "help":
+      e.preventDefault();
+      toggleHelpDialog();
       break;
     case "enter": {
       // 다른 단추 위에서 누른 Enter 는 그 단추의 것이다 — 덩달아 herdr 화면을 옮기지 않는다.

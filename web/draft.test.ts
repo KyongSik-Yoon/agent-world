@@ -1,5 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { COMPOSE_DRAFTS_KEY, ComposeDraftStore, type DraftStorage, remainingAfterSubmit } from "./draft.ts";
+import {
+  ASK_DRAFTS_KEY,
+  AskDraftStore,
+  COMPOSE_DRAFTS_KEY,
+  ComposeDraftStore,
+  type DraftStorage,
+  PLAN_DRAFTS_KEY,
+  PlanDraftStore,
+  type StoredAskDraft,
+  type StoredPlanDraft,
+  remainingAfterSubmit,
+} from "./draft.ts";
 
 class MemoryStorage implements DraftStorage {
   readonly data = new Map<string, string>();
@@ -206,5 +217,198 @@ describe("ComposeDraftStore", () => {
     } finally {
       JSON.parse = origParse;
     }
+  });
+});
+
+describe("AskDraftStore", () => {
+  test("질문 카드 초안을 저장·복원하고 새 인스턴스(새로고침)에서도 유지하며 빈 항목은 제거한다", () => {
+    const storage = new MemoryStorage();
+    let now = 10_000;
+    const store1 = new AskDraftStore({ storage, now: () => now });
+
+    const map = new Map<string, StoredAskDraft>([
+      ["p1:100", { picks: [["옵션 A"]], text: [""], at: now }],
+      ["p2:200", { picks: [[]], text: ["직접 입력"], at: now + 100 }],
+      ["p3:300", { picks: [[]], text: ["   "], at: now + 200 }],
+    ]);
+    store1.saveAll(map);
+
+    const raw = JSON.parse(storage.data.get(ASK_DRAFTS_KEY)!) as Record<string, Record<string, unknown>>;
+    expect(Object.keys(raw).sort()).toEqual(["p1:100", "p2:200"]);
+    expect("sending" in raw["p1:100"]!).toBe(false);
+
+    const store2 = new AskDraftStore({ storage, now: () => now + 1_000 });
+    const loaded = store2.loadAll();
+    expect(loaded.get("p1:100")).toEqual({ picks: [["옵션 A"]], text: [""], at: now });
+    expect(loaded.get("p2:200")).toEqual({ picks: [[]], text: ["직접 입력"], at: now + 100 });
+    expect(loaded.has("p3:300")).toBe(false);
+
+    // 모두 비우면 키 자체를 제거한다.
+    store2.saveAll(new Map());
+    expect(storage.data.has(ASK_DRAFTS_KEY)).toBe(false);
+  });
+
+  test("TTL 만료, 최대 건수(20건), 손상 JSON, QuotaExceededError, 메모리 폴백을 안전하게 처리한다", () => {
+    const storage = new MemoryStorage();
+    let now = 1_000;
+    const store = new AskDraftStore({ storage, ttlMs: 60_000, maxEntries: 3, now: () => now });
+
+    // 손상 JSON 복구
+    storage.data.set(ASK_DRAFTS_KEY, "{not-json");
+    expect(store.loadAll().size).toBe(0);
+    expect(storage.data.has(ASK_DRAFTS_KEY)).toBe(false);
+
+    // 잘못된 항목과 유효 항목 혼합 시 잘못된 항목만 정리
+    storage.data.set(
+      ASK_DRAFTS_KEY,
+      JSON.stringify({
+        bad1: { picks: "oops", text: ["a"], at: now },
+        bad2: { picks: [["A"]], text: ["a", "b"], at: now },
+        expired: { picks: [["A"]], text: [""], at: now - 70_000 },
+        ok: { picks: [["A"]], text: [""], at: now },
+      }),
+    );
+    const cleaned = store.loadAll();
+    expect([...cleaned.keys()]).toEqual(["ok"]);
+
+    // 개수 상한(3) 초과 시 최신 3건만 유지
+    const many = new Map<string, StoredAskDraft>();
+    for (let i = 1; i <= 5; i += 1) {
+      many.set(`p${i}:${i}`, { picks: [[`선${i}`]], text: [""], at: now + i * 10 });
+    }
+    store.saveAll(many);
+    expect([...store.loadAll().keys()].sort()).toEqual(["p3:3", "p4:4", "p5:5"]);
+
+    // QuotaExceededError 시 오래된 항목부터 덜어 내며 저장한다.
+    storage.maxBytes = 110;
+    store.saveAll(
+      new Map<string, StoredAskDraft>([
+        ["old:1", { picks: [["옛날"]], text: ["긴 문자열".repeat(5)], at: now }],
+        ["new:2", { picks: [["최신"]], text: [""], at: now + 500 }],
+      ]),
+    );
+    const afterQuota = store.loadAll();
+    expect(afterQuota.has("new:2")).toBe(true);
+    expect(afterQuota.has("old:1")).toBe(false);
+
+    // localStorage 접근 불가 시 메모리 폴백 동작
+    const blocked = new MemoryStorage();
+    blocked.failGet = true;
+    blocked.failSet = true;
+    const fb = new AskDraftStore({ storage: blocked, ttlMs: 1_000, now: () => now });
+    fb.saveAll(new Map([["p1:1", { picks: [["A"]], text: [""], at: now }]]));
+    expect(fb.loadAll().get("p1:1")?.picks).toEqual([["A"]]);
+    now += 1_000;
+    expect(fb.loadAll().size).toBe(0);
+  });
+});
+
+describe("PlanDraftStore", () => {
+  test("플랜·문서·응답 초안과 줄 댓글을 허용 필드만 저장·복원하고 빈 항목은 삭제한다", () => {
+    const storage = new MemoryStorage();
+    const now = 50_000;
+    const store1 = new PlanDraftStore({ storage, now: () => now });
+
+    store1.saveAll(
+      new Map<string, StoredPlanDraft>([
+        [
+          "a1:plan",
+          {
+            agentId: "a1",
+            kind: "plan",
+            stamp: 42,
+            note: "수정 요청",
+            notes: [{ from: 2, to: 4, body: "이 부분 보강" }],
+            at: now,
+          },
+        ],
+        [
+          "a1:reply",
+          {
+            agentId: "a1",
+            kind: "reply",
+            stamp: "120:abc:def",
+            note: "",
+            notes: [{ from: 1, to: 1, body: "줄 댓글만 있음" }],
+            at: now + 10,
+          },
+        ],
+        [
+          "a2:doc",
+          {
+            agentId: "a2",
+            kind: "doc",
+            stamp: 99,
+            note: "   \n ",
+            notes: [],
+            at: now + 20,
+          },
+        ],
+      ]),
+    );
+
+    const persisted = JSON.parse(storage.data.get(PLAN_DRAFTS_KEY)!) as Record<string, Record<string, unknown>>;
+    expect(Object.keys(persisted).sort()).toEqual(["a1:plan", "a1:reply"]);
+    expect(Object.keys(persisted["a1:plan"]!).sort()).toEqual(["agentId", "at", "kind", "note", "notes", "stamp"]);
+
+    const store2 = new PlanDraftStore({ storage, now: () => now + 1_000 });
+    const loaded = store2.loadAll();
+    expect(loaded.get("a1:plan")).toEqual({
+      agentId: "a1",
+      kind: "plan",
+      stamp: 42,
+      note: "수정 요청",
+      notes: [{ from: 2, to: 4, body: "이 부분 보강" }],
+      at: now,
+    });
+    expect(loaded.get("a1:reply")?.notes).toEqual([{ from: 1, to: 1, body: "줄 댓글만 있음" }]);
+    expect(loaded.has("a2:doc")).toBe(false);
+  });
+
+  test("TTL 만료, 최대 건수, 총 글자 수 상한, 손상 데이터, 메모리 폴백을 안전하게 처리한다", () => {
+    const storage = new MemoryStorage();
+    let now = 10_000;
+    const store = new PlanDraftStore({
+      storage,
+      ttlMs: 60_000,
+      maxEntries: 3,
+      maxChars: 30,
+      now: () => now,
+    });
+
+    // 손상된 데이터와 만료 항목 정리
+    storage.data.set(
+      PLAN_DRAFTS_KEY,
+      JSON.stringify({
+        badKind: { agentId: "a1", kind: "unknown", note: "x", notes: [], at: now },
+        badLine: { agentId: "a1", kind: "plan", note: "", notes: [{ from: 5, to: 2, body: "역전" }], at: now },
+        expired: { agentId: "a1", kind: "plan", note: "만료", notes: [], at: now - 70_000 },
+        valid: { agentId: "a1", kind: "doc", stamp: 1, note: "유효", notes: [], at: now },
+      }),
+    );
+    expect([...store.loadAll().keys()]).toEqual(["valid"]);
+
+    // 글자 수 상한(30) 초과 시 오래된 초안부터 제거
+    store.saveAll(
+      new Map<string, StoredPlanDraft>([
+        ["k1", { agentId: "a1", kind: "plan", note: "123456789012345", notes: [], at: now + 1 }],
+        ["k2", { agentId: "a2", kind: "plan", note: "abcdefghij", notes: [{ from: 1, to: 1, body: "12345" }], at: now + 2 }],
+        ["k3", { agentId: "a3", kind: "plan", note: "가나다라마바사아자차", notes: [{ from: 1, to: 1, body: "12345" }], at: now + 3 }],
+      ]),
+    );
+    const trimmed = store.loadAll();
+    expect(trimmed.has("k3")).toBe(true);
+    expect(trimmed.has("k2")).toBe(true);
+    expect(trimmed.has("k1")).toBe(false);
+
+    // localStorage 접근 불가 시 메모리 폴백 동작
+    const blocked = new MemoryStorage();
+    blocked.failGet = true;
+    blocked.failSet = true;
+    const fb = new PlanDraftStore({ storage: blocked, ttlMs: 1_000, now: () => now });
+    fb.saveAll(new Map([["a1:reply", { agentId: "a1", kind: "reply", note: "폴백", notes: [], at: now }]]));
+    expect(fb.loadAll().get("a1:reply")?.note).toBe("폴백");
+    now += 1_000;
+    expect(fb.loadAll().size).toBe(0);
   });
 });

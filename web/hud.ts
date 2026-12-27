@@ -3,7 +3,7 @@ import type { AgentStatus, AgentView, UsageView, WorldSnapshot } from "../shared
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { setLogoActive } from "./logos.ts";
 import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
-import { STATUS_VAR, filterMark, h } from "./dom.ts";
+import { STATUS_VAR, filterMark, h, icon } from "./dom.ts";
 import { STATUS_LABEL, STATUS_ORDER, bubbleText, needsAttention, statusAge } from "./format.ts";
 import { lang, t } from "./i18n.ts";
 import { bindSearchInput, bindSearchKeys } from "./search.ts";
@@ -96,6 +96,47 @@ interface RowEntry {
   sub: HTMLElement;
   /** 마지막으로 행에 반영한 에이전트 참조 — 참조가 같으면 타일·말풍선 정규식 재계산을 건너뛴다. */
   agent?: AgentView;
+}
+
+interface ProjectChipEntry {
+  wrap: HTMLDivElement;
+  chip: HTMLButtonElement;
+  name: HTMLSpanElement;
+  count: HTMLElement;
+  open: HTMLButtonElement;
+}
+
+/**
+ * 부모의 자식 목록을 desired 순서에 맞춘다.
+ * 구성과 순서가 같으면 DOM 을 건드리지 않고, 바뀐 자식만 제거·재배치한다.
+ */
+function syncChildren(parent: HTMLElement, desired: readonly Node[]): void {
+  const cur = parent.childNodes;
+  if (cur.length === desired.length) {
+    let same = true;
+    for (let i = 0; i < desired.length; i += 1) {
+      if (cur[i] !== desired[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
+  const keep = new Set<Node>(desired);
+  for (let node = parent.firstChild; node; ) {
+    const next = node.nextSibling;
+    if (!keep.has(node)) node.remove();
+    node = next;
+  }
+  let cursor: ChildNode | null = parent.firstChild;
+  for (let i = 0; i < desired.length; i += 1) {
+    const want = desired[i]!;
+    if (cursor === want) {
+      cursor = cursor.nextSibling;
+      continue;
+    }
+    parent.insertBefore(want, cursor);
+  }
 }
 
 /** ms 가 Infinity 면 저절로 사라지지 않는다 — 누르거나 밀어서 닫는다. */
@@ -198,6 +239,8 @@ export class Hud {
   private projectFilter: string | null = null;
   private projectBarSig = "";
   private projectBarCache: { projects: WorldSnapshot["projects"]; filter: string | null; agentsKey: string } | undefined;
+  private allChipEl: HTMLButtonElement | undefined;
+  private readonly projectChips = new Map<string, ProjectChipEntry>();
   private lastProjects: WorldSnapshot["projects"];
   private projectFilterIds: Set<string> | null = null;
   private coordinatorIds = new Set<string>();
@@ -246,7 +289,7 @@ export class Hud {
       }
     });
     bindSearchKeys(this.search, {
-      first: () => this.pickRow(this.rosterOrder[0]),
+      first: () => this.pickRow(this.rosterAt(0)),
       step: (dir) => this.pickRow(this.rosterStep(dir)),
       clear: () => {
         this.search.value = "";
@@ -612,13 +655,24 @@ export class Hud {
   /** 목록에 지금 보이는 줄의 순서(위에서 아래로). Alt+숫자가 이 순서로 고른다. */
   rosterOrder: string[] = [];
 
-  /** 목록에서 지금 고른 줄의 아래(1)·위(-1) 줄. 고른 것이 목록에 없으면 맨 위(아래로)나 맨 아래(위로)에서 시작하고, 끝에서는 멈춘다. */
-  rosterStep(dir: 1 | -1): string | undefined {
+  /** 목록 서랍이 접혀 있어 보류된 변경이 있으면 먼저 반영해 최신 목록 순서를 맞춘다. */
+  private ensureRosterFresh(): void {
     if (this.rosterDirty && this.snapshot) {
       this.rosterDirty = false;
       this.renderProjectBar();
       this.renderRoster();
     }
+  }
+
+  /** 목록에서 index(0부터) 번째 줄의 에이전트 id. 보류된 갱신이 있으면 먼저 동기화한다. */
+  rosterAt(index: number): string | undefined {
+    this.ensureRosterFresh();
+    return this.rosterOrder[index];
+  }
+
+  /** 목록에서 지금 고른 줄의 아래(1)·위(-1) 줄. 고른 것이 목록에 없으면 맨 위(아래로)나 맨 아래(위로)에서 시작하고, 끝에서는 멈춘다. */
+  rosterStep(dir: 1 | -1): string | undefined {
+    this.ensureRosterFresh();
     const order = this.rosterOrder;
     const at = this.selectedId === null ? -1 : order.indexOf(this.selectedId);
     if (at < 0) return dir > 0 ? order[0] : order.at(-1);
@@ -639,6 +693,7 @@ export class Hud {
       if (!bar.hidden) {
         bar.hidden = true;
         bar.replaceChildren();
+        this.projectChips.clear();
         this.projectBarSig = "";
       }
       return;
@@ -657,8 +712,8 @@ export class Hud {
     }
     this.projectBarCache = { projects: this.snapshot.projects, filter: this.projectFilter, agentsKey };
 
-    const byId = new Map<string, AgentView>();
-    for (let i = 0; i < agents.length; i += 1) byId.set(agents[i]!.id, agents[i]!);
+    const byId = new Set<string>();
+    for (let i = 0; i < agents.length; i += 1) byId.add(agents[i]!.id);
     let sig = `${this.projectFilter ?? ""}`;
     const counts = new Map<string, number>();
     for (let i = 0; i < projects.length; i += 1) {
@@ -675,33 +730,58 @@ export class Hud {
     if (sig === this.projectBarSig) return;
     this.projectBarSig = sig;
 
-    const allBtn = h(
-      "button",
-      { class: "pchip", type: "button", "aria-pressed": String(this.projectFilter === null) },
-      t("전체"),
-    );
-    allBtn.addEventListener("click", () => this.setProjectFilter(null));
+    if (!this.allChipEl) {
+      const allBtn = h("button", { class: "pchip", type: "button", "aria-pressed": "false" }, t("전체"));
+      allBtn.addEventListener("click", () => this.setProjectFilter(null));
+      this.allChipEl = allBtn;
+    }
+    const allPressed = String(this.projectFilter === null);
+    if (this.allChipEl.getAttribute("aria-pressed") !== allPressed) {
+      this.allChipEl.setAttribute("aria-pressed", allPressed);
+    }
 
-    const items: HTMLElement[] = [allBtn];
+    const desired: HTMLElement[] = [this.allChipEl];
+    const aliveIds = new Set<string>();
     for (const p of projects) {
+      aliveIds.add(p.id);
+      let entry = this.projectChips.get(p.id);
+      if (!entry) {
+        const name = h("span");
+        const count = h("b");
+        const chip = h("button", { class: "pchip", type: "button", "aria-pressed": "false" }, name, count);
+        const open = h("button", { class: "pchip-open", type: "button" }, icon("open"));
+        const wrap = h("div", { class: "pchip-wrap" }, chip, open);
+        const id = p.id;
+        chip.addEventListener("click", () => this.setProjectFilter(this.projectFilter === id ? null : id));
+        chip.addEventListener("dblclick", () => this.callbacks.onOpenProject?.(id));
+        open.addEventListener("click", (e) => {
+          e?.stopPropagation();
+          this.callbacks.onOpenProject?.(id);
+        });
+        entry = { wrap, chip, name, count, open };
+        this.projectChips.set(id, entry);
+      }
       const n = counts.get(p.id) ?? 0;
       const active = this.projectFilter === p.id;
-      const btn = h(
-        "button",
-        {
-          class: "pchip",
-          type: "button",
-          "aria-pressed": String(active),
-          title: t("{name} 마을 소속만 보기 (더블클릭으로 열기)", { name: p.name }),
-        },
-        h("span", {}, p.name),
-        n > 0 ? h("b", {}, String(n)) : null,
-      );
-      btn.addEventListener("click", () => this.setProjectFilter(active ? null : p.id));
-      btn.addEventListener("dblclick", () => this.callbacks.onOpenProject?.(p.id));
-      items.push(btn);
+      const pressed = String(active);
+      if (entry.name.textContent !== p.name) entry.name.textContent = p.name;
+      const countText = n > 0 ? String(n) : "";
+      if (entry.count.textContent !== countText) entry.count.textContent = countText;
+      const hideCount = n === 0;
+      if (entry.count.hidden !== hideCount) entry.count.hidden = hideCount;
+      if (entry.chip.getAttribute("aria-pressed") !== pressed) entry.chip.setAttribute("aria-pressed", pressed);
+      entry.wrap.classList.toggle("active", active);
+      const tip = t("{name} 마을 소속만 보기 (더블클릭으로 열기)", { name: p.name });
+      if (entry.chip.title !== tip) entry.chip.title = tip;
+      const openLabel = t("{name} 마을 열기", { name: p.name });
+      if (entry.open.title !== openLabel) entry.open.title = openLabel;
+      if (entry.open.getAttribute("aria-label") !== openLabel) entry.open.setAttribute("aria-label", openLabel);
+      desired.push(entry.wrap);
     }
-    bar.replaceChildren(...items);
+    for (const id of this.projectChips.keys()) {
+      if (!aliveIds.has(id)) this.projectChips.delete(id);
+    }
+    syncChildren(bar, desired);
   }
 
   private renderRoster(): void {

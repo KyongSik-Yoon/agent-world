@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { composeArtifactPrompt, composeNotes, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
 
 describe("마지막 응답 줄 댓글 조합", () => {
@@ -818,6 +818,448 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
 
       reader.close();
     } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
+  class StorageEl {
+    tagName: string;
+    className = "";
+    attrs: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    childNodes: Array<StorageEl | string> = [];
+    parentNode: StorageEl | null = null;
+    style: { maxHeight?: string; setProperty: (k: string, v: string) => void } = { setProperty() {} };
+    scrollTop = 0;
+    clientHeight = 400;
+    disabled = false;
+    readOnly = false;
+    hidden = false;
+    value = "";
+    listeners: Record<string, Array<(e?: unknown) => void>> = {};
+    classList = {
+      add: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.add(c);
+        this.className = [...set].join(" ");
+      },
+      remove: (...cs: string[]) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cs) set.delete(c);
+        this.className = [...set].join(" ");
+      },
+      toggle: (c: string, force?: boolean) => {
+        const set = new Set(this.className.split(" ").filter(Boolean));
+        const on = force ?? !set.has(c);
+        if (on) set.add(c);
+        else set.delete(c);
+        this.className = [...set].join(" ");
+        return on;
+      },
+      contains: (c: string) => this.className.split(" ").includes(c),
+    };
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    get parentElement(): StorageEl | null {
+      return this.parentNode;
+    }
+    get children(): StorageEl[] {
+      return this.childNodes.filter((c): c is StorageEl => c instanceof StorageEl);
+    }
+    get lastElementChild(): StorageEl | undefined {
+      return this.children.at(-1);
+    }
+    get isConnected(): boolean {
+      return true;
+    }
+    setAttribute(k: string, v: string): void {
+      this.attrs[k] = v;
+      if (k === "hidden") this.hidden = true;
+      if (k.startsWith("data-")) {
+        const prop = k.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+        this.dataset[prop] = v;
+      }
+    }
+    append(...nodes: Array<StorageEl | string>): void {
+      for (const n of nodes) {
+        if (n instanceof StorageEl) {
+          if (n.tagName === "#FRAGMENT") {
+            for (const sub of [...n.childNodes]) this.append(sub);
+            n.childNodes = [];
+          } else {
+            n.parentNode = this;
+            this.childNodes.push(n);
+          }
+        } else {
+          this.childNodes.push(n);
+        }
+      }
+    }
+    appendChild<T extends StorageEl | string>(node: T): T {
+      this.append(node);
+      return node;
+    }
+    replaceChildren(...nodes: Array<StorageEl | string>): void {
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    after(...nodes: Array<StorageEl | string>): void {
+      const parent = this.parentNode;
+      if (!parent) return;
+      let idx = parent.childNodes.indexOf(this) + 1;
+      for (const n of nodes) {
+        if (n instanceof StorageEl) n.parentNode = parent;
+        parent.childNodes.splice(idx++, 0, n);
+      }
+    }
+    before(...nodes: Array<StorageEl | string>): void {
+      const parent = this.parentNode;
+      if (!parent) return;
+      let idx = parent.childNodes.indexOf(this);
+      for (const n of nodes) {
+        if (n instanceof StorageEl) n.parentNode = parent;
+        parent.childNodes.splice(idx++, 0, n);
+      }
+    }
+    remove(): void {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type: string, fn: (e?: unknown) => void): void {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    dispatch(type: string, event: unknown = {}): void {
+      for (const fn of this.listeners[type] ?? []) fn(event);
+    }
+    getBoundingClientRect(): { top: number; bottom: number } {
+      return { top: 0, bottom: 20 };
+    }
+    focus(): void {}
+    showModal(): void {}
+    close(): void {
+      this.dispatch("close");
+    }
+    contains(): boolean {
+      return false;
+    }
+    closest(): StorageEl | null {
+      return null;
+    }
+    querySelectorAll(): StorageEl[] {
+      return [];
+    }
+    querySelector(): StorageEl | null {
+      return null;
+    }
+    get textContent(): string {
+      return this.childNodes.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+    }
+    set textContent(text: string) {
+      this.childNodes = [text];
+    }
+  }
+
+  function setupPersistEnv() {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      window: g.window,
+      localStorage: g.localStorage,
+      fetch: g.fetch,
+      ResizeObserver: g.ResizeObserver,
+      location: g.location,
+      visualViewport: g.visualViewport,
+      hasVv: "visualViewport" in g,
+    };
+    const store = new Map<string, string>();
+    let setItemCalls = 0;
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const docObj = {
+      documentElement: { lang: "ko" },
+      hidden: false,
+      visibilityState: "visible",
+      activeElement: null,
+      body: new StorageEl("body"),
+      createElement: (tag: string) => new StorageEl(tag),
+      createElementNS: (_ns: string, tag: string) => new StorageEl(tag),
+      createDocumentFragment: () => new StorageEl("#fragment"),
+      createTextNode: (text: string) => text,
+      addEventListener: (t: string, fn: () => void) => {
+        const set = docListeners.get(t) ?? new Set<() => void>();
+        set.add(fn);
+        docListeners.set(t, set);
+      },
+      removeEventListener: (t: string, fn: () => void) => {
+        docListeners.get(t)?.delete(fn);
+      },
+    };
+    g.document = docObj;
+    g.window = {
+      getSelection: () => null,
+      addEventListener: (t: string, fn: () => void) => {
+        const set = winListeners.get(t) ?? new Set<() => void>();
+        set.add(fn);
+        winListeners.set(t, set);
+      },
+      removeEventListener: (t: string, fn: () => void) => {
+        winListeners.get(t)?.delete(fn);
+      },
+    };
+    g.localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        setItemCalls += 1;
+        store.set(k, v);
+      },
+      removeItem: (k: string) => store.delete(k),
+    };
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.visualViewport = undefined;
+    g.ResizeObserver = class {
+      observe(): void {}
+      disconnect(): void {}
+    };
+    g.fetch = (async () => new Response(JSON.stringify({ files: [], skills: [] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+
+    return {
+      store,
+      get setItemCalls() {
+        return setItemCalls;
+      },
+      resetSetCalls() {
+        setItemCalls = 0;
+      },
+      visListenerCount() {
+        return docListeners.get("visibilitychange")?.size ?? 0;
+      },
+      pageHideListenerCount() {
+        return winListeners.get("pagehide")?.size ?? 0;
+      },
+      emitPageHide() {
+        for (const fn of [...(winListeners.get("pagehide") ?? [])]) fn();
+      },
+      emitVisibility(hidden: boolean) {
+        docObj.hidden = hidden;
+        docObj.visibilityState = hidden ? "hidden" : "visible";
+        for (const fn of [...(docListeners.get("visibilitychange") ?? [])]) fn();
+      },
+      restore() {
+        g.document = prev.document;
+        g.window = prev.window;
+        g.localStorage = prev.localStorage;
+        g.fetch = prev.fetch;
+        g.ResizeObserver = prev.ResizeObserver;
+        g.location = prev.location;
+        if (prev.hasVv) g.visualViewport = prev.visualViewport;
+        else delete g.visualViewport;
+      },
+    };
+  }
+
+  const makeAgent = (id: string, over: Record<string, unknown> = {}) =>
+    ({
+      id,
+      paneId: `pane-${id}`,
+      title: `에이전트 ${id}`,
+      vendor: "claude",
+      status: "done",
+      cwd: "/tmp",
+      lastReply: "첫 줄\n둘째 줄\n셋째 줄",
+      ...over,
+    }) as unknown as import("../shared/types.ts").AgentView;
+
+  test("코멘트·줄 댓글은 400ms 디바운스 영속화되고 close·pagehide·visibilitychange·전송 성공 시 즉시 플러시·정리되며 새로고침 후 복원된다", async () => {
+    jest.useFakeTimers();
+    const env = setupPersistEnv();
+    try {
+      const { PLAN_DRAFTS_KEY, PlanReader } = await import("./plan.ts");
+
+      const reader1 = new PlanReader();
+      reader1.canApprove = () => true;
+      reader1.onArtifactSend = async () => {};
+
+      const agent1 = makeAgent("a1");
+      reader1.open(agent1, "reply");
+      const in1 = reader1 as unknown as {
+        ui: { note: StorageEl; send: StorageEl };
+        pick: { from: number; to: number } | undefined;
+        editRow: unknown;
+        addNote: (pick: { from: number; to: number }, body: string) => void;
+      };
+
+      // 1) 연속 입력은 즉시 쓰지 않고 400ms 뒤 1회만 저장한다.
+      in1.ui.note.value = "초안 1";
+      in1.ui.note.dispatch("input");
+      in1.ui.note.value = "초안 1 수정";
+      in1.ui.note.dispatch("input");
+      expect(env.setItemCalls).toBe(0);
+      expect(env.visListenerCount()).toBe(1);
+      expect(env.pageHideListenerCount()).toBe(1);
+
+      jest.advanceTimersByTime(400);
+      expect(env.setItemCalls).toBe(1);
+      expect(env.visListenerCount()).toBe(0);
+      expect(env.pageHideListenerCount()).toBe(0);
+      const saved = JSON.parse(env.store.get(PLAN_DRAFTS_KEY)!) as Record<string, Record<string, unknown>>;
+      expect(saved["a1:reply"]).toMatchObject({
+        agentId: "a1",
+        kind: "reply",
+        stamp: replyFingerprint(agent1.lastReply!),
+        note: "초안 1 수정",
+        notes: [],
+      });
+      expect(Object.keys(saved["a1:reply"]!).sort()).toEqual(["agentId", "at", "kind", "note", "notes", "stamp"]);
+
+      // 2) pagehide 시 보류 타이머 취소 후 즉시 플러시
+      env.resetSetCalls();
+      in1.ui.note.value = "종료 전 수정";
+      in1.ui.note.dispatch("input");
+      expect(env.setItemCalls).toBe(0);
+      env.emitPageHide();
+      expect(env.setItemCalls).toBe(1);
+      expect(env.pageHideListenerCount()).toBe(0);
+      jest.advanceTimersByTime(400);
+      expect(env.setItemCalls).toBe(1);
+
+      // 3) visibilitychange(hidden) 시 즉시 플러시
+      env.resetSetCalls();
+      in1.addNote({ from: 2, to: 2 }, "둘째 줄 확인");
+      expect(env.setItemCalls).toBe(0);
+      env.emitVisibility(true);
+      expect(env.setItemCalls).toBe(1);
+      expect(env.visListenerCount()).toBe(0);
+
+      // 4) 모달 close 시 작성 중이던 줄 댓글(keepEdit)까지 반영한 뒤 즉시 플러시
+      env.resetSetCalls();
+      in1.pick = { from: 3, to: 3 };
+      in1.editRow = { querySelector: () => ({ value: "닫기 직전 줄 댓글" }), contains: () => false, isConnected: false, dataset: {} };
+      reader1.close();
+      expect(env.setItemCalls).toBe(1);
+      const savedOnClose = JSON.parse(env.store.get(PLAN_DRAFTS_KEY)!) as Record<string, { note: string; notes: Array<{ from: number; to: number; body: string }> }>;
+      expect(savedOnClose["a1:reply"]!.notes).toEqual([
+        { from: 2, to: 2, body: "둘째 줄 확인" },
+        { from: 3, to: 3, body: "닫기 직전 줄 댓글" },
+      ]);
+
+      // 5) 새 인스턴스(새로고침)에서 같은 응답을 열면 코멘트와 줄 댓글이 모두 복원된다.
+      const reader2 = new PlanReader();
+      reader2.canApprove = () => true;
+      reader2.onArtifactSend = async () => {};
+      reader2.open(agent1, "reply");
+      const in2 = reader2 as unknown as {
+        ui: { note: StorageEl; send: StorageEl };
+        draft: () => { text: string; notes: Array<{ from: number; to: number; body: string }> };
+      };
+      expect(in2.ui.note.value).toBe("종료 전 수정");
+      expect(in2.draft().notes).toEqual([
+        { from: 2, to: 2, body: "둘째 줄 확인" },
+        { from: 3, to: 3, body: "닫기 직전 줄 댓글" },
+      ]);
+
+      // 6) 전송 성공 시 저장소에서도 즉시 삭제된다.
+      in2.ui.send.dispatch("click");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(env.store.has(PLAN_DRAFTS_KEY)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+      env.restore();
+    }
+  });
+
+  test("스냅샷 도착 전 빈 sync([]) 는 영속 초안을 오삭제하지 않고, 첫 실제 스냅샷에서 없는 항목만 정리하며 unsent 와 잠긴·전송 중인 창을 보호한다", async () => {
+    const env = setupPersistEnv();
+    try {
+      const { PLAN_DRAFTS_KEY, PlanReader } = await import("./plan.ts");
+      const agent1 = makeAgent("a1", { lastReply: "살아 있는 응답" });
+      const now = Date.now();
+      env.store.set(
+        PLAN_DRAFTS_KEY,
+        JSON.stringify({
+          "a1:reply": { agentId: "a1", kind: "reply", stamp: replyFingerprint("살아 있는 응답"), note: "a1 메모", notes: [{ from: 1, to: 1, body: "1줄" }], at: now },
+          "dead:reply": { agentId: "dead", kind: "reply", stamp: "10:a:b", note: "사라진 에이전트", notes: [], at: now },
+        }),
+      );
+
+      const reader = new PlanReader();
+      reader.canApprove = () => true;
+      reader.onArtifactSend = async () => {};
+
+      // 1) 스냅샷 도착 전 빈 배열 sync([]) 는 저장소 초안을 지우지 않는다.
+      reader.sync([]);
+      const stillBoth = JSON.parse(env.store.get(PLAN_DRAFTS_KEY)!) as Record<string, unknown>;
+      expect(Object.keys(stillBoth).sort()).toEqual(["a1:reply", "dead:reply"]);
+
+      // 2) 첫 실제 스냅샷에 a1 만 있으면 dead:reply 만 정리되고 a1:reply 는 유지된다.
+      reader.sync([agent1]);
+      const afterFirstSync = JSON.parse(env.store.get(PLAN_DRAFTS_KEY)!) as Record<string, unknown>;
+      expect(Object.keys(afterFirstSync)).toEqual(["a1:reply"]);
+
+      // 3) a1 을 열면 복원된다.
+      reader.open(agent1, "reply");
+      const inside = reader as unknown as {
+        drafts: Map<string, { text: string; notes: Array<{ from: number; to: number; body: string }>; unsent?: boolean }>;
+        ui: { note: StorageEl };
+      };
+      expect(inside.ui.note.value).toBe("a1 메모");
+      expect(inside.drafts.get("a1:reply")?.notes).toEqual([{ from: 1, to: 1, body: "1줄" }]);
+
+      // 4) unsent 표시가 붙은 초안은 에이전트/카드가 없는 스냅샷이 와도 보존된다.
+      inside.drafts.get("a1:reply")!.unsent = true;
+      reader.sync([makeAgent("other")]);
+      expect(inside.drafts.has("a1:reply")).toBe(true);
+      expect(reader.isOpen).toBe(false);
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("플랜·문서의 판(stamp)이 바뀌면 줄 댓글은 비우고 코멘트만 유지하며, 빈 초안으로 지우면 저장소에서도 삭제한다", async () => {
+    jest.useFakeTimers();
+    const env = setupPersistEnv();
+    try {
+      const { PLAN_DRAFTS_KEY, PlanReader } = await import("./plan.ts");
+      const now = Date.now();
+      env.store.set(
+        PLAN_DRAFTS_KEY,
+        JSON.stringify({
+          "a1:reply": {
+            agentId: "a1",
+            kind: "reply",
+            stamp: replyFingerprint("이전 응답"),
+            note: "공통 코멘트",
+            notes: [{ from: 1, to: 1, body: "옛 응답 줄 댓글" }],
+            at: now,
+          },
+        }),
+      );
+
+      const reader = new PlanReader();
+      reader.canApprove = () => true;
+      reader.onArtifactSend = async () => {};
+      reader.open(makeAgent("a1", { lastReply: "완전히 바뀐 새 응답" }), "reply");
+
+      const inside = reader as unknown as {
+        ui: { note: StorageEl };
+        draft: () => { text: string; notes: Array<{ from: number; to: number; body: string }> };
+      };
+      // 새 응답에서는 옛 줄 댓글만 비워지고 코멘트는 유지된다.
+      expect(inside.ui.note.value).toBe("공통 코멘트");
+      expect(inside.draft().notes).toEqual([]);
+
+      // 코멘트까지 모두 비우고 창을 닫으면 저장소에서도 키가 삭제된다.
+      inside.ui.note.value = "   ";
+      inside.ui.note.dispatch("input");
+      reader.close();
+      expect(env.store.has(PLAN_DRAFTS_KEY)).toBe(false);
+    } finally {
+      jest.useRealTimers();
       env.restore();
     }
   });

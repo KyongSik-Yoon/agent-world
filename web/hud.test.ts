@@ -115,6 +115,14 @@ class HudMiniNode {
   get parentElement(): HudMiniNode | null {
     return this.parentNode;
   }
+  get firstChild(): HudMiniNode | string | null {
+    return this.childNodes[0] ?? null;
+  }
+  get nextSibling(): HudMiniNode | string | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
   get children(): HudMiniNode[] {
     return this.childNodes.filter((c): c is HudMiniNode => c instanceof HudMiniNode);
   }
@@ -166,6 +174,20 @@ class HudMiniNode {
   }
   appendChild<T extends HudMiniNode | string>(node: T): T {
     this.append(node);
+    return node;
+  }
+  insertBefore<T extends HudMiniNode | string>(node: T, ref: HudMiniNode | string | null): T {
+    if (node instanceof HudMiniNode) {
+      node.remove();
+      node.parentNode = this;
+    }
+    if (ref === null) {
+      this.childNodes.push(node);
+    } else {
+      const idx = this.childNodes.indexOf(ref);
+      if (idx >= 0) this.childNodes.splice(idx, 0, node);
+      else this.childNodes.push(node);
+    }
     return node;
   }
   replaceChildren(...nodes: Array<HudMiniNode | string>): void {
@@ -712,5 +734,144 @@ describe("Hud 모바일 접힌 목록(setRosterVisible) 갱신 보류 및 복귀
       // rosterStep(1) 호출 시 즉시 renderRoster() 를 반영해 blocked 우선순위인 a2 를 먼저 돌려준다.
       expect(hud.rosterStep(1)).toBe("a2");
       expect(hud.rosterOrder).toEqual(["a2", "a1"]);
+    }));
+
+  test("rosterVisible=false 로 rosterDirty 가 켜진 상태에서 rosterAt(index) 를 호출하면 먼저 목록을 동기화해 최신 순서를 반환한다", () =>
+    withHudDom(async () => {
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      hud.update(snapOf([makeHudAgent("a1", "idle")]));
+      expect(hud.rosterAt(0)).toBe("a1");
+
+      hud.setRosterVisible(false);
+      hud.update(snapOf([makeHudAgent("a1", "idle"), makeHudAgent("a2", "blocked")]));
+      expect(hud.rosterOrder).toEqual(["a1"]);
+
+      // Alt+1..9 경로에서 호출하는 rosterAt() 도 즉시 목록을 동기화한다.
+      expect(hud.rosterAt(0)).toBe("a2");
+      expect(hud.rosterAt(1)).toBe("a1");
+      expect(hud.rosterAt(2)).toBeUndefined();
+    }));
+});
+
+describe("Hud 마을 필터 칩 DOM 재사용 및 원탭 마을 열기 단추 (10-A)", () => {
+  const makeProject = (id: string, name: string, memberIds: string[], coordinatorPaneId?: string): ProjectSummary => ({
+    id,
+    name,
+    repos: [{ path: `/tmp/${id}` }],
+    ...(coordinatorPaneId ? { coordinatorPaneId } : {}),
+    members: memberIds.map((paneId, i) => ({ paneId, joinedAt: i + 1 })),
+    autoReport: true,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  test("같은 프로젝트 구성에서 필터 전환·인원 증감·이름 변경 시 기존 칩 DOM 을 파괴하지 않고 제자리 갱신한다", () =>
+    withHudDom(async (byId) => {
+      const { Hud } = await import("./hud.ts");
+      const opened: string[] = [];
+      const hud = new Hud({
+        onSelect: () => {},
+        onHover: () => {},
+        onFilter: () => {},
+        onAction: () => {},
+        onOpenProject: (id) => opened.push(id),
+      });
+
+      const p1 = makeProject("p1", "마을A", ["a1"]);
+      const p2 = makeProject("p2", "마을B", []);
+      hud.update(snapOf([makeHudAgent("a1", "idle"), makeHudAgent("a2", "working")], { projects: [p1, p2] }));
+
+      const bar = byId.get("project-bar")!;
+      expect(bar.children.length).toBe(3); // 전체 + p1 래퍼 + p2 래퍼
+      const allBtn = bar.children[0]!;
+      const wrap1 = bar.children[1]!;
+      const wrap2 = bar.children[2]!;
+      expect(wrap1.classList.contains("pchip-wrap")).toBe(true);
+      const [chip1, open1] = wrap1.children as [HudMiniNode, HudMiniNode];
+      const [name1, count1] = chip1.children as [HudMiniNode, HudMiniNode];
+      const [chip2, open2] = wrap2.children as [HudMiniNode, HudMiniNode];
+      const [, count2] = chip2.children as [HudMiniNode, HudMiniNode];
+
+      expect(allBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(chip1.getAttribute("aria-pressed")).toBe("false");
+      expect(wrap1.classList.contains("active")).toBe(false);
+      expect(name1.textContent).toBe("마을A");
+      expect(count1.textContent).toBe("1");
+      expect(count1.hidden).toBe(false);
+      expect(count2.hidden).toBe(true);
+      expect(open1.getAttribute("aria-label")).toBe("마을A 마을 열기");
+      expect(open2.getAttribute("aria-label")).toBe("마을B 마을 열기");
+
+      // 1) 필터를 p1 으로 켜도 모든 DOM 노드가 그대로 재사용된다.
+      click(chip1);
+      expect(bar.children[0]).toBe(allBtn);
+      expect(bar.children[1]).toBe(wrap1);
+      expect(bar.children[2]).toBe(wrap2);
+      expect(allBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(chip1.getAttribute("aria-pressed")).toBe("true");
+      expect(wrap1.classList.contains("active")).toBe(true);
+      expect(opened).toEqual([]);
+
+      // 2) 인원 증가·이름 변경에도 기존 노드를 제자리 갱신한다.
+      const p1Renamed = makeProject("p1", "결제마을", ["a1", "a2"]);
+      hud.update(snapOf([makeHudAgent("a1", "idle"), makeHudAgent("a2", "working")], { projects: [p1Renamed, p2] }));
+      expect(bar.children[1]).toBe(wrap1);
+      expect(wrap1.children[0]).toBe(chip1);
+      expect(wrap1.children[1]).toBe(open1);
+      expect(name1.textContent).toBe("결제마을");
+      expect(count1.textContent).toBe("2");
+      expect(count1.hidden).toBe(false);
+      expect(chip1.title).toContain("결제마을");
+      expect(open1.getAttribute("aria-label")).toBe("결제마을 마을 열기");
+
+      // 3) 원탭 열기 단추(.pchip-open)는 필터 상태를 바꾸지 않고 마을 모달만 연다.
+      let stopped = false;
+      for (const fn of open1.listeners.click ?? []) fn({ stopPropagation: () => (stopped = true) });
+      expect(stopped).toBe(true);
+      expect(opened).toEqual(["p1"]);
+      expect(chip1.getAttribute("aria-pressed")).toBe("true");
+
+      // 4) 기존 칩 더블클릭도 계속 동작하고, 재클릭으로 필터를 해제한다.
+      for (const fn of chip2.listeners.dblclick ?? []) fn();
+      expect(opened).toEqual(["p1", "p2"]);
+      click(chip1);
+      expect(allBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(chip1.getAttribute("aria-pressed")).toBe("false");
+      expect(wrap1.classList.contains("active")).toBe(false);
+    }));
+
+  test("프로젝트 추가·순서 변경·삭제 시 살아남은 노드는 재사용하고 사라진 캐시 엔트리는 정리한다", () =>
+    withHudDom(async (byId) => {
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      const internal = hud as unknown as { projectChips: Map<string, unknown> };
+      const bar = byId.get("project-bar")!;
+
+      const p1 = makeProject("p1", "마을1", ["a1"]);
+      const p2 = makeProject("p2", "마을2", []);
+      const p3 = makeProject("p3", "마을3", []);
+      hud.update(snapOf([makeHudAgent("a1")], { projects: [p1, p2] }));
+
+      const allBtn = bar.children[0]!;
+      const wrap1 = bar.children[1]!;
+      const wrap2 = bar.children[2]!;
+      expect(internal.projectChips.size).toBe(2);
+
+      // 순서 변경 + p3 추가 + p1 삭제: wrap2 는 재사용되고 p1 은 캐시에서 제거된다.
+      hud.update(snapOf([makeHudAgent("a1")], { projects: [p3, p2] }));
+      expect(bar.children.length).toBe(3);
+      expect(bar.children[0]).toBe(allBtn);
+      expect(bar.children[2]).toBe(wrap2);
+      expect(bar.children.includes(wrap1)).toBe(false);
+      expect(internal.projectChips.has("p1")).toBe(false);
+      expect(internal.projectChips.has("p2")).toBe(true);
+      expect(internal.projectChips.has("p3")).toBe(true);
+
+      // 프로젝트가 모두 사라지면 바를 숨기고 캐시를 비운다.
+      hud.update(snapOf([makeHudAgent("a1")], { projects: [] }));
+      expect(bar.hidden).toBe(true);
+      expect(bar.children.length).toBe(0);
+      expect(internal.projectChips.size).toBe(0);
     }));
 });

@@ -14,6 +14,7 @@ export type GlobalShortcut =
   | "home"
   | "theme"
   | "search"
+  | "help"
   | "enter";
 
 export interface ShortcutEventLike {
@@ -58,10 +59,12 @@ const KEY_FALLBACK: Record<string, GlobalShortcut> = {
 /**
  * 단일 키 전역 단축키를 판별한다.
  * - 물리 키 코드(`e.code`)를 우선해 한글 IME 상태(`Process`·두벌식 자모)에서도 동일하게 동작한다.
- * - `Shift` 조합(`?`, `~`, 대문자 등)은 의도치 않은 단축키 발동을 막기 위해 무시한다.
+ * - `?`(`Shift+Slash` 또는 `code` 없는 합성 이벤트 `"?"`)는 단축키 안내(`"help"`)로 해석한다.
+ * - 그 밖의 `Shift` 조합(`~`, 대문자 등)은 의도치 않은 단축키 발동을 막기 위해 무시한다.
  * - `code` 가 비어 있는 합성 이벤트에 한해 `e.key` 로 폴백한다.
  */
 export function resolveGlobalShortcut(e: ShortcutEventLike): GlobalShortcut | null {
+  if ((e.shiftKey && e.code === "Slash") || (!e.code && e.key === "?")) return "help";
   if (e.shiftKey) return null;
   if (e.code === "Enter" || e.code === "NumpadEnter") return "enter";
   if (e.code) return CODE_MAP[e.code] ?? null;

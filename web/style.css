@@ -2577,6 +2577,85 @@ body[data-theme="night"] .spec-top .orch-badge {
   font-size: 11.5px;
   white-space: nowrap;
   z-index: 10;
+  cursor: pointer;
+}
+
+#help:hover {
+  color: var(--ink);
+}
+
+/* 단축키 안내 모달 — 작은 자동 높이 모달로 띄운다. */
+dialog.dlg.help-dlg {
+  width: min(640px, 92vw);
+  max-height: 84dvh;
+  padding: 16px 18px 14px;
+  overflow: auto;
+}
+
+dialog.dlg.help-dlg:focus {
+  outline: none;
+}
+
+.help-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.help-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.help-group {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--soft);
+}
+
+.help-group h3 {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.help-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.help-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.help-row dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.help-row dd {
+  margin: 0;
+  color: var(--ink-2);
+  text-align: right;
+}
+
+.help-note {
+  margin: 12px 2px 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
 .btn.lang {
@@ -6016,6 +6095,66 @@ dialog.dlg.shot-dlg .shot-stage img {
   opacity: 0.45;
 }
 
+/* 업로드에 실패한 첨부 칩 — 빨간 테두리와 하단 재시도 막대로 알리고, 빼기(×) 단추는 위쪽에 그대로 둔다. */
+.shot.failed {
+  border-color: var(--blocked);
+}
+
+.shot.failed img,
+.shot.failed .shot-file {
+  opacity: 0.45;
+}
+
+.shot .shot-retry {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 3px 4px;
+  border: 0;
+  background: color-mix(in srgb, var(--blocked) 88%, #000);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.shot .shot-retry[hidden] {
+  display: none;
+}
+
+.shot .shot-retry .ico {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.shot .shot-retry:hover {
+  background: var(--blocked);
+}
+
+.shot .shot-retry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* 이미지 칩(52px)은 폭이 좁아 글자·아이콘을 조금 줄여 한 줄에 맞춘다. */
+.shot:not(.file) .shot-retry {
+  gap: 2px;
+  padding: 2px;
+  font-size: 9px;
+}
+
+.shot:not(.file) .shot-retry .ico {
+  width: 9px;
+  height: 9px;
+}
+
 .shot .shot-del {
   position: absolute;
   top: 2px;
@@ -6645,6 +6784,7 @@ dialog.dlg .warn {
   .compose { --compose-h: 44px; }
   .shots { --shot: 60px; }
   .shot .shot-del { width: 24px; height: 24px; line-height: 24px; font-size: 12px; }
+  .shot .shot-retry { padding: 4px 5px; font-size: 10px; }
   .shot-file { padding-right: 32px; }
 
   .btn {
@@ -7207,6 +7347,18 @@ dialog.dlg .warn {
   dialog.dlg.shot-dlg .shot-stage img {
     max-width: 94vw;
     max-height: 76dvh;
+  }
+
+  dialog.dlg.help-dlg {
+    width: 100vw;
+    max-height: 82dvh;
+    margin: auto 0 0;
+    padding: 14px 16px max(14px, env(safe-area-inset-bottom));
+  }
+
+  .help-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
   }
 
   .prose.plan-body {
@@ -8000,6 +8152,67 @@ dialog.dlg .warn {
 
 .project-bar .pchip[aria-pressed="true"] b {
   background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+}
+
+.project-bar .pchip-wrap {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+}
+
+.project-bar .pchip-wrap .pchip {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding-right: 8px;
+}
+
+.project-bar .pchip-wrap .pchip b[hidden] {
+  display: none;
+}
+
+.project-bar .pchip-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.project-bar .pchip-open:hover {
+  background: var(--soft-2);
+  color: var(--ink);
+}
+
+.project-bar .pchip-open .ico {
+  width: 12px;
+  height: 12px;
+}
+
+.project-bar .pchip-wrap.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.project-bar .pchip-wrap.active .pchip {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.project-bar .pchip-wrap.active .pchip-open {
+  border-left-color: color-mix(in srgb, var(--accent) 32%, transparent);
   color: var(--accent);
 }
 
@@ -9143,6 +9356,16 @@ dialog.dlg.plan-dlg.proj-dlg {
     min-height: 32px;
     padding: 5px 12px;
     font-size: 12.5px;
+  }
+
+  .project-bar .pchip-open {
+    width: 32px;
+    padding: 0 7px 0 5px;
+  }
+
+  .project-bar .pchip-open .ico {
+    width: 14px;
+    height: 14px;
   }
 
   .d-proj-chip,

@@ -530,7 +530,7 @@ export const en: Record<string, string> = {
   "한도": "Limit",
   "외부 모델": "Third-party",
   "초기화됨": "reset",
-  "{time} 뒤 초기화": "resets in {time}",
+  "{time} 뒤 ({clock})": "resets in {time} ({clock})",
   "{when} 에 초기화": "Resets {when}",
   "{when} 기준": "as of {when}",
   "{n}% 사용": "{n}% used",
@@ -875,4 +875,25 @@ export const en: Record<string, string> = {
   "Claude Code 새 반장은 전역 설정을 건드리지 않고 세션 전용 --mcp-config 로 자동 연결됩니다. Codex·Antigravity 도 원하시면 아래 명령으로 MCP 를 등록하거나, 등록 없이 기본 CLI 를 그대로 쓰실 수 있습니다.": "New Claude Code leads connect automatically via session-only --mcp-config without modifying global config. For Codex or Antigravity, you can register the MCP server below or keep using the default CLI as-is.",
   "Codex 등록 명령 복사": "Copy Codex command",
   "AGY 등록 명령 복사": "Copy AGY command",
+
+  // ── 첨부 재시도 ──
+  "다시 시도": "Retry",
+  "다시 시도 — {reason}": "Retry — {reason}",
+  "파일을 올리지 못했습니다.": "Could not upload the file.",
+  "올리지 못한 파일이 있습니다. 다시 시도하거나 뺀 뒤 보내 주세요.": "Some files failed to upload. Retry or remove them before sending.",
+
+  // ── 단축키 안내 ──
+  "단축키": "Shortcuts",
+  "단축키 안내": "Keyboard shortcuts",
+  "단축키 안내 열기 (?)": "Open keyboard shortcuts (?)",
+  "이동 · 선택": "Navigate & select",
+  "주민 동작": "Resident actions",
+  "화면 · 도구": "View & tools",
+  "목록 검색": "Search list",
+  "선택 해제 · 닫기": "Deselect / close",
+  "문서 읽기": "Read document",
+  "테마 바꾸기": "Switch theme",
+  "드래그": "Drag",
+  "화면 이동": "Pan view",
+  "한글 입력 상태에서도 같은 자판 자리로 동작하며, 글을 쓰는 중에도 Alt+1–9 로 주민을 바꿀 수 있습니다.": "Shortcuts follow physical key positions even with Korean IME active, and Alt+1–9 switches residents while typing.",
 };

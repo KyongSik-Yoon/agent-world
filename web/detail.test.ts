@@ -66,6 +66,9 @@ class MiniNode {
   get children(): MiniNode[] {
     return this.childNodes.filter((c): c is MiniNode => c instanceof MiniNode);
   }
+  get lastElementChild(): MiniNode | undefined {
+    return this.children.at(-1);
+  }
   get isConnected(): boolean {
     let cur: MiniNode | null = this;
     while (cur) {
@@ -79,6 +82,9 @@ class MiniNode {
   }
   hasAttribute(k: string): boolean {
     return k in this.attrs;
+  }
+  getAttribute(k: string): string | null {
+    return this.attrs[k] ?? null;
   }
   setAttribute(k: string, v: string): void {
     this.attrs[k] = v;
@@ -141,9 +147,25 @@ class MiniNode {
   dispatch(type: string, event: unknown = {}): void {
     for (const fn of this.listeners[type] ?? []) fn(event);
   }
+  dispatchEvent(event: { type: string }): boolean {
+    this.dispatch(event.type, event);
+    return true;
+  }
   contains(node: unknown): boolean {
     if (node === this) return true;
     return this.childNodes.some((c) => c instanceof MiniNode && c.contains(node));
+  }
+  querySelectorAll(sel: string): MiniNode[] {
+    const out: MiniNode[] = [];
+    const cls = sel.startsWith(".") ? sel.slice(1) : "";
+    const walk = (node: MiniNode): void => {
+      for (const c of node.children) {
+        if ((cls && c.classList.contains(cls)) || (!cls && c.tagName === sel.toUpperCase())) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
   }
   querySelector(sel: string): MiniNode | null {
     const cls = sel.startsWith(".") ? sel.slice(1) : "";
@@ -274,6 +296,7 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       requestAnimationFrame: g.requestAnimationFrame,
       cancelAnimationFrame: g.cancelAnimationFrame,
       HTMLElement: g.HTMLElement,
+      HTMLButtonElement: g.HTMLButtonElement,
     };
 
     const store = new Map<string, string>();
@@ -283,7 +306,8 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     const winListeners: Record<string, Array<(e?: unknown) => void>> = {};
 
     g.HTMLElement = MiniNode;
-    g.document = {
+    g.HTMLButtonElement = MiniNode;
+    const docObj = {
       documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
       head: new MiniNode("head"),
       body,
@@ -303,6 +327,7 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       querySelector: () => null,
       hasFocus: () => true,
     };
+    g.document = docObj;
     g.window = {
       getSelection: () => null,
       addEventListener: (t: string, fn: (e?: unknown) => void) => {
@@ -353,6 +378,11 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       emitWindow(type: string) {
         for (const fn of winListeners[type] ?? []) fn();
       },
+      emitVisibility(hidden: boolean) {
+        docObj.hidden = hidden;
+        docObj.visibilityState = hidden ? "hidden" : "visible";
+        for (const fn of docListeners.visibilitychange ?? []) fn();
+      },
       restore() {
         g.document = prev.document;
         g.window = prev.window;
@@ -367,6 +397,7 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
         g.requestAnimationFrame = prev.requestAnimationFrame;
         g.cancelAnimationFrame = prev.cancelAnimationFrame;
         g.HTMLElement = prev.HTMLElement;
+        g.HTMLButtonElement = prev.HTMLButtonElement;
       },
     };
   }
@@ -570,7 +601,7 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     }
   });
 
-  test("상태 창 닫기 및 setDock(null) 시 초안은 저장되되 input.value·첨부 이미지·확대 모달·알림·skills 가 정리되고 재오픈 시 초안이 복원된다", async () => {
+  test("상태 창 닫기 및 setDock(null) 시 초안·첨부는 주민별로 보관되고 표시 DOM·확대 모달·알림·skills 가 정리되며 재오픈 시 복원되고 pane 소멸 시 URL 이 해제된다", async () => {
     const env = setupDetailEnv();
     const prevCreate = URL.createObjectURL;
     const prevRevoke = URL.revokeObjectURL;
@@ -617,33 +648,33 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       internal.openShotPreview(url1);
       expect(internal.shotDlg).not.toBeNull();
 
-      // 2) 상태 창 닫기(selectedId === null) -> 초안 저장 + 입력창·첨부·모달·note·skills 모두 정리
+      // 2) 상태 창 닫기(selectedId === null) -> 초안 저장 + 표시 영역·확대 모달·note·skills 정리(첨부는 p1 용으로 보관 유지)
       panel.render(snap, null);
       expect(JSON.parse(env.store.get(COMPOSE_DRAFTS_KEY)!).p1.text).toBe("/te");
       expect(internal.input.value).toBe("");
       expect(internal.shots.length).toBe(0);
       expect(internal.shotsEl.hidden).toBe(true);
       expect(internal.shotDlg).toBeNull();
-      expect(revoked).toContain(url1);
+      expect(revoked).toEqual([]);
       expect(internal.note.textContent).toBe("");
       expect(internal.note.hidden).toBe(true);
       expect(internal.skills.isOpen).toBe(false);
       expect(internal.skills.agent).toBeNull();
 
-      // 3) a1 재오픈 시 저장된 초안이 복원된다.
+      // 3) a1 재오픈 시 저장된 초안과 첨부가 함께 복원된다.
       panel.render(snap, "a1");
       expect(internal.input.value).toBe("/te");
       expect(internal.skills.agent).toBe("a1");
+      expect(internal.shots.length).toBe(1);
+      expect(internal.shots[0]!.url).toBe(url1);
+      expect(internal.shotsEl.hidden).toBe(false);
 
-      // 4) 읽기 전용 전환(setDock(null) 경로)에서도 동일하게 초안 저장 후 입력·첨부·모달·note·skills 정리 및 복원
+      // 4) 읽기 전용 전환(setDock(null) 경로)에서도 표시 DOM·확대 모달·note·skills 가 정리되고 제어 복귀 시 복원된다.
       internal.input.value = "/ro";
       internal.input.dispatch("input");
       expect(internal.skills.isOpen).toBe(true);
       internal.setNote("읽기 전용 전 오류", "err");
-      const img2 = new File([new Uint8Array([4, 5, 6])], "b.png", { type: "image/png" });
-      expect(internal.attach([img2])).toBe(true);
-      const url2 = internal.shots[0]!.url!;
-      internal.openShotPreview(url2);
+      internal.openShotPreview(url1);
       expect(internal.shotDlg).not.toBeNull();
 
       panel.render({ ...snap, control: false }, "a1", true);
@@ -652,15 +683,18 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       expect(internal.shots.length).toBe(0);
       expect(internal.shotsEl.hidden).toBe(true);
       expect(internal.shotDlg).toBeNull();
-      expect(revoked).toContain(url2);
       expect(internal.note.textContent).toBe("");
       expect(internal.note.hidden).toBe(true);
       expect(internal.skills.isOpen).toBe(false);
       expect(internal.skills.agent).toBeNull();
 
-      // 다시 제어 가능 상태로 돌아오면 초안이 복원된다.
+      // 제어 복귀 후 a1 의 pane 이 스냅샷에서 사라지면 보관 첨부가 프루닝되고 Object URL 이 해제된다.
       panel.render(snap, "a1", true);
       expect(internal.input.value).toBe("/ro");
+      expect(internal.shots.length).toBe(1);
+
+      panel.render({ ...snap, agents: [snap.agents[1]!] }, "a2", true);
+      expect(revoked).toContain(url1);
     } finally {
       URL.createObjectURL = prevCreate;
       URL.revokeObjectURL = prevRevoke;
@@ -909,6 +943,370 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
       expect(internal.sent.size).toBe(0);
     } finally {
       Date.now = realNow;
+      env.restore();
+    }
+  });
+
+  test("주민별 첨부는 전환 시 유지되고, 3주민 LRU 상한 초과 및 스냅샷 pane 소멸 시 Object URL 이 해제된다", async () => {
+    const env = setupDetailEnv();
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    let urlSeq = 0;
+    const revoked: string[] = [];
+    URL.createObjectURL = () => `blob:lru-${++urlSeq}`;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const make4Snap = (): WorldSnapshot =>
+        ({
+          control: true,
+          agents: [1, 2, 3, 4].map((n) => ({
+            id: `a${n}`,
+            paneId: `p${n}`,
+            workspaceId: "w1",
+            workspaceLabel: "repo",
+            workspaceNumber: 1,
+            title: `에이전트 ${n}`,
+            vendor: "claude",
+            status: "idle",
+            cwd: "/tmp/repo",
+            lastPrompt: "",
+            lastReply: "",
+            recent: [],
+            hasLog: false,
+          })),
+          panes: [],
+          tabs: [],
+          workspaces: [],
+        }) as unknown as WorldSnapshot;
+      const snap = make4Snap();
+      const internal = panel as unknown as {
+        shots: Array<{ id?: string; url?: string; file?: File; el: MiniNode }>;
+        shotsByPane: Map<string, Array<{ id?: string; url?: string; file?: File; el: MiniNode }>>;
+        shotsEl: MiniNode;
+        attach: (files: File[]) => boolean;
+      };
+      const img = (name: string) => new File([new Uint8Array([1, 2, 3])], name, { type: "image/png" });
+
+      // a1, a2, a3 각각 첨부
+      panel.render(snap, "a1");
+      internal.attach([img("1.png")]);
+      const u1 = internal.shots[0]!.url!;
+
+      panel.render(snap, "a2");
+      expect(internal.shots.length).toBe(0);
+      internal.attach([img("2.png")]);
+      const u2 = internal.shots[0]!.url!;
+
+      panel.render(snap, "a3");
+      internal.attach([img("3.png")]);
+      const u3 = internal.shots[0]!.url!;
+
+      // a1 을 다시 보면 LRU 순위가 [p2, p3, p1] 로 갱신되고 a1 첨부가 복원된다.
+      panel.render(snap, "a1");
+      expect(internal.shots.length).toBe(1);
+      expect(internal.shots[0]!.url).toBe(u1);
+      expect(internal.shotsEl.hidden).toBe(false);
+      expect(revoked).toEqual([]);
+
+      // 4번째 주민 a4 에 첨부하면 가장 오래전에 본 p2 가 퇴출되고 u2 가 revokeObjectURL 된다.
+      panel.render(snap, "a4");
+      internal.attach([img("4.png")]);
+      const u4 = internal.shots[0]!.url!;
+      expect(internal.shotsByPane.size).toBe(3);
+      expect(internal.shotsByPane.has("p2")).toBe(false);
+      expect(revoked).toEqual([u2]);
+
+      // a2 로 돌아가면 비어 있고, a3·a1·a4 는 남아 있다.
+      panel.render(snap, "a2");
+      expect(internal.shots.length).toBe(0);
+      expect(internal.shotsEl.hidden).toBe(true);
+
+      // 스냅샷에서 a3 이 사라지면 p3 보관 첨부가 프루닝되고 u3 이 해제된다.
+      panel.render({ ...snap, agents: snap.agents.filter((a) => a.id !== "a3") }, "a4");
+      expect(internal.shotsByPane.has("p3")).toBe(false);
+      expect(revoked).toEqual([u2, u3]);
+      expect(internal.shots[0]!.url).toBe(u4);
+    } finally {
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
+      env.restore();
+    }
+  });
+
+  test("업로드 실패 시 재시도 칩을 유지하고 전송을 막으며, 재시도 성공 시 File 참조를 해제하고 타 주민 전환 중 완료/실패도 주민을 격리한다", async () => {
+    const env = setupDetailEnv();
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    let urlSeq = 0;
+    const revoked: string[] = [];
+    URL.createObjectURL = () => `blob:retry-${++urlSeq}`;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+    const uploads: Array<{ url: string; resolve: (res: Response) => void }> = [];
+    const promptBodies: unknown[] = [];
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = ((input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/api/file")) {
+        return new Promise<Response>((resolve) => uploads.push({ url, resolve }));
+      }
+      if (url.startsWith("/api/prompt")) {
+        promptBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      return baseFetch(input as string, init);
+    }) as unknown as typeof fetch;
+
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const snap = makeSnapshot();
+      const internal = panel as unknown as {
+        input: MiniNode;
+        note: MiniNode;
+        sendBtn: MiniNode;
+        shots: Array<{ id?: string; url?: string; file?: File; error?: string; uploading: boolean; el: MiniNode; retryBtn: MiniNode }>;
+        shotsByPane: Map<string, Array<{ id?: string; url?: string; file?: File; error?: string; uploading: boolean; el: MiniNode; retryBtn: MiniNode }>>;
+        shotsEl: MiniNode;
+        attach: (files: File[]) => boolean;
+        submit: () => Promise<void>;
+      };
+
+      // 1) a1 에서 업로드 시작 후 a2 로 전환 -> a1 업로드가 실패해도 a2 화면(note·sendBtn·shots)을 오염시키지 않는다.
+      panel.render(snap, "a1");
+      const f1 = new File([new Uint8Array([1, 2, 3])], "fail.png", { type: "image/png" });
+      expect(internal.attach([f1])).toBe(true);
+      const u1 = internal.shots[0]!.url!;
+      expect(uploads.length).toBe(1);
+
+      panel.render(snap, "a2");
+      uploads.shift()!.resolve(new Response(JSON.stringify({ error: "서버 저장 실패" }), { status: 500, headers: { "content-type": "application/json" } }));
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(internal.shots.length).toBe(0);
+      expect(internal.note.hidden).toBe(true);
+      expect(internal.sendBtn.disabled).toBe(false);
+
+      // 2) a1 으로 돌아오면 실패 상태(.shot.failed, title, .shot-retry)가 복원되고 전송 버튼이 잠긴다.
+      panel.render(snap, "a1");
+      expect(internal.shots.length).toBe(1);
+      const shot = internal.shots[0]!;
+      expect(shot.error).toBe("서버 저장 실패");
+      expect(shot.file).toBe(f1);
+      expect(shot.el.classList.contains("failed")).toBe(true);
+      expect(shot.el.title).toBe("서버 저장 실패");
+      expect(shot.retryBtn.hidden).toBe(false);
+      expect(internal.sendBtn.disabled).toBe(true);
+
+      // Enter 경로(submit)에서도 실패 첨부가 있으면 안내하고 /api/prompt 를 보내지 않는다.
+      internal.input.value = "확인해 줘";
+      await internal.submit();
+      expect(promptBodies.length).toBe(0);
+      expect(internal.note.dataset.tone).toBe("err");
+      expect(internal.note.textContent).toContain("올리지 못한 파일");
+
+      // 3) "다시 시도" 클릭 -> 보관된 File 로 uploadFile 재시도 -> 성공 시 File 참조 해제 및 전송 가능
+      shot.retryBtn.dispatch("click");
+      expect(uploads.length).toBe(1);
+      expect(shot.uploading).toBe(true);
+      expect(shot.el.classList.contains("busy")).toBe(true);
+      expect(shot.el.classList.contains("failed")).toBe(false);
+      uploads.shift()!.resolve(new Response(JSON.stringify({ id: "file-ok-1" }), { status: 200, headers: { "content-type": "application/json" } }));
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(shot.id).toBe("file-ok-1");
+      expect(shot.file).toBeUndefined();
+      expect(shot.error).toBeUndefined();
+      expect(shot.retryBtn.hidden).toBe(true);
+      expect(internal.sendBtn.disabled).toBe(false);
+
+      // 4) 전송 성공 시 첨부가 정리되고 u1 이 revokeObjectURL 된다.
+      await internal.submit();
+      expect(promptBodies).toEqual([{ paneId: "p1", text: "확인해 줘", files: ["file-ok-1"] }]);
+      expect(internal.shots.length).toBe(0);
+      expect(internal.shotsByPane.has("p1")).toBe(false);
+      expect(revoked).toContain(u1);
+
+      // 5) 실패 칩의 × 삭제 시 Object URL 및 File 참조가 해제되고 전송 잠금이 풀린다.
+      const f2 = new File([new Uint8Array([9, 8, 7])], "drop.png", { type: "image/png" });
+      internal.attach([f2]);
+      const shot2 = internal.shots[0]!;
+      const u2 = shot2.url!;
+      uploads.shift()!.resolve(new Response(JSON.stringify({ error: "오류" }), { status: 500, headers: { "content-type": "application/json" } }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(internal.sendBtn.disabled).toBe(true);
+
+      const delBtn = shot2.el.querySelector(".shot-del")!;
+      delBtn.dispatch("click");
+      expect(internal.shots.length).toBe(0);
+      expect(shot2.file).toBeUndefined();
+      expect(revoked).toContain(u2);
+      expect(internal.sendBtn.disabled).toBe(false);
+
+      // 6) 전송 중 다른 주민(a2)으로 전환한 뒤 a1 전송이 성공하면 a1 첨부만 정리되고 Object URL 이 해제된다.
+      let resolvePrompt: ((res: Response) => void) | undefined;
+      const curFetch = globalThis.fetch;
+      globalThis.fetch = ((input: unknown, init?: RequestInit) => {
+        if (String(input).startsWith("/api/prompt")) {
+          return new Promise<Response>((r) => {
+            resolvePrompt = r;
+          });
+        }
+        return curFetch(input as string, init);
+      }) as unknown as typeof fetch;
+
+      const f3 = new File([new Uint8Array([3, 3, 3])], "cross.png", { type: "image/png" });
+      internal.attach([f3]);
+      const u3 = internal.shots[0]!.url!;
+      uploads.shift()!.resolve(new Response(JSON.stringify({ id: "file-ok-3" }), { status: 200, headers: { "content-type": "application/json" } }));
+      await new Promise((r) => setTimeout(r, 0));
+
+      internal.input.value = "a1 비동기 전송";
+      const sendingDone = internal.submit();
+      panel.render(snap, "a2");
+      const f4 = new File([new Uint8Array([4, 4, 4])], "a2.png", { type: "image/png" });
+      internal.attach([f4]);
+      const u4 = internal.shots[0]!.url!;
+      uploads.shift()!.resolve(new Response(JSON.stringify({ id: "file-ok-4" }), { status: 200, headers: { "content-type": "application/json" } }));
+      await new Promise((r) => setTimeout(r, 0));
+
+      resolvePrompt!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
+      await sendingDone;
+      expect(internal.shotsByPane.has("p1")).toBe(false);
+      expect(revoked).toContain(u3);
+      // a2 의 첨부는 건드리지 않고 그대로 유지된다.
+      expect(internal.shots.length).toBe(1);
+      expect(internal.shots[0]!.url).toBe(u4);
+    } finally {
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
+      env.restore();
+    }
+  });
+
+  test("질문 카드(AskDraft) 답안은 400ms 디바운스 영속화되고 pagehide·visibilitychange 플러시, 재시작 복원, 불일치 정리, 전송·프루닝 삭제가 동작한다", async () => {
+    jest.useFakeTimers();
+    const env = setupDetailEnv();
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const { ASK_DRAFTS_KEY } = await import("./draft.ts");
+
+      const askQuestions = [
+        {
+          question: "배포 환경",
+          kind: "choice" as const,
+          multiSelect: false,
+          options: [{ label: "스테이징" }, { label: "운영" }],
+        },
+        {
+          question: "메모",
+          kind: "text" as const,
+          multiSelect: false,
+          options: [],
+        },
+      ];
+      const makeAskSnap = (withCard = true, questions = askQuestions): WorldSnapshot => {
+        const s = makeSnapshot();
+        Object.assign(s.agents[0]!, {
+          status: withCard ? "blocked" : "working",
+          ask: withCard ? { card: 777, questions } : undefined,
+        });
+        return s;
+      };
+
+      // 1) 선택·입력 시 즉시 쓰지 않고 400ms 디바운스 후 1회 저장한다(sending 필드는 저장하지 않음).
+      const root1 = new MiniNode("aside");
+      env.body.append(root1);
+      const panel1 = new DetailPanel(root1 as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      panel1.render(makeAskSnap(true), "a1");
+      env.resetSetCalls();
+
+      const body1 = (panel1 as unknown as { body: MiniNode }).body;
+      const opts1 = body1.querySelectorAll(".aq-opt");
+      const inputs1 = body1.querySelectorAll("textarea");
+      opts1[0]!.dispatch("click");
+      inputs1[1]!.value = "배포 전 백업";
+      inputs1[1]!.dispatch("input");
+      expect(env.setItemCalls).toBe(0);
+
+      jest.advanceTimersByTime(400);
+      expect(env.setItemCalls).toBe(1);
+      const saved1 = JSON.parse(env.store.get(ASK_DRAFTS_KEY)!) as Record<string, Record<string, unknown>>;
+      expect(saved1["p1:777"]).toMatchObject({ picks: [["스테이징"], []], text: ["", "배포 전 백업"] });
+      expect("sending" in saved1["p1:777"]!).toBe(false);
+
+      // 2) pagehide 및 visibilitychange(hidden) 시 보류 타이머를 취소하고 즉시 플러시한다.
+      env.resetSetCalls();
+      inputs1[1]!.value = "페이지 종료 직전 메모";
+      inputs1[1]!.dispatch("input");
+      expect(env.setItemCalls).toBe(0);
+      env.emitWindow("pagehide");
+      expect(env.setItemCalls).toBe(1);
+      jest.advanceTimersByTime(400);
+      expect(env.setItemCalls).toBe(1);
+
+      env.resetSetCalls();
+      inputs1[1]!.value = "탭 숨김 직전 메모";
+      inputs1[1]!.dispatch("input");
+      expect(env.setItemCalls).toBe(0);
+      env.emitVisibility(true);
+      expect(env.setItemCalls).toBe(1);
+      jest.advanceTimersByTime(400);
+      expect(env.setItemCalls).toBe(1);
+
+      // 3) 새 DetailPanel(새로고침)에서 같은 paneId:card 가 열리면 초안이 복원되고 sending 은 false 다.
+      const root2 = new MiniNode("aside");
+      env.body.append(root2);
+      const panel2 = new DetailPanel(root2 as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      panel2.render(makeAskSnap(true), "a1");
+      const draft2 = (panel2 as unknown as { askDrafts: Map<string, { picks: string[][]; text: string[]; sending: boolean }> }).askDrafts.get("p1:777");
+      expect(draft2).toEqual({ picks: [["스테이징"], []], text: ["", "탭 숨김 직전 메모"], sending: false });
+
+      // 4) 질문 개수가 달라진 카드에서는 불일치 저장 초안을 무시하고 저장소에서 정리한다.
+      const root3 = new MiniNode("aside");
+      env.body.append(root3);
+      const panel3 = new DetailPanel(root3 as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      panel3.render(makeAskSnap(true, [askQuestions[0]!]), "a1");
+      const draft3 = (panel3 as unknown as { askDrafts: Map<string, { picks: string[][]; text: string[]; sending: boolean }> }).askDrafts.get("p1:777");
+      expect(draft3).toEqual({ picks: [[]], text: [""], sending: false });
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(false);
+
+      // 5) 답 전송 성공 시 메모리와 저장소에서 즉시 지운다.
+      const body2 = (panel2 as unknown as { body: MiniNode }).body;
+      const aqForm2 = body2.querySelector(".aq-form")!;
+      const sendBtn2 = aqForm2.querySelectorAll("button").find((b) => b.classList.contains("primary"))!;
+      // 다시 저장소 채운 뒤 전송
+      const opts2 = aqForm2.querySelectorAll(".aq-opt");
+      opts2[1]!.dispatch("click");
+      jest.advanceTimersByTime(400);
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(true);
+      sendBtn2.dispatch("click");
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(false);
+
+      // 6) 카드가 스냅샷에서 사라지면(프루닝) 저장소에서도 정리한다.
+      const root4 = new MiniNode("aside");
+      env.body.append(root4);
+      const panel4 = new DetailPanel(root4 as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      panel4.render(makeAskSnap(true), "a1");
+      const opts4 = (panel4 as unknown as { body: MiniNode }).body.querySelectorAll(".aq-opt");
+      opts4[0]!.dispatch("click");
+      jest.advanceTimersByTime(400);
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(true);
+
+      panel4.render(makeAskSnap(false), "a1");
+      expect(env.store.has(ASK_DRAFTS_KEY)).toBe(false);
+    } finally {
+      jest.useRealTimers();
       env.restore();
     }
   });

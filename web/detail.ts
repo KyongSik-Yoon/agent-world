@@ -20,8 +20,8 @@ import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { type Activity, type ActivityKind, type AgentView, LIVE_MODEL_KINDS, type PaneView, type PendingRequest, type WorkspaceView, type WorldSnapshot } from "../shared/types.ts";
 import { ApiError, get, headers, post, sendInput, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
-import { type AskDraft, askForm, emptyDraft } from "./askform.ts";
-import { ComposeDraftStore, remainingAfterSubmit } from "./draft.ts";
+import { type AskDraft, askForm, emptyDraft, hasAskDraftContent, restoreAskDraft } from "./askform.ts";
+import { AskDraftStore, ComposeDraftStore, type StoredAskDraft, remainingAfterSubmit } from "./draft.ts";
 import { setLogoActive } from "./logos.ts";
 import { buzzConfirm, tapOnPress } from "./haptic.ts";
 import { type Child, type IconName, STATUS_VAR, filterMark, fitCompose, growCompose, h, icon, prose, selectBox, store, stored } from "./dom.ts";
@@ -133,6 +133,8 @@ interface Sent {
 const SENT_KEEP_MS = 10 * 60_000;
 /** 한 번에 붙일 수 있는 파일 수(서버의 MAX_FILES 와 같다). */
 const MAX_SHOTS = 8;
+/** 주민 전환 시 첨부를 보관하는 최대 주민(pane) 수 — 메모리·Object URL 점유를 제한한다. */
+const MAX_SHOT_PANES = 3;
 /** 서버가 받는 최대 이미지 크기(server/files.ts MAX_IMAGE_BYTES 와 같다). */
 const MAX_SHOT_BYTES = 10 * 1024 * 1024;
 /** 이미지가 아닌 파일의 최대 크기(server/files.ts MAX_FILE_BYTES 와 같다). */
@@ -194,6 +196,23 @@ function activitySig(a: Activity): string {
 const LOG_SEARCH_DEBOUNCE_MS = 200;
 /** 대화창 초안 localStorage 저장 디바운스 간격(ms). */
 const COMPOSE_DRAFT_DEBOUNCE_MS = 300;
+/** 질문 카드 초안 localStorage 저장 디바운스 간격(ms). */
+const ASK_DRAFT_DEBOUNCE_MS = 400;
+
+/** 보낼 말에 붙인 파일 하나. id 는 서버가 맡아 준 뒤에 생기고, 실패하면 file 과 error 를 남겨 재시도한다. */
+interface Shot {
+  id?: string;
+  url?: string;
+  /** 재시도용 원본 파일 참조 — 업로드 성공·삭제·퇴출 시 비워 메모리 점유를 막는다. */
+  file?: File;
+  name: string;
+  error?: string;
+  uploading: boolean;
+  /** 제거·퇴출된 칩인지 — 지연 도착한 업로드 응답이 이미 버린 칩을 건드리지 않게 한다. */
+  dropped?: boolean;
+  el: HTMLElement;
+  retryBtn: HTMLButtonElement;
+}
 
 interface LogCache {
   sig: string;
@@ -388,16 +407,24 @@ export class DetailPanel {
   private readonly note = h("div", { class: "dock-note" });
   /** 보낼 말에 붙인 파일들. id 는 서버가 맡아 준 뒤에 생긴다. url 은 작게 그려 보이는 이미지에만 있다. */
   private readonly shotsEl = h("div", { class: "shots", hidden: "" });
-  private shots: Array<{ id?: string; url?: string; el: HTMLElement }> = [];
-  /** 한 지시 안에서 긴 글 붙여넣기로 만든 파일 번호. clearShots 에서 초기화한다. */
+  private shots: Shot[] = [];
+  /** 주민(paneId)별 첨부 목록(LRU, 상한 MAX_SHOT_PANES) — 다른 주민을 다녀와도 유지된다. */
+  private readonly shotsByPane = new Map<string, Shot[]>();
+  /** 한 지시 안에서 긴 글 붙여넣기로 만든 파일 번호. 첨부가 모두 비면 초기화한다. */
   private pasteSeq = 0;
-  /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제될 때 함께 닫는다. */
+  /** 열려 있는 첨부 이미지 확대 모달 — 원본 URL 이 해제되거나 다른 주민으로 옮길 때 함께 닫는다. */
   private shotDlg: { dlg: HTMLDialogElement; url: string } | null = null;
   private readonly preview = new TermScreen({ tail: PREVIEW_LINES, ride: true });
   /** 지어 둔 질문 카드와 그 내용(askCard). */
   private asked: { sig: string; pending: PendingRequest | undefined; el: HTMLElement } | undefined;
   /** 질문 양식에서 고른 것과 쓴 글 — 카드(pane 과 뜬 시각)마다. 스냅샷이 다시 오거나 다른 주민을 보다 돌아와도 남는다. */
   private readonly askDrafts = new Map<string, AskDraft>();
+  /** 질문 카드 초안 영속 저장소와 복원·디바운스 상태. */
+  private readonly askDraftStore = new AskDraftStore();
+  private readonly askDraftMeta = new Map<string, StoredAskDraft>();
+  private askDraftsLoaded = false;
+  private askDraftTimer: ReturnType<typeof setTimeout> | undefined;
+  private askDraftDirty = false;
   /** 세션(paneId)별 대화창 작성 초안 — 다른 세션을 다녀오거나 새로고침해도 복원된다. */
   private readonly composeDrafts = new ComposeDraftStore();
   /** 대화창 초안 저장 디바운스 타이머와 미저장 변경 여부. */
@@ -670,13 +697,17 @@ export class DetailPanel {
       this.asleep = document.hidden;
       if (this.asleep) {
         this.flushComposeDraft();
+        this.flushAskDrafts();
         this.stageMouse?.pageHide();
         this.preview.stop();
       } else {
         this.rerender();
       }
     });
-    addEventListener("pagehide", () => this.flushComposeDraft());
+    addEventListener("pagehide", () => {
+      this.flushComposeDraft();
+      this.flushAskDrafts();
+    });
     // 키 단추는 한 묶음으로 남는 폭을 나눠 쓰고, 터미널 단추는 그 옆에 제 폭으로 선다.
     const keys = h("div", { class: "keys" });
     for (const key of QUICK_KEYS) {
@@ -1284,17 +1315,9 @@ export class DetailPanel {
       if (prevSkillIds.some((id) => !liveIds.has(id))) pruneSkillCache(liveIds);
       this.lastSkillAgentIds = nextIds;
     }
-    // 내려간 질문 카드의 초안은 즉시 정리한다(보내는 중인 것은 답이 돌아올 때까지 둔다).
-    if (this.askDrafts.size > 0) {
-      for (const [k, d] of this.askDrafts) {
-        if (d.sending) continue;
-        const at = k.lastIndexOf(":");
-        const paneId = k.slice(0, at);
-        const card = k.slice(at + 1);
-        const live = snapshot.agents.some((x) => x.paneId === paneId && String(x.ask?.card) === card);
-        if (!live) this.askDrafts.delete(k);
-      }
-    }
+    // 내려간 질문 카드의 초안과 사라진 주민의 보관 첨부를 정리한다.
+    this.pruneAskDrafts(snapshot);
+    this.pruneShots(snapshot);
 
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
     const agentRepo = agent ? inRepo(agent, snapshot) : false;
@@ -1497,7 +1520,20 @@ export class DetailPanel {
     this.attachBtn.hidden = !target?.agent;
     if (same) return;
     this.skills.close();
-    this.clearShots();
+    this.shotDlg?.dlg.close();
+    if (prev?.agent) this.touchShotPane(prev.paneId, this.shots);
+    if (target?.agent) {
+      const saved = this.shotsByPane.get(target.paneId);
+      if (saved && saved.length > 0) {
+        this.touchShotPane(target.paneId, saved);
+        this.shots = saved;
+      } else {
+        this.shots = [];
+      }
+    } else {
+      this.shots = [];
+    }
+    this.renderShots();
     this.setNote("", "");
     if (!target) {
       this.setInput("", false);
@@ -1510,12 +1546,14 @@ export class DetailPanel {
     this.setInput(this.composeDrafts.get(target.paneId) ?? "", false);
   }
 
-  /** 보내는 단추는 지금 보는 주민의 것이다 — 그 주민에게 보내는 중일 때만 잠근다. */
+  /** 보내는 단추는 지금 보는 주민의 것이다 — 보내는 중이거나 실패한 첨부가 남아 있으면 잠근다. */
   private syncSendBtn(): void {
     const target = this.docked;
     if (!target) return;
     const sending = this.sending.has(target.paneId);
-    this.sendBtn.disabled = sending;
+    const hasFailed = target.agent && this.shots.some((s) => Boolean(s.error));
+    this.sendBtn.disabled = sending || hasFailed;
+    this.sendBtn.title = hasFailed ? t("올리지 못한 파일이 있습니다. 다시 시도하거나 뺀 뒤 보내 주세요.") : "";
     this.sendBtn.textContent = sending ? t("보내는 중…") : target.agent ? t("보내기") : t("실행");
   }
 
@@ -1526,6 +1564,67 @@ export class DetailPanel {
     this.note.textContent = text;
     this.note.dataset.tone = tone;
     this.note.hidden = text === "";
+  }
+
+  /** 첨부 칩의 Object URL·File 참조와 열려 있는 확대 모달을 안전하게 해제한다. */
+  private disposeShots(list: readonly Shot[]): void {
+    for (const shot of list) {
+      shot.dropped = true;
+      shot.file = undefined;
+      if (shot.url) {
+        if (this.shotDlg?.url === shot.url) this.shotDlg.dlg.close();
+        URL.revokeObjectURL(shot.url);
+        shot.url = undefined;
+      }
+    }
+  }
+
+  /** paneId 의 첨부 목록을 최근 사용 순(LRU)으로 갱신하고, 상한(3주민)을 넘으면 가장 오래된 주민을 퇴출한다. */
+  private touchShotPane(paneId: string, list: Shot[]): void {
+    this.shotsByPane.delete(paneId);
+    if (list.length === 0) return;
+    this.shotsByPane.set(paneId, list);
+    while (this.shotsByPane.size > MAX_SHOT_PANES) {
+      const oldest = this.shotsByPane.keys().next().value;
+      if (oldest === undefined || oldest === paneId) break;
+      const evicted = this.shotsByPane.get(oldest);
+      this.shotsByPane.delete(oldest);
+      if (evicted) this.disposeShots(evicted);
+    }
+  }
+
+  /** 스냅샷에서 사라진 paneId 의 보관 첨부를 정리하고 Object URL 을 해제한다. */
+  private pruneShots(snapshot: WorldSnapshot): void {
+    if (this.shotsByPane.size === 0) return;
+    for (const [paneId, list] of [...this.shotsByPane.entries()]) {
+      const live = snapshot.agents.some((a) => a.paneId === paneId);
+      if (live) continue;
+      this.shotsByPane.delete(paneId);
+      this.disposeShots(list);
+      if (this.docked?.paneId === paneId && this.docked.agent) {
+        this.shots = [];
+        this.renderShots();
+        this.syncSendBtn();
+      }
+    }
+    if (this.shotsByPane.size === 0) this.pasteSeq = 0;
+  }
+
+  /** 첨부 칩 하나의 상태 클래스·오류 말풍선·다시 시도 단추를 최신 상태로 맞춘다. */
+  private syncShotEl(shot: Shot): void {
+    shot.el.classList.toggle("busy", shot.uploading);
+    shot.el.classList.toggle("failed", Boolean(shot.error));
+    shot.el.title = shot.error ?? "";
+    shot.retryBtn.hidden = !shot.error;
+    shot.retryBtn.disabled = shot.uploading || !shot.file;
+    shot.retryBtn.title = shot.error ? t("다시 시도 — {reason}", { reason: shot.error }) : t("다시 시도");
+  }
+
+  /** 현재 보고 있는 주민의 첨부 목록(this.shots)을 DOM 에 반영한다. */
+  private renderShots(): void {
+    for (const shot of this.shots) this.syncShotEl(shot);
+    this.shotsEl.replaceChildren(...this.shots.map((s) => s.el));
+    this.shotsEl.hidden = this.shots.length === 0;
   }
 
   /** 긴 글을 `.txt` 파일로 만들어 자동 첨부하고 토스트로 알린다. */
@@ -1541,6 +1640,7 @@ export class DetailPanel {
   private attach(files: File[]): boolean {
     const target = this.docked;
     if (!target?.agent) return false;
+    const paneId = target.paneId;
     let attached = false;
     for (const file of files) {
       const image = SHOT_TYPES.has(file.type);
@@ -1559,10 +1659,18 @@ export class DetailPanel {
       attached = true;
       const url = image ? URL.createObjectURL(file) : undefined;
       const remove = h("button", { class: "shot-del", type: "button", title: image ? t("이미지 빼기") : t("파일 빼기"), "aria-label": image ? t("이미지 빼기") : t("파일 빼기") }, icon("close"));
+      const retryBtn = h(
+        "button",
+        { class: "shot-retry", type: "button", hidden: "", title: t("다시 시도"), "aria-label": t("다시 시도") },
+        icon("refresh"),
+        h("span", {}, t("다시 시도")),
+      );
       let face: HTMLElement;
       if (url) {
         face = h("button", { class: "shot-open", type: "button", title: t("눌러서 크게 보기"), "aria-label": t("붙인 이미지 크게 보기") }, h("img", { src: url, alt: t("붙인 이미지") }));
-        face.addEventListener("click", () => this.openShotPreview(url));
+        face.addEventListener("click", () => {
+          if (shot.url) this.openShotPreview(shot.url);
+        });
       } else {
         // 긴 이름은 앞을 줄이고 확장자를 남긴다 — 무슨 파일인지는 끝에서 갈린다.
         const dot = file.name.lastIndexOf(".");
@@ -1575,34 +1683,92 @@ export class DetailPanel {
           h("span", { class: "shot-size" }, fileSize(file.size)),
         );
       }
-      const shot: (typeof this.shots)[number] = { url, el: h("div", { class: url ? "shot busy" : "shot file busy" }, face, remove) };
-      const drop = () => {
-        if (url && this.shotDlg?.url === url) this.shotDlg.dlg.close();
-        this.shots = this.shots.filter((s) => s !== shot);
-        shot.el.remove();
-        if (url) URL.revokeObjectURL(url);
-        this.shotsEl.hidden = this.shots.length === 0;
+      const shot: Shot = {
+        url,
+        file,
+        name: file.name,
+        uploading: true,
+        el: h("div", { class: url ? "shot busy" : "shot file busy" }, face, retryBtn, remove),
+        retryBtn,
       };
-      remove.addEventListener("click", drop);
+      remove.addEventListener("click", () => this.dropShot(paneId, shot));
+      retryBtn.addEventListener("click", () => this.retryShot(paneId, shot));
       this.shots.push(shot);
-      this.shotsEl.append(shot.el);
-      this.shotsEl.hidden = false;
+      this.touchShotPane(paneId, this.shots);
+      this.renderShots();
       // 두 줄을 넘겨 굴러가는 칸이면 방금 붙인 것이 보이게 한다.
       this.shotsEl.scrollTop = this.shotsEl.scrollHeight;
-      uploadFile(target.paneId, file, file.name).then(
-        (id) => {
-          shot.id = id;
-          shot.el.classList.remove("busy");
-        },
-        (e: Error) => {
-          drop();
-          // 올리는 사이에 화면을 다시 그리면 docked 가 새 객체가 된다 — 값으로 견준다.
-          if (this.docked?.paneId === target.paneId && this.docked.agent === target.agent) this.setNote(e.message, "err");
-        },
-      );
+      this.uploadShot(paneId, shot);
     }
     if (attached) this.input.focus();
     return attached;
+  }
+
+  /** 지정 paneId 의 첨부 파일 업로드를 실행하고, 다른 주민으로 옮겨 갔어도 원래 주민의 Shot 만 갱신한다. */
+  private uploadShot(paneId: string, shot: Shot): void {
+    const file = shot.file;
+    if (!file || shot.dropped) return;
+    shot.uploading = true;
+    shot.error = undefined;
+    this.syncShotEl(shot);
+    if (this.docked?.paneId === paneId && this.docked.agent) this.syncSendBtn();
+    uploadFile(paneId, file, shot.name).then(
+      (id) => {
+        if (shot.dropped) return;
+        shot.id = id;
+        shot.uploading = false;
+        shot.error = undefined;
+        shot.file = undefined;
+        this.syncShotEl(shot);
+        if (this.docked?.paneId === paneId && this.docked.agent) {
+          this.renderShots();
+          this.syncSendBtn();
+          if (this.note.dataset.tone === "wait" && !this.shots.some((s) => !s.id)) this.setNote("", "");
+        }
+      },
+      (e: Error) => {
+        if (shot.dropped) return;
+        const message = e.message || t("파일을 올리지 못했습니다.");
+        shot.id = undefined;
+        shot.uploading = false;
+        shot.error = message;
+        this.syncShotEl(shot);
+        if (this.docked?.paneId === paneId && this.docked.agent) {
+          this.renderShots();
+          this.syncSendBtn();
+          this.setNote(message, "err");
+        }
+      },
+    );
+  }
+
+  /** 실패한 첨부 칩을 보관된 File 로 다시 올린다. */
+  private retryShot(paneId: string, shot: Shot): void {
+    if (shot.dropped || shot.uploading || !shot.file) return;
+    if (this.docked?.paneId === paneId && this.docked.agent && this.note.dataset.tone === "err") this.setNote("", "");
+    this.uploadShot(paneId, shot);
+  }
+
+  /** 첨부 칩 하나를 빼고 Object URL·File 참조를 해제한다. */
+  private dropShot(paneId: string, shot: Shot): void {
+    this.disposeShots([shot]);
+    const list = this.shotsByPane.get(paneId);
+    if (list) {
+      const next = list.filter((s) => s !== shot);
+      if (next.length === 0) this.shotsByPane.delete(paneId);
+      else this.shotsByPane.set(paneId, next);
+      if (this.docked?.paneId === paneId && this.docked.agent) this.shots = next;
+    } else if (this.docked?.paneId === paneId && this.docked.agent) {
+      this.shots = this.shots.filter((s) => s !== shot);
+    }
+    if (this.shotsByPane.size === 0) this.pasteSeq = 0;
+    if (this.docked?.paneId === paneId && this.docked.agent) {
+      this.renderShots();
+      this.syncSendBtn();
+      if (!this.shots.some((s) => Boolean(s.error)) && this.note.textContent === t("올리지 못한 파일이 있습니다. 다시 시도하거나 뺀 뒤 보내 주세요.")) {
+        this.setNote("", "");
+      }
+    }
   }
 
   /** 붙인 이미지 썸네일을 눌러 원본 비율로 크게 본다. */
@@ -1635,19 +1801,62 @@ export class DetailPanel {
   }
 
   private clearShots(): void {
+    const paneId = this.docked?.agent ? this.docked.paneId : undefined;
+    if (paneId) {
+      this.clearShotsFor(paneId);
+      return;
+    }
     this.shotDlg?.dlg.close();
-    for (const shot of this.shots) if (shot.url) URL.revokeObjectURL(shot.url);
+    this.disposeShots(this.shots);
     this.shots = [];
-    this.pasteSeq = 0;
-    this.shotsEl.replaceChildren();
-    this.shotsEl.hidden = true;
+    if (this.shotsByPane.size === 0) this.pasteSeq = 0;
+    this.renderShots();
+  }
+
+  /** 지정 paneId 의 첨부(또는 보낸 몫 only)를 정리하고 Object URL 을 해제한다. */
+  private clearShotsFor(paneId: string, only?: readonly Shot[]): void {
+    const list = this.shotsByPane.get(paneId);
+    if (!list || list.length === 0) {
+      if (this.docked?.paneId === paneId && this.docked.agent) {
+        this.shots = [];
+        this.renderShots();
+        this.syncSendBtn();
+      }
+      return;
+    }
+    if (only) {
+      const dropSet = new Set(only);
+      const toDrop = list.filter((s) => dropSet.has(s));
+      const keep = list.filter((s) => !dropSet.has(s));
+      this.disposeShots(toDrop);
+      if (keep.length === 0) this.shotsByPane.delete(paneId);
+      else this.shotsByPane.set(paneId, keep);
+      if (this.docked?.paneId === paneId && this.docked.agent) {
+        this.shots = keep;
+        this.renderShots();
+        this.syncSendBtn();
+      }
+    } else {
+      this.disposeShots(list);
+      this.shotsByPane.delete(paneId);
+      if (this.docked?.paneId === paneId && this.docked.agent) {
+        this.shots = [];
+        this.renderShots();
+        this.syncSendBtn();
+      }
+    }
+    if (this.shotsByPane.size === 0) this.pasteSeq = 0;
   }
 
   private async submit(): Promise<void> {
     const target = this.docked;
     const text = this.input.value;
-    const shots = target?.agent ? this.shots : [];
+    const shots = target?.agent ? [...this.shots] : [];
     if (!target || (!text.trim() && shots.length === 0) || this.sending.has(target.paneId)) return;
+    if (shots.some((s) => Boolean(s.error))) {
+      this.setNote(t("올리지 못한 파일이 있습니다. 다시 시도하거나 뺀 뒤 보내 주세요."), "err");
+      return;
+    }
     if (shots.some((s) => !s.id)) {
       this.setNote(t("파일을 올리는 중입니다. 잠시 뒤에 다시 보내 주세요."), "wait");
       return;
@@ -1666,10 +1875,9 @@ export class DetailPanel {
         // 실려 있으면 "앞의 것"이 방금 보낸 것이 되어 끝내 받은 줄 모른다.
         const res = await post<{ convertedFile?: boolean }>("/api/prompt", { paneId: target.paneId, text, ...(shots.length ? { files: shots.map((s) => s.id) } : {}) });
         this.sent.set(target.paneId, { text: res.convertedFile ? "" : text, at: Date.now(), before: was?.lastPrompt, beforeCommand: was?.lastCommandAt, beforeStatus: was?.status });
-        if (still()) {
-          this.setNote("", "");
-          this.clearShots();
-        }
+        // 전송 중 다른 주민으로 옮겨 갔더라도 보낸 첨부는 원래 주민 목록에서 정리하고 Object URL 을 해제한다.
+        if (shots.length > 0) this.clearShotsFor(target.paneId, shots);
+        if (still()) this.setNote("", "");
       } else {
         await sendInput(target.paneId, { text, keys: ["enter"] });
         if (still()) {
@@ -2126,6 +2334,68 @@ export class DetailPanel {
     return card;
   }
 
+  /** 저장소에 보관된 질문 카드 초안을 최초 1회 불러온다. */
+  private ensureAskDraftsLoaded(): void {
+    if (this.askDraftsLoaded) return;
+    this.askDraftsLoaded = true;
+    const saved = this.askDraftStore.loadAll();
+    for (const [k, v] of saved) this.askDraftMeta.set(k, v);
+  }
+
+  /** 내려간 질문 카드의 메모리·저장소 초안을 정리한다(보내는 중인 항목과 herdr 일시 단절·빈 스냅샷 시 저장 초안은 보호한다). */
+  private pruneAskDrafts(snapshot: WorldSnapshot): void {
+    if (!snapshot.herdr && snapshot.agents.length === 0) return;
+    this.ensureAskDraftsLoaded();
+    if (this.askDrafts.size === 0 && this.askDraftMeta.size === 0) return;
+    const keys = new Set<string>([...this.askDrafts.keys(), ...this.askDraftMeta.keys()]);
+    let persistedChanged = false;
+    for (const k of keys) {
+      if (this.askDrafts.get(k)?.sending) continue;
+      const at = k.lastIndexOf(":");
+      const paneId = at >= 0 ? k.slice(0, at) : "";
+      const card = at >= 0 ? k.slice(at + 1) : "";
+      const live = Boolean(paneId && card) && snapshot.agents.some((x) => x.paneId === paneId && String(x.ask?.card) === card);
+      if (!live) {
+        this.askDrafts.delete(k);
+        if (this.askDraftMeta.delete(k)) persistedChanged = true;
+      }
+    }
+    if (persistedChanged) this.flushAskDrafts(true);
+  }
+
+  /** 질문 카드 초안 변경을 메모리에 반영하고 400ms 디바운스 저장을 예약한다. */
+  private scheduleAskDraftSave(key: string): void {
+    this.ensureAskDraftsLoaded();
+    const d = this.askDrafts.get(key);
+    if (d && hasAskDraftContent(d)) {
+      this.askDraftMeta.set(key, {
+        picks: d.picks.map((p) => [...p]),
+        text: [...d.text],
+        at: Date.now(),
+      });
+    } else {
+      this.askDraftMeta.delete(key);
+    }
+    this.askDraftDirty = true;
+    clearTimeout(this.askDraftTimer);
+    this.askDraftTimer = setTimeout(() => {
+      this.askDraftTimer = undefined;
+      this.flushAskDrafts();
+    }, ASK_DRAFT_DEBOUNCE_MS);
+  }
+
+  /** 보류 중인 질문 카드 초안 저장 타이머를 취소하고 즉시 localStorage 에 반영한다. */
+  private flushAskDrafts(force = false): void {
+    const pending = this.askDraftDirty || this.askDraftTimer !== undefined;
+    if (this.askDraftTimer !== undefined) {
+      clearTimeout(this.askDraftTimer);
+      this.askDraftTimer = undefined;
+    }
+    this.askDraftDirty = false;
+    if (!pending && !force) return;
+    this.askDraftStore.saveAll(this.askDraftMeta);
+  }
+
   /** 질문 카드의 양식. 같은 카드면 지어 둔 것을 그대로 쓴다. */
   private askFormFor(a: AgentView, ask: NonNullable<AgentView["ask"]>): HTMLElement {
     const paneId = a.paneId!;
@@ -2133,18 +2403,49 @@ export class DetailPanel {
     const can = Boolean(this.snapshot?.control);
     const formKey = `${key}:${can}`;
     if (this.askFormed?.key === formKey) return this.askFormed.el;
+    this.ensureAskDraftsLoaded();
     let draft = this.askDrafts.get(key);
-    if (!draft) this.askDrafts.set(key, (draft = emptyDraft(ask.questions)));
-    const el = askForm(ask.questions, draft, can, async (answers) => {
-      try {
-        const { said } = await post<{ said?: string }>("/api/ask/answer", { paneId, card: ask.card, answers });
-        this.askDrafts.delete(key);
-        this.callbacks.toast(t("답을 보냈습니다"), said ?? a.title, "var(--accent)");
-      } catch (e) {
-        // 초안은 지우지 않는다 — 카드가 아직 떠 있으면 고쳐 다시 보내고, 내려갔으면 스냅샷이 양식을 걷는다.
-        this.callbacks.toast(t("답을 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
+    if (!draft) {
+      const saved = this.askDraftMeta.get(key);
+      if (saved) {
+        const restored = restoreAskDraft(ask.questions, saved);
+        if (restored) {
+          draft = restored.draft;
+          this.askDrafts.set(key, draft);
+          if (restored.sanitized) {
+            this.askDraftMeta.set(key, {
+              picks: draft.picks.map((p) => [...p]),
+              text: [...draft.text],
+              at: saved.at,
+            });
+            this.flushAskDrafts(true);
+          }
+        } else {
+          // 질문 개수 불일치·손상·유효하지 않은 선택지만 남은 저장 항목은 무시하고 정리한다.
+          this.askDraftMeta.delete(key);
+          this.flushAskDrafts(true);
+        }
       }
-    });
+      if (!draft) this.askDrafts.set(key, (draft = emptyDraft(ask.questions)));
+    }
+    const el = askForm(
+      ask.questions,
+      draft,
+      can,
+      async (answers) => {
+        try {
+          const { said } = await post<{ said?: string }>("/api/ask/answer", { paneId, card: ask.card, answers });
+          this.askDrafts.delete(key);
+          this.askDraftMeta.delete(key);
+          this.flushAskDrafts(true);
+          this.callbacks.toast(t("답을 보냈습니다"), said ?? a.title, "var(--accent)");
+        } catch (e) {
+          // 초안은 지우지 않는다 — 카드가 아직 떠 있으면 고쳐 다시 보내고, 내려갔으면 스냅샷이 양식을 걷는다.
+          this.callbacks.toast(t("답을 보내지 못했습니다"), (e as Error).message, "var(--blocked)");
+        }
+      },
+      () => this.scheduleAskDraftSave(key),
+    );
     this.askFormed = { key: formKey, el };
     return el;
   }

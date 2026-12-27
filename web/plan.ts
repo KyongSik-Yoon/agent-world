@@ -22,6 +22,7 @@ import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
 import { type IconName, type ProseBlock, findStableProseSplit, h, icon, prose, scanProseBlocks } from "./dom.ts";
+import { PLAN_DRAFTS_KEY, PlanDraftStore, type StoredPlanDraft } from "./draft.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
 import { t } from "./i18n.ts";
@@ -54,6 +55,8 @@ interface Draft {
   rev: number | string | undefined;
   text: string;
   notes: LineNote[];
+  /** 마지막으로 고친 시각(ms) — 저장소 TTL·LRU 정리에 쓴다. */
+  at: number;
   /**
    * 보냈는데 카드만 내려가고 Claude 에 닿지 않았다(desk-plan 이 답을 알아보지 못했거나 확인하지 못했다). 카드가 없어도
    * 지우지 않고, 다음 카드에 줄 댓글까지 그대로 옮긴다 — 플랜이 그대로여서 같은 말을 다시 보내게 된다.
@@ -89,6 +92,10 @@ function stampOf(a: AgentView, kind: Exclude<Kind, "activity">): number | string
 const MAX_REVISE = 16_000;
 /** 열린 마지막 응답 창에 스트리밍으로 글이 이어 붙을 때 다시 그리기를 모으는 간격(ms). */
 const REPLY_THROTTLE_MS = 350;
+/** 플랜·문서 초안 localStorage 저장 디바운스 간격(ms). */
+const PLAN_DRAFT_DEBOUNCE_MS = 400;
+
+export { PLAN_DRAFTS_KEY };
 
 export class PlanReader {
   private dlg: HTMLDialogElement | undefined;
@@ -140,8 +147,20 @@ export class PlanReader {
    * 그대로 둔다. 창을 닫으면 적던 것이 사라지고, 단추가 살아 있으면 같은 승인이 또 가거나 뒤에 쓰인 보고서에 승인이 간다.
    */
   private locked = false;
-  /** 에이전트·글 종류마다 적던 것 — 창을 닫았다 열어도 남는다. 다른 카드나 새 판이면 줄 댓글은 버린다(줄 번호가 옛 글의 것이다). */
+  /** 에이전트·글 종류마다 적던 것 — 창을 닫았다 열거나 새로고침해도 남는다. 다른 카드나 새 판이면 줄 댓글은 버린다(줄 번호가 옛 글의 것이다). */
   private readonly drafts = new Map<string, Draft>();
+  private readonly draftStore = new PlanDraftStore();
+  private draftsLoaded = false;
+  private hasSyncedAgents = false;
+  private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private draftsDirty = false;
+  private flushBound = false;
+  /** 잘린 마지막 응답의 전문을 불러오는 중인지 — 전문이 오기 전에 저장된 줄 댓글을 지문 불일치로 버리지 않게 한다. */
+  private awaitingFullReply = false;
+  private readonly onPageHide = (): void => this.flushDrafts();
+  private readonly onVisChange = (): void => {
+    if (document.hidden || document.visibilityState === "hidden") this.flushDrafts();
+  };
   private skills: SkillPicker | undefined;
   private ui: { lineBtn: HTMLButtonElement; note: HTMLTextAreaElement; send: HTMLButtonElement; approve?: HTMLButtonElement; count: HTMLElement; slash: HTMLElement; error: HTMLElement } | undefined;
   /** 닫힌 뒤에 부른다 — 전체 화면이 열려 있으면 입력을 다시 그리로 돌린다. */
@@ -178,6 +197,7 @@ export class PlanReader {
     const stamp = stampOf(a, kind);
     if (!stamp) return;
     this.keepEdit();
+    this.flushDrafts();
     this.activityKey = "";
     this.activityClock = "";
     this.activityPlain = false;
@@ -187,6 +207,7 @@ export class PlanReader {
   /** 활동 로그 한 줄의 원문을 마지막 응답 크게 보기와 같은 창으로 연다. */
   openActivity(a: AgentView, target: ActivityOpen): void {
     this.keepEdit();
+    this.flushDrafts();
     this.activityKey = target.key;
     this.activityClock = clock(target.item.at);
     this.activityPlain = target.item.kind === "tool";
@@ -214,6 +235,7 @@ export class PlanReader {
     this.clearReplyTimer();
     this.replyRenderedAt = 0;
     this.renderedProse = undefined;
+    this.awaitingFullReply = false;
     this.sending = false;
     this.locked = false;
     const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
@@ -393,8 +415,13 @@ export class PlanReader {
       const key = this.draftKey();
       const d = this.drafts.get(key);
       // 잠긴 창에 남겨 둔 것은 창과 함께 버린다 — 이미 답한 글의 것이다. 아무것도 적지 않은 빈 초안도 즉시 정리한다.
-      if (this.locked || (d && !d.text && d.notes.length === 0 && !d.unsent)) this.drafts.delete(key);
+      if (this.locked || (d && !d.text.trim() && d.notes.length === 0 && !d.unsent)) {
+        const had = this.drafts.delete(key);
+        if (had && this.locked) this.draftsDirty = true;
+      }
+      this.flushDrafts();
       this.locked = false;
+      this.awaitingFullReply = false;
       clearTimeout(this.copyTimer);
       this.copyTimer = undefined;
       this.clearReplyTimer();
@@ -419,8 +446,9 @@ export class PlanReader {
     body.focus();
     if (kind === "reply" && typeof stamp === "string") {
       const full = a.lastReplyTruncated ? getCachedFullReply(a.id, stamp) : undefined;
+      this.awaitingFullReply = Boolean(a.lastReplyTruncated && full === undefined);
       this.applyReply(full ?? stamp, stamp);
-      if (a.lastReplyTruncated && full === undefined) this.loadFullReply(a.id, stamp);
+      if (this.awaitingFullReply) this.loadFullReply(a.id, stamp);
     } else if (kind === "activity" && activity) {
       if (activity.initialText !== undefined) this.applyActivity(activity.initialText);
       else this.loadActivity(a.id, activity);
@@ -447,7 +475,10 @@ export class PlanReader {
             availableHeight: () => (this.body?.clientHeight ?? 280) - 16,
             onPick: (value) => {
               note.value = value;
-              this.draft().text = value;
+              const d = this.draft();
+              d.text = value;
+              d.at = Date.now();
+              this.saveSoon();
               this.updateFoot();
             },
           })
@@ -455,7 +486,10 @@ export class PlanReader {
     skills?.setAgent(a.id);
     this.skills = skills;
     note.addEventListener("input", () => {
-      this.draft().text = note.value;
+      const d = this.draft();
+      d.text = note.value;
+      d.at = Date.now();
+      this.saveSoon();
       this.skills?.update();
       this.updateFoot();
     });
@@ -506,15 +540,92 @@ export class PlanReader {
           : plan.at;
   }
 
+  /** 저장소에서 만료되지 않은 초안을 최초 1회 복원한다. */
+  private loadDraftsOnce(): void {
+    if (this.draftsLoaded) return;
+    this.draftsLoaded = true;
+    const saved = this.draftStore.loadAll();
+    for (const [key, item] of saved) {
+      if (this.drafts.has(key)) continue;
+      this.drafts.set(key, {
+        agentId: item.agentId,
+        kind: item.kind,
+        rev: item.stamp,
+        text: item.note,
+        notes: item.notes.map((n) => ({ from: n.from, to: n.to, body: n.body })),
+        at: item.at,
+      });
+    }
+  }
+
+  /** 보류 중인 저장 타이머가 있는 동안만 pagehide·visibilitychange 플러시 리스너를 단다. */
+  private bindFlushListeners(): void {
+    if (this.flushBound) return;
+    this.flushBound = true;
+    if (typeof window !== "undefined") window.addEventListener?.("pagehide", this.onPageHide);
+    if (typeof document !== "undefined") document.addEventListener?.("visibilitychange", this.onVisChange);
+  }
+
+  private unbindFlushListeners(): void {
+    if (!this.flushBound) return;
+    this.flushBound = false;
+    if (typeof window !== "undefined") window.removeEventListener?.("pagehide", this.onPageHide);
+    if (typeof document !== "undefined") document.removeEventListener?.("visibilitychange", this.onVisChange);
+  }
+
+  /** 초안 변경을 400ms 디바운스해 localStorage 에 저장한다. */
+  private saveSoon(): void {
+    this.draftsDirty = true;
+    this.bindFlushListeners();
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      this.flushDrafts();
+    }, PLAN_DRAFT_DEBOUNCE_MS);
+  }
+
+  /** 보류 중인 저장 타이머를 취소하고 비어 있지 않은 초안만 즉시 localStorage 에 반영한다. */
+  private flushDrafts(force = false): void {
+    const pending = this.draftsDirty || this.saveTimer !== undefined;
+    if (this.saveTimer !== undefined) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    this.draftsDirty = false;
+    this.unbindFlushListeners();
+    if (!this.draftsLoaded || (!pending && !force)) return;
+    const out = new Map<string, StoredPlanDraft>();
+    for (const [key, d] of this.drafts) {
+      if (!d.text.trim() && d.notes.length === 0) continue;
+      out.set(key, {
+        agentId: d.agentId,
+        kind: d.kind,
+        ...(d.rev === undefined ? {} : { stamp: d.rev }),
+        note: d.text,
+        notes: d.notes.map((n) => ({ from: n.from, to: n.to, body: n.body })),
+        at: d.at,
+      });
+    }
+    this.draftStore.saveAll(out);
+  }
+
   /** 이 에이전트·글 종류에 적던 것. 지금 카드(또는 글 판)와 다른 판에 적은 줄 댓글은 버린다. */
   private draft(): Draft {
+    this.loadDraftsOnce();
     const rev = this.revOf(this.plan);
     const key = this.draftKey();
     let d = this.drafts.get(key);
-    if (!d) this.drafts.set(key, (d = { agentId: this.agentId, kind: this.kind, rev, text: "", notes: [] }));
-    if (rev !== undefined && d.rev !== rev) {
-      if (d.rev !== undefined && !d.unsent) d.notes = [];
-      else if (d.unsent && this.plan) this.carry(d, this.plan);
+    if (!d) this.drafts.set(key, (d = { agentId: this.agentId, kind: this.kind, rev, text: "", notes: [], at: Date.now() }));
+    if (rev !== undefined && d.rev !== rev && !this.awaitingFullReply) {
+      if (d.rev !== undefined && !d.unsent) {
+        if (d.notes.length > 0) {
+          d.notes = [];
+          d.at = Date.now();
+          this.saveSoon();
+        }
+      } else if (d.unsent && this.plan) {
+        this.carry(d, this.plan);
+      }
       d.rev = rev;
       d.unsent = false;
     }
@@ -870,9 +981,13 @@ export class PlanReader {
 
   private noteRow(c: LineNote): HTMLElement {
     return noteRow(lineLabel(this.unitEls, this.unitRanges, c), c.body, () => {
-      const notes = this.draft().notes;
-      const idx = notes.indexOf(c);
-      if (idx >= 0) notes.splice(idx, 1);
+      const d = this.draft();
+      const idx = d.notes.indexOf(c);
+      if (idx >= 0) {
+        d.notes.splice(idx, 1);
+        d.at = Date.now();
+        this.saveSoon();
+      }
       this.decorate();
       this.updateFoot();
     });
@@ -911,9 +1026,11 @@ export class PlanReader {
   }
 
   private addNote(pick: { from: number; to: number }, body: string): void {
-    const notes = this.draft().notes;
-    notes.push({ ...pick, body });
-    notes.sort((x, y) => x.to - y.to || x.from - y.from);
+    const d = this.draft();
+    d.notes.push({ ...pick, body });
+    d.notes.sort((x, y) => x.to - y.to || x.from - y.from);
+    d.at = Date.now();
+    this.saveSoon();
   }
 
   /** 적던 댓글을 단 것으로 남긴다. 창이 닫히거나 잠기면 적던 칸이 사라진다. 초안의 열쇠(draftKey)가 바뀌기 전에 부른다. */
@@ -963,6 +1080,8 @@ export class PlanReader {
     });
     if (!moved.length) return;
     d.text = [...moved, d.text.trim()].filter(Boolean).join("\n\n");
+    d.at = Date.now();
+    this.saveSoon();
     // 글 칸은 창을 열 때 초안을 읽었다 — 옮긴 것이 보이게 고쳐 둔다.
     if (this.ui) this.ui.note.value = d.text;
   }
@@ -991,6 +1110,7 @@ export class PlanReader {
       await this.onRevise(a, card, text);
       // 닿았다 — 적던 것은 버린다. 창은 다음 스냅샷에서 닫힌다.
       this.drafts.delete(this.draftKey());
+      this.flushDrafts(true);
     } catch (e) {
       // 카드는 내려갔는데 닿지 않았다 — 창은 카드를 따라 닫히므로 밖에서 알리고, 적던 것은 다음 카드까지 둔다.
       if (e instanceof ApiError && e.status === 502) this.onLost?.(a, e.message, text);
@@ -1038,6 +1158,7 @@ export class PlanReader {
     try {
       await this.onArtifactSend(a, text, comment ? "comment" : approve ? "approve" : "revise");
       this.drafts.delete(this.draftKey());
+      this.flushDrafts(true);
       if (this.dlg === dlg) dlg?.close();
     } catch (e) {
       if (this.dlg === dlg) this.showError((e as Error).message);
@@ -1056,17 +1177,32 @@ export class PlanReader {
 
   /** 새 스냅샷에 맞춘다: 카드가 내려갔으면(승인·거절·닫힘·세션 종료) 닫고, 에이전트가 글을 고쳤으면 다시 읽는다. */
   sync(agents: readonly AgentView[]): void {
-    // 열어 둔 창에 적던 것은 보내는 중이거나 잠긴 동안 둔다 — 보내는 중에는 닿기 전에 답한 것으로 보일 수 있고, 잠긴 창은
-    // 적던 것을 보여 주고 있다.
-    const held = this.dlg && (this.sending || this.locked) ? this.draftKey() : undefined;
-    for (const [key, d] of this.drafts) {
-      if (d.unsent || key === held) continue;
-      const dKind = d.kind;
-      if (dKind === "activity") {
-        if (!agents.some((a) => a.id === d.agentId)) this.drafts.delete(key);
-        continue;
+    // 첫 스냅샷(실제 에이전트 목록)이 오기 전에는 빈 스냅샷으로 영속 초안을 오삭제하지 않는다.
+    if (agents.length > 0) {
+      this.hasSyncedAgents = true;
+      this.loadDraftsOnce();
+    }
+    if (this.hasSyncedAgents && this.drafts.size > 0) {
+      // 열어 둔 창에 적던 것은 보내는 중이거나 잠긴 동안 둔다 — 보내는 중에는 닿기 전에 답한 것으로 보일 수 있고, 잠긴 창은
+      // 적던 것을 보여 주고 있다.
+      const held = this.dlg && (this.sending || this.locked) ? this.draftKey() : undefined;
+      let pruned = false;
+      for (const [key, d] of this.drafts) {
+        if (d.unsent || key === held) continue;
+        const dKind = d.kind;
+        if (dKind === "activity") {
+          if (!agents.some((a) => a.id === d.agentId)) {
+            this.drafts.delete(key);
+            pruned = true;
+          }
+          continue;
+        }
+        if (!agents.some((a) => a.id === d.agentId && stampOf(a, dKind) !== undefined)) {
+          this.drafts.delete(key);
+          pruned = true;
+        }
       }
-      if (!agents.some((a) => a.id === d.agentId && stampOf(a, dKind) !== undefined)) this.drafts.delete(key);
+      if (pruned) this.flushDrafts(true);
     }
     if (!this.dlg) return;
     const agent = agents.find((a) => a.id === this.agentId);
@@ -1091,8 +1227,9 @@ export class PlanReader {
     if (stamp !== this.at) {
       if (this.kind === "reply" && typeof stamp === "string") {
         const full = agent.lastReplyTruncated ? getCachedFullReply(agent.id, stamp) : undefined;
+        this.awaitingFullReply = Boolean(agent.lastReplyTruncated && full === undefined);
         this.applyReply(full ?? stamp, stamp);
-        if (agent.lastReplyTruncated && full === undefined) this.loadFullReply(agent.id, stamp);
+        if (this.awaitingFullReply) this.loadFullReply(agent.id, stamp);
       } else if (typeof stamp === "number") this.load(stamp);
     } else if (this.kind === "reply" && prevStatus === "working" && agent.status !== "working") {
       // 스트리밍 완료 전환 시점: 대기 중이던 마지막 청크가 있으면 즉시 반영하고, 이미 반영됐으면 파일 링크를 1회 검증한다.
@@ -1137,7 +1274,13 @@ export class PlanReader {
     const grew = prev !== undefined && (text.startsWith(prev) || (prevPrefix !== undefined && prevPrefix.length > 0 && text.startsWith(prevPrefix)));
     if (grew) {
       const existing = this.drafts.get(this.draftKey());
-      if (existing && existing.rev === replyFingerprint(prev)) existing.rev = replyFingerprint(text);
+      if (existing && existing.rev === replyFingerprint(prev)) {
+        existing.rev = replyFingerprint(text);
+        if (existing.text.trim() || existing.notes.length > 0) {
+          existing.at = Date.now();
+          this.saveSoon();
+        }
+      }
     } else if (again) {
       this.pick = undefined;
     }
@@ -1190,6 +1333,7 @@ export class PlanReader {
   private loadFullReply(agentId: string, stamp: string): void {
     // 닫았다 다시 연 창도 이 물음이 채운다(창마다 하나만 돈다) — 그래서 어느 dlg 였는지는 보지 않는다.
     void awaitFullReply(this, agentId, stamp, () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.at === stamp, (full) => {
+      this.awaitingFullReply = false;
       if (full === this.plan?.text) return;
       this.clearReplyTimer();
       this.commitReply(full, stamp);

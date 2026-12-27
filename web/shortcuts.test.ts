@@ -18,10 +18,15 @@ describe("resolveGlobalShortcut", () => {
     expect(resolveGlobalShortcut({ code: "Slash", key: "/", shiftKey: false })).toBe("search");
   });
 
-  test("Shift 조합(? · ~ · 대문자 등)은 단일 키 단축키로 오인하지 않는다", () => {
-    expect(resolveGlobalShortcut({ code: "Slash", key: "?", shiftKey: true })).toBeNull();
+  test("? (Shift+Slash 및 합성 이벤트)는 도움말 단축키로 해석하고 그 외 Shift 조합은 무시한다", () => {
+    expect(resolveGlobalShortcut({ code: "Slash", key: "?", shiftKey: true })).toBe("help");
+    expect(resolveGlobalShortcut({ code: "Slash", key: "Process", shiftKey: true })).toBe("help");
+    expect(resolveGlobalShortcut({ code: "", key: "?", shiftKey: true })).toBe("help");
+    expect(resolveGlobalShortcut({ code: "", key: "?", shiftKey: false })).toBe("help");
     expect(resolveGlobalShortcut({ code: "Backquote", key: "~", shiftKey: true })).toBeNull();
     expect(resolveGlobalShortcut({ code: "KeyC", key: "C", shiftKey: true })).toBeNull();
+    expect(resolveGlobalShortcut({ code: "KeyX", key: "?", shiftKey: true })).toBeNull();
+    expect(resolveGlobalShortcut({ code: "", key: "C", shiftKey: true })).toBeNull();
   });
 
   test("Enter / NumpadEnter 와 code 없는 합성 이벤트를 처리한다", () => {
