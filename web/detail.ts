@@ -173,6 +173,7 @@ export class DetailPanel {
     });
 
     this.replySections = new ReplySections({
+      body: this.body,
       open: this.open,
       getSelectedId: () => this.selectedId,
       latestAgent: (fallback) => this.latestAgent(fallback),
@@ -1060,6 +1061,7 @@ export class DetailPanel {
     ];
     for (const [k, el] of keyed) if (el && el.dataset.k !== k) el.dataset.k = k;
     this.setBody(...keyed.map(([, el]) => el));
+    if (this.body.scrollTop > 0) this.replySections.syncSticky();
     return a.paneId && ((blocked && !a.ask) || this.open.screen || this.staged) ? a.paneId : null;
   }
 

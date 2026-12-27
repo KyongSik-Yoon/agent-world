@@ -81,9 +81,11 @@ export interface TextSectionCache {
   noFiles: boolean;
   hasCandidates?: boolean;
   el: HTMLElement;
+  mark: HTMLElement;
 }
 
 export interface ReplySectionsDeps {
+  body: HTMLElement;
   open: { prompt: boolean; reply: boolean; screen: boolean };
   getSelectedId(): string | null;
   latestAgent(fallback: AgentView): AgentView;
@@ -94,26 +96,84 @@ export interface ReplySectionsDeps {
 
 export class ReplySections {
   readonly sectionOf: { prompt?: TextSectionCache; reply?: TextSectionCache } = {};
-  private commandCache?: { stamp: string; el: HTMLElement };
+  private commandCache?: { stamp: string; el: HTMLElement; mark: HTMLElement };
   private summarizedEl?: HTMLElement;
   private queuedCache?: { stamp: string; el: HTMLElement };
+  /**
+   * `.d-body` 가 실제로 스크롤 내려간 동안(`scrollTop > 0`)에만 `.sec-scrolled`(position: sticky)와 `.stuck` 을 켠다.
+   * 맨 위에 멈춰 있을 때 상시 sticky 레이어·IntersectionObserver 가 30fps 3D 프레임마다 합성·교차 계산을 유발하는 것을 막는다.
+   */
+  private scrolled = false;
 
-  constructor(private readonly deps: ReplySectionsDeps) {}
+  constructor(private readonly deps: ReplySectionsDeps) {
+    deps.body.addEventListener("scroll", () => this.syncSticky(), { passive: true });
+  }
+
+  private clearStuck(): void {
+    this.sectionOf.prompt?.mark.nextElementSibling?.classList.remove("stuck");
+    this.sectionOf.reply?.mark.nextElementSibling?.classList.remove("stuck");
+    this.commandCache?.mark.nextElementSibling?.classList.remove("stuck");
+  }
+
+  private resetSticky(): void {
+    if (this.scrolled) {
+      this.scrolled = false;
+      this.deps.body.classList.remove("sec-scrolled");
+    }
+    this.clearStuck();
+  }
+
+  /** 스크롤 위치에 맞춰 sticky 활성화(.sec-scrolled)와 각 섹션 머리줄의 .stuck 상태를 동기화한다. */
+  syncSticky(): void {
+    const body = this.deps.body;
+    const top = body.scrollTop;
+    if (!(top > 0)) {
+      if (this.scrolled) this.resetSticky();
+      return;
+    }
+    const marks: HTMLElement[] = [];
+    const pushIfAttached = (entry: { el: HTMLElement; mark: HTMLElement } | undefined) => {
+      if (entry && entry.el.parentNode === body) marks.push(entry.mark);
+    };
+    pushIfAttached(this.commandCache);
+    pushIfAttached(this.sectionOf.prompt);
+    pushIfAttached(this.sectionOf.reply);
+    if (marks.length === 0) {
+      if (this.scrolled) this.resetSticky();
+      return;
+    }
+    if (!this.scrolled) {
+      this.scrolled = true;
+      body.classList.add("sec-scrolled");
+    }
+    const bodyTop = body.getBoundingClientRect().top;
+    for (let i = 0; i < marks.length; i += 1) {
+      const mark = marks[i]!;
+      const stuck = mark.getBoundingClientRect().top < bodyTop;
+      mark.nextElementSibling?.classList.toggle("stuck", stuck);
+    }
+  }
 
   resetTarget(): void {
     cancelReplyAwait(this);
+    this.resetSticky();
     this.commandCache = undefined;
     this.queuedCache = undefined;
   }
 
   clearOnClose(): void {
     cancelReplyAwait(this);
+    this.resetSticky();
     this.sectionOf.prompt = undefined;
     this.sectionOf.reply = undefined;
+    this.commandCache = undefined;
   }
 
   syncTransient(a: AgentView): void {
-    if (!a.lastCommand || !a.lastCommandOutput) this.commandCache = undefined;
+    if (!a.lastCommand || !a.lastCommandOutput) {
+      this.commandCache?.mark.nextElementSibling?.classList.remove("stuck");
+      this.commandCache = undefined;
+    }
     if (!a.queued?.length) this.queuedCache = undefined;
   }
 
@@ -186,13 +246,14 @@ export class ReplySections {
       if (hasCandidates !== undefined) made.hasCandidates = hasCandidates;
       return made.el;
     }
+    made?.mark.nextElementSibling?.classList.remove("stuck");
     const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(renderText, undefined, isReply ? { ...replyLinks(verified), repo: agent.repo } : undefined));
     if (isReply) box.dataset.fileAgent = agentId;
-    const head = h("h3", {}, title);
+    const acts = h("span", { class: "sec-acts" });
     if (isReply) {
       const n = verified ? viewable(verified).length : 0;
       if (n > 0) {
-        head.append(
+        acts.append(
           detailButton(t("파일 {n}", { n }), () => this.deps.act({ type: "reply-files", agent: this.deps.latestAgent(agent) }), {
             cls: "",
             icon: "file",
@@ -200,7 +261,7 @@ export class ReplySections {
           }),
         );
       }
-      head.append(
+      acts.append(
         detailButton(t("크게 보기"), () => this.deps.act({ type: "reply", agent: this.deps.latestAgent(agent) }), {
           cls: "",
           icon: "expand",
@@ -208,7 +269,7 @@ export class ReplySections {
         }),
       );
     }
-    head.append(
+    acts.append(
       detailButton(
         t("복사"),
         () => {
@@ -227,7 +288,7 @@ export class ReplySections {
       ),
     );
     if (long) {
-      head.append(
+      acts.append(
         detailButton(
           isOpen ? t("접기") : t("펼치기"),
           () => {
@@ -238,7 +299,9 @@ export class ReplySections {
         ),
       );
     }
-    const el = h("section", {}, head, box);
+    const mark = h("i", { class: "sec-top", "aria-hidden": "true" });
+    const head = h("h3", { class: "sec-head" }, h("span", { class: "sec-title" }, title), acts);
+    const el = h("section", {}, mark, head, box);
     this.sectionOf[key] = {
       agentId,
       title,
@@ -254,6 +317,7 @@ export class ReplySections {
       noFiles,
       hasCandidates,
       el,
+      mark,
     };
     return el;
   }
@@ -266,10 +330,16 @@ export class ReplySections {
   commandSection(command: string, output: string): HTMLElement {
     const stamp = `${command}\u0000${output}`;
     if (this.commandCache?.stamp === stamp) return this.commandCache.el;
-    const head = h("h3", {}, t("명령 결과"), h("span", { class: "hint", title: command }, command));
-    head.append(detailButton(t("복사"), () => this.deps.copy(output, t("명령 결과")), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }));
-    const el = h("section", { class: "command" }, head, h("pre", { class: /\S {3,}\S|^ {4,}\S/m.test(output) ? "prose grid" : "prose" }, output));
-    this.commandCache = { stamp, el };
+    this.commandCache?.mark.nextElementSibling?.classList.remove("stuck");
+    const acts = h(
+      "span",
+      { class: "sec-acts" },
+      detailButton(t("복사"), () => this.deps.copy(output, t("명령 결과")), { cls: "", icon: "copy", title: t("이 글을 클립보드에 복사합니다") }),
+    );
+    const mark = h("i", { class: "sec-top", "aria-hidden": "true" });
+    const head = h("h3", { class: "sec-head" }, h("span", { class: "sec-title" }, t("명령 결과")), h("span", { class: "hint", title: command }, command), acts);
+    const el = h("section", { class: "command" }, mark, head, h("pre", { class: /\S {3,}\S|^ {4,}\S/m.test(output) ? "prose grid" : "prose" }, output));
+    this.commandCache = { stamp, el, mark };
     return el;
   }
 

@@ -80,6 +80,12 @@ class MiniNode {
   hasChildNodes(): boolean {
     return this.childNodes.length > 0;
   }
+  get nextElementSibling(): MiniNode | null {
+    if (!this.parentNode) return null;
+    const kids = this.parentNode.children;
+    const idx = kids.indexOf(this);
+    return idx >= 0 && idx + 1 < kids.length ? kids[idx + 1]! : null;
+  }
   hasAttribute(k: string): boolean {
     return k in this.attrs;
   }
@@ -1463,14 +1469,23 @@ describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성"
           workspaces: [],
         }) as unknown as WorldSnapshot;
 
+      const findBtn = (rootEl: MiniNode, label: string): MiniNode => {
+        const stack = [...rootEl.children];
+        while (stack.length > 0) {
+          const cur = stack.shift()!;
+          if (cur.tagName === "BUTTON" && cur.textContent.includes(label)) return cur;
+          stack.push(...cur.children);
+        }
+        throw new Error(`button not found: ${label}`);
+      };
+
       // 1) 초기 렌더(기본 펼침 상태) 후 사용자가 '접기' 단추를 눌러 접은 상태(.prose.clamp)로 만든다.
       const reply40 = Array.from({ length: 40 }, (_, i) => `응답 줄 ${i + 1}`).join("\n");
       const reply60 = `${reply40}\n${Array.from({ length: 20 }, (_, i) => `꼬리 토큰 ${i + 41}`).join("\n")}`;
 
       panel.render(makeSnap("working", reply40), "a1");
       const openSection = internal.sectionOf.reply!.el;
-      const collapseBtn = openSection.children[0]!.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("접기"))!;
-      collapseBtn.dispatch("click");
+      findBtn(openSection, "접기").dispatch("click");
       expect(internal.open.reply).toBe(false);
 
       const firstSection = internal.sectionOf.reply!.el;
@@ -1482,9 +1497,7 @@ describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성"
       expect(internal.sectionOf.reply!.displayText).toBe(reply60);
 
       // 재사용된 섹션의 복사 버튼을 눌러도 최신 원문(60줄 전체)이 복사된다.
-      const head = firstSection.children[0]!;
-      const copyBtn = head.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("복사"))!;
-      copyBtn.dispatch("click");
+      findBtn(firstSection, "복사").dispatch("click");
       expect(copied).toEqual([reply60]);
 
       // working → done 전환 시 전체 60줄이 즉시 렌더된다.
@@ -1497,12 +1510,173 @@ describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성"
       panel.render(makeSnap("working", reply80), "a1");
       const clampedSection = internal.sectionOf.reply!.el;
       expect(clampedSection.textContent).not.toContain("후속 토큰 80");
-      const expandBtn = clampedSection.children[0]!.children.find((c) => c.tagName === "BUTTON" && c.textContent.includes("펼치기"))!;
-      expandBtn.dispatch("click");
+      findBtn(clampedSection, "펼치기").dispatch("click");
       expect(internal.open.reply).toBe(true);
       expect(internal.sectionOf.reply!.el.textContent).toContain("후속 토큰 80");
     } finally {
       g.navigator = prevNav;
+      g.document = prev.document;
+      g.window = prev.window;
+      g.localStorage = prev.localStorage;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.ResizeObserver = prev.ResizeObserver;
+      g.IntersectionObserver = prev.IntersectionObserver;
+      g.matchMedia = prev.matchMedia;
+      g.getComputedStyle = prev.getComputedStyle;
+      g.addEventListener = prev.addEventListener;
+      g.requestAnimationFrame = prev.requestAnimationFrame;
+      g.cancelAnimationFrame = prev.cancelAnimationFrame;
+      g.HTMLElement = prev.HTMLElement;
+    }
+  });
+
+  test("긴 응답·지시·명령 결과 섹션 헤더(.sec-head)는 스크롤(scrollTop > 0) 시에만 .sec-scrolled/.stuck 을 켜고 맨 위·닫힘 시 정리한다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      window: g.window,
+      localStorage: g.localStorage,
+      fetch: g.fetch,
+      location: g.location,
+      ResizeObserver: g.ResizeObserver,
+      IntersectionObserver: g.IntersectionObserver,
+      matchMedia: g.matchMedia,
+      getComputedStyle: g.getComputedStyle,
+      addEventListener: g.addEventListener,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      HTMLElement: g.HTMLElement,
+    };
+
+    const body = new MiniNode("body");
+    g.HTMLElement = MiniNode;
+    g.document = {
+      documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
+      head: new MiniNode("head"),
+      body,
+      hidden: false,
+      visibilityState: "visible",
+      activeElement: null,
+      createElement: (tag: string) => new MiniNode(tag),
+      createElementNS: (_ns: string, tag: string) => new MiniNode(tag),
+      createDocumentFragment: () => new MiniNode("#fragment"),
+      createTextNode: (text: string) => text,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: () => null,
+      hasFocus: () => true,
+    };
+    g.window = { getSelection: () => null, addEventListener: () => {}, removeEventListener: () => {} };
+    g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+    g.fetch = (async () => new Response(JSON.stringify({ files: [], skills: [] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+    g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+    g.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "0px", paddingBottom: "0px" });
+    g.addEventListener = () => {};
+    g.requestAnimationFrame = () => 1;
+    g.cancelAnimationFrame = () => {};
+
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const internal = panel as unknown as {
+        body: MiniNode;
+        replySections: {
+          sectionOf: { prompt?: { el: MiniNode; mark: MiniNode }; reply?: { el: MiniNode; mark: MiniNode } };
+          commandCache?: { el: MiniNode; mark: MiniNode };
+        };
+      };
+      const snap = (lastReply: string): WorldSnapshot =>
+        ({
+          at: 1,
+          herdr: true,
+          agents: [
+            {
+              id: "a1",
+              paneId: "w1:p1",
+              workspaceId: "w1",
+              workspaceLabel: "ws",
+              workspaceNumber: 1,
+              title: "agent",
+              vendor: "claude",
+              status: "done",
+              statusSince: 1,
+              lastPrompt: "긴 지시 본문",
+              lastReply,
+              lastCommand: "/context",
+              lastCommandOutput: "context output",
+              recent: [],
+              hasLog: false,
+            },
+          ],
+          panes: [],
+          tabs: [],
+          workspaces: [],
+        }) as unknown as WorldSnapshot;
+
+      panel.render(snap("첫 번째 응답"), "a1");
+      const dBody = internal.body;
+      const replySec = internal.replySections.sectionOf.reply!;
+      const promptSec = internal.replySections.sectionOf.prompt!;
+      const cmdSec = internal.replySections.commandCache!;
+
+      expect(replySec.mark.className).toBe("sec-top");
+      expect(replySec.el.children[0]).toBe(replySec.mark);
+      const replyHead = replySec.el.children[1]!;
+      expect(replyHead.tagName).toBe("H3");
+      expect(replyHead.className).toContain("sec-head");
+      expect(replyHead.children[1]!.className).toBe("sec-acts");
+
+      // 맨 위(scrollTop === 0)에서는 .sec-scrolled 도 .stuck 도 켜지지 않아 sticky 합성 층을 만들지 않는다.
+      expect(dBody.classList.contains("sec-scrolled")).toBe(false);
+      expect(replyHead.classList.contains("stuck")).toBe(false);
+
+      // 아래로 스크롤해 reply 의 sec-top 이 body 상단 위로 넘어가면 .sec-scrolled 와 .stuck 이 켜진다.
+      let replyMarkTop = 20;
+      let promptMarkTop = 80;
+      let cmdMarkTop = 80;
+      dBody.getBoundingClientRect = () => ({ top: 60, bottom: 600, height: 540, width: 360, left: 0, right: 360 });
+      replySec.mark.getBoundingClientRect = () => ({ top: replyMarkTop, bottom: replyMarkTop, height: 0, width: 332, left: 14, right: 346 });
+      promptSec.mark.getBoundingClientRect = () => ({ top: promptMarkTop, bottom: promptMarkTop, height: 0, width: 332, left: 14, right: 346 });
+      cmdSec.mark.getBoundingClientRect = () => ({ top: cmdMarkTop, bottom: cmdMarkTop, height: 0, width: 332, left: 14, right: 346 });
+
+      dBody.scrollTop = 300;
+      dBody.dispatch("scroll");
+      expect(dBody.classList.contains("sec-scrolled")).toBe(true);
+      expect(replyHead.classList.contains("stuck")).toBe(true);
+      expect(promptSec.el.children[1]!.classList.contains("stuck")).toBe(false);
+
+      // 다시 위로 올려 sec-top 이 body 안으로 돌아오면 .stuck 만 해제되고, scrollTop === 0 이면 .sec-scrolled 도 꺼진다.
+      replyMarkTop = 90;
+      dBody.scrollTop = 20;
+      dBody.dispatch("scroll");
+      expect(dBody.classList.contains("sec-scrolled")).toBe(true);
+      expect(replyHead.classList.contains("stuck")).toBe(false);
+
+      dBody.scrollTop = 0;
+      dBody.dispatch("scroll");
+      expect(dBody.classList.contains("sec-scrolled")).toBe(false);
+
+      // 스크롤된 상태에서 응답이 교체돼도 새 섹션에 즉시 .stuck 이 반영된다.
+      dBody.scrollTop = 300;
+      replyMarkTop = 20;
+      dBody.dispatch("scroll");
+      panel.render(snap("두 번째 응답"), "a1");
+      const nextReplySec = internal.replySections.sectionOf.reply!;
+      nextReplySec.mark.getBoundingClientRect = () => ({ top: 10, bottom: 10, height: 0, width: 332, left: 14, right: 346 });
+      dBody.dispatch("scroll");
+      expect(nextReplySec.el.children[1]!.classList.contains("stuck")).toBe(true);
+
+      // 패널 닫힘(selectedId=null) 시 .sec-scrolled 와 .stuck 이 모두 해제된다.
+      panel.render(snap("두 번째 응답"), null);
+      expect(dBody.classList.contains("sec-scrolled")).toBe(false);
+      expect(nextReplySec.el.children[1]!.classList.contains("stuck")).toBe(false);
+    } finally {
       g.document = prev.document;
       g.window = prev.window;
       g.localStorage = prev.localStorage;
