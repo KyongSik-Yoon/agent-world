@@ -313,12 +313,19 @@ async function withHudDom(body: (byId: Map<string, HudMiniNode>, page: HudMiniNo
   byId.get("filter-bar")!.hidden = true;
   const page = new HudMiniNode("body");
 
+  const docVisListeners: Array<() => void> = [];
+  const docState = { hidden: false };
   g.HTMLElement = HudMiniNode;
   g.HTMLDivElement = HudMiniNode;
   g.document = {
     documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
     body: page,
-    hidden: false,
+    get hidden() {
+      return docState.hidden;
+    },
+    set hidden(v: boolean) {
+      docState.hidden = v;
+    },
     title: "",
     activeElement: null,
     getElementById: (id: string) => byId.get(id) ?? null,
@@ -331,8 +338,18 @@ async function withHudDom(body: (byId: Map<string, HudMiniNode>, page: HudMiniNo
         return this.data;
       },
     }),
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (type: string, fn: () => void) => {
+      if (type === "visibilitychange") docVisListeners.push(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      if (type === "visibilitychange") {
+        const i = docVisListeners.indexOf(fn);
+        if (i >= 0) docVisListeners.splice(i, 1);
+      }
+    },
+    dispatchVisibility: () => {
+      for (const fn of [...docVisListeners]) fn();
+    },
     querySelector: () => null,
   };
   g.window = { innerWidth: 1200, innerHeight: 800, getSelection: () => null, addEventListener: () => {} };
@@ -873,5 +890,50 @@ describe("Hud 마을 필터 칩 DOM 재사용 및 원탭 마을 열기 단추 (1
       expect(bar.hidden).toBe(true);
       expect(bar.children.length).toBe(0);
       expect(internal.projectChips.size).toBe(0);
+    }));
+
+  test("15초 경과 시간 타이머는 veiled(큰 읽기 창 덮임) 또는 document.hidden 시 정지하고 복귀 시 즉시 갱신·재개한다", () =>
+    withHudDom(async () => {
+      const { Hud } = await import("./hud.ts");
+      const hud = new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+      hud.update(snapOf([makeHudAgent("a1", "idle")]));
+
+      const internal = hud as unknown as { ageTimer: unknown; refreshAges: () => void };
+      let calls = 0;
+      const orig = internal.refreshAges.bind(hud);
+      internal.refreshAges = () => {
+        calls += 1;
+        orig();
+      };
+
+      expect(internal.ageTimer).toBeDefined();
+      jest.advanceTimersByTime(15_000);
+      expect(calls).toBe(1);
+
+      // 모바일 큰 읽기 창 덮임(veiled=true): 타이머 자체를 정지해 60초 동안 깨어나지 않는다.
+      hud.setVeiled(true);
+      expect(internal.ageTimer).toBeUndefined();
+      jest.advanceTimersByTime(60_000);
+      expect(calls).toBe(1);
+
+      // 덮임 해제 시 즉시 1회 갱신하고 타이머를 재개한다.
+      hud.setVeiled(false);
+      expect(calls).toBe(2);
+      expect(internal.ageTimer).toBeDefined();
+      jest.advanceTimersByTime(15_000);
+      expect(calls).toBe(3);
+
+      // 탭 숨김(document.hidden=true): 타이머 정지 → 복귀 시 즉시 갱신·재개.
+      const doc = globalThis.document as unknown as { hidden: boolean; dispatchVisibility: () => void };
+      doc.hidden = true;
+      doc.dispatchVisibility();
+      expect(internal.ageTimer).toBeUndefined();
+      jest.advanceTimersByTime(60_000);
+      expect(calls).toBe(3);
+
+      doc.hidden = false;
+      doc.dispatchVisibility();
+      expect(calls).toBe(4);
+      expect(internal.ageTimer).toBeDefined();
     }));
 });

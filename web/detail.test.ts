@@ -1676,6 +1676,75 @@ describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성"
       panel.render(snap("두 번째 응답"), null);
       expect(dBody.classList.contains("sec-scrolled")).toBe(false);
       expect(nextReplySec.el.children[1]!.classList.contains("stuck")).toBe(false);
+
+      // 읽기 선행·쓰기 후행(Layout Thrashing 방지) 및 대상 전환 시 scrollTop=0 리셋 전 조기 레이아웃 읽기 방지 검증.
+      const snap2 = (): WorldSnapshot => {
+        const base = snap("긴 응답 A");
+        const second = { ...base.agents[0]!, id: "a2", paneId: "w1:p2", title: "agent2", lastReply: "긴 응답 B" };
+        return { ...base, agents: [base.agents[0]!, second] };
+      };
+      panel.render(snap2(), "a1");
+      const rSec = internal.replySections.sectionOf.reply!;
+      const pSec = internal.replySections.sectionOf.prompt!;
+      const cSec = internal.replySections.commandCache!;
+      const ops: string[] = [];
+      dBody.getBoundingClientRect = () => {
+        ops.push("read:body");
+        return { top: 60, bottom: 600, height: 540, width: 360, left: 0, right: 360 };
+      };
+      for (const [label, sec] of [["cmd", cSec], ["prompt", pSec], ["reply", rSec]] as const) {
+        sec.mark.getBoundingClientRect = () => {
+          ops.push(`read:${label}`);
+          return { top: label === "reply" ? 10 : 80, bottom: 80, height: 0, width: 332, left: 14, right: 346 };
+        };
+        const head = sec.el.children[1]!;
+        const origToggle = head.classList.toggle;
+        head.classList.toggle = (c: string, force?: boolean) => {
+          ops.push(`write:${label}:${c}`);
+          return origToggle(c, force);
+        };
+      }
+      const origBodyAdd = dBody.classList.add;
+      dBody.classList.add = (...cs: string[]) => {
+        ops.push(`write:body:${cs.join(",")}`);
+        origBodyAdd(...cs);
+      };
+
+      dBody.scrollTop = 300;
+      dBody.dispatch("scroll");
+      const firstWrite = ops.findIndex((o) => o.startsWith("write:"));
+      const lastRead = ops.findLastIndex((o) => o.startsWith("read:"));
+      expect(firstWrite).toBeGreaterThan(lastRead);
+      expect(dBody.classList.contains("sec-scrolled")).toBe(true);
+
+      // 스크롤된 a1(scrollTop=300)에서 a2로 전환 시 scrollTop 이 0으로 리셋되므로 syncSticky 가 getBoundingClientRect 나 .sec-scrolled 추가를 일으키지 않는다.
+      ops.length = 0;
+      panel.render(snap2(), "a2");
+      expect(dBody.scrollTop).toBe(0);
+      expect(dBody.classList.contains("sec-scrolled")).toBe(false);
+      expect(ops.some((o) => o === "read:body" || o === "write:body:sec-scrolled")).toBe(false);
+
+      // 닫힌 상태(selectedId=null)에서 후속 SSE 틱이 반복돼도 preview.clear() 를 재실행하지 않고 수신 추적만 이어 간다.
+      const internalFull = panel as unknown as { preview: { clear: () => void }; delivery: { confirmAll: (s: WorldSnapshot) => void } };
+      let clearCalls = 0;
+      let confirmCalls = 0;
+      const origClear = internalFull.preview.clear.bind(internalFull.preview);
+      internalFull.preview.clear = () => {
+        clearCalls += 1;
+        origClear();
+      };
+      const origConfirm = internalFull.delivery.confirmAll.bind(internalFull.delivery);
+      internalFull.delivery.confirmAll = (s: WorldSnapshot) => {
+        confirmCalls += 1;
+        origConfirm(s);
+      };
+      panel.render(snap2(), null);
+      expect(clearCalls).toBe(1);
+      expect(confirmCalls).toBe(1);
+      panel.render(snap2(), null);
+      panel.render(snap2(), null);
+      expect(clearCalls).toBe(1);
+      expect(confirmCalls).toBe(3);
     } finally {
       g.document = prev.document;
       g.window = prev.window;

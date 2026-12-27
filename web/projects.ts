@@ -104,6 +104,27 @@ function suggestedFolders(snap: WorldSnapshot | undefined): string[] {
   return [...seen].sort().slice(0, 16);
 }
 
+/** 긴 응답 전체를 정규식으로 복사하지 않고 공백 정규화된 앞 limit 글자만 추출한다(`text.replace(/\s+/g, " ").trim().slice(0, limit)`와 동치). */
+export function compactExcerpt(text: string, limit: number): string {
+  let out = "";
+  let pendingSpace = false;
+  for (let i = 0; i < text.length && out.length < limit; i += 1) {
+    const code = text.charCodeAt(i);
+    const ws = code <= 32 ? code === 32 || (code >= 9 && code <= 13) : /\s/.test(text[i]!);
+    if (ws) {
+      if (out.length > 0) pendingSpace = true;
+    } else {
+      if (pendingSpace) {
+        out += " ";
+        pendingSpace = false;
+        if (out.length >= limit) break;
+      }
+      out += text[i]!;
+    }
+  }
+  return out;
+}
+
 /** 프로젝트에 속한 에이전트 중 확인이 필요한(blocked·done) 수를 센다. */
 export function projectAttentionCount(project: ProjectSummary, agents: readonly AgentView[]): number {
   const memberSet = new Set(project.members.map((m) => m.paneId));
@@ -285,10 +306,34 @@ interface MemberEdit {
 interface WorkerRow {
   sig: string;
   el: HTMLElement;
-  info: HTMLElement;
+  head: HTMLElement;
+  tile: Element;
+  tileKey: string;
+  titleEl: HTMLElement;
+  roleEl: HTMLElement;
+  statusEl: HTMLElement;
+  statusColor: string;
+  subEl: HTMLElement;
+  doingEl: HTMLElement;
   btns: HTMLElement;
   btnSig: string;
   managing: boolean;
+  editEl: HTMLElement | undefined;
+}
+
+interface CoordInfoSlots {
+  coordId: string;
+  head: HTMLElement;
+  tile: Element;
+  tileKey: string;
+  nameEl: HTMLElement;
+  statusEl: HTMLElement;
+  statusColor: string;
+  subEl: HTMLElement;
+  previewEl: HTMLElement;
+  replyBarEl: HTMLElement;
+  toggleBtn: HTMLButtonElement;
+  bigBtn: HTMLButtonElement | null;
 }
 
 export class ProjectsModal {
@@ -327,11 +372,14 @@ export class ProjectsModal {
   private coordHeadSig = "";
   private coordHeadEl: HTMLElement | undefined;
   private coordInfoSig = "";
+  private coordAlertSig = "";
   private coordAlertEl: HTMLElement | undefined;
   private coordInfoEl: HTMLElement | undefined;
+  private coordSlots: CoordInfoSlots | undefined;
   private coordOfflineEl: HTMLElement | undefined;
   private coordPromoteEl: HTMLElement | undefined;
   private coordProseCache: { key: string; el: HTMLElement } | undefined;
+  private readonly workerDoingCache = new WeakMap<AgentView, string>();
   private coordFilesSig = "";
   private coordFilesEl: HTMLElement | undefined;
   private composeKey = "";
@@ -389,8 +437,10 @@ export class ProjectsModal {
     this.coordHeadSig = "";
     this.coordHeadEl = undefined;
     this.coordInfoSig = "";
+    this.coordAlertSig = "";
     this.coordAlertEl = undefined;
     this.coordInfoEl = undefined;
+    this.coordSlots = undefined;
     this.coordOfflineEl = undefined;
     this.coordPromoteEl = undefined;
     this.coordProseCache = undefined;
@@ -1202,52 +1252,105 @@ export class ProjectsModal {
         this.coordInfoSig = infoSig;
         const coordId = coord.id;
 
-        if (showAlert) {
-          const alertActions = h("div", { class: "proj-actions" });
-          if (coord.plan && this.deps.openPlan) {
-            const btn = h("button", { class: "btn sm primary", type: "button" }, t("플랜 읽기"));
-            btn.addEventListener("click", () => {
-              const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
-              this.deps.openPlan?.(live);
-            });
-            alertActions.append(btn);
-          } else if (coord.artifact && !coord.artifactAnswered && this.deps.openArtifact) {
-            const btn = h("button", { class: "btn sm primary", type: "button" }, t("아티팩트 읽기"));
-            btn.addEventListener("click", () => {
-              const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
-              this.deps.openArtifact?.(live);
-            });
-            alertActions.append(btn);
+        const alertSig = showAlert
+          ? `${coordId}\0${alertMsg}\0${coord.plan ? 1 : 0}\0${coord.artifact && !coord.artifactAnswered ? 1 : 0}\0${coord.status === "blocked" ? 1 : 0}`
+          : "";
+        if (alertSig !== this.coordAlertSig) {
+          this.coordAlertSig = alertSig;
+          if (showAlert) {
+            const alertActions = h("div", { class: "proj-actions" });
+            if (coord.plan && this.deps.openPlan) {
+              const btn = h("button", { class: "btn sm primary", type: "button" }, t("플랜 읽기"));
+              btn.addEventListener("click", () => {
+                const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
+                this.deps.openPlan?.(live);
+              });
+              alertActions.append(btn);
+            } else if (coord.artifact && !coord.artifactAnswered && this.deps.openArtifact) {
+              const btn = h("button", { class: "btn sm primary", type: "button" }, t("아티팩트 읽기"));
+              btn.addEventListener("click", () => {
+                const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
+                this.deps.openArtifact?.(live);
+              });
+              alertActions.append(btn);
+            }
+            if (coord.status === "blocked") {
+              const ansBtn = h("button", { class: "btn sm primary", type: "button" }, t("질문·권한 답하기"));
+              ansBtn.addEventListener("click", () => {
+                this.close();
+                this.deps.selectAgent(coordId);
+              });
+              alertActions.append(ansBtn);
+            }
+            this.coordAlertEl = h("div", { class: "proj-alert" }, icon("info"), h("span", {}, alertMsg), alertActions);
+          } else {
+            this.coordAlertEl = undefined;
           }
-          if (coord.status === "blocked") {
-            const ansBtn = h("button", { class: "btn sm primary", type: "button" }, t("질문·권한 답하기"));
-            ansBtn.addEventListener("click", () => {
-              this.close();
-              this.deps.selectAgent(coordId);
-            });
-            alertActions.append(ansBtn);
-          }
-          this.coordAlertEl = h("div", { class: "proj-alert" }, icon("info"), h("span", {}, alertMsg), alertActions);
-        } else {
-          this.coordAlertEl = undefined;
         }
 
-        const tile = brandTile(coord.vendor, 28, false, coord);
-        const statusBadge = h("span", { class: "proj-status" }, STATUS_LABEL[coord.status]);
-        statusBadge.style.setProperty("--c", STATUS_VAR[coord.status]);
-        const metaParts = [
+        const tileKey = `${coord.vendor}\0${look}`;
+        let slots = this.coordSlots;
+        if (!slots) {
+          const tile = brandTile(coord.vendor, 28, false, coord);
+          const nameEl = h("b", { class: "proj-person-name" }, coord.title);
+          const statusEl = h("span", { class: "proj-status" }, STATUS_LABEL[coord.status]);
+          const statusColor = STATUS_VAR[coord.status];
+          statusEl.style.setProperty("--c", statusColor);
+          const head = h("div", { class: "proj-person-head" }, tile, nameEl, statusEl);
+          const subEl = h("div", { class: "proj-sub" });
+          const previewEl = h("p", { class: "proj-preview" });
+          const toggleBtn = h("button", { class: "btn sm ghost", type: "button" });
+          toggleBtn.addEventListener("click", () => {
+            this.coordReplyExpanded = !this.coordReplyExpanded;
+            this.refreshOverview();
+          });
+          const bigBtn = this.deps.openReply
+            ? (() => {
+                const btn = h("button", { class: "btn sm ghost", type: "button" }, t("큰 창에서 읽기"));
+                btn.addEventListener("click", () => {
+                  const id = this.coordSlots?.coordId ?? coordId;
+                  const live = this.deps.snapshot()?.agents.find((a) => a.id === id) ?? coord;
+                  this.deps.openReply?.(live);
+                });
+                return btn;
+              })()
+            : null;
+          const replyBarEl = h("div", { class: "proj-reply-bar" }, toggleBtn, bigBtn);
+          slots = { coordId, head, tile, tileKey, nameEl, statusEl, statusColor, subEl, previewEl, replyBarEl, toggleBtn, bigBtn };
+          this.coordSlots = slots;
+        } else {
+          slots.coordId = coordId;
+          if (slots.tileKey !== tileKey) {
+            const nextTile = brandTile(coord.vendor, 28, false, coord);
+            slots.head.insertBefore(nextTile, slots.tile);
+            slots.tile.remove();
+            slots.tile = nextTile;
+            slots.tileKey = tileKey;
+          }
+          if (slots.nameEl.textContent !== coord.title) slots.nameEl.textContent = coord.title;
+          const statusLabel = STATUS_LABEL[coord.status];
+          if (slots.statusEl.textContent !== statusLabel) slots.statusEl.textContent = statusLabel;
+          const statusColor = STATUS_VAR[coord.status];
+          if (slots.statusColor !== statusColor) {
+            slots.statusColor = statusColor;
+            slots.statusEl.style.setProperty("--c", statusColor);
+          }
+        }
+
+        const metaText = [
           coord.workspaceLabel,
           coord.model ? shortModelLabel(coord.vendor, coord.model) : brandFor(coord.vendor).name,
           coord.branch,
           age,
-        ].filter(Boolean);
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        if (slots.subEl.textContent !== metaText) slots.subEl.textContent = metaText;
 
-        const infoChildren: HTMLElement[] = [
-          h("div", { class: "proj-person-head" }, tile, h("b", { class: "proj-person-name" }, coord.title), statusBadge),
-          h("div", { class: "proj-sub" }, metaParts.join(" · ")),
-        ];
+        const infoChildren: HTMLElement[] = [slots.head, slots.subEl];
         if (!this.coordReplyExpanded && preview) {
-          infoChildren.push(h("p", { class: "proj-preview" }, preview));
+          if (slots.previewEl.textContent !== preview) slots.previewEl.textContent = preview;
+          infoChildren.push(slots.previewEl);
         }
         if (this.coordReplyExpanded && coord.lastReply) {
           let proseEl: HTMLElement;
@@ -1260,22 +1363,9 @@ export class ProjectsModal {
           infoChildren.push(proseEl);
         }
         if (hasFullReply) {
-          const toggle = h("button", { class: "btn sm ghost", type: "button" }, this.coordReplyExpanded ? t("응답 접기") : t("응답 전문 펼치기"));
-          toggle.addEventListener("click", () => {
-            this.coordReplyExpanded = !this.coordReplyExpanded;
-            this.refreshOverview();
-          });
-          const big = this.deps.openReply
-            ? (() => {
-                const btn = h("button", { class: "btn sm ghost", type: "button" }, t("큰 창에서 읽기"));
-                btn.addEventListener("click", () => {
-                  const live = this.deps.snapshot()?.agents.find((a) => a.id === coordId) ?? coord;
-                  this.deps.openReply?.(live);
-                });
-                return btn;
-              })()
-            : null;
-          infoChildren.push(h("div", { class: "proj-reply-bar" }, toggle, big));
+          const toggleLabel = this.coordReplyExpanded ? t("응답 접기") : t("응답 전문 펼치기");
+          if (slots.toggleBtn.textContent !== toggleLabel) slots.toggleBtn.textContent = toggleLabel;
+          infoChildren.push(slots.replyBarEl);
         }
         this.coordInfoEl ??= h("div", { class: "proj-coord-info" });
         syncChildren(this.coordInfoEl, infoChildren);
@@ -1426,8 +1516,10 @@ export class ProjectsModal {
       return;
     }
 
+    this.coordAlertSig = "";
     this.coordAlertEl = undefined;
     this.coordInfoEl = undefined;
+    this.coordSlots = undefined;
     this.coordProseCache = undefined;
     this.coordFilesSig = "";
     this.coordFilesEl = undefined;
@@ -1568,10 +1660,7 @@ export class ProjectsModal {
       const status: AgentStatus | "offline" = agent?.status ?? "offline";
       const hasRepo = agent ? inRepo(agent, snap) : false;
       const managing = control && this.editingMemberPane === member.paneId;
-      const doing =
-        agent && (agent.status === "working" || agent.status === "blocked")
-          ? bubbleText(agent) ?? ""
-          : agent?.lastReply?.replace(/\s+/g, " ").trim().slice(0, 140) ?? "";
+      const doing = agent ? this.workerDoing(agent) : "";
       const age = agent ? statusAge(agent) : "";
       const look = agent ? tileLook(agent) : "";
       const rowSig = [
@@ -1600,8 +1689,8 @@ export class ProjectsModal {
       const cached = this.workerRows.get(member.paneId);
       if (cached && cached.sig === rowSig) {
         desiredRows.push(cached.el);
-      } else if (cached && managing && cached.managing) {
-        this.patchWorkerRow(cached, member, agent, hasRepo, doing, age, control);
+      } else if (cached) {
+        this.patchWorkerRow(cached, member, agent, hasRepo, doing, age, control, managing);
         cached.sig = rowSig;
         desiredRows.push(cached.el);
       } else {
@@ -1632,6 +1721,20 @@ export class ProjectsModal {
     syncChildren(slot, workerChildren);
   }
 
+  /** 같은 AgentView 참조에 대해 한 줄 요약을 캐시해 매초 SSE 패치에서 8,000자 정규식 스캔을 반복하지 않는다. */
+  private workerDoing(agent: AgentView): string {
+    const cached = this.workerDoingCache.get(agent);
+    if (cached !== undefined) return cached;
+    const text =
+      agent.status === "working" || agent.status === "blocked"
+        ? bubbleText(agent) ?? ""
+        : agent.lastReply
+          ? compactExcerpt(agent.lastReply, 140)
+          : "";
+    this.workerDoingCache.set(agent, text);
+    return text;
+  }
+
   private buildWorkerRow(
     sig: string,
     member: ProjectSummary["members"][number],
@@ -1642,16 +1745,39 @@ export class ProjectsModal {
     control: boolean,
     managing: boolean,
   ): WorkerRow {
-    const info = h("div", { class: "proj-worker-info" });
+    const tileKey = agent ? `${agent.vendor}\0${tileLook(agent)}` : "offline";
+    const tile = agent ? brandTile(agent.vendor, 20, false, agent) : h("span", { class: "proj-offline-dot" });
+    const titleEl = h("b", {});
+    const roleEl = h("span", { class: "proj-role" });
+    const statusEl = h("span", { class: "proj-status" });
+    const head = h("div", { class: "proj-person-head" }, tile, h("div", { class: "proj-worker-title" }, titleEl, roleEl), statusEl);
+    const subEl = h("div", { class: "proj-sub" });
+    const doingEl = h("div", { class: "proj-doing" });
+    const info = h("div", { class: "proj-worker-info" }, head, subEl, doingEl);
     const btns = h("div", { class: "proj-worker-btns" });
     const el = h("div", {}, h("div", { class: "proj-worker-main" }, info, btns));
-    if (managing && this.memberEdit) el.append(this.memberEdit.el);
-    const row: WorkerRow = { sig, el, info, btns, btnSig: "", managing };
-    this.patchWorkerRow(row, member, agent, hasRepo, doing, age, control);
+    const row: WorkerRow = {
+      sig,
+      el,
+      head,
+      tile,
+      tileKey,
+      titleEl,
+      roleEl,
+      statusEl,
+      statusColor: "",
+      subEl,
+      doingEl,
+      btns,
+      btnSig: "",
+      managing: false,
+      editEl: undefined,
+    };
+    this.patchWorkerRow(row, member, agent, hasRepo, doing, age, control, managing);
     return row;
   }
 
-  /** 줄의 상태·활동·단추만 새로 쓴다. 열린 관리 패널은 건드리지 않는다. */
+  /** 줄의 상태·활동·단추를 제자리에서 고친다. SVG 타일은 차림(tileKey)이 바뀔 때만 교체하고 열린 관리 패널은 유지한다. */
   private patchWorkerRow(
     row: WorkerRow,
     member: ProjectSummary["members"][number],
@@ -1660,41 +1786,65 @@ export class ProjectsModal {
     doing: string,
     age: string,
     control: boolean,
+    managing: boolean,
   ): void {
     const status: AgentStatus | "offline" = agent?.status ?? "offline";
-    row.el.className = `proj-worker ${status === "offline" ? "offline" : ""}`;
-    const statusBadge = h("span", { class: "proj-status" }, status === "offline" ? t("종료됨") : STATUS_LABEL[status]);
-    statusBadge.style.setProperty("--c", status === "offline" ? "var(--idle)" : STATUS_VAR[status]);
+    const rowCls = `proj-worker ${status === "offline" ? "offline" : ""}`;
+    if (row.el.className !== rowCls) row.el.className = rowCls;
 
-    const tile = agent ? brandTile(agent.vendor, 20, false, agent) : h("span", { class: "proj-offline-dot" });
-    const titleLine = h(
-      "div",
-      { class: "proj-person-head" },
-      tile,
-      h(
-        "div",
-        { class: "proj-worker-title" },
-        h("b", {}, agent?.title ?? member.paneId),
-        member.role ? h("span", { class: "proj-role" }, member.role) : null,
-      ),
-      statusBadge,
-    );
+    const tileKey = agent ? `${agent.vendor}\0${tileLook(agent)}` : "offline";
+    if (row.tileKey !== tileKey) {
+      const nextTile = agent ? brandTile(agent.vendor, 20, false, agent) : h("span", { class: "proj-offline-dot" });
+      row.head.insertBefore(nextTile, row.tile);
+      row.tile.remove();
+      row.tile = nextTile;
+      row.tileKey = tileKey;
+    }
 
-    const metaParts = agent
+    const titleText = agent?.title ?? member.paneId;
+    if (row.titleEl.textContent !== titleText) row.titleEl.textContent = titleText;
+
+    const roleText = member.role ?? "";
+    const hideRole = !roleText;
+    if (row.roleEl.hidden !== hideRole) row.roleEl.hidden = hideRole;
+    if (row.roleEl.textContent !== roleText) row.roleEl.textContent = roleText;
+
+    const statusLabel = status === "offline" ? t("종료됨") : STATUS_LABEL[status];
+    if (row.statusEl.textContent !== statusLabel) row.statusEl.textContent = statusLabel;
+    const statusColor = status === "offline" ? "var(--idle)" : STATUS_VAR[status];
+    if (row.statusColor !== statusColor) {
+      row.statusColor = statusColor;
+      row.statusEl.style.setProperty("--c", statusColor);
+    }
+
+    const subText = agent
       ? [
           agent.workspaceLabel,
           agent.branch,
           agent.model ? shortModelLabel(agent.vendor, agent.model) : brandFor(agent.vendor).name,
           age,
-        ].filter(Boolean)
-      : [t("현재 실행 중이 아닌 주민")];
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : t("현재 실행 중이 아닌 주민");
+    if (row.subEl.textContent !== subText) row.subEl.textContent = subText;
 
-    row.info.replaceChildren(titleLine, h("div", { class: "proj-sub" }, metaParts.join(" · ")), ...(doing ? [h("div", { class: "proj-doing" }, doing)] : []));
+    const hideDoing = !doing;
+    if (row.doingEl.hidden !== hideDoing) row.doingEl.hidden = hideDoing;
+    if (row.doingEl.textContent !== doing) row.doingEl.textContent = doing;
 
-    const btnSig = `${agent?.id ?? ""}\0${hasRepo ? 1 : 0}\0${control ? 1 : 0}`;
+    const wantEdit = managing ? this.memberEdit?.el : undefined;
+    if (row.editEl !== wantEdit) {
+      row.editEl?.remove();
+      if (wantEdit) row.el.append(wantEdit);
+      row.editEl = wantEdit;
+    }
+    row.managing = managing;
+
+    const btnSig = `${agent?.id ?? ""}\0${hasRepo ? 1 : 0}\0${control ? 1 : 0}\0${managing ? 1 : 0}`;
     if (btnSig === row.btnSig) return;
     row.btnSig = btnSig;
-    row.btns.replaceChildren(...this.buildWorkerButtons(member.paneId, agent, hasRepo, control, row.managing));
+    row.btns.replaceChildren(...this.buildWorkerButtons(member.paneId, agent, hasRepo, control, managing));
   }
 
   private buildWorkerButtons(paneId: string, agent: AgentView | undefined, hasRepo: boolean, control: boolean, managing: boolean): HTMLElement[] {

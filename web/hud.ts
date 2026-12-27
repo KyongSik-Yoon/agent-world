@@ -299,9 +299,10 @@ export class Hud {
     this.filterBar.append(h("span", {}, this.filterCount), h("b", {}, t("모두 풀기")));
     this.filterBar.addEventListener("click", () => this.clearFilters());
     this.phone.addEventListener("change", () => this.syncConn());
-    // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 전체 재렌더링 대신 시간 텍스트만 고친다.
-    setInterval(() => this.refreshAges(), 15_000);
+    // 시간 문구("3분 전")는 스냅샷이 오지 않아도 흘러야 한다 — 화면이 보이고 덮이지 않은 동안에만 15초 타이머를 돌린다.
+    this.syncAgeTimer();
     document.addEventListener("visibilitychange", () => {
+      this.syncAgeTimer();
       if (!document.hidden) this.refreshAges();
     });
     // 알림이 떠 있는 동안 머리줄이나 옆 창의 자리가 바뀌면(창 폭, 상태 창 여닫기·폭 조절) 따라 옮긴다.
@@ -342,13 +343,26 @@ export class Hud {
     if (this.toasts.childElementCount > 0) this.placeToasts();
   }
 
-  /** 휴대폰에서 큰 창이 목록과 상태 창을 다 덮었다. 덮인 동안 시간 문구를 쉬게 하고, 걷히면 바로 맞춘다. */
+  /** 휴대폰에서 큰 창이 목록과 상태 창을 다 덮었다. 덮인 동안 시간 문구 타이머를 멈추고, 걷히면 바로 맞춘다. */
   setVeiled(veiled: boolean): void {
     if (veiled === this.veiled) return;
     this.veiled = veiled;
+    this.syncAgeTimer();
     if (!veiled) this.refreshAges();
   }
   private veiled = false;
+  private ageTimer: ReturnType<typeof setInterval> | undefined;
+
+  /** 화면이 가려지거나 큰 읽기 창에 덮인 동안에는 15초 타이머 자체를 멈춰 모바일 깨어남을 없앤다. */
+  private syncAgeTimer(): void {
+    const want = !document.hidden && !this.veiled;
+    if (want && this.ageTimer === undefined) {
+      this.ageTimer = setInterval(() => this.refreshAges(), 15_000);
+    } else if (!want && this.ageTimer !== undefined) {
+      clearInterval(this.ageTimer);
+      this.ageTimer = undefined;
+    }
+  }
   /** 목록 서랍(#roster)이 화면에 보이는지. 모바일에서 접혀 있는 동안 숨겨진 목록 DOM 갱신을 보류한다. */
   private rosterVisible = true;
   /** 목록이 숨겨진 동안 스냅샷·필터·선택 변경으로 목록·프로젝트 바 재렌더가 밀려 있는지. */

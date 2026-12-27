@@ -142,15 +142,18 @@ export class ReplySections {
       if (this.scrolled) this.resetSticky();
       return;
     }
+    // 모든 레이아웃 읽기를 먼저 마친 뒤 클래스 쓰기를 일괄 적용해 강제 동기 레이아웃(Layout Thrashing)을 막는다.
+    const bodyTop = body.getBoundingClientRect().top;
+    const stuckFlags: boolean[] = [];
+    for (let i = 0; i < marks.length; i += 1) {
+      stuckFlags.push(marks[i]!.getBoundingClientRect().top < bodyTop);
+    }
     if (!this.scrolled) {
       this.scrolled = true;
       body.classList.add("sec-scrolled");
     }
-    const bodyTop = body.getBoundingClientRect().top;
     for (let i = 0; i < marks.length; i += 1) {
-      const mark = marks[i]!;
-      const stuck = mark.getBoundingClientRect().top < bodyTop;
-      mark.nextElementSibling?.classList.toggle("stuck", stuck);
+      marks[i]!.nextElementSibling?.classList.toggle("stuck", stuckFlags[i]!);
     }
   }
 

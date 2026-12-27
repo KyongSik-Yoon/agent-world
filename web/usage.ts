@@ -116,14 +116,29 @@ export class UsageChip {
   private drawn = "";
   private dlg: HTMLDialogElement | undefined;
   private body: HTMLElement | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private readonly onVisibility = (): void => {
+    if (!this.dlg) return;
+    this.syncTimer();
+    if (!document.hidden) this.fill();
+  };
 
   constructor() {
     this.btn.addEventListener("click", () => this.open());
-    // 창을 열어 둔 동안 "3시간 뒤" 같은 말이 흐르게 한다.
-    setInterval(() => {
-      if (document.hidden || !this.dlg) return;
-      this.fill();
-    }, 30_000);
+  }
+
+  /** 사용량 창이 열려 있고 화면이 보일 때만 30초 갱신 타이머를 돌린다(닫힘·백그라운드 깨어남 0). */
+  private syncTimer(): void {
+    const want = this.dlg !== undefined && !document.hidden;
+    if (want && this.timer === undefined) {
+      this.timer = setInterval(() => {
+        if (document.hidden || !this.dlg) return;
+        this.fill();
+      }, 30_000);
+    } else if (!want && this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
 
   update(views: UsageView[]): void {
@@ -185,6 +200,8 @@ export class UsageChip {
     dlg.addEventListener("close", () => {
       dlg.remove();
       this.dlg = this.body = undefined;
+      this.syncTimer();
+      document.removeEventListener?.("visibilitychange", this.onVisibility);
       this.btn.setAttribute("aria-expanded", "false");
     });
     // 넓은 화면에서는 단추 바로 아래에 붙인다. 좁은 화면에서는 다른 대화상자처럼 아래에서 올라온다.
@@ -196,6 +213,8 @@ export class UsageChip {
     // 읽기만 하는 창이다. 닫기 단추에 초점 테두리를 두르고 시작하지 않는다(Tab 을 누르면 그리로 간다).
     dlg.focus();
     this.btn.setAttribute("aria-expanded", "true");
+    document.addEventListener?.("visibilitychange", this.onVisibility);
+    this.syncTimer();
   }
 
   private fill(): void {

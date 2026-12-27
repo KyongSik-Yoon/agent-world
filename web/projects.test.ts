@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
 import { FullStreamTracker } from "../server/watch-stream.ts";
-import { projectAttentionCount, removableAnnex, reportState } from "./projects.ts";
+import { compactExcerpt, projectAttentionCount, removableAnnex, reportState } from "./projects.ts";
 
 function makeAgent(id: string, status: AgentView["status"]): AgentView {
   return {
@@ -614,9 +614,10 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
       const rowsBefore = dlg.querySelectorAll(".proj-worker");
       expect(rowsBefore.length).toBe(2);
       const w1RowBefore = rowsBefore[0]!;
+      const w1TileBefore = w1RowBefore.querySelector(".proj-person-head")!.children[0]!;
       const w2RowBefore = rowsBefore[1]!;
 
-      // 3) w-1 의 activity.text 만 바뀐 새 스냅샷으로 sync()
+      // 3) w-1 의 activity.text 만 바뀐 새 스냅샷으로 sync() — 행과 SVG 타일 DOM 까지 제자리 재사용한다.
       snap = makeRichSnapshot({ w1Activity: "bun test --watch", coordStatus: "done" });
       modal.sync(snap);
 
@@ -629,7 +630,8 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
 
       const rowsAfter = dlg.querySelectorAll(".proj-worker");
       expect(rowsAfter.length).toBe(2);
-      expect(rowsAfter[0]).not.toBe(w1RowBefore);
+      expect(rowsAfter[0]).toBe(w1RowBefore);
+      expect(rowsAfter[0]!.querySelector(".proj-person-head")!.children[0]).toBe(w1TileBefore);
       expect(rowsAfter[0]!.textContent).toContain("bun test --watch");
       expect(rowsAfter[1]).toBe(w2RowBefore);
 
@@ -1508,6 +1510,66 @@ describe("자동 보고 UI 와 반장 확인 대기", () => {
       const gone = makeRichSnapshot();
       push({ ...gone, agents: gone.agents.filter((a) => a.id !== "coord") });
       expect(flag()).toBe("자동 보고 대기 (반장 오프라인)");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("마을 창 요약 추출 동치성 및 타일·슬롯 제자리 갱신", () => {
+  test("compactExcerpt 는 긴 문자열·앞뒤 공백·다중 개행·경계 길이에서 replace+trim+slice 와 100% 동치다", () => {
+    const cases = [
+      "",
+      "   \n\t  ",
+      "  hello\n\n\tworld  ",
+      `  ${"a".repeat(139)}  b  `,
+      `  ${"a".repeat(139)}   `,
+      `  ${"가나다\n\r\t ".repeat(1500)}끝`,
+      "first\u00a0\u00a0second\nthird",
+    ];
+    for (const input of cases) {
+      expect(compactExcerpt(input, 140)).toBe(input.replace(/\s+/g, " ").trim().slice(0, 140));
+    }
+  });
+
+  test("반장·주민의 활동·상태 갱신 시 SVG 타일을 재사용하고, 차림(model)이 바뀔 때만 교체한다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const base = makeRichSnapshot({ coordStatus: "working", w1Activity: "step 1" });
+      const { modal, dlg, push } = await openModal(env, base);
+
+      const coordHead = dlg.querySelector(".proj-coord")!.querySelector(".proj-person-head")!;
+      const coordTile0 = coordHead.children[0]!;
+      const w1Head = dlg.querySelectorAll(".proj-worker")[0]!.querySelector(".proj-person-head")!;
+      const w1Tile0 = w1Head.children[0]!;
+
+      // 활동·상태만 바뀔 때는 반장·주민 타일 노드가 그대로 유지된다.
+      push({
+        ...base,
+        agents: base.agents.map((a) =>
+          a.id === "coord"
+            ? { ...a, activity: { kind: "tool", name: "Read", text: "다른 파일 읽기", at: "2026-12-24T00:01:00Z" } }
+            : a.id === "w-1"
+              ? { ...a, activity: { kind: "tool", name: "Bash", text: "step 2", at: "2026-12-24T00:01:00Z" } }
+              : a,
+        ),
+      });
+      expect(coordHead.children[0]).toBe(coordTile0);
+      expect(w1Head.children[0]).toBe(w1Tile0);
+      expect(dlg.querySelector(".proj-coord")!.textContent).toContain("다른 파일 읽기");
+      expect(dlg.querySelectorAll(".proj-worker")[0]!.textContent).toContain("step 2");
+
+      // 차림(model → haiku)이 바뀌면 타일이 새로 교체된다.
+      push({
+        ...base,
+        agents: base.agents.map((a) =>
+          a.id === "coord" ? { ...a, model: "claude-haiku-4-5" } : a.id === "w-1" ? { ...a, model: "claude-haiku-4-5" } : a,
+        ),
+      });
+      expect(coordHead.children[0]).not.toBe(coordTile0);
+      expect(w1Head.children[0]).not.toBe(w1Tile0);
+
       modal.close();
     } finally {
       env.restore();

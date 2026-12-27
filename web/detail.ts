@@ -131,6 +131,8 @@ export class DetailPanel {
   private readonly sending = new Set<string>();
   /** 탭이 가려져 있다 — 보이지 않는 화면을 읽지 않는다. */
   private asleep = document.hidden;
+  /** 선택 없음(selectedId === null) 닫힘 정리가 이미 끝났는지 — 매초 스냅샷에서 반복 정리를 건너뛴다. */
+  private closedClean = false;
 
   /** 분리된 하위 모듈 인스턴스들. */
   private readonly shotsMgr: ShotManager;
@@ -699,6 +701,13 @@ export class DetailPanel {
     this.ask.prune(snapshot);
     this.shotsMgr.prune(snapshot);
 
+    // 이미 닫혀 있고 선택 없음이 이어지면 DOM·미리보기 정리와 배열 재할당을 건너뛴다.
+    if (!force && selectedId === null && this.selectedId === null && this.root.hidden && this.closedClean) {
+      this.snapshot = snapshot;
+      this.delivery.confirmAll(snapshot);
+      return;
+    }
+
     const agent = selectedId ? snapshot.agents.find((a) => a.id === selectedId) : undefined;
     const agentRepo = agent ? inRepo(agent, snapshot) : false;
     const pane = !agent && selectedId ? snapshot.panes.find((p) => p.id === selectedId) : undefined;
@@ -779,9 +788,11 @@ export class DetailPanel {
       this.skills.setAgent(null);
       this.preview.clear();
       this.stageCtrl.sync(false);
+      this.closedClean = true;
       this.delivery.confirmAll(snapshot);
       return;
     }
+    this.closedClean = false;
     this.lastRender = {
       id: selectedId!,
       agent,
@@ -821,6 +832,8 @@ export class DetailPanel {
     }
     // 접기를 눌렀으면 접힌 그 줄이 보이는 자리로 돌아간다 — 긴 원문의 끝에서 접어도 길을 잃지 않게.
     this.activityLog.flushRevealAndPin();
+    // 스크롤 복원·핀 보정이 모두 끝난 뒤 최종 scrollTop 기준으로 섹션 머리줄 고정 상태를 1회 맞춘다.
+    if (agent) this.replySections.syncSticky();
 
     // 에이전트의 미리보기는 상태줄을 접지 않고 보여 준다. 확인 필요일 때도 같다 — 질문 카드는 입력창 위에 떠 상태줄이
     // 그대로 남고, 입력창을 대신해 뜨는 대화상자는 footerStart 가 입력창 모양이 아니라고 보고 평소대로 접는다.
@@ -1061,7 +1074,6 @@ export class DetailPanel {
     ];
     for (const [k, el] of keyed) if (el && el.dataset.k !== k) el.dataset.k = k;
     this.setBody(...keyed.map(([, el]) => el));
-    if (this.body.scrollTop > 0) this.replySections.syncSticky();
     return a.paneId && ((blocked && !a.ask) || this.open.screen || this.staged) ? a.paneId : null;
   }
 

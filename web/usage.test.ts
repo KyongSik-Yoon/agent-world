@@ -237,13 +237,28 @@ class UsageMiniNode {
   }
 }
 
-async function withUsageDom(body: (btn: UsageMiniNode, page: UsageMiniNode, docState: { hidden: boolean }) => Promise<void>): Promise<void> {
+async function withUsageDom(
+  body: (
+    btn: UsageMiniNode,
+    page: UsageMiniNode,
+    docState: { hidden: boolean; emitVisibility(): void; visListenerCount(): number },
+  ) => Promise<void>,
+): Promise<void> {
   jest.useFakeTimers();
   const g = globalThis as Record<string, unknown>;
   const prev = { document: g.document, HTMLElement: g.HTMLElement };
   const btn = new UsageMiniNode("button");
   const page = new UsageMiniNode("body");
-  const docState = { hidden: false };
+  const visListeners = new Set<() => void>();
+  const docState = {
+    hidden: false,
+    emitVisibility() {
+      for (const fn of [...visListeners]) fn();
+    },
+    visListenerCount() {
+      return visListeners.size;
+    },
+  };
   g.HTMLElement = UsageMiniNode;
   g.document = {
     documentElement: { lang: "ko", clientWidth: 400 },
@@ -255,6 +270,12 @@ async function withUsageDom(body: (btn: UsageMiniNode, page: UsageMiniNode, docS
     createElement: (tag: string) => new UsageMiniNode(tag),
     createElementNS: (_ns: string, tag: string) => new UsageMiniNode(tag),
     createTextNode: (text: string) => text,
+    addEventListener: (type: string, fn: () => void) => {
+      if (type === "visibilitychange") visListeners.add(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      if (type === "visibilitychange") visListeners.delete(fn);
+    },
   };
   try {
     await body(btn, page, docState);
@@ -266,7 +287,7 @@ async function withUsageDom(body: (btn: UsageMiniNode, page: UsageMiniNode, docS
 }
 
 describe("UsageChip DOM 동작 및 30초 타이머 가드", () => {
-  test("크레딧 고갈 하네스에 data-top 과 data-level=full 을 부여하고, 모달에 절대 시각을 직접 표시하며 닫힌 동안 타이머는 쉬게 둔다", () =>
+  test("크레딧 고갈 하네스에 data-top 과 data-level=full 을 부여하고, 모달에 절대 시각을 직접 표시하며 닫힘·숨김 시 타이머를 완전히 정지한다", () =>
     withUsageDom(async (btn, page, docState) => {
       const realNow = Date.now;
       const now = new Date(2026, 11, 27, 15, 30, 0).getTime();
@@ -275,6 +296,11 @@ describe("UsageChip DOM 동작 및 30초 타이머 가드", () => {
       try {
         const { UsageChip } = await import("./usage.ts");
         const chip = new UsageChip();
+        const internal = chip as unknown as { fill: () => void; timer: unknown };
+        // 생성 직후(모달 닫힘)에는 30초 타이머와 visibilitychange 리스너를 등록하지 않는다.
+        expect(internal.timer).toBeUndefined();
+        expect(docState.visListenerCount()).toBe(0);
+
         chip.update([
           viewOf("claude", [{ minutes: 300, usedPct: 50, resetsAt }]),
           viewOf("agy", [], 0),
@@ -301,18 +327,19 @@ describe("UsageChip DOM 동작 및 30초 타이머 가드", () => {
 
         // 2) 모달을 열면 .usage-row .sub 에 상대 시간 + (19:00) 절대 시각이 직접 노출되고 row.title 툴팁도 유지된다.
         for (const fn of btn.listeners.click ?? []) fn();
-        const dlg = page.children[0]!;
-        expect(dlg.tagName).toBe("DIALOG");
+        const dlg = page.children.find((c) => c.tagName === "DIALOG")!;
+        expect(dlg).toBeDefined();
         const list = dlg.children[1]!;
         const claudeCard = list.children[0]!;
         const row = claudeCard.children[1]!;
         const sub = row.children[3]!;
         expect(sub.textContent).toBe("50% 남음 · 3시간 30분 뒤 (19:00)");
         expect(row.title).toContain("초기화");
+        expect(internal.timer).toBeDefined();
+        expect(docState.visListenerCount()).toBe(1);
 
-        // 3) 모달이 열려 있고 visible 이면 30초마다 갱신되고, hidden 이거나 닫히면 갱신하지 않는다.
+        // 3) 모달이 열려 있고 visible 이면 30초마다 갱신되고, hidden 전환 시 타이머 자체를 멈추며 복귀 시 즉시 갱신·재개한다.
         let fillCalls = 0;
-        const internal = chip as unknown as { fill: () => void };
         const origFill = internal.fill.bind(chip);
         internal.fill = () => {
           fillCalls += 1;
@@ -323,14 +350,22 @@ describe("UsageChip DOM 동작 및 30초 타이머 가드", () => {
         expect(fillCalls).toBe(1);
 
         docState.hidden = true;
-        jest.advanceTimersByTime(30_000);
+        docState.emitVisibility();
+        expect(internal.timer).toBeUndefined();
+        jest.advanceTimersByTime(60_000);
         expect(fillCalls).toBe(1);
 
         docState.hidden = false;
+        docState.emitVisibility();
+        expect(fillCalls).toBe(2);
+        expect(internal.timer).toBeDefined();
+
         dlg.close();
-        expect(page.children.length).toBe(0);
+        expect(page.children.some((c) => c.tagName === "DIALOG")).toBe(false);
+        expect(internal.timer).toBeUndefined();
+        expect(docState.visListenerCount()).toBe(0);
         jest.advanceTimersByTime(60_000);
-        expect(fillCalls).toBe(1);
+        expect(fillCalls).toBe(2);
       } finally {
         Date.now = realNow;
       }
