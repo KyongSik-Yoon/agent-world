@@ -288,7 +288,7 @@ export class Builder {
    * 폼 대화상자를 띄운다. run 이 끝나면 닫히고, 던지면 오류를 보여 준 채 열려 있다.
    * run 은 진행 상황을 step 으로 알린다. 거칠 단계를 step.plan 으로 먼저 알려 두면 남은 단계까지 칸으로 보인다.
    */
-  private dialog(title: string, submitLabel: string, fields: Child[], run: (step: Step) => Promise<void>, danger = false, actionsIn?: HTMLElement): HTMLDialogElement {
+  private dialog(title: string, submitLabel: string, fields: Child[], run: (step: Step) => Promise<void>, danger = false, footer?: { el: HTMLElement; actionsIn: HTMLElement }): HTMLDialogElement {
     const dlg = h("dialog", { class: "dlg" });
     const error = h("p", { class: "dlg-error" });
     error.hidden = true;
@@ -301,16 +301,29 @@ export class Builder {
     const submit = h("button", { class: danger ? "btn danger solid" : "btn primary", type: "submit" }, submitLabel);
     // actionsIn 을 주면 단추를 그 상자(첫 지시 칸) 안에 둔다 — 글 칸과 단추가 한 덩어리여야 듣는 음성 입력 도구가 있다.
     // 상세 창의 입력줄처럼 상자의 바로 아래 자식으로 넣는다(감싸는 칸을 두지 않는다).
-    const form = h("form", { method: "dialog" }, h("h2", {}, title), ...fields, progress, error, actionsIn ? null : h("div", { class: "dlg-actions" }, cancel, submit));
-    actionsIn?.append(cancel, submit);
+    // 본문(.dlg-body)만 스크롤하고 하단(.dlg-foot)은 고정해, 긴 폼이나 모바일 키보드 열림에서도 단추가 가려지지 않게 한다.
+    const body = h("div", { class: "dlg-body" }, ...fields);
+    const foot = h("div", { class: "dlg-foot" }, footer?.el ?? null, progress, error, footer ? null : h("div", { class: "dlg-actions" }, cancel, submit));
+    footer?.actionsIn.append(cancel, submit);
+    const form = h("form", { method: "dialog" }, h("h2", {}, title), body, foot);
     dlg.append(form);
     let releaseBeat: (() => void) | undefined;
     const stopBeat = () => {
       releaseBeat?.();
       releaseBeat = undefined;
     };
+    const stop = new AbortController();
+    const vv = typeof visualViewport !== "undefined" ? visualViewport : null;
+    if (vv) {
+      const syncHeight = () => {
+        dlg.style.maxHeight = Math.abs(vv.scale - 1) < 0.01 && vv.height < innerHeight - 1 ? `${Math.floor(vv.height)}px` : "";
+      };
+      vv.addEventListener("resize", syncHeight, { signal: stop.signal });
+      syncHeight();
+    }
     cancel.addEventListener("click", () => dlg.close());
     dlg.addEventListener("close", () => {
+      stop.abort();
       stopBeat();
       dlg.remove();
     });
@@ -481,7 +494,7 @@ export class Builder {
    * "더 보기" 한 줄에 접어 둔다 — 휴대폰 한 화면에 스크롤 없이 담으려는 것이다. 접힌 동안에는 그 안에 든 값을 요약으로 보여 준다.
    * 안내 글은 칸 아래 줄 대신 칸 안(placeholder)과 올려놓기 글(title)에 둔다.
    */
-  private layout(p: FormParts): Child[] {
+  private layout(p: FormParts): { fields: Child[]; promptField: HTMLElement } {
     const from = !p.dir && Boolean(p.branch);
     p.name.title = t("herdr 에서 이 에이전트를 부르는 이름 — 영문 소문자로 시작, 소문자·숫자·-·_");
     p.name.placeholder = t("영문 소문자·숫자·-·_");
@@ -532,18 +545,20 @@ export class Builder {
     );
     const more = disclosure(t("더 보기"), summary, body);
     p.renamed(more.sync);
-    return [
-      p.dir ? field(t("폴더"), p.dir.box) : null,
-      p.dir?.list ?? null,
-      // 별채는 폴더를 고르지 않는다 — 새 브랜치가 그 자리의 첫 칸이다.
-      from ? field(t("새 브랜치"), p.branch!) : null,
-      field(t("주민 (에이전트)"), p.kind),
-      p.pick.el,
-      yoloCheck,
-      more.btn,
-      body,
-      h("div", { class: "field" }, h("label", { for: p.promptId }, t("첫 지시")), p.box),
-    ];
+    return {
+      fields: [
+        p.dir ? field(t("폴더"), p.dir.box) : null,
+        p.dir?.list ?? null,
+        // 별채는 폴더를 고르지 않는다 — 새 브랜치가 그 자리의 첫 칸이다.
+        from ? field(t("새 브랜치"), p.branch!) : null,
+        field(t("주민 (에이전트)"), p.kind),
+        p.pick.el,
+        yoloCheck,
+        more.btn,
+        body,
+      ],
+      promptField: h("div", { class: "field" }, h("label", { for: p.promptId }, t("첫 지시")), p.box),
+    };
   }
 
   /** 워크트리 체크를 켜야 브랜치 칸들이 보인다. 체크가 없는 창(별채)은 늘 보인다. */
@@ -570,11 +585,12 @@ export class Builder {
     worktree.checked = Boolean(from);
 
     const agent = this.agentFields(true);
+    const laid = this.layout(from ? { label, branch, base, trust, ...agent.parts } : { dir: dirs, label, worktree, branch, base, trust, ...agent.parts });
     let made: Created | undefined;
     const dlg = this.dialog(
       from ? t("워크트리 별채 — {repo}", { repo: from.repo ?? from.label }) : t("집 짓기"),
       t("짓기"),
-      this.layout(from ? { label, branch, base, trust, ...agent.parts } : { dir: dirs, label, worktree, branch, base, trust, ...agent.parts }),
+      laid.fields,
       async (step) => {
         if (agent.chosen()) agent.check();
         const opening = worktree.checked ? t("워크트리를 만들고 스페이스를 여는 중…") : t("스페이스를 여는 중…");
@@ -600,7 +616,7 @@ export class Builder {
         else this.deps.toast(t("집을 지었습니다"), label.value || cwd.value, "var(--done)");
       },
       false,
-      agent.box,
+      { el: laid.promptField, actionsIn: agent.box },
     );
     if (from) branch.focus();
     else {
@@ -623,9 +639,10 @@ export class Builder {
       }
     }
     const agent = this.agentFields(false);
+    const laid = this.layout({ where, ...agent.parts });
     /** 실패 뒤 다시 눌렀을 때 탭을 또 열지 않도록, 이미 연 탭의 pane 을 기억한다. */
     let opened = "";
-    this.dialog(t("새 주민 — {name}", { name: ws?.label ?? workspaceId }), t("들이기"), this.layout({ where, ...agent.parts }), async (step) => {
+    this.dialog(t("새 주민 — {name}", { name: ws?.label ?? workspaceId }), t("들이기"), laid.fields, async (step) => {
       agent.check();
       let target = where.value || opened;
       step.plan([...(target ? [] : [t("새 탭을 여는 중…")]), ...agent.steps()]);
@@ -637,7 +654,7 @@ export class Builder {
       }
       await agent.start(target, step);
       if (step.watched()) this.deps.select(target);
-    }, false, agent.box);
+    }, false, { el: laid.promptField, actionsIn: agent.box });
   }
 
   async newTab(workspaceId: string): Promise<void> {

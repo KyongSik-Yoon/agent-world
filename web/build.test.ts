@@ -93,4 +93,71 @@ describe("새 주민 창의 늦은 결과", () => {
     await settle();
     expect(calls).toEqual(["toast 새 주민 — app: 에이전트가 제때 준비되지 않았습니다. 터미널 화면에서 무슨 일이 있는지 확인해 보세요."]);
   });
+
+  test("새 주민 창은 본문(.dlg-body)과 하단 고정 영역(.dlg-foot)을 분리하고 첫 지시 상자(.compose.stack)의 직계 자식 계약을 유지한다", async () => {
+    builder.newAgent("w1");
+    await settle();
+    const dlg = body.children[0] as HTMLDialogElement;
+    const form = all(dlg).find((el) => el.tagName === "FORM")!;
+    const formKids = [...form.children];
+    expect(formKids.map((el) => el.tagName)).toEqual(["H2", "DIV", "DIV"]);
+    expect(formKids[1]!.className).toBe("dlg-body");
+    expect(formKids[2]!.className).toBe("dlg-foot");
+
+    const compose = all(formKids[2]!).find((el) => el.className.includes("compose stack"));
+    expect(compose).toBeDefined();
+    expect([...compose!.children].map((el) => el.tagName)).toEqual(["TEXTAREA", "BUTTON", "BUTTON"]);
+    expect([...compose!.children].slice(1).map((el) => el.textContent)).toEqual(["취소", "들이기"]);
+    dlg.close();
+  });
+
+  test("이름 바꾸기 창은 일반 버튼(.dlg-actions)을 하단 고정 영역(.dlg-foot)에 두고 visualViewport 축소에 맞춰 maxHeight 를 조정한다", async () => {
+    let resizeFn: (() => void) | undefined;
+    let aborted = false;
+    const prevVv = g.visualViewport;
+    const prevInnerH = g.innerHeight;
+    const proto = Object.getPrototypeOf(body) as Record<string, unknown>;
+    const prevSelect = proto.select;
+    const vv = {
+      height: 800,
+      scale: 1,
+      addEventListener: (type: string, fn: () => void, opts?: { signal?: AbortSignal }) => {
+        if (type === "resize") resizeFn = fn;
+        opts?.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+      },
+    };
+    g.visualViewport = vv;
+    g.innerHeight = 800;
+    proto.select = () => {};
+    try {
+      builder.rename("pane", "p1", "old", "이름");
+      await settle();
+      const dlg = body.children[0] as HTMLDialogElement;
+      const form = all(dlg).find((el) => el.tagName === "FORM")!;
+      const formKids = [...form.children];
+      expect(formKids[1]!.className).toBe("dlg-body");
+      expect(formKids[2]!.className).toBe("dlg-foot");
+      const actions = all(formKids[2]!).find((el) => el.className === "dlg-actions");
+      expect(actions).toBeDefined();
+      expect([...actions!.children].map((el) => el.textContent)).toEqual(["취소", "바꾸기"]);
+
+      // 가상 키보드로 visualViewport 높이가 줄면 maxHeight 를 맞추고, 복원되면 비운다.
+      vv.height = 420;
+      resizeFn?.();
+      expect(dlg.style.maxHeight).toBe("420px");
+      vv.height = 800;
+      resizeFn?.();
+      expect(dlg.style.maxHeight).toBe("");
+
+      dlg.close();
+      expect(aborted).toBe(true);
+    } finally {
+      g.visualViewport = prevVv;
+      g.innerHeight = prevInnerH;
+      if (prevSelect === undefined) delete proto.select;
+      else proto.select = prevSelect;
+    }
+  });
 });

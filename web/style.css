@@ -610,7 +610,7 @@ dialog.dlg.usage-dlg {
   /* 단추 아래에서 시작하므로 그만큼 덜 쓴다 — 낮은 창(가로로 든 휴대폰)에서는 안에서 굴린다. */
   max-height: calc(100dvh - var(--anchor-top) - 12px);
   margin: var(--anchor-top) var(--anchor-right) auto auto;
-  padding: 14px 16px 12px;
+  padding: 0 16px 12px;
 }
 
 dialog.dlg.usage-dlg:focus {
@@ -623,10 +623,15 @@ dialog.dlg.usage-dlg::backdrop {
 }
 
 .usage-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  margin: 0 -16px 8px;
+  padding: 14px 16px 8px;
+  background: var(--panel-solid);
 }
 
 .usage-list {
@@ -2588,7 +2593,7 @@ body[data-theme="night"] .spec-top .orch-badge {
 dialog.dlg.help-dlg {
   width: min(640px, 92vw);
   max-height: 84dvh;
-  padding: 16px 18px 14px;
+  padding: 0 18px 14px;
   overflow: auto;
 }
 
@@ -2597,10 +2602,16 @@ dialog.dlg.help-dlg:focus {
 }
 
 .help-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 12px;
+  margin: 0 -18px 12px;
+  padding: 16px 18px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-solid);
 }
 
 .help-grid {
@@ -5333,6 +5344,13 @@ button.aq-opt:focus-visible {
   column-gap: 4px;
 }
 
+/* 답 보내기 단추가 든 마지막 질문 입력줄은 긴 선택지·모바일 키보드에서도 상태 창 하단에 붙여 바로 누를 수 있게 한다. */
+.compose.aq-own:has(> .btn) {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+}
+
 .compose.aq-own.tall {
   grid-template:
     "text" auto
@@ -6308,6 +6326,7 @@ dialog.dlg.shot-dlg .shot-stage img {
 dialog.dlg {
   width: min(520px, 92vw);
   max-height: 88vh;
+  max-height: 88dvh;
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -6322,11 +6341,62 @@ dialog.dlg::backdrop {
   backdrop-filter: blur(3px);
 }
 
-dialog.dlg form {
+dialog.dlg:has(> form)[open] {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+dialog.dlg > form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   gap: 10px;
+  min-height: 0;
   padding: 18px;
+  overflow: auto;
+}
+
+dialog.dlg > form:has(> .dlg-body) {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+dialog.dlg > form:has(> .dlg-body) > h2 {
+  flex: none;
+  margin: 0;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dlg-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 14px 18px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.dlg-foot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-solid);
+}
+
+.dlg-foot > .dlg-actions {
+  margin-top: 0;
+}
+
+.dlg-foot .compose.stack textarea {
+  max-height: min(160px, 26dvh);
 }
 
 dialog.dlg h2 {
@@ -7316,6 +7386,20 @@ dialog.dlg .warn {
     box-shadow: none;
   }
 
+  dialog.dlg > form:has(> .dlg-body) > h2 {
+    padding: 12px 14px 10px;
+    font-size: 15px;
+  }
+
+  .dlg-body {
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .dlg-foot {
+    padding: 10px 14px max(12px, env(safe-area-inset-bottom));
+  }
+
   /* 휴대폰 대화상자는 화면 대부분을 덮는 불투명한 창이다. ::backdrop 의 유리 흐림을 남기면 스크롤·입력 프레임마다
      GPU 가 창 밑의 화면 전체를 다시 흐려 그린다(#detail·#roster 와 같은 까닭). */
   dialog.dlg::backdrop {
@@ -7353,7 +7437,12 @@ dialog.dlg .warn {
     width: 100vw;
     max-height: 82dvh;
     margin: auto 0 0;
-    padding: 14px 16px max(14px, env(safe-area-inset-bottom));
+    padding: 0 16px max(14px, env(safe-area-inset-bottom));
+  }
+
+  .help-head {
+    margin: 0 -16px 10px;
+    padding: 14px 16px 10px;
   }
 
   .help-grid {
@@ -8435,7 +8524,7 @@ dialog.dlg.plan-dlg.proj-dlg {
 .proj-body {
   flex: 1;
   min-height: 0;
-  padding: 16px 18px 20px;
+  padding: 16px 18px 0;
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -8444,6 +8533,7 @@ dialog.dlg.plan-dlg.proj-dlg {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  padding-bottom: 20px;
 }
 
 .proj-meta {
@@ -9041,11 +9131,23 @@ dialog.dlg.plan-dlg.proj-dlg {
   border: 1px solid var(--accent);
   border-radius: 10px;
   background: var(--panel-solid);
+  overflow: clip;
 }
 
 .proj-subpanel h5 {
   margin: 0;
   font-size: 13px;
+}
+
+.proj-subpanel > .dlg-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 2px -12px 0;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 9px 9px;
+  background: var(--panel-solid);
 }
 
 .proj-pick-list {
@@ -9110,15 +9212,44 @@ dialog.dlg.plan-dlg.proj-dlg {
   gap: 8px;
 }
 
+.proj-body:has(> .proj-form) {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+.proj-body:has(> .proj-form:not(:has(> .dlg-actions > button:not([hidden])))) {
+  padding-bottom: 20px;
+}
+
 .proj-dlg form.proj-form {
   display: flex;
+  flex: 1 0 auto;
   flex-direction: column;
   gap: 12px;
   padding: 0;
 }
 
+.proj-form > .dlg-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: auto -18px 0;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-solid);
+}
+
+.proj-form > .dlg-actions:not(:has(> button:not([hidden]))) {
+  display: none;
+}
+
 .proj-dlg form.proj-subpanel {
   padding: 12px;
+}
+
+.proj-dlg .proj-subpanel:has(> .dlg-actions) {
+  padding-bottom: 0;
 }
 
 .proj-form h3 {
@@ -9273,11 +9404,18 @@ dialog.dlg.plan-dlg.proj-dlg {
   resize: vertical;
 }
 
-.proj-doc-wrap {
+.proj-body:has(> .proj-doc-wrap) {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+.proj-doc-wrap {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
   gap: 10px;
-  height: 100%;
   min-height: 0;
 }
 
@@ -9287,9 +9425,14 @@ dialog.dlg.plan-dlg.proj-dlg {
 
 .proj-doc-head {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.proj-doc-wrap > .proj-alert {
+  flex: none;
 }
 
 .proj-doc-title {
@@ -9324,20 +9467,37 @@ dialog.dlg.plan-dlg.proj-dlg {
 }
 
 .proj-doc-area {
-  flex: 1;
-  min-height: 280px;
+  flex: 1 1 0;
+  min-height: 0;
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel-solid);
   color: var(--ink);
   font: 13px/1.6 var(--mono);
-  resize: vertical;
+  resize: none;
+}
+
+.proj-doc-wrap > .dlg-actions {
+  flex: none;
+  margin: 0 -18px;
+  padding: 10px 18px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-solid);
+}
+
+.proj-doc-wrap > .dlg-actions:not(:has(> button:not([hidden]))) {
+  display: none;
+}
+
+.proj-doc-wrap:not(:has(> .dlg-actions > button:not([hidden]))) > .proj-doc-area {
+  margin-bottom: 16px;
 }
 
 .proj-mem-view {
-  flex: 1;
-  min-height: 240px;
+  flex: 1 1 0;
+  min-height: 0;
+  margin-bottom: 16px;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -9432,11 +9592,43 @@ dialog.dlg.plan-dlg.proj-dlg {
   }
 
   .proj-body {
-    padding: 10px 10px calc(18px + env(safe-area-inset-bottom));
+    padding: 10px 10px 0;
+  }
+
+  .proj-body:has(> .proj-form:not(:has(> .dlg-actions > button:not([hidden])))) {
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
+  }
+
+  .proj-doc-wrap {
+    gap: 8px;
+  }
+
+  .proj-doc-wrap > .dlg-actions {
+    margin: 0 -10px;
+    padding: 8px 10px max(10px, env(safe-area-inset-bottom));
+  }
+
+  .proj-doc-wrap:not(:has(> .dlg-actions > button:not([hidden]))) > .proj-doc-area,
+  .proj-mem-view {
+    margin-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  .proj-form > .dlg-actions {
+    margin: auto -10px 0;
+    padding: 10px 10px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .proj-subpanel > .dlg-actions {
+    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+  }
+
+  .proj-pick-list {
+    max-height: min(240px, 34dvh);
   }
 
   .proj-live {
     gap: 10px;
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
   }
 
   .proj-card {

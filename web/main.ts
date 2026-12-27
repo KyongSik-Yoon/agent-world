@@ -1291,11 +1291,19 @@ function askForKey(): void {
     "form",
     { method: "dialog" },
     h("h2", {}, t("접속 열쇠가 필요합니다")),
-    h("p", {}, t("이 브라우저는 아직 이 Agent World 의 열쇠를 모릅니다. 열쇠가 붙은 주소로 한 번 열면 그 뒤로는 기억합니다.")),
-    h("p", {}, t("herdr 플러그인이면 “Agent World: open in browser” 동작(묶어 둔 키, 또는 herdr pane 에서 `herdr plugin action invoke open --plugin kyongsik-yoon.agent-world`)으로 열고, 직접 띄웠으면 서버를 띄운 터미널이나 `bun run url` 이 찍는 주소로 엽니다.")),
-    h("label", { class: "field" }, h("span", {}, t("또는 여기에 붙여 넣기")), input),
-    error,
-    h("div", { class: "dlg-actions" }, h("button", { class: "btn primary", type: "submit" }, t("열기"))),
+    h(
+      "div",
+      { class: "dlg-body" },
+      h("p", {}, t("이 브라우저는 아직 이 Agent World 의 열쇠를 모릅니다. 열쇠가 붙은 주소로 한 번 열면 그 뒤로는 기억합니다.")),
+      h("p", {}, t("herdr 플러그인이면 “Agent World: open in browser” 동작(묶어 둔 키, 또는 herdr pane 에서 `herdr plugin action invoke open --plugin kyongsik-yoon.agent-world`)으로 열고, 직접 띄웠으면 서버를 띄운 터미널이나 `bun run url` 이 찍는 주소로 엽니다.")),
+      h("label", { class: "field" }, h("span", {}, t("또는 여기에 붙여 넣기")), input),
+    ),
+    h(
+      "div",
+      { class: "dlg-foot" },
+      error,
+      h("div", { class: "dlg-actions" }, h("button", { class: "btn primary", type: "submit" }, t("열기"))),
+    ),
   );
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1311,7 +1319,17 @@ function askForKey(): void {
     });
   });
   const dlg = h("dialog", { class: "dlg" }, form);
+  const stop = new AbortController();
+  const vv = typeof visualViewport !== "undefined" ? visualViewport : null;
+  if (vv) {
+    const syncHeight = () => {
+      dlg.style.maxHeight = Math.abs(vv.scale - 1) < 0.01 && vv.height < innerHeight - 1 ? `${Math.floor(vv.height)}px` : "";
+    };
+    vv.addEventListener("resize", syncHeight, { signal: stop.signal });
+    syncHeight();
+  }
   dlg.addEventListener("cancel", (e) => e.preventDefault());
+  dlg.addEventListener("close", () => stop.abort());
   dlg.dataset.stay = "";
   document.body.append(dlg);
   dlg.showModal();
