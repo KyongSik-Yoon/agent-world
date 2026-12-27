@@ -287,7 +287,7 @@ export function doneStamp(sessionId: string | undefined, recent: readonly Activi
   return undefined;
 }
 
-/** 두 값이 JSON 직렬화 관점에서 같은지 비교한다(참조 동일이면 즉시 통과). */
+/** 두 값이 JSON 직렬화 관점에서 같은지 무할당으로 비교한다(참조 동일이면 즉시 통과). */
 export function sameValue(a: unknown, b: unknown): boolean {
   if (a === b || (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b))) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
@@ -301,42 +301,162 @@ export function sameValue(a: unknown, b: unknown): boolean {
   if (Array.isArray(b)) return false;
   const ra = a as Record<string, unknown>;
   const rb = b as Record<string, unknown>;
-  const keysA = Object.keys(ra);
-  for (let i = 0; i < keysA.length; i += 1) {
-    const k = keysA[i]!;
-    if (!sameValue(ra[k], rb[k])) return false;
+  for (const k in ra) {
+    if (!Object.hasOwn(ra, k)) continue;
+    const vb = Object.hasOwn(rb, k) ? rb[k] : undefined;
+    if (!sameValue(ra[k], vb)) return false;
   }
-  const keysB = Object.keys(rb);
-  for (let i = 0; i < keysB.length; i += 1) {
-    const k = keysB[i]!;
-    if (!(k in ra) && rb[k] !== undefined) return false;
+  for (const k in rb) {
+    if (!Object.hasOwn(rb, k)) continue;
+    if (!Object.hasOwn(ra, k) && rb[k] !== undefined) return false;
   }
   return true;
 }
 
 /**
- * 두 AgentView 가 `logUpdatedAt` 을 제외한 모든 필드에서 동일한지 판별한다.
- * `Object.keys` 로 전체 필드를 순회하므로 향후 AgentView 에 새 필드가 추가돼도 누락되지 않는다.
+ * 두 AgentView 가 `logUpdatedAt` 을 제외한 모든 필드에서 동일한지 무할당으로 판별한다.
+ * `for...in` + `Object.hasOwn` 으로 전체 own 필드를 순회하므로 배열 할당 없이도 향후 AgentView 새 필드가 누락되지 않는다.
  */
 export function sameAgentView(a: AgentView, b: AgentView): boolean {
   if (a === b) return true;
   const ra = a as unknown as Record<string, unknown>;
   const rb = b as unknown as Record<string, unknown>;
-  const keysA = Object.keys(ra);
-  for (let i = 0; i < keysA.length; i += 1) {
-    const k = keysA[i]!;
-    if (k === "logUpdatedAt") continue;
+  for (const k in ra) {
+    if (k === "logUpdatedAt" || !Object.hasOwn(ra, k)) continue;
     const va = ra[k];
-    const vb = rb[k];
+    const vb = Object.hasOwn(rb, k) ? rb[k] : undefined;
     if (va !== vb && !sameValue(va, vb)) return false;
   }
-  const keysB = Object.keys(rb);
-  for (let i = 0; i < keysB.length; i += 1) {
-    const k = keysB[i]!;
-    if (k === "logUpdatedAt") continue;
-    if (!(k in ra) && rb[k] !== undefined) return false;
+  for (const k in rb) {
+    if (k === "logUpdatedAt" || !Object.hasOwn(rb, k)) continue;
+    if (!Object.hasOwn(ra, k) && rb[k] !== undefined) return false;
   }
   return true;
+}
+
+/** 유휴 틱에서 paneView() 가 재사용할 불변 AgentView 캐시 엔트리. */
+interface PaneViewCache {
+  tail?: TailedLog<LogSummary>;
+  logPath?: string;
+  logMtime?: number;
+  logSize?: number;
+  logLoads?: number;
+  logStart?: number;
+  logVersion?: number;
+  cleared: boolean;
+  view: AgentView;
+}
+
+/** AgentView 내부의 가변 배열·객체를 TailedLog 상태와 완전히 분리해 복제·동결한다. */
+function freezeAgentView(view: AgentView): AgentView {
+  view.recent = Object.freeze(view.recent.map((a) => Object.freeze({ ...a }))) as unknown as Activity[];
+  if (view.activity) view.activity = Object.freeze({ ...view.activity });
+  if (view.queued) view.queued = Object.freeze([...view.queued]) as unknown as string[];
+  if (view.orchestratorCalls) view.orchestratorCalls = Object.freeze({ ...view.orchestratorCalls });
+  if (view.repo) view.repo = Object.freeze({ ...view.repo });
+  if (view.pending) {
+    const p = view.pending;
+    view.pending = Object.freeze({
+      ...p,
+      ...(p.questions
+        ? {
+            questions: Object.freeze(
+              p.questions.map((q) =>
+                Object.freeze({
+                  ...q,
+                  options: Object.freeze(q.options.map((o) => Object.freeze({ ...o }))),
+                }),
+              ),
+            ),
+          }
+        : {}),
+    }) as AgentView["pending"];
+  }
+  if (view.ask) {
+    view.ask = Object.freeze({
+      card: view.ask.card,
+      questions: Object.freeze(
+        view.ask.questions.map((q) =>
+          Object.freeze({
+            ...q,
+            options: Object.freeze(q.options.map((o) => Object.freeze({ ...o }))),
+          }),
+        ),
+      ),
+    }) as AgentView["ask"];
+  }
+  return Object.freeze(view);
+}
+
+/**
+ * 로그 상태 지문이 직전 틱과 완전히 같을 때, 로그 유래 무거운 필드(`recent`, `activity`, `lastReply` 등)를
+ * 재순회하지 않고 외부·파생 필드만 비교해 캐시된 불변 `AgentView` 재사용 가능 여부를 판정한다.
+ */
+function canReusePaneView(prev: PaneViewCache, next: AgentView, logEntry: Tracked | undefined, cleared: boolean): boolean {
+  const tail = logEntry?.tail;
+  if (
+    prev.tail !== tail ||
+    prev.logPath !== logEntry?.path ||
+    prev.logMtime !== tail?.mtimeMs ||
+    prev.logSize !== tail?.size ||
+    prev.logLoads !== tail?.loads ||
+    prev.logStart !== tail?.start ||
+    prev.logVersion !== tail?.version ||
+    prev.cleared !== cleared
+  ) {
+    return false;
+  }
+  const pv = prev.view;
+  return (
+    pv.vendor === next.vendor &&
+    pv.workspaceId === next.workspaceId &&
+    pv.workspaceLabel === next.workspaceLabel &&
+    pv.workspaceNumber === next.workspaceNumber &&
+    pv.tabId === next.tabId &&
+    pv.tabLabel === next.tabLabel &&
+    pv.paneLabel === next.paneLabel &&
+    pv.name === next.name &&
+    pv.title === next.title &&
+    pv.status === next.status &&
+    pv.statusSource === next.statusSource &&
+    pv.seen === next.seen &&
+    pv.compacted === next.compacted &&
+    pv.compaction === next.compaction &&
+    pv.summarized === next.summarized &&
+    pv.plan === next.plan &&
+    pv.artifact === next.artifact &&
+    pv.artifactReport === next.artifactReport &&
+    pv.artifactAnswered === next.artifactAnswered &&
+    pv.review === next.review &&
+    pv.reviewSent === next.reviewSent &&
+    pv.doc === next.doc &&
+    pv.docName === next.docName &&
+    pv.focused === next.focused &&
+    pv.cwd === next.cwd &&
+    pv.sessionId === next.sessionId &&
+    pv.readable === next.readable &&
+    pv.hasLog === next.hasLog &&
+    pv.model === next.model &&
+    pv.effort === next.effort &&
+    pv.permissionMode === next.permissionMode &&
+    pv.codeMode === next.codeMode &&
+    pv.twin === next.twin &&
+    pv.orchestrator === next.orchestrator &&
+    pv.harnessVersion === next.harnessVersion &&
+    pv.branch === next.branch &&
+    pv.contextTokens === next.contextTokens &&
+    pv.contextWindow === next.contextWindow &&
+    pv.lastCommand === next.lastCommand &&
+    pv.lastCommandAt === next.lastCommandAt &&
+    pv.lastCommandOutput === next.lastCommandOutput &&
+    pv.statusSince === next.statusSince &&
+    pv.subagents === next.subagents &&
+    sameValue(pv.repo, next.repo) &&
+    sameValue(pv.orchestratorCalls, next.orchestratorCalls) &&
+    sameValue(pv.queued, next.queued) &&
+    sameValue(pv.pending, next.pending) &&
+    sameValue(pv.ask, next.ask)
+  );
 }
 
 /** 읽어 준 변경에서 들고 있는 것. */
@@ -419,6 +539,8 @@ export class World {
   private readonly started = new Map<string, { model?: string; effort?: string; codeMode?: boolean; seen?: boolean; at: number }>();
   /** pane → 그 pane 에서 읽고 있는 맨 위 세션, 그리고 하네스가 모르는 세션을 받기 시작한 시각. */
   private readonly mainOf = new Map<string, { id: string; unknownSince?: number }>();
+  /** 유휴 틱에서 모든 입력과 로그 상태가 동일한 pane 의 불변 AgentView 를 재사용한다(alive 기준으로 매 틱 정리). */
+  private readonly paneViewCache = new Map<string, PaneViewCache>();
   private readonly usage = new UsageWatch();
 
   /** outside: herdr 에 붙어 있는 동안에도 herdr 밖 세션을 보여 준다. */
@@ -527,7 +649,8 @@ export class World {
     knownPath?: string,
     eager = false,
     followContinued = true,
-  ): Promise<LogSummary | undefined> {
+    includePending = true,
+  ): Promise<{ summary: LogSummary; entry: Tracked } | undefined> {
     let activeId = sessionId;
     let entry = await this.track(harness, activeId, knownPath, eager, view.cwd);
     if (!entry) return undefined;
@@ -582,7 +705,7 @@ export class World {
     view.lastCommandAt = s.lastCommand?.at;
     view.lastCommandOutput = s.lastCommand?.output;
     // 줄에는 꼬리표 달린 알림(<task-notification> 등)도 선다 — 사람이 친 것만 싣는다.
-    const queued = s.queued?.filter((q) => q.trim() && !q.trimStart().startsWith("<"));
+    const queued = s.queued?.length ? s.queued.filter((q) => q.trim() && !q.trimStart().startsWith("<")) : undefined;
     view.queued = queued?.length ? queued : undefined;
     view.lastReply = s.lastReply;
     view.lastReplyTruncated = s.lastReplyTruncated;
@@ -619,10 +742,9 @@ export class World {
         if (prompted > mark.asked) view.artifactAnswered = true;
       }
     }
-    view.pending = currentPending(s);
+    if (includePending) view.pending = currentPending(s);
     view.logUpdatedAt = entry.tail.mtimeMs;
-    if (harness.subagents) view.subagents = await harness.subagents(entry.path);
-    return s;
+    return { summary: s, entry };
   }
 
   private async paneView(pane: HerdrPane, snap: HerdrSnapshot, asking: ReadonlyMap<string, Card>): Promise<AgentView> {
@@ -630,6 +752,7 @@ export class World {
     const tab = snap.tabs.find((t) => t.tab_id === pane.tab_id);
     const vendor = (pane.agent ?? "unknown").toLowerCase();
     let status: AgentStatus = STATUSES.has(pane.agent_status as AgentStatus) ? (pane.agent_status as AgentStatus) : "unknown";
+    const cwd = pane.foreground_cwd || pane.cwd || "";
     const view: AgentView = {
       id: pane.pane_id,
       vendor,
@@ -645,22 +768,27 @@ export class World {
       status,
       statusSource: "herdr",
       focused: pane.focused === true,
-      cwd: pane.foreground_cwd || pane.cwd || "",
+      cwd,
       hasLog: false,
       recent: [],
       statusSince: 0,
       subagents: 0,
     };
+    const repo = cwd ? repoRefOf(cwd) : undefined;
+    if (repo) view.repo = repo;
 
     const harness = harnessFor(vendor);
     view.readable = harness !== undefined;
     const session = pane.agent_session;
     let summary: LogSummary | undefined;
+    let logEntry: Tracked | undefined;
     let harnessTitle: string | undefined;
     if (harness && session?.kind === "id" && session.value) {
       const sessionId = await this.mainSession(pane.pane_id, harness, session.value);
       view.sessionId = sessionId;
-      summary = await this.fromLog(view, harness, sessionId, undefined, this.firstPrompt.has(pane.pane_id));
+      const loaded = await this.fromLog(view, harness, sessionId, undefined, this.firstPrompt.has(pane.pane_id), true, false);
+      summary = loaded?.summary;
+      logEntry = loaded?.entry;
       harnessTitle = await harness.title?.(view.sessionId ?? sessionId);
     }
     // 로그에 남지 않는 명령과, 줄에 서서 아직 지시로 적히지 않은 글(AGY). 세션이 아직 없는 pane 도 폴더로 찾는다.
@@ -674,7 +802,8 @@ export class World {
     }
     // 대화를 비운 뒤로 로그가 움직이지 않았으면 그 로그는 지나간 대화다 — 새 지시가 가서 새 대화의 로그가 생길 때까지 빈 세션으로
     // 보인다. herdr 는 그동안 비우기 전의 세션을 그대로 알려 준다.
-    if (typed?.clearedAt !== undefined && summary && typed.clearedAt > (view.logUpdatedAt ?? 0)) {
+    const cleared = Boolean(typed?.clearedAt !== undefined && summary && typed.clearedAt > (view.logUpdatedAt ?? 0));
+    if (cleared) {
       summary = undefined;
       harnessTitle = undefined;
       view.recent = [];
@@ -791,7 +920,8 @@ export class World {
       }
     }
     // 로그의 대기 요청은 확인 필요 카드에 보탤 내용일 뿐, 상태를 바꾸지는 않는다.
-    if (status !== "blocked") view.pending = undefined;
+    if (status === "blocked" && summary) view.pending = currentPending(summary);
+    else view.pending = undefined;
     const seq = pane.state_change_seq ?? 0;
     const stamp = summary ? doneStamp(view.sessionId, view.recent, view.logUpdatedAt) : undefined;
     const mark: SeenMark = stamp !== undefined ? { seq, stamp } : { seq };
@@ -820,7 +950,28 @@ export class World {
     }
     view.status = status;
     view.statusSince = this.statusSince(view.id, status, view.logUpdatedAt);
-    return view;
+    // 최종 status 가 확정된 뒤에 서브에이전트 수를 조회해 유휴 세션에서는 stat() 쿨다운을 적용한다.
+    if (harness?.subagents && logEntry) {
+      view.subagents = await harness.subagents(logEntry.path, undefined, { idle: status !== "working" });
+    }
+
+    const cached = this.paneViewCache.get(pane.pane_id);
+    if (cached && canReusePaneView(cached, view, logEntry, cleared)) {
+      return cached.view;
+    }
+    const frozen = freezeAgentView(view);
+    this.paneViewCache.set(pane.pane_id, {
+      tail: logEntry?.tail,
+      logPath: logEntry?.path,
+      logMtime: logEntry?.tail.mtimeMs,
+      logSize: logEntry?.tail.size,
+      logLoads: logEntry?.tail.loads,
+      logStart: logEntry?.tail.start,
+      logVersion: logEntry?.tail.version,
+      cleared,
+      view: frozen,
+    });
+    return frozen;
   }
 
   /**
@@ -916,10 +1067,13 @@ export class World {
     }
 
     let summary: LogSummary | undefined;
+    let logEntry: Tracked | undefined;
     let harnessTitle: string | undefined;
     if (harness && sessionId) {
       view.sessionId = sessionId;
-      summary = await this.fromLog(view, harness, sessionId, undefined, true);
+      const loaded = await this.fromLog(view, harness, sessionId, undefined, true);
+      summary = loaded?.summary;
+      logEntry = loaded?.entry;
       harnessTitle = await harness.title?.(view.sessionId ?? sessionId);
     }
 
@@ -1003,6 +1157,11 @@ export class World {
     if (status !== "done") this.doneSeq.delete(pane.pane_id);
     view.status = status;
     view.statusSince = this.statusSince(view.id, status, view.logUpdatedAt);
+    if (harness?.subagents && logEntry) {
+      view.subagents = await harness.subagents(logEntry.path, undefined, { idle: status !== "working" });
+    }
+    const repo = cwd ? repoRefOf(cwd) : undefined;
+    if (repo) view.repo = repo;
     this.shellStatuses.set(pane.pane_id, status);
     return view;
   }
@@ -1025,7 +1184,9 @@ export class World {
       statusSince: 0,
       subagents: 0,
     };
-    const summary = await this.fromLog(view, file.harness, file.sessionId, file.path, false, false);
+    const loaded = await this.fromLog(view, file.harness, file.sessionId, file.path, false, false);
+    const summary = loaded?.summary;
+    const logEntry = loaded?.entry;
     if (!summary || !summary.sawAssistant) return undefined;
     // 이미 다른 새 세션으로 이어진(continued-in) 옛 로그는 새 로그가 따로 잡히므로 중복 표시하지 않는다.
     if (summary.continuedIn && this.external.some((e) => e.harness.vendor === file.harness.vendor && e.sessionId === summary.continuedIn)) return undefined;
@@ -1036,6 +1197,8 @@ export class World {
     else view.status = "idle";
 
     view.cwd = summary.cwd ?? file.cwd ?? "";
+    const repo = view.cwd ? repoRefOf(view.cwd) : undefined;
+    if (repo) view.repo = repo;
     if (!view.model && file.harness.sessionModel) view.model = await file.harness.sessionModel(file.sessionId);
     if (!view.effort && file.harness.sessionEffort) view.effort = await file.harness.sessionEffort(file.sessionId);
     if (!view.orchestrator && view.model?.toLowerCase().includes("orchestrator")) view.orchestrator = true;
@@ -1044,6 +1207,9 @@ export class World {
     view.workspaceLabel = place;
     view.title = summary.title || (await file.harness.title?.(file.sessionId)) || (view.lastPrompt ? oneLine(view.lastPrompt, 60) : place);
     view.statusSince = this.statusSince(view.id, view.status, view.logUpdatedAt);
+    if (file.harness.subagents && logEntry) {
+      view.subagents = await file.harness.subagents(logEntry.path, undefined, { idle: view.status !== "working" });
+    }
     return view;
   }
 
@@ -1249,6 +1415,9 @@ export class World {
       for (const [id, st] of this.started) if (!alive.has(id) || (st.seen && !hosts.has(id) && pruneNow - st.at > STARTED_GRACE_MS)) this.started.delete(id);
       for (const id of this.stopped.keys()) if (!alive.has(id)) this.stopped.delete(id);
       for (const id of this.mainOf.keys()) if (!alive.has(id)) this.mainOf.delete(id);
+      for (const id of this.paneViewCache.keys()) if (!nativeHosts.has(id)) this.paneViewCache.delete(id);
+    } else {
+      this.paneViewCache.clear();
     }
 
     // herdr 에 붙어 있으면 herdr 의 에이전트만 보여 준다 — 밖의 세션은 월드에서 말을 걸 수도, 확인 처리할 수도
@@ -1292,8 +1461,6 @@ export class World {
     for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
     for (const id of this.diffs.keys()) if (!alive.has(id)) this.diffs.delete(id);
     for (const a of agents) {
-      const repo = a.cwd ? repoRefOf(a.cwd) : undefined;
-      if (repo) a.repo = repo;
       const ws = workspaces.get(a.workspaceId);
       const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
       const prev = this.replyFileContexts.get(a.id);

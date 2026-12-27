@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
 import { diffSnapshotRest, FullStreamTracker, parseStreamMode, projectWatchAgent, sameWatchAgent, WatchStreamTracker } from "./watch-stream.ts";
-import { sameValue } from "./world.ts";
+import { sameAgentView, sameValue } from "./world.ts";
 
 function makeAgent(overrides: Partial<AgentView> = {}): AgentView {
   return {
@@ -394,5 +394,77 @@ describe("전체 SSE 스트림 증분 추적(FullStreamTracker · diffSnapshotRe
     });
     expect(settled.changed).toBe(false);
     expect(settled.stored.projects).toBe(nextProjects);
+  });
+
+  test("sameValue 와 sameAgentView 는 Object.keys 배열 할당 없이 undefined·NaN·null-prototype·logUpdatedAt 의미론을 정확히 비교한다", () => {
+    const origKeys = Object.keys;
+    let keysCalls = 0;
+    Object.keys = ((...args: Parameters<typeof Object.keys>) => {
+      keysCalls += 1;
+      return origKeys(...args);
+    }) as typeof Object.keys;
+    try {
+      const a = makeAgent({
+        paneLabel: undefined,
+        ask: {
+          card: 1,
+          questions: [{ kind: "choice", multiSelect: false, question: "진행할까요?", options: [{ label: "예", description: undefined }] }],
+        },
+        pending: { tool: "Bash", detail: "git status", asksUser: false, at: "2026-12-18T00:00:00Z" },
+      });
+      const b: AgentView = structuredClone(a);
+      delete b.paneLabel;
+      delete b.ask!.questions[0]!.options[0]!.description;
+      b.logUpdatedAt = 999_999;
+
+      expect(sameAgentView(a, b)).toBe(true);
+      expect(sameValue({ x: Number.NaN, y: undefined }, { x: Number.NaN })).toBe(true);
+      expect(sameValue({ x: 1 }, { x: 1, extra: "v" })).toBe(false);
+      expect(sameValue({ x: 1, extra: "v" }, { x: 1 })).toBe(false);
+
+      // 프로토타입 키(toString)가 own 프로퍼티로 들어온 경우와 null-prototype 객체도 정확히 구분한다.
+      const protoOwn = { toString: "custom" };
+      expect(sameValue({}, protoOwn)).toBe(false);
+      expect(sameValue(protoOwn, {})).toBe(false);
+      const nullProtoA = Object.assign(Object.create(null), { k: [1, { n: Number.NaN }] });
+      const nullProtoB = Object.assign(Object.create(null), { k: [1, { n: Number.NaN }] });
+      expect(sameValue(nullProtoA, nullProtoB)).toBe(true);
+
+      // diffSnapshotRest 역시 유휴 비교 중 Object.keys 를 호출하지 않는다.
+      const r1 = diffSnapshotRest(undefined, { herdr: true, control: true, workspaces: [], tabs: [], panes: [], usage: [] });
+      const r2 = diffSnapshotRest(r1.stored, { herdr: true, control: true, workspaces: [], tabs: [], panes: [], usage: [] });
+      expect(r2.changed).toBe(false);
+
+      expect(keysCalls).toBe(0);
+    } finally {
+      Object.keys = origKeys;
+    }
+  });
+
+  test("FullStreamTracker 는 불변(frozen) AgentView 의 참조를 그대로 보관해 다음 유휴 틱에서 O(1) 참조 동일로 통과하고 가변 뷰는 방어 복제한다", () => {
+    const tracker = new FullStreamTracker();
+    const frozenAgent = Object.freeze({
+      ...makeAgent({ id: "p-frozen" }),
+      recent: Object.freeze([Object.freeze({ kind: "text" as const, name: "", text: "고정 응답", at: "2026-12-18T00:00:00Z" })]) as unknown as AgentView["recent"],
+    });
+    const mutableAgent = makeAgent({ id: "p-mutable" });
+
+    expect(tracker.diff(makeSnapshot([frozenAgent, mutableAgent], 1_000), false).dirty).toBe(true);
+
+    // 내부 캐시에 frozenAgent 는 동일 참조가 그대로 보관되고, mutableAgent 는 복제본이 보관된다.
+    const sent = (tracker as unknown as { sentAgents: Map<string, AgentView> }).sentAgents;
+    expect(sent.get("p-frozen")).toBe(frozenAgent);
+    expect(sent.get("p-mutable")).not.toBe(mutableAgent);
+
+    // 같은 frozenAgent 참조로 유휴 틱 통과 → dirty=false, 참조 유지
+    const idle = tracker.diff(makeSnapshot([frozenAgent, mutableAgent], 2_000), true);
+    expect(idle.dirty).toBe(false);
+    expect(sent.get("p-frozen")).toBe(frozenAgent);
+
+    // mutableAgent 의 recent 를 제자리 변이해도 방어 복제 덕분에 변경을 놓치지 않는다.
+    mutableAgent.recent[0]!.error = true;
+    const mutated = tracker.diff(makeSnapshot([frozenAgent, mutableAgent], 3_000), true);
+    expect(mutated.dirty).toBe(true);
+    expect(mutated.patch?.agents.map((a) => a.id)).toEqual(["p-mutable"]);
   });
 });

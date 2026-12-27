@@ -12,8 +12,13 @@ function cloneValue<T>(v: T): T {
   return out as T;
 }
 
-/** TailedLog 가 `recent` 배열과 활동 `error` 필드를 제자리에서 갱신하므로 캐시 보관 시 얕게 복제해 분리한다. */
-function cloneAgentForCache(agent: AgentView): AgentView {
+/**
+ * TailedLog 가 `recent` 배열과 활동 `error` 필드를 제자리에서 갱신하므로 가변 객체는 캐시 보관 시 얕게 복제해 분리한다.
+ * World.paneView() 가 이미 복제·동결(freeze)해 둔 불변 AgentView 는 복제 없이 참조를 그대로 보관해
+ * 다음 유휴 틱의 `sameAgentView(prev, agent)` 가 `a === b` O(1) 즉시 통과하도록 한다.
+ */
+function storeAgentForCache(agent: AgentView): AgentView {
+  if (Object.isFrozen(agent)) return agent;
   return {
     ...agent,
     recent: agent.recent.map((a) => ({ ...a })),
@@ -42,7 +47,8 @@ export function diffSnapshotRest(
   const nextRec = next as unknown as Record<string, unknown>;
   if (!prevRec) {
     const stored: Record<string, unknown> = {};
-    for (const key of Object.keys(nextRec)) {
+    for (const key in nextRec) {
+      if (!Object.hasOwn(nextRec, key)) continue;
       const val = nextRec[key];
       if (val !== undefined) stored[key] = storeRestValue(key, val);
     }
@@ -52,8 +58,9 @@ export function diffSnapshotRest(
   const patch: Record<string, unknown> = {};
   let changed = false;
 
-  for (const key of Object.keys(nextRec)) {
-    const prevVal = prevRec[key];
+  for (const key in nextRec) {
+    if (!Object.hasOwn(nextRec, key)) continue;
+    const prevVal = Object.hasOwn(prevRec, key) ? prevRec[key] : undefined;
     const nextVal = nextRec[key];
     if (sameValue(prevVal, nextVal)) {
       if (prevVal !== undefined) stored[key] = IMMUTABLE_REST_KEYS.has(key) ? nextVal : prevVal;
@@ -67,8 +74,8 @@ export function diffSnapshotRest(
       }
     }
   }
-  for (const key of Object.keys(prevRec)) {
-    if (key in nextRec) continue;
+  for (const key in prevRec) {
+    if (!Object.hasOwn(prevRec, key) || Object.hasOwn(nextRec, key)) continue;
     if (prevRec[key] !== undefined) {
       changed = true;
       patch[key] = null;
@@ -113,10 +120,10 @@ export class FullStreamTracker {
       orderList[i] = agent.id;
       const prev = this.sentAgents.get(agent.id);
       if (prev && sameAgentView(prev, agent)) {
-        now.set(agent.id, prev);
+        now.set(agent.id, Object.isFrozen(agent) ? agent : prev);
         continue;
       }
-      now.set(agent.id, cloneAgentForCache(agent));
+      now.set(agent.id, storeAgentForCache(agent));
       if (hasPrimed) changed.push(agent);
     }
     const order = orderList.join("\n");

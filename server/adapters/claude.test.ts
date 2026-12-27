@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { claude, claudeCwdSlug, claudeReader, countSubagents, discoverClaude, resetClaudeDiscoverCacheForTest, resolveContextWindow } from "./claude.ts";
+import { PREVIEW_TOOL } from "../doc.ts";
+import { REVIEW_TOOL } from "../review.ts";
 import { shouldUseTypedCommand } from "../world.ts";
 import { activityText, refOf } from "../summary.ts";
 import { TailedLog } from "../tail.ts";
@@ -498,5 +500,307 @@ describe("Claude subagents 재활성화 및 resolve·discover 캐시", () => {
     expect(await discoverClaude(since, t0 + 10_000)).toEqual([]);
     const resumed = await discoverClaude(since, t0 + 25_000);
     expect(resumed.map((f) => f.sessionId)).toEqual([dormantId]);
+  });
+
+  test("유휴(idle:true) 세션에서 직전 활성 서브에이전트가 0이면 5초 동안 stat 을 생략하고, 작업 중이거나 활성 수가 1 이상이면 즉시 감지한다", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "aw-claude-sub-idle-"));
+    dirs.push(dir);
+    const idleSession = join(dir, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl");
+    const idleSubDir = join(dir, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "subagents");
+    await mkdir(idleSubDir, { recursive: true });
+
+    const t0 = Date.now();
+    // 1) 유휴 세션에서 초기 조회(활성 0)
+    expect(await countSubagents(idleSession, t0, { idle: true })).toBe(0);
+
+    // 새 활성 서브에이전트 파일 추가
+    await Bun.sleep(15);
+    const liveFile = join(idleSubDir, "agent-live-1.jsonl");
+    await writeFile(liveFile, "{}\n", "utf8");
+    const liveDate = new Date(t0 + 1_000);
+    await utimes(liveFile, liveDate, liveDate);
+
+    // 2) 유휴 쿨다운(5초) 이내 재호출은 stat(dir) 을 생략해 0을 반환한다.
+    expect(await countSubagents(idleSession, t0 + 1_000, { idle: true })).toBe(0);
+    expect(await countSubagents(idleSession, t0 + 4_999, { idle: true })).toBe(0);
+
+    // 3) 5초 경과 시에는 stat(dir) 을 다시 수행해 1을 정상 감지한다.
+    expect(await countSubagents(idleSession, t0 + 5_000, { idle: true })).toBe(1);
+
+    // 4) 활성 수(lastCount)가 1 이상일 때는 유휴 플래그여도 5초 대기 없이 즉시 두 번째 파일을 감지한다.
+    await Bun.sleep(15);
+    const liveFile2 = join(idleSubDir, "agent-live-2.jsonl");
+    await writeFile(liveFile2, "{}\n", "utf8");
+    const liveDate2 = new Date(t0 + 5_500);
+    await utimes(liveFile2, liveDate2, liveDate2);
+    expect(await countSubagents(idleSession, t0 + 5_500, { idle: true })).toBe(2);
+
+    // 5) 작업 중(idle:false) 또는 opts 생략 시에는 직전 활성 수가 0이어도 5초 대기 없이 즉시 감지한다.
+    const workSession = join(dir, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jsonl");
+    const workSubDir = join(dir, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "subagents");
+    await mkdir(workSubDir, { recursive: true });
+    expect(await countSubagents(workSession, t0, { idle: true })).toBe(0);
+
+    await Bun.sleep(15);
+    const wFile1 = join(workSubDir, "agent-work-1.jsonl");
+    await writeFile(wFile1, "{}\n", "utf8");
+    await utimes(wFile1, liveDate, liveDate);
+    expect(await countSubagents(workSession, t0 + 1_000, { idle: false })).toBe(1);
+
+    const compatSession = join(dir, "cccccccc-cccc-cccc-cccc-cccccccccccc.jsonl");
+    const compatSubDir = join(dir, "cccccccc-cccc-cccc-cccc-cccccccccccc", "subagents");
+    await mkdir(compatSubDir, { recursive: true });
+    expect(await countSubagents(compatSession, t0, { idle: true })).toBe(0);
+
+    await Bun.sleep(15);
+    const cFile1 = join(compatSubDir, "agent-compat-1.jsonl");
+    await writeFile(cFile1, "{}\n", "utf8");
+    await utimes(cFile1, liveDate, liveDate);
+    // 기존 2인자 호출(opts 생략) 및 claude.subagents 1인자 호출 하위 호환 확인
+    expect(await countSubagents(compatSession, t0 + 1_000)).toBe(1);
+    expect(await claude.subagents!(compatSession)).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("claudeReader.slim 경량화 동치성 및 페이로드 제거", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  test("대용량 tool_result·toolUseResult·base64 이미지·thinking.signature·Write/Edit 본문을 제거하면서도 feed 결과는 100% 동치다", async () => {
+    const hugeOutput = "OUT_".repeat(60_000);
+    const hugeBase64 = "iVBORw0KGgo".repeat(20_000);
+    const hugeSig = "SIG_".repeat(10_000);
+    const hugeCode = "export const x = 1;\n".repeat(10_000);
+
+    const rows: unknown[] = [
+      {
+        parentUuid: null,
+        type: "attachment",
+        isSidechain: false,
+        timestamp: "2026-12-27T01:00:00.000Z",
+        attachment: { type: "mcp_instructions_delta", addedNames: ["desk-look"], hugeExtra: hugeOutput },
+      },
+      {
+        parentUuid: "0",
+        type: "attachment",
+        isSidechain: false,
+        timestamp: "2026-12-27T01:00:01.000Z",
+        attachment: { type: "hook_additional_context", content: hugeOutput },
+      },
+      {
+        parentUuid: "1",
+        type: "user",
+        isSidechain: false,
+        cwd: "/proj",
+        timestamp: "2026-12-27T01:00:02.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: hugeBase64 } },
+            { type: "text", text: "디자인 문서 작성하고 MR !12 리뷰해 줘" },
+          ],
+        },
+        toolUseResult: { raw: hugeOutput },
+      },
+      {
+        parentUuid: "2",
+        type: "assistant",
+        isSidechain: false,
+        cwd: "/proj",
+        gitBranch: "feat/slim",
+        effort: "high",
+        version: "2.1.330",
+        timestamp: "2026-12-27T01:00:05.000Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 5000, cache_creation_input_tokens: 200, extra: hugeOutput },
+          content: [
+            { type: "thinking", thinking: "아주 긴 생각 ".repeat(2000), signature: hugeSig },
+            { type: "tool_use", id: "t_write", name: "Write", input: { file_path: "/proj/docs/plan.md", content: hugeCode } },
+            { type: "tool_use", id: "t_edit", name: "Edit", input: { file_path: "/proj/src/a.ts", old_string: hugeCode, new_string: hugeCode } },
+            { type: "tool_use", id: "t_bash", name: "Bash", input: { command: "git fetch origin refs/merge-requests/12/head", description: "MR 받기", extra: hugeOutput } },
+          ],
+          stop_reason: "tool_use",
+        },
+      },
+      {
+        parentUuid: "3",
+        type: "user",
+        isSidechain: false,
+        cwd: "/proj",
+        timestamp: "2026-12-27T01:00:08.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t_write", content: hugeOutput },
+            { type: "tool_result", tool_use_id: "t_edit", is_error: true, content: hugeOutput },
+            { type: "tool_result", tool_use_id: "t_bash", content: hugeOutput },
+          ],
+        },
+        toolUseResult: { stdout: hugeOutput, stderr: hugeOutput },
+      },
+      {
+        parentUuid: "4",
+        type: "assistant",
+        isSidechain: false,
+        cwd: "/proj",
+        timestamp: "2026-12-27T01:00:10.000Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [
+            { type: "tool_use", id: "t_prev", name: PREVIEW_TOOL, input: { path: "docs/plan.md" } },
+            { type: "tool_use", id: "t_rev", name: REVIEW_TOOL, input: { summary: "리뷰 결론", items: [{ stage: "review", status: "found", file: "a.ts", line: 1, reason: "이유" }] } },
+          ],
+          stop_reason: "tool_use",
+        },
+      },
+      {
+        parentUuid: "5",
+        type: "user",
+        isSidechain: false,
+        cwd: "/proj",
+        timestamp: "2026-12-27T01:00:11.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t_prev", content: hugeOutput },
+            { type: "tool_result", tool_use_id: "t_rev", content: hugeOutput },
+          ],
+        },
+        toolUseResult: hugeOutput,
+      },
+      {
+        parentUuid: "6",
+        type: "progress",
+        data: { huge: hugeOutput },
+        timestamp: "2026-12-27T01:00:12.000Z",
+      },
+      {
+        parentUuid: "7",
+        type: "user",
+        isSidechain: true,
+        timestamp: "2026-12-27T01:00:13.000Z",
+        message: { role: "user", content: "사이드체인 무시" },
+      },
+      {
+        parentUuid: "8",
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-12-27T01:00:14.000Z",
+        message: { role: "user", content: "메타 무시" },
+      },
+      {
+        parentUuid: "9",
+        type: "assistant",
+        isSidechain: false,
+        cwd: "/proj",
+        timestamp: "2026-12-27T01:00:15.000Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [{ type: "text", text: "완료했습니다." }],
+          stop_reason: "end_turn",
+        },
+      },
+      {
+        parentUuid: "10",
+        type: "system",
+        subtype: "compact_boundary",
+        isSidechain: false,
+        compactMetadata: { trigger: "manual", preTokens: 150000, postTokens: 18000 },
+        timestamp: "2026-12-27T01:01:00.000Z",
+      },
+      {
+        parentUuid: "11",
+        type: "user",
+        isSidechain: false,
+        isCompactSummary: true,
+        timestamp: "2026-12-27T01:01:01.000Z",
+        message: { role: "user", content: "Summary:\n핵심 요약 내용" },
+        toolUseResult: hugeOutput,
+      },
+      {
+        parentUuid: "12",
+        type: "attachment",
+        isSidechain: false,
+        timestamp: "2026-12-27T01:02:00.000Z",
+        attachment: {
+          type: "queued_command",
+          origin: { kind: "human" },
+          prompt: [
+            { type: "image", source: { type: "base64", data: hugeBase64 } },
+            { type: "text", text: "방금 리뷰 보고에서 아래 1건을 고쳐 줘." },
+          ],
+        },
+      },
+      { type: "ai-title", aiTitle: "경량화 테스트" },
+      { type: "permission-mode", permissionMode: "plan" },
+      { type: "repl-mode", replMode: true },
+      { type: "queue-operation", operation: "enqueue", content: "줄 선 지시" },
+    ];
+
+    // 1) 개별 행에서 대용량 미사용 필드가 실제로 제거됐는지 확인
+    const slimmed = rows.map((r) => claudeReader.slim!(r));
+    const serialized = JSON.stringify(slimmed);
+    expect(serialized).not.toContain("OUT_OUT_OUT_");
+    expect(serialized).not.toContain("iVBORw0KGgo");
+    expect(serialized).not.toContain("SIG_SIG_");
+    expect(serialized).not.toContain("export const x = 1;");
+    expect(serialized).not.toContain("toolUseResult");
+    // 무관한 progress / sidechain / isMeta / hook_additional_context 행은 undefined 로 제외
+    expect(slimmed[1]).toBeUndefined();
+    expect(slimmed[7]).toBeUndefined();
+    expect(slimmed[8]).toBeUndefined();
+    expect(slimmed[9]).toBeUndefined();
+
+    // 2) 행 단위 직접 feed 동치성(활동 ref 포함)
+    const rawState = claudeReader.init();
+    const slimState = claudeReader.init();
+    rows.forEach((r, i) => {
+      const pos = i * 100;
+      claudeReader.feed(rawState, r, pos);
+      const sr = slimmed[i];
+      if (sr !== undefined) claudeReader.feed(slimState, sr, pos);
+    });
+    // beginRow 의 마지막 row.pos 는 무관한 끝 행이 없으므로 같거나 무시 — 주요 결과 전체를 비교한다.
+    expect(slimState).toEqual(rawState);
+    expect(slimState.recent.map((a) => refOf(a))).toEqual(rawState.recent.map((a) => refOf(a)));
+    expect(slimState.review?.sent).toBe(true);
+    expect(slimState.doc?.path).toBe("/proj/docs/plan.md");
+    expect(slimState.mr?.id).toBe(12);
+    expect(slimState.compaction).toBeDefined();
+
+    // 3) FIRST_WINDOW(384KB) 를 넘는 실제 JSONL 파일로 TailedLog 창 확장 경로에서도 100% 동치 검증
+    const dir = await mkdtemp(join(tmpdir(), "aw-claude-slim-tail-"));
+    dirs.push(dir);
+    const logPath = join(dir, "session.jsonl");
+    const filler = Array.from({ length: 120 }, (_, i) =>
+      JSON.stringify({
+        parentUuid: `f${i}`,
+        type: "progress",
+        data: { pad: "P".repeat(4096) },
+        timestamp: "2026-12-27T01:02:30.000Z",
+      }),
+    );
+    const allLines = [...rows.map((r) => JSON.stringify(r)), ...filler];
+    await writeFile(logPath, `${allLines.join("\n")}\n`, "utf8");
+
+    const rawReader = { init: claudeReader.init, want: claudeReader.want, feed: claudeReader.feed, ready: claudeReader.ready };
+    const tailRaw = new TailedLog(logPath, rawReader);
+    const tailSlim = new TailedLog(logPath, claudeReader);
+    expect(await tailRaw.refresh()).toBe(true);
+    expect(await tailSlim.refresh()).toBe(true);
+    expect(tailSlim.start).toBe(tailRaw.start);
+    expect(tailSlim.loads).toBe(tailRaw.loads);
+    // 마지막 progress 행들이 slim 에서 제외되면 row.pos 만 다를 수 있어 row 제외 비교 + 핵심 필드 동치 확인
+    const { row: _r1, ...rawRest } = tailRaw.state;
+    const { row: _r2, ...slimRest } = tailSlim.state;
+    expect(slimRest).toEqual(rawRest);
+    expect(tailSlim.state.recent.map((a) => refOf(a))).toEqual(tailRaw.state.recent.map((a) => refOf(a)));
   });
 });

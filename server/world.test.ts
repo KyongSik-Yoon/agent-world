@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -11,6 +11,7 @@ import { findDoc, PREVIEW_TOOL } from "./doc.ts";
 import { planPathIn } from "./plan.ts";
 import { findReview, findReviewAndDoc, REVIEW_TOOL } from "./review.ts";
 import { resetSkillsCacheForTest } from "./skills.ts";
+import { FullStreamTracker } from "./watch-stream.ts";
 import { World } from "./world.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -918,5 +919,239 @@ describe("World 경량 replyFiles MR 슬롯 비오염 및 AGY skills 빠른 경�
     const f2 = await world.replyFile("p1", "note.ts", 10);
     expect(f2?.kind).toBe("json");
     if (f2?.kind === "json" && f2.body.kind === "text") expect(f2.body.text).toBe("version 2\n");
+  });
+});
+
+describe("World.paneView() 불변 뷰 캐시 재사용 및 무효화", () => {
+  test("유휴 틱에서는 동일 AgentView 참조를 재사용하고, 외부·로그 입력이 하나라도 바뀌면 즉시 새 AgentView 를 만들며 사라진 pane 캐시는 정리한다", async () => {
+    const dir = await makeTempDir("aw-pane-cache-");
+    const repo = join(dir, "proj");
+    const claudeDir = join(dir, "claude");
+    const stateDir = join(dir, "state");
+    const runtimeDir = join(dir, "run");
+    const socketPath = join(dir, "herdr.sock");
+    await mkdir(repo, { recursive: true });
+    await mkdir(runtimeDir, { recursive: true });
+
+    const sid = "44444444-5555-6666-7777-888888888888";
+    const logDir = join(claudeDir, "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"));
+    const logPath = join(logDir, `${sid}.jsonl`);
+    const subDir = join(logDir, sid, "subagents");
+    await mkdir(subDir, { recursive: true });
+
+    const t1 = "2026-12-27T01:00:00.000Z";
+    const t2 = "2026-12-27T01:00:05.000Z";
+    await writeFile(
+      logPath,
+      [
+        JSON.stringify({ parentUuid: null, type: "user", cwd: repo, timestamp: t1, message: { role: "user", content: "초기 지시" } }),
+        JSON.stringify({
+          parentUuid: "u1",
+          type: "assistant",
+          cwd: repo,
+          gitBranch: "main",
+          timestamp: t2,
+          message: {
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "첫 응답입니다." }],
+            stop_reason: "end_turn",
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let wsLabel = "proj-ws";
+    let paneLabel = "pane-a";
+    let paneName = "claude-1";
+    let paneStatus = "done";
+    let paneSeq = 10;
+    let panePresent = true;
+
+    const server: Server = createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string };
+        if (req.method === "session.snapshot") {
+          const pane = {
+            pane_id: "p1",
+            workspace_id: "w1",
+            tab_id: "t1",
+            label: paneLabel,
+            name: paneName,
+            cwd: repo,
+            agent: "claude",
+            agent_status: paneStatus,
+            state_change_seq: paneSeq,
+            agent_session: { kind: "id", value: sid, agent: "claude" },
+          };
+          const panes = panePresent ? [pane] : [];
+          socket.end(
+            `${JSON.stringify({
+              id: req.id,
+              result: {
+                snapshot: {
+                  workspaces: [{ workspace_id: "w1", label: wsLabel, number: 1, focused: true }],
+                  tabs: [{ tab_id: "t1", workspace_id: "w1", label: "main", number: 1 }],
+                  panes,
+                  agents: panes,
+                },
+              },
+            })}\n`,
+          );
+          return;
+        }
+        socket.end(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const prevSocket = process.env.HERDR_SOCKET_PATH;
+    const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+    const prevState = process.env.XDG_STATE_HOME;
+    const prevRuntime = process.env.XDG_RUNTIME_DIR;
+    process.env.HERDR_SOCKET_PATH = socketPath;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.XDG_STATE_HOME = stateDir;
+    process.env.XDG_RUNTIME_DIR = runtimeDir;
+    cleanups.push(async () => {
+      if (prevSocket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = prevSocket;
+      if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      if (prevRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
+      else process.env.XDG_RUNTIME_DIR = prevRuntime;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const world = new World(true);
+    const tracker = new FullStreamTracker();
+
+    // 1) 초기 스냅샷 후 유휴 재호출: 동일 AgentView 참조 재사용 + frozen 보장 + FullStreamTracker O(1) 통과
+    // (active=false 로 비동기 외부 usage 폴링 변동을 배제하고 순수 유휴 틱 diff 를 검증한다.)
+    const s1 = await world.snapshot(false);
+    const v1 = s1.agents[0]!;
+    expect(Object.isFrozen(v1)).toBe(true);
+    expect(tracker.diff(s1, false).dirty).toBe(true);
+
+    const s2 = await world.snapshot(false);
+    const v2 = s2.agents[0]!;
+    expect(v2).toBe(v1);
+    const d2 = tracker.diff(s2, true);
+    expect(d2.dirty).toBe(false);
+    expect(d2.patch).toBeUndefined();
+
+    // 2) 완료 확인(seen) → 새 AgentView 발급
+    expect(world.markSeen("p1", false)).toBe(true);
+    const sSeen = await world.snapshot();
+    const vSeen = sSeen.agents[0]!;
+    expect(vSeen).not.toBe(v1);
+    expect(vSeen.status).toBe("idle");
+    expect(vSeen.seen).toBe(true);
+    expect((await world.snapshot()).agents[0]).toBe(vSeen);
+
+    // 3) 이름(name)·워크스페이스 라벨 변경 → 각각 즉시 새 AgentView 발급
+    paneName = "claude-renamed";
+    const vName = (await world.snapshot()).agents[0]!;
+    expect(vName).not.toBe(vSeen);
+    expect(vName.name).toBe("claude-renamed");
+
+    wsLabel = "proj-ws-v2";
+    const vWs = (await world.snapshot()).agents[0]!;
+    expect(vWs).not.toBe(vName);
+    expect(vWs.workspaceLabel).toBe("proj-ws-v2");
+
+    // 4) 작업 중 상태 전환 + 서브에이전트 추가 → 즉시 새 AgentView 발급
+    paneStatus = "working";
+    paneSeq = 11;
+    const vWork = (await world.snapshot()).agents[0]!;
+    expect(vWork).not.toBe(vWs);
+    expect(vWork.status).toBe("working");
+    expect(vWork.subagents).toBe(0);
+
+    await writeFile(join(subDir, "agent-sub1.jsonl"), "{}\n", "utf8");
+    const vSub = (await world.snapshot()).agents[0]!;
+    expect(vSub).not.toBe(vWork);
+    expect(vSub.subagents).toBe(1);
+
+    // 5) 로그 append (새 브랜치 + 도구 에러 포함) → 새 AgentView 발급 + 이전 캐시 vSub.recent 비오염 확인
+    const prevRecentSnapshot = structuredClone(vSub.recent);
+    await appendFile(
+      logPath,
+      [
+        JSON.stringify({
+          parentUuid: "a1",
+          type: "assistant",
+          cwd: repo,
+          gitBranch: "feat/cache",
+          timestamp: "2026-12-27T01:01:00.000Z",
+          message: {
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "두 번째 응답입니다." }],
+            stop_reason: "end_turn",
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const vLog = (await world.snapshot()).agents[0]!;
+    expect(vLog).not.toBe(vSub);
+    expect(vLog.branch).toBe("feat/cache");
+    expect(vLog.lastReply).toBe("두 번째 응답입니다.");
+    expect(vSub.recent).toEqual(prevRecentSnapshot);
+
+    // 6) asking 질문 카드 표시 → status=blocked, statusSource=card, ask 포함 새 AgentView 발급
+    const waitingDir = join(runtimeDir, "desk-look", "waiting");
+    const fifoDir = join(dir, "fifo");
+    await mkdir(waitingDir, { recursive: true });
+    await mkdir(fifoDir, { recursive: true });
+    const fifo = join(fifoDir, "answer");
+    Bun.spawnSync(["mkfifo", fifo]);
+    // /proc/<pid>/environ 검사 통과를 위해 HERDR_PANE_ID=p1 을 가진 부모 셸 아래에 cat <fifo> 자식을 유지한다.
+    const holder = Bun.spawn(["sh", "-c", `cat "${fifo}" >/dev/null 2>&1; true`], {
+      env: { ...process.env, HERDR_PANE_ID: "p1" },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    cleanups.push(async () => {
+      holder.kill();
+      await holder.exited.catch(() => {});
+    });
+    await Bun.sleep(40);
+    await writeFile(
+      join(waitingDir, `${sid}.json`),
+      JSON.stringify({
+        v: 1,
+        kind: "ask",
+        sessionId: sid,
+        since: Date.now(),
+        pane: "p1",
+        socket: socketPath,
+        fifo,
+        pid: holder.pid,
+        questions: [{ kind: "choice", multiSelect: false, question: "계속할까요?", options: [{ label: "예" }, { label: "아니오" }] }],
+      }),
+      "utf8",
+    );
+    const vAsk = (await world.snapshot()).agents[0]!;
+    expect(vAsk).not.toBe(vLog);
+    expect(vAsk.status).toBe("blocked");
+    expect(vAsk.statusSource).toBe("card");
+    expect(vAsk.ask?.questions[0]?.question).toBe("계속할까요?");
+
+    // 7) pane 이 사라지면 paneViewCache 에서 즉시 정리되어 누수되지 않는다.
+    panePresent = false;
+    const sGone = await world.snapshot();
+    expect(sGone.agents).toHaveLength(0);
+    const cacheMap = (world as unknown as { paneViewCache: Map<string, unknown> }).paneViewCache;
+    expect(cacheMap.size).toBe(0);
   });
 });

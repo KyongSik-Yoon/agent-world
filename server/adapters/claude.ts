@@ -382,12 +382,254 @@ function feedUser(s: LogSummary, row: Record<string, unknown>, at: string): void
   }
 }
 
+/**
+ * `claudeReader.feed()` 가 실제로 읽는 도구 입력 키 모음.
+ * `FILE_KEYS` 또는 `command`/`cmd`/`CommandLine` 이 비어 있지 않으면 `summarizeToolInput`·`describeToolInput` 모두
+ * 폴백 순회(`Object.values`/`Object.entries`)를 타지 않으므로, 이 집합 밖의 대용량 필드(`content`, `old_string`, `new_string` 등)를
+ * 안전하게 덜어낼 수 있다.
+ */
+const SLIM_TOOL_INPUT_KEYS = new Set([
+  "description",
+  "command",
+  "cmd",
+  "pattern",
+  "query",
+  "url",
+  "prompt",
+  "skill",
+  "subject",
+  "CommandLine",
+  "Query",
+  "Url",
+  "file_path",
+  "path",
+  "notebook_path",
+  "AbsolutePath",
+  "TargetFile",
+  "DirectoryPath",
+  "SearchPath",
+  "args",
+  "code",
+  "workdir",
+  "Cwd",
+  "cwd",
+  "plan",
+  "questions",
+]);
+const SLIM_FILE_KEYS = ["file_path", "path", "notebook_path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath"] as const;
+const SLIM_CMD_KEYS = ["command", "cmd", "CommandLine"] as const;
+
+function hasDirectToolSummaryKey(input: Record<string, unknown>): boolean {
+  for (const k of SLIM_FILE_KEYS) {
+    if (str(input[k])) return true;
+  }
+  for (const k of SLIM_CMD_KEYS) {
+    const v = input[k];
+    if (typeof v === "string" && v.trim()) return true;
+    if (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string") && v.join(" ").trim()) return true;
+  }
+  return false;
+}
+
+function slimToolInput(input: unknown): unknown {
+  if (!isRecord(input) || !hasDirectToolSummaryKey(input)) return input;
+  let dropped = false;
+  for (const k in input) {
+    if (Object.hasOwn(input, k) && !SLIM_TOOL_INPUT_KEYS.has(k)) {
+      dropped = true;
+      break;
+    }
+  }
+  if (!dropped) return input;
+  const out: Record<string, unknown> = {};
+  for (const k in input) {
+    if (Object.hasOwn(input, k) && SLIM_TOOL_INPUT_KEYS.has(k)) out[k] = input[k];
+  }
+  return out;
+}
+
+function slimTextParts(content: readonly unknown[]): Array<{ type: "text"; text: unknown }> {
+  const out: Array<{ type: "text"; text: unknown }> = [];
+  for (const part of content) {
+    if (isRecord(part) && part.type === "text") out.push({ type: "text", text: part.text });
+  }
+  return out;
+}
+
+/**
+ * 창 확장 버퍼에 적재하기 전 `claudeReader.feed()` 가 전혀 읽지 않는 대용량 필드
+ * (`toolUseResult`, `tool_result.content`, base64 `image`, `thinking.signature`/`thinking`,
+ * `Write`/`Edit` 본문, 미사용 `progress`/`attachment` 행 등)를 제거한 경량 사본을 만든다.
+ */
+function slimClaudeRow(row: unknown): unknown {
+  if (!isRecord(row)) return undefined;
+  switch (row.type) {
+    case "assistant": {
+      if (row.isSidechain === true || !isRecord(row.message)) return undefined;
+      const message = row.message;
+      const rawContent = Array.isArray(message.content) ? message.content : undefined;
+      let content: unknown[] | undefined;
+      if (rawContent) {
+        content = [];
+        for (const part of rawContent) {
+          if (!isRecord(part)) continue;
+          if (part.type === "text") {
+            content.push({ type: "text", text: part.text });
+          } else if (part.type === "thinking") {
+            content.push({ type: "thinking" });
+          } else if (part.type === "tool_use") {
+            content.push({
+              type: "tool_use",
+              ...(part.id !== undefined ? { id: part.id } : {}),
+              ...(part.name !== undefined ? { name: part.name } : {}),
+              ...(part.input !== undefined ? { input: slimToolInput(part.input) } : {}),
+            });
+          }
+        }
+      }
+      const rawUsage = isRecord(message.usage) ? message.usage : undefined;
+      const usage = rawUsage
+        ? {
+            ...(rawUsage.input_tokens !== undefined ? { input_tokens: rawUsage.input_tokens } : {}),
+            ...(rawUsage.cache_read_input_tokens !== undefined ? { cache_read_input_tokens: rawUsage.cache_read_input_tokens } : {}),
+            ...(rawUsage.cache_creation_input_tokens !== undefined ? { cache_creation_input_tokens: rawUsage.cache_creation_input_tokens } : {}),
+          }
+        : undefined;
+      return {
+        type: "assistant",
+        ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+        ...(row.effort !== undefined ? { effort: row.effort } : {}),
+        ...(row.gitBranch !== undefined ? { gitBranch: row.gitBranch } : {}),
+        ...(row.cwd !== undefined ? { cwd: row.cwd } : {}),
+        ...(row.version !== undefined ? { version: row.version } : {}),
+        message: {
+          ...(message.model !== undefined ? { model: message.model } : {}),
+          ...(message.stop_reason !== undefined ? { stop_reason: message.stop_reason } : {}),
+          ...(usage ? { usage } : {}),
+          ...(content ? { content } : {}),
+        },
+      };
+    }
+    case "user": {
+      if (row.isSidechain === true || row.isMeta === true) return undefined;
+      const message = row.message;
+      if (row.isCompactSummary === true) {
+        let compactMsg: Record<string, unknown> | undefined;
+        if (isRecord(message)) {
+          const content = typeof message.content === "string" ? message.content : Array.isArray(message.content) ? slimTextParts(message.content) : undefined;
+          compactMsg = content !== undefined ? { content } : {};
+        }
+        return {
+          type: "user",
+          ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          isCompactSummary: true,
+          ...(compactMsg ? { message: compactMsg } : {}),
+        };
+      }
+      if (!isRecord(message)) return undefined;
+      const rawContent = message.content;
+      let content: unknown;
+      if (typeof rawContent === "string") {
+        content = rawContent;
+      } else if (Array.isArray(rawContent)) {
+        const parts: unknown[] = [];
+        for (const part of rawContent) {
+          if (!isRecord(part)) continue;
+          if (part.type === "text") {
+            parts.push({ type: "text", text: part.text });
+          } else if (part.type === "tool_result") {
+            parts.push({
+              type: "tool_result",
+              ...(part.tool_use_id !== undefined ? { tool_use_id: part.tool_use_id } : {}),
+              ...(part.is_error !== undefined ? { is_error: part.is_error } : {}),
+            });
+          }
+        }
+        content = parts;
+      }
+      const origin = isRecord(row.origin) && row.origin.kind !== undefined ? { kind: row.origin.kind } : undefined;
+      return {
+        type: "user",
+        ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+        ...(row.cwd !== undefined ? { cwd: row.cwd } : {}),
+        ...(origin ? { origin } : {}),
+        message: content !== undefined ? { content } : {},
+      };
+    }
+    case "system": {
+      if (row.isSidechain === true) return undefined;
+      if (row.subtype === "compact_boundary") {
+        const meta = isRecord(row.compactMetadata)
+          ? {
+              ...(row.compactMetadata.postTokens !== undefined ? { postTokens: row.compactMetadata.postTokens } : {}),
+              ...(row.compactMetadata.trigger !== undefined ? { trigger: row.compactMetadata.trigger } : {}),
+            }
+          : undefined;
+        return {
+          type: "system",
+          ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          subtype: "compact_boundary",
+          ...(meta ? { compactMetadata: meta } : {}),
+        };
+      }
+      if (row.subtype === "local_command") {
+        return {
+          type: "system",
+          ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          subtype: "local_command",
+          ...(row.content !== undefined ? { content: row.content } : {}),
+        };
+      }
+      return undefined;
+    }
+    case "ai-title":
+      return { type: "ai-title", ...(row.aiTitle !== undefined ? { aiTitle: row.aiTitle } : {}) };
+    case "permission-mode":
+      return { type: "permission-mode", ...(row.permissionMode !== undefined ? { permissionMode: row.permissionMode } : {}) };
+    case "repl-mode":
+      return { type: "repl-mode", ...(row.replMode !== undefined ? { replMode: row.replMode } : {}) };
+    case "queue-operation":
+      return {
+        type: "queue-operation",
+        ...(row.operation !== undefined ? { operation: row.operation } : {}),
+        ...(row.content !== undefined ? { content: row.content } : {}),
+      };
+    case "attachment": {
+      if (row.isSidechain === true || !isRecord(row.attachment)) return undefined;
+      const a = row.attachment;
+      if (announcesDeskLook(a)) {
+        return {
+          type: "attachment",
+          ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          attachment: { type: a.type, addedNames: a.addedNames },
+        };
+      }
+      if (a.type === "queued_command" && isRecord(a.origin) && a.origin.kind === "human") {
+        const prompt = Array.isArray(a.prompt) ? slimTextParts(a.prompt) : a.prompt;
+        return {
+          type: "attachment",
+          ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          attachment: { type: "queued_command", origin: { kind: "human" }, prompt },
+        };
+      }
+      return undefined;
+    }
+    case "continued-in":
+      return { type: "continued-in", ...(row.continuedInSessionId !== undefined ? { continuedInSessionId: row.continuedInSessionId } : {}) };
+    case "last-prompt":
+      return { type: "last-prompt", ...(row.lastPrompt !== undefined ? { lastPrompt: row.lastPrompt } : {}) };
+    default:
+      return undefined;
+  }
+}
+
 export const claudeReader: LogReader<LogSummary> = {
   init: emptySummary,
   want(line) {
     if (!line.startsWith(BOOKKEEPING)) return true;
     return WANTED_BOOKKEEPING.some((p) => line.startsWith(p));
   },
+  slim: slimClaudeRow,
   feed(s, row, pos) {
     beginRow(s, pos);
     if (!isRecord(row)) return;
@@ -678,6 +920,8 @@ interface SubagentFileState {
 interface SubagentDirCache {
   missingAt?: number;
   dirMtimeMs?: number;
+  checkedAt: number;
+  lastCount: number;
   files: Map<string, SubagentFileState>;
 }
 const subagentCache = new Map<string, SubagentDirCache>();
@@ -707,17 +951,27 @@ export function resetClaudeDiscoverCacheForTest(): void {
 /**
  * `<session>/subagents/agent-<id>.jsonl` 중 최근 활성 서브에이전트 수를 센다.
  * 20초 이상 침묵해 `dead` 가 된 파일도 최근 30분 이내 수정 이력이 있으면 5초 주기로 재-stat 해 재개 시 다시 감지한다.
+ * 유휴(`opts.idle === true`) 세션에서 직전 활성 수가 0이었으면 `SUBAGENT_MISS_MS`(5초) 동안 `stat(dir)` 을 생략한다.
  */
-export async function countSubagents(path: string, now = Date.now()): Promise<number> {
+export async function countSubagents(path: string, now = Date.now(), opts?: { idle?: boolean }): Promise<number> {
   const dir = join(path.replace(/\.jsonl$/, ""), "subagents");
   const cached = subagentCache.get(dir);
   if (cached?.missingAt !== undefined && now - cached.missingAt < SUBAGENT_MISS_MS) return 0;
+  if (
+    opts?.idle === true &&
+    cached &&
+    cached.missingAt === undefined &&
+    cached.lastCount === 0 &&
+    now - cached.checkedAt < SUBAGENT_MISS_MS
+  ) {
+    return 0;
+  }
 
   let dirMtimeMs: number;
   try {
     dirMtimeMs = (await stat(dir)).mtimeMs;
   } catch {
-    setBounded(subagentCache, dir, { missingAt: now, files: new Map() }, SUBAGENT_CACHE_MAX);
+    setBounded(subagentCache, dir, { missingAt: now, checkedAt: now, lastCount: 0, files: new Map() }, SUBAGENT_CACHE_MAX);
     return 0;
   }
 
@@ -727,7 +981,7 @@ export async function countSubagents(path: string, now = Date.now()): Promise<nu
     try {
       names = (await readdir(dir)).filter((n) => n.endsWith(".jsonl"));
     } catch {
-      setBounded(subagentCache, dir, { missingAt: now, files: new Map() }, SUBAGENT_CACHE_MAX);
+      setBounded(subagentCache, dir, { missingAt: now, checkedAt: now, lastCount: 0, files: new Map() }, SUBAGENT_CACHE_MAX);
       return 0;
     }
     const files = new Map<string, SubagentFileState>();
@@ -739,7 +993,7 @@ export async function countSubagents(path: string, now = Date.now()): Promise<nu
         // 사이에 지워진 파일.
       }
     });
-    entry = { dirMtimeMs, files };
+    entry = { dirMtimeMs, checkedAt: now, lastCount: 0, files };
     setBounded(subagentCache, dir, entry, SUBAGENT_CACHE_MAX);
   } else {
     entry = cached;
@@ -766,6 +1020,8 @@ export async function countSubagents(path: string, now = Date.now()): Promise<nu
   for (const info of entry.files.values()) {
     if (!info.dead && now - info.mtimeMs < SUBAGENT_LIVE_MS) count += 1;
   }
+  entry.checkedAt = now;
+  entry.lastCount = count;
   return count;
 }
 
@@ -1090,8 +1346,8 @@ export const claude: Omit<Harness, "resolve"> & { resolve(sessionId: string, cwd
   contextWindow,
   sessionModel,
   typed: typedFor,
-  async subagents(path) {
-    return countSubagents(path);
+  async subagents(path, now, opts) {
+    return countSubagents(path, now, opts);
   },
   discover(sinceMs) {
     return discoverClaude(sinceMs);

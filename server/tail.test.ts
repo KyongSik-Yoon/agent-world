@@ -170,6 +170,109 @@ describe("TailedLog 꼬리 창 확장", () => {
     expect(tail.state.rows[0]!.pos).toBe(tail.start);
     expect(tail.state.rows.at(-1)!.id).toBe(lines.length - 1);
   });
+
+  test("FIRST_WINDOW 이하 소형 파일은 start===0 직접 스트리밍으로 segments·slim 적재를 건너뛰고 동일 상태·이어 읽기를 보장한다", async () => {
+    const dir = await makeTempDir("agent-world-tail-small-");
+    const file = join(dir, "small.jsonl");
+
+    const l0 = JSON.stringify({ id: 0, marker: true, blob: "a".repeat(200) });
+    const l1 = JSON.stringify({ id: 1, blob: "b".repeat(200) });
+    const partial = '{"id":2,';
+    await writeFile(file, `${l0}\n${l1}\n${partial}`, "utf8");
+
+    let slimCalls = 0;
+    const reader: LogReader<SimpleState> = {
+      init: () => ({ rows: [], found: false }),
+      slim: (row) => {
+        slimCalls += 1;
+        return row;
+      },
+      feed: (state, row, pos) => {
+        const r = row as { id: number; marker?: boolean };
+        state.rows.push({ id: r.id, pos, marker: r.marker });
+        if (r.marker) state.found = true;
+      },
+      ready: (state) => state.found,
+    };
+
+    const tail = new TailedLog(file, reader);
+    expect(await tail.refresh()).toBe(true);
+    expect(slimCalls).toBe(0);
+    expect(tail.loads).toBe(1);
+    expect(tail.start).toBe(0);
+    expect(tail.version).toBe(1);
+    const pos1 = Buffer.byteLength(l0, "utf8") + 1;
+    const pos2 = pos1 + Buffer.byteLength(l1, "utf8") + 1;
+    expect(tail.state.rows).toEqual([
+      { id: 0, pos: 0, marker: true },
+      { id: 1, pos: pos1, marker: undefined },
+    ]);
+
+    // 파일 미변경 시 false 와 version 불변을 유지한다.
+    expect(await tail.refresh()).toBe(false);
+    expect(tail.version).toBe(1);
+
+    // 미완성 줄 완성 후 이어 읽기 정상 동작
+    await appendFile(file, '"marker":false}\n', "utf8");
+    expect(await tail.refresh()).toBe(true);
+    expect(tail.loads).toBe(1);
+    expect(tail.version).toBe(2);
+    expect(tail.state.rows.at(-1)).toEqual({ id: 2, pos: pos2, marker: false });
+  });
+
+  test("창 확장이 필요한 대형 파일은 parseBytes 에서 reader.slim() 을 거쳐 대용량 필드를 덜어내면서도 미적용 리더와 100% 동치 결과를 낸다", async () => {
+    const dir = await makeTempDir("agent-world-tail-slim-");
+    const file = join(dir, "big-slim.jsonl");
+
+    const lines: string[] = [];
+    const blob = "B".repeat(4096);
+    // 앞쪽 450줄 + marker + 뒤쪽 130줄 (1차 창 384KB 초과, 2차 창 1536KB 에서 start > 0 으로 종료)
+    for (let i = 0; i < 450; i += 1) lines.push(JSON.stringify({ id: i, drop: i % 3 === 0, blob }));
+    const markerIdx = lines.length;
+    lines.push(JSON.stringify({ id: markerIdx, marker: true, blob }));
+    for (let i = markerIdx + 1; i < markerIdx + 130; i += 1) lines.push(JSON.stringify({ id: i, drop: i % 3 === 0, blob }));
+    await writeFile(file, `${lines.join("\n")}\n`, "utf8");
+
+    const baseReader: LogReader<SimpleState> = {
+      init: () => ({ rows: [], found: false }),
+      feed: (state, row, pos) => {
+        const r = row as { id: number; marker?: boolean; drop?: boolean };
+        if (r.drop) return;
+        state.rows.push({ id: r.id, pos, marker: r.marker });
+        if (r.marker) state.found = true;
+      },
+      ready: (state) => state.found,
+    };
+
+    let slimCalls = 0;
+    let droppedCount = 0;
+    const slimReader: LogReader<SimpleState> = {
+      ...baseReader,
+      slim: (row) => {
+        slimCalls += 1;
+        const r = row as { id: number; marker?: boolean; drop?: boolean; blob?: string };
+        if (r.drop) {
+          droppedCount += 1;
+          return undefined;
+        }
+        // 대용량 blob 제거
+        return { id: r.id, ...(r.marker !== undefined ? { marker: r.marker } : {}) };
+      },
+    };
+
+    const fullTail = new TailedLog(file, baseReader);
+    const slimTail = new TailedLog(file, slimReader);
+    expect(await fullTail.refresh()).toBe(true);
+    expect(await slimTail.refresh()).toBe(true);
+
+    expect(slimCalls).toBeGreaterThan(0);
+    expect(droppedCount).toBeGreaterThan(0);
+    expect(slimTail.start).toBeGreaterThan(0);
+    expect(slimTail.start).toBe(fullTail.start);
+    expect(slimTail.loads).toBe(fullTail.loads);
+    expect(slimTail.size).toBe(fullTail.size);
+    expect(slimTail.state).toEqual(fullTail.state);
+  });
 });
 
 describe("findReview 청크 스캔", () => {
