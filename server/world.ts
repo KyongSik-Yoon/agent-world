@@ -3,17 +3,15 @@
 // 누가 있고 어떤 상태인지는 herdr 가 정본이고, 무엇을 하고 있는지·모델·effort 는 로그에서 읽는다.
 // herdr 에 없는 세션(다른 터미널, 데스크톱 앱)은 로그만으로 찾아 상태를 추정한다.
 import { stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import type { ActivityFilter, ActivityPage } from "../shared/activity.ts";
-import { codeBoxes } from "../shared/code-box.ts";
 import type { DiffView, MrAnswer } from "../shared/diff.ts";
-import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
-import type { Activity, AgentStatus, AgentView, PaneView, ProjectSummary, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
-import { agy, scanOrchestratorPrefix } from "./adapters/agy.ts";
+import type { ReplyFiles } from "../shared/reply-files.ts";
+import type { AgentStatus, AgentView, PaneView, ProjectSummary, ReviewReport, SkillView, TabView, WorkspaceView, WorldSnapshot } from "../shared/types.ts";
+import { scanOrchestratorPrefix } from "./adapters/agy.ts";
 import { claude } from "./adapters/claude.ts";
-import { codex } from "./adapters/codex.ts";
-import { findSakanaSession, sakana } from "./adapters/sakana.ts";
+import { findSakanaSession } from "./adapters/sakana.ts";
 import type { Harness, LogFile } from "./adapters/types.ts";
 import { agyAnswerLandedStep, submitAgyAsk } from "./agyask.ts";
 import type { AskedQuestion } from "./ask.ts";
@@ -23,21 +21,25 @@ import { AgyDialogs } from "./dialog.ts";
 import { herdrPaneArgs, herdrScreen, herdrSnapshot, type HerdrPane, type HerdrSnapshot, type Kind, herdrSessionName, HerdrError } from "./herdr.ts";
 import { asText, L, say, type Lang, type Text } from "./text.ts";
 import { planMtime, planPathIn, readPlan, reviseLanded, type PlanText } from "./plan.ts";
-import { findArtifacts, readArtifact, type ArtifactMark, type ArtifactMarks, type ArtifactText } from "./artifact.ts";
-import { type ReadDiff, type ReadDiffOptions, type Reading, readDiff, readDiffFile, readMr, readReviewMr, repoRefOf } from "./diff.ts";
-import { deskLookIn, docMtime, findSakanaDoc, readDoc, type DocText } from "./doc.ts";
-import { findMrAndSlices, settleSlices } from "./slices.ts";
-import { listReplyFiles, readReplyFile, type ReadReplyFileResult, type ReplyDiff, type ReplyFileContext } from "./reply-files.ts";
-import { findReviewAndDoc, readReview } from "./review.ts";
+import { findArtifacts, type ArtifactText } from "./artifact.ts";
+import { type ReadDiffOptions, repoRefOf } from "./diff.ts";
+import { deskLookIn, docMtime, findSakanaDoc, type DocText } from "./doc.ts";
+import type { ReadReplyFileResult, ReplyFileContext } from "./reply-files.ts";
+import { findReviewAndDoc } from "./review.ts";
 import { type AgyPick, applyAgyModel, isAgyDefault } from "./agymodel.ts";
 import { AgyModelStore, ClosedStore, NameStore, SeenStore, ShellAgentStore, TwinStore, type CardKind, type SeenMark, type ShellAgentMark } from "./seen.ts";
 import { agyLabelOf, agyPickFromLog, defaultModel, splitAgyModel } from "./models.ts";
 import { agySkills, claudeSkills, sakanaSkills } from "./skills.ts";
-import { activityText, currentPending, findActivityText, markCut, oneLine, readActivitiesBefore, readFullReply, refOf, refPos, type LogSummary } from "./summary.ts";
+import { currentPending, markCut, oneLine, type LogSummary } from "./summary.ts";
 import { TailedLog } from "./tail.ts";
 import { UsageWatch } from "./usage.ts";
+import { WorldReader } from "./world-read.ts";
+import { LOCAL_COMMAND, sakanaTrustState, shouldUseTypedCommand } from "./world-terminal.ts";
+import { cardStamp, HARNESSES, harnessFor, resolveDocPath, sakanaProjectOf, type Tracked } from "./world-tracked.ts";
+import { canReusePaneView, currentActivity, doneStamp, freezeAgentView, innerSize, isGenericTitle, type PaneViewCache, STATUSES } from "./world-view.ts";
 
-const HARNESSES: Harness[] = [claude, agy, codex, sakana];
+export { sakanaTrustState, shouldUseTypedCommand } from "./world-terminal.ts";
+export { doneStamp, sameAgentView, sameValue } from "./world-view.ts";
 
 const RESOLVE_RETRY_MS = 5_000;
 /** 첫 지시 직후(eager)에도 매초 전체 프로젝트 디렉터리를 다시 훑지 않도록 최소 쿨다운을 둔다. */
@@ -73,42 +75,6 @@ const PANE_SINCE_SLACK_MS = 5_000;
  * 모든 코어를 바쁘게 한 시험에서 턴이 시작하기까지 23초 걸렸다.
  */
 const FIRST_PROMPT_HOLD_MS = 45_000;
-const SAME_COMMAND_JITTER_MS = 5_000;
-
-function commandTimeMs(at: string | undefined): number {
-  if (!at) return NaN;
-  const n = Number(at);
-  return Number.isFinite(n) ? n : Date.parse(at);
-}
-
-/**
- * 입력 기록(`history.jsonl`)의 명령이 세션 로그의 `lastCommand` 보다 새것인지 판별한다.
- * 같은 실행이 로그에도 결과(`lastCommandOutput`)와 함께 적힌 경우 입력 기록이 결과를 지우지 않게 지킨다.
- */
-export function shouldUseTypedCommand(
-  logCommand: string | undefined,
-  logCommandAt: string | undefined,
-  typed: { text: string; at: string },
-): boolean {
-  if (!logCommand) return true;
-  const logMs = commandTimeMs(logCommandAt);
-  const typedMs = commandTimeMs(typed.at);
-  if (!Number.isFinite(logMs)) return true;
-  if (!Number.isFinite(typedMs) || typedMs <= logMs) return false;
-  const a = logCommand.replace(/\s+/g, " ").trim();
-  const b = typed.text.replace(/\s+/g, " ").trim();
-  const same = a === b || a.startsWith(b) || b.startsWith(a);
-  return !(same && typedMs - logMs < SAME_COMMAND_JITTER_MS);
-}
-
-/**
- * 모델 응답 턴을 열지 않는 입력(셸 명령 `!…`, 대화 비우기·조회용 내장 명령).
- * 이런 입력에 firstPrompt 붙들기를 걸면 응답이 오지 않아 FIRST_PROMPT_HOLD_MS(45초) 동안 '일하는 중'으로 남는다.
- * 특히 `/clear` 는 기존 세션에서도 응답 없는 새 빈 세션을 열어 그 함정에 바로 걸린다.
- */
-const LOCAL_COMMAND =
-  /^(\s*!|\s*\/(clear|reset|new|context|cost|status|model|effort|help|memory|config|mcp|doctor|permissions|login|logout|rename|copy|export|exit|quit|theme|vim|ide|hooks|agents|skills|plugin|plugins|stats|usage|fast|plan|voice|rc|remote-control|resume|fork|edit|rewind|tasks|todos|add-dir|color|keybindings|statusline|output-style)(\s|$))/i;
-
 /** 에이전트 시작 직후 herdr 감지 전환 중 스냅샷에서 잠깐 빠져도 고른 모델·수준을 지우지 않는 여유. */
 const STARTED_GRACE_MS = 15_000;
 /** 되살아난 agy 에 쓰던 모델을 다시 걸지 못했을 때(확인 창이 떠 있거나 쓰던 글이 있다) 다시 해 보는 간격과 횟수. */
@@ -118,36 +84,6 @@ const AGY_RESTORE_TRIES = 3;
 const SHELL_BOOT_TIMEOUT_MS = 65_000;
 /** 셸 폴백 pane 의 신뢰 프롬프트 감지를 위한 화면 폴링 간격(screenReader 미연결 시). */
 const SHELL_SCREEN_POLL_MS = 1_000;
-const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const SAKANA_TRUST_PROMPT = /Trust the contents of .+\?\s*\[y\/N\]/i;
-const SAKANA_TRUST_REJECTED = /repository prompts in .+ were not trusted/i;
-
-/**
- * Sakana Code 최초 실행 시 신뢰하지 않은 저장소에서 띄우는 `[y/N]` 프롬프트와 거절 종료를 터미널 화면에서 판별한다.
- */
-export function sakanaTrustState(screen: string): { state: "prompt"; detail: string } | { state: "rejected" } | undefined {
-  const lines = screen
-    .replace(ANSI_CSI, "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return undefined;
-  const tail = lines.slice(-15);
-  let idx = -1;
-  for (let i = tail.length - 1; i >= 0; i--) {
-    if (SAKANA_TRUST_PROMPT.test(tail[i]!)) {
-      idx = i;
-      break;
-    }
-  }
-  if (idx < 0) return undefined;
-  const after = tail.slice(idx + 1);
-  if (after.some((line) => SAKANA_TRUST_REJECTED.test(line))) return { state: "rejected" };
-  // 프롬프트 뒤에 다른 출력이 많이 쌓였다면 프롬프트는 이미 지나간 것이다.
-  if (after.length > 2) return undefined;
-  return { state: "prompt", detail: tail[idx]! };
-}
-
 /**
  * 월드에서 멈춘 pane 이 이 안에 완료로 내려오면 확인한 것으로 적는다(stopRequested 참고). Esc 뒤 완료는 1초 안에 오고,
  * 백그라운드 에이전트를 끄면 Claude 가 그 소식에 답하는 턴을 한 번 더 돈다 — 그것까지 덮는다.
@@ -168,308 +104,17 @@ const WATCH_GAP_MS = 5_000;
 /** `world.has()` 가 최근 스냅샷의 존재 여부를 herdr 재조회 없이 신뢰하는 짧은 시간 창. */
 const RECENT_SNAP_TTL_MS = 1_500;
 
-/** 응답 본문의 비-diff 번호 코드 상자에서 추가 줄 판별이 필요한 파일명(basename) 집합을 뽑는다. */
-function codeBoxFileNames(reply: string): Set<string> {
-  const names = new Set<string>();
-  for (const { box } of codeBoxes(reply)) {
-    if (box.patch || box.nums === 0 || box.rows.some((r) => r.k === "add" || r.k === "del")) continue;
-    if (box.file) names.add(box.file.name);
-    for (const row of box.rows) if (row.k === "file" && row.file) names.add(row.file.name);
-  }
-  return names;
-}
-
-const STATUSES = new Set<AgentStatus>(["working", "blocked", "done", "idle", "unknown"]);
-
-function harnessFor(agent: string): Harness | undefined {
-  const key = agent.toLowerCase().trim();
-  return HARNESSES.find((h) => h.matches(key));
-}
-
-/** 터미널 제목이 에이전트가 붙인 이름이 아니라 셸 프롬프트나 하네스 기본값인지. */
-function isGenericTitle(title: string): boolean {
-  return title === "" || /^[\w.-]+@[\w.-]+:/.test(title) || /^(claude code|codex|agy|antigravity|opencode|sakana|sakana code|sakanacode)$/i.test(title);
-}
-
-/**
- * 지금 하고 있는 일 — 마지막 활동. 마지막이 사용자 지시면 이번 턴에는 아직 한 일이 없으므로 비워 둔다.
- * 로그가 턴이 끝났다고 하는데도 비워 둔다: herdr 는 지시를 받자마자 working 이 되지만 그 지시가 로그에
- * 적혀 읽히기까지는 틈이 있고, 그 사이 마지막 활동은 지난 턴의 응답이다. 지난 턴의 활동을 끌어오면
- * 새 지시를 받고도 지난 응답을 말풍선에 단 채 일하러 간다.
- */
-function currentActivity(s: LogSummary): Activity | undefined {
-  const last = s.recent[s.recent.length - 1];
-  return !s.turnOpen || last?.kind === "user" ? undefined : last;
-}
-
-interface Tracked {
-  harness: Harness;
-  path: string;
-  tail: TailedLog<LogSummary>;
-  /** 꼬리 창 앞의 리뷰 보고를 찾아본 로드(TailedLog.loads). 로그를 새로 읽을 때마다 한 번만 찾는다. */
-  reviewScan?: number;
-  /** 꼬리 창 앞의 문서(server/doc.ts)와 desk-look 을 알리는 행을 찾아본 로드. */
-  docScan?: number;
-  lookScan?: number;
-  /** 꼬리 창 앞에서 이 세션이 받아 읽은 MR(server/mr-mark.ts)을 찾아본 로드. */
-  mrScan?: number;
-  /** 꼬리 창 앞의 AGY Orchestrator 호출 수를 찾아본 로드와 그 결과. */
-  orchScan?: number;
-  orchPrefix?: { planner: number; executor: number; phase: "planner" | "executor" };
-  /** 문서 파일을 들여다본 때의 로그 시각과 그 경로, 고쳐진 시각. 로그가 움직일 때만 다시 본다. */
-  doc?: { scan: number; path: string; at: number | undefined };
-  /** 내놓은 글(server/artifact.ts)을 찾아본 때의 로그 시각과 찾은 것, 그 가운데 보여 주는 글. 로그가 움직일 때만 대화 폴더를 다시 본다. */
-  artifact?: { scan: number; dir: string; found: ArtifactMarks; mark?: ArtifactMark };
-}
-
-/**
- * pane 화면의 칸·줄 수. layouts 의 rect 는 herdr 가 그리는 테두리(pane_borders 설정)까지 친 크기라, 화면 줄 수(viewport_rows)와의
- * 차이로 테두리 폭을 알아 칸 수에서도 뺀다 — 그대로 쓰면 전체 화면이 없는 두 칸·두 줄까지 넣으려고 글자를 맞춘다.
- */
-function innerSize(rect: { width: number; height: number } | undefined, viewportRows: number | undefined): { cols?: number; rows?: number } {
-  if (!rect) return viewportRows ? { rows: viewportRows } : {};
-  const frame = viewportRows !== undefined ? rect.height - viewportRows : 0;
-  if (frame < 0 || frame > 2) return { cols: rect.width, rows: rect.height };
-  return { cols: rect.width - frame, rows: rect.height - frame };
-}
-
-
-function sakanaProjectOf(logPath: string): string | undefined {
-  const sessionsDir = dirname(logPath);
-  const sakanaDir = dirname(sessionsDir);
-  return basename(sessionsDir) === "sessions" && basename(sakanaDir) === ".sakana" ? dirname(sakanaDir) : undefined;
-}
-
-function resolveDocPath(entry: Tracked, cwd?: string): string | undefined {
-  const raw = entry.tail.state.doc?.path;
-  if (!raw) return undefined;
-  if (isAbsolute(raw)) return resolve(raw);
-  const base = entry.tail.state.cwd || sakanaProjectOf(entry.path) || cwd;
-  return base ? resolve(base, raw) : undefined;
-}
-
-/** 카드가 가리키는 보고·문서·아티팩트의 표식 — 다시 띄운 서버도 같은 값을 읽는다. */
-function cardStamp(entry: Tracked, kind: CardKind): string | undefined {
-  const s = entry.tail.state;
-  if (kind === "review") return s.review?.at;
-  if (kind === "doc") {
-    const path = resolveDocPath(entry);
-    return s.doc && path ? `${path}@${s.doc.at}` : undefined;
-  }
-  const mark = entry.artifact?.mark;
-  return mark ? `${mark.path}@${mark.at}:${mark.asked}` : undefined;
-}
-
-/**
- * 지금 완료 상태를 가리키는 로그 지문(세션 + 마지막 응답·활동).
- * PC 재시작·herdr 복원으로 state_change_seq 가 초기화·변경되더라도 같은 세션의 로그에 새 응답·활동이 없으면
- * 같은 지문이 나오므로, 이미 확인 처리한 완료가 미확인 배지로 다시 뜨지 않게 한다.
- */
-export function doneStamp(sessionId: string | undefined, recent: readonly Activity[], logUpdatedAt: number | undefined): string | undefined {
-  if (!sessionId) return undefined;
-  // thinking·compact 를 제외한 마지막 의미 있는 활동(보통 text)으로 지문을 만든다.
-  // - 복원 시 부기 행으로 파일 mtimeMs 만 바뀌어도 마지막 활동은 그대로여서 오탐하지 않는다.
-  // - 새 지시(user)나 도구 실행(tool) 뒤 텍스트 없이 끝난 새 완료는 마지막 활동이 바뀌어 정상 감지한다.
-  let last: Activity | undefined;
-  for (let i = recent.length - 1; i >= 0; i -= 1) {
-    const a = recent[i]!;
-    if (a.kind !== "thinking" && a.kind !== "compact") {
-      last = a;
-      break;
-    }
-  }
-  if (last) {
-    const ref = refOf(last);
-    if (last.at || ref) return `${sessionId}:${last.kind}:${last.at}:${ref ?? ""}`;
-    return `${sessionId}:${last.kind}:${last.text}:${logUpdatedAt !== undefined ? Math.floor(logUpdatedAt) : ""}`;
-  }
-  if (logUpdatedAt !== undefined) return `${sessionId}:log:${Math.floor(logUpdatedAt)}`;
-  return undefined;
-}
-
-/** 두 값이 JSON 직렬화 관점에서 같은지 무할당으로 비교한다(참조 동일이면 즉시 통과). */
-export function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b || (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b))) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!sameValue(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  for (const k in ra) {
-    if (!Object.hasOwn(ra, k)) continue;
-    const vb = Object.hasOwn(rb, k) ? rb[k] : undefined;
-    if (!sameValue(ra[k], vb)) return false;
-  }
-  for (const k in rb) {
-    if (!Object.hasOwn(rb, k)) continue;
-    if (!Object.hasOwn(ra, k) && rb[k] !== undefined) return false;
-  }
-  return true;
-}
-
-/**
- * 두 AgentView 가 `logUpdatedAt` 을 제외한 모든 필드에서 동일한지 무할당으로 판별한다.
- * `for...in` + `Object.hasOwn` 으로 전체 own 필드를 순회하므로 배열 할당 없이도 향후 AgentView 새 필드가 누락되지 않는다.
- */
-export function sameAgentView(a: AgentView, b: AgentView): boolean {
-  if (a === b) return true;
-  const ra = a as unknown as Record<string, unknown>;
-  const rb = b as unknown as Record<string, unknown>;
-  for (const k in ra) {
-    if (k === "logUpdatedAt" || !Object.hasOwn(ra, k)) continue;
-    const va = ra[k];
-    const vb = Object.hasOwn(rb, k) ? rb[k] : undefined;
-    if (va !== vb && !sameValue(va, vb)) return false;
-  }
-  for (const k in rb) {
-    if (k === "logUpdatedAt" || !Object.hasOwn(rb, k)) continue;
-    if (!Object.hasOwn(ra, k) && rb[k] !== undefined) return false;
-  }
-  return true;
-}
-
-/** 유휴 틱에서 paneView() 가 재사용할 불변 AgentView 캐시 엔트리. */
-interface PaneViewCache {
-  tail?: TailedLog<LogSummary>;
-  logPath?: string;
-  logMtime?: number;
-  logSize?: number;
-  logLoads?: number;
-  logStart?: number;
-  logVersion?: number;
-  cleared: boolean;
-  view: AgentView;
-}
-
-/** AgentView 내부의 가변 배열·객체를 TailedLog 상태와 완전히 분리해 복제·동결한다. */
-function freezeAgentView(view: AgentView): AgentView {
-  view.recent = Object.freeze(view.recent.map((a) => Object.freeze({ ...a }))) as unknown as Activity[];
-  if (view.activity) view.activity = Object.freeze({ ...view.activity });
-  if (view.queued) view.queued = Object.freeze([...view.queued]) as unknown as string[];
-  if (view.orchestratorCalls) view.orchestratorCalls = Object.freeze({ ...view.orchestratorCalls });
-  if (view.repo) view.repo = Object.freeze({ ...view.repo });
-  if (view.pending) {
-    const p = view.pending;
-    view.pending = Object.freeze({
-      ...p,
-      ...(p.questions
-        ? {
-            questions: Object.freeze(
-              p.questions.map((q) =>
-                Object.freeze({
-                  ...q,
-                  options: Object.freeze(q.options.map((o) => Object.freeze({ ...o }))),
-                }),
-              ),
-            ),
-          }
-        : {}),
-    }) as AgentView["pending"];
-  }
-  if (view.ask) {
-    view.ask = Object.freeze({
-      card: view.ask.card,
-      questions: Object.freeze(
-        view.ask.questions.map((q) =>
-          Object.freeze({
-            ...q,
-            options: Object.freeze(q.options.map((o) => Object.freeze({ ...o }))),
-          }),
-        ),
-      ),
-    }) as AgentView["ask"];
-  }
-  return Object.freeze(view);
-}
-
-/**
- * 로그 상태 지문이 직전 틱과 완전히 같을 때, 로그 유래 무거운 필드(`recent`, `activity`, `lastReply` 등)를
- * 재순회하지 않고 외부·파생 필드만 비교해 캐시된 불변 `AgentView` 재사용 가능 여부를 판정한다.
- */
-function canReusePaneView(prev: PaneViewCache, next: AgentView, logEntry: Tracked | undefined, cleared: boolean): boolean {
-  const tail = logEntry?.tail;
-  if (
-    prev.tail !== tail ||
-    prev.logPath !== logEntry?.path ||
-    prev.logMtime !== tail?.mtimeMs ||
-    prev.logSize !== tail?.size ||
-    prev.logLoads !== tail?.loads ||
-    prev.logStart !== tail?.start ||
-    prev.logVersion !== tail?.version ||
-    prev.cleared !== cleared
-  ) {
-    return false;
-  }
-  const pv = prev.view;
-  return (
-    pv.vendor === next.vendor &&
-    pv.workspaceId === next.workspaceId &&
-    pv.workspaceLabel === next.workspaceLabel &&
-    pv.workspaceNumber === next.workspaceNumber &&
-    pv.tabId === next.tabId &&
-    pv.tabLabel === next.tabLabel &&
-    pv.paneLabel === next.paneLabel &&
-    pv.name === next.name &&
-    pv.title === next.title &&
-    pv.status === next.status &&
-    pv.statusSource === next.statusSource &&
-    pv.seen === next.seen &&
-    pv.compacted === next.compacted &&
-    pv.compaction === next.compaction &&
-    pv.summarized === next.summarized &&
-    pv.plan === next.plan &&
-    pv.artifact === next.artifact &&
-    pv.artifactReport === next.artifactReport &&
-    pv.artifactAnswered === next.artifactAnswered &&
-    pv.review === next.review &&
-    pv.reviewSent === next.reviewSent &&
-    pv.doc === next.doc &&
-    pv.docName === next.docName &&
-    pv.focused === next.focused &&
-    pv.cwd === next.cwd &&
-    pv.sessionId === next.sessionId &&
-    pv.readable === next.readable &&
-    pv.hasLog === next.hasLog &&
-    pv.model === next.model &&
-    pv.effort === next.effort &&
-    pv.permissionMode === next.permissionMode &&
-    pv.codeMode === next.codeMode &&
-    pv.twin === next.twin &&
-    pv.orchestrator === next.orchestrator &&
-    pv.harnessVersion === next.harnessVersion &&
-    pv.branch === next.branch &&
-    pv.contextTokens === next.contextTokens &&
-    pv.contextWindow === next.contextWindow &&
-    pv.lastCommand === next.lastCommand &&
-    pv.lastCommandAt === next.lastCommandAt &&
-    pv.lastCommandOutput === next.lastCommandOutput &&
-    pv.statusSince === next.statusSince &&
-    pv.subagents === next.subagents &&
-    sameValue(pv.repo, next.repo) &&
-    sameValue(pv.orchestratorCalls, next.orchestratorCalls) &&
-    sameValue(pv.queued, next.queued) &&
-    sameValue(pv.pending, next.pending) &&
-    sameValue(pv.ask, next.ask)
-  );
-}
-
-/** 읽어 준 변경에서 들고 있는 것. */
-type KnownDiff = ReplyDiff & { branch?: string };
-/** 에이전트 하나에 들고 있는 MR 의 수. */
-const KNOWN_MRS = 4;
-
 export class World {
   private readonly tracked = new Map<string, Tracked>();
   /** 에이전트 id → 그 에이전트의 로그(tracked 의 키). 활동의 원문을 찾을 때 쓴다. */
   private readonly logOf = new Map<string, string>();
   /** 에이전트 id → 마지막 응답 파일 미리보기용 작업 폴더·저장소 루트·마지막 응답 캐시. */
   private readonly replyFileContexts = new Map<string, ReplyFileContext>();
+  /** 상세를 열 때 문서·변경·응답 파일·활동 원문을 읽어 주는 쪽. 로그와 작업 폴더는 여기 것을 그대로 본다. */
+  private readonly reader = new WorldReader((agentId) => {
+    const key = this.logOf.get(agentId);
+    return key ? this.tracked.get(key) : undefined;
+  }, this.replyFileContexts);
   private readonly unresolved = new Map<string, number>();
   private readonly since = new Map<string, { status: AgentStatus; at: number }>();
   private external: Array<LogFile & { harness: Harness }> = [];
@@ -1459,7 +1104,7 @@ export class World {
     for (const a of agents) if (a.name) reserved.add(a.name);
 
     for (const id of this.replyFileContexts.keys()) if (!alive.has(id)) this.replyFileContexts.delete(id);
-    for (const id of this.diffs.keys()) if (!alive.has(id)) this.diffs.delete(id);
+    this.reader.prune(alive);
     for (const a of agents) {
       const ws = workspaces.get(a.workspaceId);
       const repoRoot = ws?.worktree?.repoRoot ?? ws?.worktree?.path;
@@ -1806,193 +1451,49 @@ export class World {
     return (await this.asking.check()).get(paneId)?.since === card;
   }
 
-  /** 이 세션에서 승인을 바란 가장 최근의 글(AGY 의 아티팩트). 로그를 놓았거나 그런 글이 없으면 undefined. */
-  async artifactText(agentId: string): Promise<ArtifactText | undefined> {
-    const key = this.logOf.get(agentId);
-    const found = key ? this.tracked.get(key)?.artifact : undefined;
-    return found?.mark ? readArtifact(found.dir, found.mark.path) : undefined;
+  // 상세를 열 때 읽는 것들. 하는 일과 까닭은 world-read.ts 의 WorldReader 에 적어 둔다.
+  artifactText(agentId: string): Promise<ArtifactText | undefined> {
+    return this.reader.artifactText(agentId);
   }
 
-  /** desk-look 이 옆 패널에 띄운 마지막 문서. 스냅샷에 실린 것(view.doc)만 읽는다 — 경로는 화면에서 받지 않는다. */
-  async docText(agentId: string): Promise<DocText | undefined> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    const s = entry?.tail.state;
-    const docPath = entry && s?.doc && (s.doc.shown || s.deskLook) ? (entry.doc?.path ?? resolveDocPath(entry)) : undefined;
-    return docPath ? readDoc(docPath) : undefined;
+  docText(agentId: string): Promise<DocText | undefined> {
+    return this.reader.docText(agentId);
   }
 
-  /** 마지막 턴의 리뷰 보고. 그 뒤로 새 지시가 갔거나 로그를 놓았으면 undefined. */
-  async reviewText(agentId: string): Promise<ReviewReport | undefined> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    const mark = entry?.tail.state.review;
-    return entry && mark ? readReview(entry.path, mark) : undefined;
+  reviewText(agentId: string): Promise<ReviewReport | undefined> {
+    return this.reader.reviewText(agentId);
   }
 
-  /**
-   * 에이전트마다 마지막으로 읽어 준 변경의 저장소와 파일들 — 파일 원문은 여기 든 것만 내준다. 폴더의 변경과 MR 의 변경(번호마다)을
-   * 따로 둔다. 두 기기가 서로 다른 것을 보고 있을 수 있다.
-   */
-  private readonly diffs = new Map<string, { own?: KnownDiff; mrs: Map<number, KnownDiff> }>();
-
-  /** 이 세션이 읽고 있는 MR 과 그것을 나눈 덩어리. 다시 띄운 서버의 꼬리 창에 없으면 로그를 단일 패스로 한 번 거슬러 찾는다 — 창을 열 때만 한다. */
-  private async readingOf(agentId: string): Promise<Reading | undefined> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    if (!entry) return undefined;
-    const { tail } = entry;
-    const { state, start } = tail;
-    if (start > 0 && entry.mrScan !== tail.loads) {
-      entry.mrScan = tail.loads;
-      const { reader } = entry.harness;
-      const needMr = !state.mr;
-      const needSlices = !state.slices;
-      const needSettle = Boolean(state.slices && state.slices.mr === undefined);
-      if (needMr || needSlices || needSettle) {
-        const found = await findMrAndSlices(entry.path, start, reader, {
-          wantMr: needMr,
-          wantSlices: needSlices,
-          after: state.mrSeen,
-          wantSettle: needSettle,
-          settleAfter: needSettle ? state.slices!.seen : undefined,
-        }).catch(() => undefined);
-        if (found) {
-          if (found.mark) state[found.mark.glance ? "mrSeen" : "mr"] ??= found.mark;
-          if (found.slices) state.slices ??= found.slices;
-          if (needSettle && state.slices && state.slices.mr === undefined) {
-            const mr = found.settledMr;
-            state.slices.mr = (mr && !mr.glance ? mr : (state.slices.seen ?? mr))?.id ?? null;
-          }
-        }
-      }
-    }
-    if (state.slices) await settleSlices(state.slices, entry.path, start, entry.harness.reader).catch(() => {});
-    const { mr, mrSeen, editedAt, slices } = state;
-    const mark = mr ?? mrSeen;
-    if (!mark) return slices && { slices };
-    // 덩어리로 나눴으면 제목만 본 것이 아니라 읽고 있는 것이다.
-    const { glance, ...sure } = mark;
-    return { mark: glance && slices?.mr !== mark.id ? mark : sure, editedAt, slices };
+  diffView(agentId: string, pick?: number, fresh = false, explicit?: ReadDiffOptions["explicit"]): Promise<DiffView | undefined> {
+    return this.reader.diffView(agentId, pick, fresh, explicit);
   }
 
-  /** pick: 화면이 고른 변경(diff.ts readDiff). */
-  private async diffOf(agentId: string, pick?: number, fresh = false, opts?: ReadDiffOptions): Promise<ReadDiff | undefined> {
-    const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    const reading = cwd ? await this.readingOf(agentId) : undefined;
-    const read = cwd ? await readDiff(cwd, reading, pick, fresh, opts) : undefined;
-    if (!read) return undefined;
-    const { root, rev, view } = read;
-    const review = view.review?.shown ? view.review : undefined;
-    // 줄까지 들고 있지는 않는다 — 어느 파일이 들었는지만 있으면 된다.
-    // 경량 모드(`/api/reply-files`)는 해시·미언급 파일·원격 MR API 조회를 생략한 불완전 뷰일 수 있으므로
-    // `/api/diff/file`·`/api/reply-file` 이 신뢰하는 `this.diffs` 슬롯에 저장하지 않는다.
-    if (!opts?.light) {
-      const kept: KnownDiff = { root, rev, branch: view.branch, files: view.files.map((f) => ({ ...f, hunks: [] })), ...(review ? { review } : {}) };
-      const slot = this.diffs.get(agentId) ?? { mrs: new Map<number, KnownDiff>() };
-      if (review) {
-        slot.mrs.delete(review.id);
-        slot.mrs.set(review.id, kept);
-        if (slot.mrs.size > KNOWN_MRS) slot.mrs.delete(slot.mrs.keys().next().value!);
-      } else slot.own = kept;
-      this.diffs.set(agentId, slot);
-    }
-    return read;
+  diffFile(agentId: string, path: string, pick?: number, explicit = false): Promise<string | undefined> {
+    return this.reader.diffFile(agentId, path, pick, explicit);
   }
 
-  /** 방금 읽어 준 변경. 서버를 다시 띄운 뒤라 없으면 다시 읽는다. */
-  private async knownDiff(agentId: string, pick: number | undefined, explicit: boolean): Promise<KnownDiff | undefined> {
-    const known = (): KnownDiff | undefined => {
-      const slot = this.diffs.get(agentId);
-      return pick !== undefined && pick > 0 ? slot?.mrs.get(pick) : slot?.own;
-    };
-    const had = known();
-    if (had) return had;
-    const read = await this.diffOf(agentId, pick ?? 0, false, explicit ? { explicit: { fetch: false } } : undefined);
-    // 그 사이 세션이 다른 MR 로 넘어갔으면 앞 MR 의 것이 아니라 지금 것이 읽힌다. 고른 번호는 다른 것으로 바뀌지 않는다.
-    const id = read?.view.review?.shown ? read.view.review.id : undefined;
-    return known() ?? (explicit || id === undefined ? undefined : this.diffs.get(agentId)?.mrs.get(id));
+  diffMr(agentId: string, fresh: boolean, pick?: number, explicit = false): Promise<MrAnswer> {
+    return this.reader.diffMr(agentId, fresh, pick, explicit);
   }
 
-  /**
-   * 에이전트가 일하는 폴더의 브랜치가 바꾼 것, 또는 그 세션이 읽고 있는 MR 의 변경. explicit 이면 사람이 고른 그 번호의 MR 이다.
-   * git 저장소가 아니면 undefined.
-   */
-  async diffView(agentId: string, pick?: number, fresh = false, explicit?: ReadDiffOptions["explicit"]): Promise<DiffView | undefined> {
-    return (await this.diffOf(agentId, pick, fresh, explicit && { explicit }))?.view;
+  replyText(agentId: string): Promise<{ text: string; truncated: boolean } | undefined> {
+    return this.reader.replyText(agentId);
   }
 
-  /** 그 변경에 든 파일의 글. 경로는 화면이 보내므로 방금 읽어 준 변경에 있는 것만 받는다. */
-  async diffFile(agentId: string, path: string, pick?: number, explicit = false): Promise<string | undefined> {
-    const known = await this.knownDiff(agentId, pick, explicit);
-    return known?.files.some((f) => f.path === path) ? readDiffFile(known.root, path, known.rev) : undefined;
+  replyFiles(agentId: string): Promise<ReplyFiles> {
+    return this.reader.replyFiles(agentId);
   }
 
-  /** 방금 읽어 준 변경의 MR·PR — 그 브랜치로 열린 것이거나, 세션이 읽고 있는 것 — 의 제목과 설명. */
-  async diffMr(agentId: string, fresh: boolean, pick?: number, explicit = false): Promise<MrAnswer> {
-    const cwd = this.replyFileContexts.get(agentId)?.cwd;
-    if (!cwd) return { why: "none" };
-    if (explicit && pick !== undefined) return readReviewMr(cwd, pick, fresh);
-    if (fresh) await this.diffOf(agentId, pick ?? 0, true);
-    const known = await this.knownDiff(agentId, pick, false);
-    return known?.review ? readReviewMr(cwd, known.review.id, fresh) : readMr(cwd, fresh, known?.branch);
+  replyFile(agentId: string, path: string, pick?: number): Promise<ReadReplyFileResult | null> {
+    return this.reader.replyFile(agentId, path, pick);
   }
 
-  /** 마지막 응답 전문. 스냅샷 상한(8,000자)에서 잘렸을 때만 로그 행을 다시 읽어 복원한다. */
-  async replyText(agentId: string): Promise<{ text: string; truncated: boolean } | undefined> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    const s = entry?.tail.state;
-    if (!entry || !s?.lastReply) {
-      const fallback = this.replyFileContexts.get(agentId)?.lastReply;
-      return fallback ? { text: fallback, truncated: false } : undefined;
-    }
-    if (!s.lastReplyTruncated || !s.lastReplyPositions?.length) {
-      return { text: s.lastReply, truncated: false };
-    }
-    const full = await readFullReply(entry.path, entry.harness.reader, s.lastReplyPositions);
-    const prefix = s.lastReply.endsWith("…") ? s.lastReply.slice(0, -1) : s.lastReply;
-    if (full && full.text.startsWith(prefix)) return full;
-    return { text: s.lastReply, truncated: true };
+  activityText(agentId: string, at: string, text: string, n = 0, ref?: string): Promise<string | undefined> {
+    return this.reader.activityText(agentId, at, text, n, ref);
   }
 
-  private async replyFileContext(agentId: string): Promise<ReplyFileContext | undefined> {
-    const cached = this.replyFileContexts.get(agentId);
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    const s = entry?.tail.state;
-    const lastReply = s?.lastReplyTruncated ? (await this.replyText(agentId))?.text : (s?.lastReply ?? cached?.lastReply);
-    const cwd = cached?.cwd ?? s?.cwd;
-    if (!cwd || !lastReply) return undefined;
-    return { cwd, repoRoot: cached?.repoRoot, lastReply };
-  }
-
-  /** 마지막 응답에 언급된 파일 가운데 읽을 수 있거나 이 에이전트의 변경에 든 것과, 옮겨 적은 코드에서 그 변경이 더한 줄. */
-  async replyFiles(agentId: string): Promise<ReplyFiles> {
-    const ctx = await this.replyFileContext(agentId);
-    if (!ctx?.lastReply) return { files: [] };
-    const refs = extractReplyFiles(ctx.lastReply);
-    if (refs.length === 0) return { files: [] };
-    const hunkNames = codeBoxFileNames(ctx.lastReply);
-    const mentionedNames = new Set(refs.map((r) => r.name));
-    // 변경을 읽지 못해도(깨진 저장소) 파일은 찾는다. 해시·미언급 untracked 본문·원격 MR API 를 생략하는 경량 경로를 쓴다.
-    const read = await this.diffOf(agentId, undefined, false, {
-      light: { needHunks: hunkNames.size > 0, untrackedNames: hunkNames, mentionedNames },
-    }).catch(() => undefined);
-    const review = read?.view.review?.shown ? read.view.review : undefined;
-    return listReplyFiles({ ...ctx, ...(read ? { diff: { root: read.root, rev: read.rev, files: read.view.files, ...(review ? { review } : {}) } } : {}) });
-  }
-
-  /** 마지막 응답에 언급된 특정 파일 하나의 미리보기. pick 은 목록을 받을 때 견준 변경이다. */
-  async replyFile(agentId: string, path: string, pick?: number): Promise<ReadReplyFileResult | null> {
-    const ctx = await this.replyFileContext(agentId);
-    if (!ctx) return null;
-    const read = await this.diffOf(agentId, pick, false).catch(() => undefined);
-    const review = read?.view.review?.shown ? read.view.review : undefined;
-    const diff: ReplyDiff | undefined = read
-      ? { root: read.root, rev: read.rev, files: read.view.files, ...(review ? { review } : {}) }
-      : undefined;
-    return readReplyFile({ ...ctx, diff }, path);
+  activities(agentId: string, opts: { before?: number; limit: number; filter?: ActivityFilter }): Promise<ActivityPage> {
+    return this.reader.activities(agentId, opts);
   }
 
   /**
@@ -2006,39 +1507,6 @@ export class World {
   /** 플랜 승인 카드(desk-plan)가 떠 있는지. 질문 카드는 아니다 — 같은 숫자 키가 다른 선택지를 고른다. */
   async waitingOnPlan(paneId: string): Promise<boolean> {
     return (await this.asking.check()).get(paneId)?.plan === true;
-  }
-
-  /**
-   * 활동 로그 한 줄의 원문. 화면은 그 줄의 시각과 한 줄 요약으로 가리키고, 서버는 지금의 최근 활동에서 둘이 같은 것을
-   * 찾아 그 자리를 다시 읽는다 — 화면이 로그의 아무 자리나 읽게 하지 않는다. 이미 밀려났거나 로그를 놓았으면 undefined.
-   */
-  /** n: 시각과 요약이 같은 활동 가운데 최신부터 몇 번째인지(화면의 logKey 와 같은 셈). ref 가 있으면 줄 경계와 시각을 검증해 과거 활동 원문도 읽는다. */
-  async activityText(agentId: string, at: string, text: string, n = 0, ref?: string): Promise<string | undefined> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    if (!entry) return undefined;
-    if (ref) return activityText(entry.path, entry.harness.reader, ref, at, true);
-    const activity = entry.tail.state.recent.filter((a) => a.at === at && a.text === text).at(-1 - n);
-    const foundRef = activity && refOf(activity);
-    if (activity && foundRef) return activityText(entry.path, entry.harness.reader, foundRef, at);
-    return findActivityText(entry.path, entry.harness.reader, at, text, n);
-  }
-
-  /** 과거 활동 로그를 before 바이트 오프셋 앞쪽에서 페이지 단위로 역방향 스캔한다. */
-  async activities(agentId: string, opts: { before?: number; limit: number; filter?: ActivityFilter }): Promise<ActivityPage> {
-    const key = this.logOf.get(agentId);
-    const entry = key ? this.tracked.get(key) : undefined;
-    if (!entry) return { items: [], nextBefore: null, hasMore: false };
-    let before = opts.before;
-    if (before === undefined) {
-      let earliest: number | undefined;
-      for (const a of entry.tail.state.recent) {
-        const pos = refPos(refOf(a));
-        if (pos !== undefined && (earliest === undefined || pos < earliest)) earliest = pos;
-      }
-      before = earliest ?? entry.tail.start;
-    }
-    return readActivitiesBefore(entry.path, entry.harness.reader, { before, limit: opts.limit, filter: opts.filter });
   }
 
   /** 입력창에서 고를 스킬과 내장 명령. 지금은 Claude Code 만 — 다른 하네스는 부르는 문법과 목록의 출처를 아직 확인하지 않았다. */
