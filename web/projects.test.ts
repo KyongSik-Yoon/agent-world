@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
 import { FullStreamTracker } from "../server/watch-stream.ts";
-import { projectAttentionCount, reportState } from "./projects.ts";
+import { projectAttentionCount, removableAnnex, reportState } from "./projects.ts";
 
 function makeAgent(id: string, status: AgentView["status"]): AgentView {
   return {
@@ -1208,6 +1208,143 @@ describe("마을 창 초안 영속화", () => {
       remove.click();
       await settle();
       expect(saved(env)).toEqual({ "p-9:compose": other });
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("주민 세션 닫기", () => {
+  /** w-1 이 별채(ws-link)에 혼자 사는 스냅샷. */
+  function annexSnap(patch: Partial<AgentView> = {}, extra: Partial<WorldSnapshot> = {}): WorldSnapshot {
+    const base = makeRichSnapshot();
+    const space = (id: string, linked: boolean) => ({ id, label: id, number: 1, focused: false, managed: true, worktree: { linked, repoKey: "r" } });
+    const pane = (id: string, workspaceId: string) => ({ id, workspaceId, tabId: "t", title: id, cwd: "/tmp" });
+    return {
+      ...base,
+      workspaces: [space("ws-1", false), space("ws-link", true)],
+      panes: [pane("coord", "ws-1"), pane("w-2", "ws-1"), pane("w-1", "ws-link"), pane("sh-1", "ws-link")],
+      agents: base.agents.map((a) => (a.id === "w-1" ? { ...a, workspaceId: "ws-link", status: "idle", ...patch } : a)),
+      ...extra,
+    };
+  }
+
+  /** /api/close 의 본문을 모은다. fail 을 주면 그 말로 거절한다. */
+  function closeServer(): { bodies: unknown[]; fail?: string } {
+    const state: { bodies: unknown[]; fail?: string } = { bodies: [] };
+    const next = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (String(input) !== "/api/close") return next(input as string, init);
+      state.bodies.push(JSON.parse(String(init!.body)));
+      return new Response(JSON.stringify(state.fail ? { error: state.fail } : { ok: true }), { status: state.fail ? 502 : 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    return state;
+  }
+
+  function panelOf(dlg: ProjMiniNode, title: string) {
+    const row = dlg.querySelectorAll(".proj-worker").find((r) => r.textContent.includes(title))!;
+    if (!row.querySelector(".proj-member-edit")) byText(row, "관리").click();
+    const panel = dlg.querySelector(".proj-member-edit")!;
+    const annexRow = panel.querySelector(".check")!;
+    return { panel, close: panel.querySelector(".danger")!, annexRow, annex: annexRow.querySelector("input")!, note: panel.querySelector(".proj-hint")! };
+  }
+
+  test("별채는 워크트리 스페이스이고 다른 에이전트가 없을 때만 철거할 수 있다", () => {
+    const snap = annexSnap();
+    const w1 = snap.agents.find((a) => a.id === "w-1")!;
+    expect(removableAnnex(w1, snap)).toEqual({ workspaceId: "ws-link", terminals: 1 });
+    expect(removableAnnex(snap.agents.find((a) => a.id === "w-2")!, snap)).toBeUndefined();
+    expect(removableAnnex(w1, { ...snap, agents: [...snap.agents, { ...makeAgent("x", "idle"), workspaceId: "ws-link" }] })).toBeUndefined();
+    expect(removableAnnex({ ...w1, paneId: undefined }, snap)).toBeUndefined();
+  });
+
+  test("두 번 눌러야 pane 을 닫고, 일하는 중이면 중단된다고 알리며, 서버가 명단에서 빼면 줄이 사라진다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = closeServer();
+      const { modal, dlg, push, toasts } = await openModal(env, annexSnap());
+      const { panel, close, annexRow, note } = panelOf(dlg, "API 주민");
+      expect([close.textContent, annexRow.hidden, note.hidden]).toEqual(["세션 닫기", true, true]);
+      close.click();
+      expect([close.textContent, annexRow.hidden, note.hidden]).toEqual(["정말 닫을까요?", false, true]);
+
+      // 확인을 기다리는 사이 일을 시작하면 처음부터 다시 묻는다.
+      push(annexSnap({ status: "working" }));
+      expect(dlg.querySelector(".proj-member-edit")).toBe(panel);
+      expect(close.textContent).toBe("세션 닫기");
+      close.click();
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toBe("진행 중인 작업이 중단됩니다.");
+      push(annexSnap({ status: "working", title: "API 주민 2" }));
+      expect(close.textContent).toBe("정말 닫을까요?");
+      expect(server.bodies).toEqual([]);
+      close.click();
+      close.click();
+      await settle();
+      expect(server.bodies).toEqual([{ kind: "pane", id: "w-1" }]);
+      expect(toasts).toEqual(["세션을 닫았습니다"]);
+      expect(dlg.querySelector(".proj-member-edit")).toBeNull();
+
+      const after = annexSnap();
+      push({ ...after, agents: after.agents.filter((a) => a.id !== "w-1"), projects: [{ ...after.projects![0]!, members: [{ paneId: "w-2", joinedAt: 2 }] }] });
+      expect(dlg.querySelectorAll(".proj-worker").length).toBe(1);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("철거를 고르면 스페이스와 워크트리를 닫고, 거절되면 까닭을 알린 뒤 처음으로 돌아간다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = closeServer();
+      server.fail = "커밋하지 않은 변경이 있습니다";
+      const { modal, dlg, push, toasts } = await openModal(env, annexSnap());
+      const { close, annexRow, annex, note } = panelOf(dlg, "API 주민");
+      const pick = () => {
+        close.click();
+        annex.checked = true;
+        annex.dispatch("change");
+      };
+      pick();
+      expect(close.textContent).toBe("정말 닫고 철거할까요?");
+      expect(note.textContent).toBe("같은 별채의 터미널 1개도 함께 닫힙니다.");
+      close.click();
+      await settle();
+      expect(server.bodies).toEqual([{ kind: "workspace", id: "ws-link", removeWorktree: true }]);
+      expect(toasts).toEqual(["세션을 닫지 못했습니다"]);
+      expect([close.textContent, annex.checked, annexRow.hidden, close.disabled]).toEqual(["세션 닫기", false, true, false]);
+
+      // 고른 뒤 그 별채에 다른 주민이 들어오면 철거를 거두고 다시 묻는다.
+      pick();
+      const crowded = annexSnap();
+      push({ ...crowded, agents: [...crowded.agents, { ...makeAgent("x", "idle"), workspaceId: "ws-link" }] });
+      expect([close.textContent, annex.checked, annexRow.hidden]).toEqual(["세션 닫기", false, true]);
+      push(annexSnap());
+      server.fail = undefined;
+      pick();
+      close.click();
+      await settle();
+      expect(toasts.at(-1)).toBe("세션을 닫고 워크트리를 철거했습니다");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("본채 주민에게는 철거를 권하지 않고, 이미 꺼진 주민에게는 닫기를 보이지 않는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const { modal, dlg, push } = await openModal(env, annexSnap());
+      const { close, annexRow } = panelOf(dlg, "UI 주민");
+      close.click();
+      expect([close.hidden, annexRow.hidden]).toEqual([false, true]);
+      const snap = annexSnap();
+      push({ ...snap, agents: snap.agents.filter((a) => a.id !== "w-2") });
+      expect([close.hidden, close.textContent]).toEqual([true, "세션 닫기"]);
+      push({ ...snap, control: false });
+      expect(dlg.querySelector(".proj-member-edit")).toBeNull();
       modal.close();
     } finally {
       env.restore();

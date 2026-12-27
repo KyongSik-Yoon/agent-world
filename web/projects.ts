@@ -256,6 +256,17 @@ function docsSigOf(project: ProjectSummary): string {
   return `${project.id}\0${project.instructionsUpdatedAt ?? 0}\0${project.memoryUpdatedAt ?? 0}`;
 }
 
+/**
+ * 주민을 닫으면서 함께 철거할 수 있는 별채. 워크트리 스페이스이고 다른 에이전트가 살지 않을 때만이다 —
+ * 스페이스를 닫으면 그 안의 것이 모두 꺼진다. terminals 는 함께 닫히는 나머지 터미널의 수.
+ */
+export function removableAnnex(agent: AgentView, snap: WorldSnapshot): { workspaceId: string; terminals: number } | undefined {
+  const ws = snap.workspaces.find((w) => w.id === agent.workspaceId);
+  if (!agent.paneId || !ws?.managed || !ws.worktree?.linked) return undefined;
+  if (snap.agents.some((a) => a.workspaceId === ws.id && a.id !== agent.id)) return undefined;
+  return { workspaceId: ws.id, terminals: snap.panes.filter((p) => p.workspaceId === ws.id && p.id !== agent.paneId).length };
+}
+
 type DocKind = "instructions" | "memory";
 
 /** 저장하지 않은 글과, 그 글을 쓰기 시작할 때 서버에 있던 본문. 본문이 그 뒤 달라졌으면 충돌이다. */
@@ -268,7 +279,7 @@ interface DocDraft {
 interface MemberEdit {
   paneId: string;
   el: HTMLElement;
-  update(member: ProjectSummary["members"][number], agent: AgentView | undefined, others: readonly ProjectSummary[]): void;
+  update(member: ProjectSummary["members"][number], agent: AgentView | undefined, others: readonly ProjectSummary[], snap: WorldSnapshot): void;
 }
 
 interface WorkerRow {
@@ -1584,7 +1595,7 @@ export class ProjectsModal {
 
       if (managing) {
         this.memberEdit ??= this.buildMemberEdit(project.id, member);
-        this.memberEdit.update(member, agent, otherProjects);
+        this.memberEdit.update(member, agent, otherProjects, snap);
       }
       const cached = this.workerRows.get(member.paneId);
       if (cached && cached.sig === rowSig) {
@@ -1723,7 +1734,7 @@ export class ProjectsModal {
     return rowBtns;
   }
 
-  /** 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기) */
+  /** 인라인 관리 패널(역할 변경 · 마을 이동 · 규칙/수첩 전달 · 반장 지정 · 마을에서 빼기 · 세션 닫기) */
   private buildMemberEdit(projectId: string, member: ProjectSummary["members"][number]): MemberEdit {
     const paneId = member.paneId;
     let role = member.role ?? "";
@@ -1742,17 +1753,68 @@ export class ProjectsModal {
     promoteBtn.addEventListener("click", () => void this.assignCoordinator(projectId, paneId, true));
     const removeBtn = h("button", { class: "btn sm ghost", type: "button", title: t("주민은 끄지 않고 마을 목록에서만 뺍니다") }, t("마을에서 빼기"));
     removeBtn.addEventListener("click", () => void this.removeMember(projectId, paneId));
+
+    // 세션 닫기: 첫 누름은 무엇이 꺼지는지 보이고, 두 번째 누름이 닫는다.
+    let armed = false;
+    let closing = false;
+    let busy = false;
+    let annex: ReturnType<typeof removableAnnex>;
+    const closeBtn = h("button", { class: "btn sm danger", type: "button", title: t("이 주민의 세션을 끄고 마을 목록에서도 뺍니다") });
+    const annexCheck = h("input", { type: "checkbox" });
+    // 이 패널의 입력 칸 모양(늘어나는 너비·32px 높이)을 체크 상자가 물려받지 않게 한다.
+    annexCheck.style.flex = "none";
+    annexCheck.style.minWidth = "0";
+    annexCheck.style.height = "auto";
+    const annexRow = h("label", { class: "check", title: t("워크트리 폴더도 지웁니다. 커밋하지 않은 변경이 있으면 닫지 않고 알립니다") }, annexCheck, h("span", {}, t("워크트리 함께 철거")));
+    const closeNote = h("p", { class: "proj-hint", role: "status" });
+    const syncClose = () => {
+      const annexOn = annex !== undefined && annexCheck.checked;
+      closeBtn.hidden = !live?.paneId;
+      closeBtn.disabled = annexCheck.disabled = closing;
+      const label = !armed ? t("세션 닫기") : annexOn ? t("정말 닫고 철거할까요?") : t("정말 닫을까요?");
+      if (closeBtn.textContent !== label) closeBtn.textContent = label;
+      annexRow.hidden = !armed || !annex;
+      const notes: string[] = [];
+      if (armed && busy) notes.push(t("진행 중인 작업이 중단됩니다."));
+      if (armed && annexOn && annex!.terminals > 0) notes.push(t("같은 별채의 터미널 {n}개도 함께 닫힙니다.", { n: annex!.terminals }));
+      const note = notes.join(" ");
+      closeNote.hidden = !note;
+      if (closeNote.textContent !== note) closeNote.textContent = note;
+    };
+    annexCheck.addEventListener("change", syncClose);
+    closeBtn.addEventListener("click", async () => {
+      if (closing || !live?.paneId) return;
+      if (!armed) {
+        armed = true;
+        syncClose();
+        return;
+      }
+      closing = true;
+      syncClose();
+      await this.closeSession(live.paneId, live.title, annexCheck.checked ? annex?.workspaceId : undefined);
+      closing = armed = annexCheck.checked = false;
+      syncClose();
+    });
+
     const el = h(
       "div",
       { class: "proj-member-edit" },
       h("div", { class: "proj-member-fields" }, roleInput, moveSelect, saveBtn),
-      h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn),
+      h("div", { class: "proj-member-actions" }, briefBtn, promoteBtn, removeBtn, closeBtn),
+      annexRow,
+      closeNote,
     );
     return {
       paneId,
       el,
-      update: (next, agent, others) => {
+      update: (next, agent, others, snap) => {
         live = agent;
+        annex = agent && removableAnnex(agent, snap);
+        const nowBusy = agent !== undefined && (agent.status === "working" || agent.status === "blocked" || agent.ask !== undefined);
+        // 쉬는 줄 알고 누른 첫 번째 확인으로 그사이 시작한 일을 끊지 않는다. 별채에 다른 주민이 들어와 철거가 막힌 때도 다시 묻는다.
+        if (!closing && (!agent?.paneId || (nowBusy && !busy) || (annexCheck.checked && !annex))) armed = annexCheck.checked = false;
+        busy = nowBusy;
+        syncClose();
         briefBtn.hidden = promoteBtn.hidden = !agent?.paneId;
         moveSelect.hidden = others.length === 0;
         setMoves([["", t("현재 마을 유지")], ...others.map((p) => [p.id, t("{name}(으)로 이동", { name: p.name })] as const)]);
@@ -2444,6 +2506,22 @@ export class ProjectsModal {
       this.deps.toast(t("마을에서 뺐습니다"), t("실제 주민은 그대로 유지됩니다."), "var(--idle)");
     } catch (e) {
       this.deps.toast(t("빼지 못했습니다"), (e as Error).message, "var(--blocked)");
+    }
+  }
+
+  /** 주민의 세션을 끈다. annexId 를 주면 그 별채의 스페이스와 워크트리까지 닫는다. 마을 명단은 서버가 함께 고친다. */
+  private async closeSession(paneId: string, title: string, annexId: string | undefined): Promise<void> {
+    try {
+      const res = await post<{ replaced?: boolean }>("/api/close", annexId ? { kind: "workspace", id: annexId, removeWorktree: true } : { kind: "pane", id: paneId });
+      if (this.editingMemberPane === paneId) this.editingMemberPane = null;
+      this.refreshOverview();
+      this.deps.toast(
+        annexId ? t("세션을 닫고 워크트리를 철거했습니다") : t("세션을 닫았습니다"),
+        res.replaced ? t("{name} — 묶음의 본채라 그 자리에 빈 터미널을 남겼습니다.", { name: title }) : title,
+        "var(--idle)",
+      );
+    } catch (e) {
+      this.deps.toast(t("세션을 닫지 못했습니다"), (e as Error).message, "var(--blocked)");
     }
   }
 
