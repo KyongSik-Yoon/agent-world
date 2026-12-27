@@ -1,7 +1,7 @@
 // 화면 프레임 검사. 작업 폴더의 코드로 서버를 띄우고 GPU 헤드리스 크롬에서 고정 시나리오를 돌려,
 // "장면 밖에서 화면을 내보내지 않는다"와 "조용해야 할 때 장면 박자가 오르지 않는다"를 잰다.
 //
-//   bun run perf                    불변식만 본다(2분 남짓). 통과하면 web/ 트리의 통과 기록을 남긴다(.githooks/pre-push 가 본다).
+//   bun run perf                    불변식만 본다(4분 남짓). 통과하면 web/ 트리의 통과 기록을 남긴다(.githooks/pre-push 가 본다).
 //   bun run perf --compare [ref]    ref(기본 origin/main)와 번갈아 재서 비용을 표로 비교한다(경고만, 막지 않는다).
 //   bun run perf --rounds 3         --compare 의 번갈아 재는 횟수(기본 3).
 //   bun run perf --only 끌기,평소    그 시나리오만(기록은 남기지 않는다).
@@ -12,6 +12,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CDP } from "./cdp.ts";
+import { QUIET_SECONDS, SETTLE_MS, quietHeavier, quietProblems, quietSample, type QuietLimits, type QuietSample } from "./quiet.ts";
 
 const ROOT = (await $`git rev-parse --show-toplevel`.text()).trim();
 const argv = process.argv.slice(2);
@@ -45,6 +46,8 @@ interface Sample {
    * 같은 일을 하는데도 main ms/장이 1.4~1.5배로 는다(헤드리스 크롬의 상태이지 코드의 비용이 아니다 — 스킬의 "끌기 가 두 값을 오가는 까닭").
    */
   overlap: number;
+  /** 조용한 시나리오에서만: 초당 지표(quiet.ts). 이때 mainMs·styleEls 는 나눌 장이 없어 뜻이 없다. */
+  quiet?: QuietSample;
 }
 
 interface Scenario {
@@ -54,6 +57,8 @@ interface Scenario {
   scene: [number, number];
   /** 지정하면 기본 공식(장면×1.1+1) 대신 이 상한(/초)으로 화면 출력을 검사한다(휴대폰 상태 창·큰 읽기 창 등). */
   maxOut?: number;
+  /** 3D 가 멈춘 시나리오: 장당 대신 초당으로 적고, 스타일·타이머 횟수의 상한을 본다. */
+  quiet?: QuietLimits;
   run(page: Page): Promise<Sample>;
 }
 
@@ -129,9 +134,10 @@ const SCENARIOS: Scenario[] = [
     name: "전체 보기·쉼",
     what: "/all — 월드 둘, 상태가 그대로다",
     scene: [0, 1],
+    quiet: { styles: 1, timers: 1 },
     run: async (p) => {
       await p.loadAll();
-      return p.measure(8);
+      return p.measureQuiet();
     },
   },
   {
@@ -203,19 +209,10 @@ const SCENARIOS: Scenario[] = [
     what: "390×844 터치 — 작업 중 주민의 정적 상태 창(3D 정지, 로고 박자 480ms)",
     scene: [0, 0.2],
     maxOut: 2.8,
+    quiet: { styles: 4, timers: 4 },
     run: async (p) => {
-      await p.setMobile(true);
-      await p.load();
-      await p.cdp.eval(`document.getElementById("chips")?.click()`);
-      await Bun.sleep(400);
-      await p.cdp.eval(`document.querySelector('#roster button.row[data-status="working"]')?.click()`);
-      await Bun.sleep(1200);
-      // 터미널 미리보기가 열려 있으면 접어 순수 상태 창(3D 덮임 + 로고 solo 박자)만 잰다.
-      await p.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="true"]'); if (b) b.click(); })()`);
-      await Bun.sleep(600);
-      const ok = await p.cdp.eval<boolean>(`!document.getElementById("detail")?.hidden && !!document.querySelector("#detail .logo-strip")`);
-      if (!ok) throw new Error("휴대폰 작업 중 상태 창 또는 로고 띠가 열리지 않았다");
-      return p.measure(6);
+      await p.openPhoneDetail();
+      return p.measureQuiet();
     },
   },
   {
@@ -223,6 +220,7 @@ const SCENARIOS: Scenario[] = [
     what: "390×844 터치 — 상태 창 위에 plan-dlg 가 덮이면 미리보기·로고 박자·배경 블러가 모두 멈춘다",
     scene: [0, 0.2],
     maxOut: 0.6,
+    quiet: { styles: 1, timers: 1 },
     run: async (p) => {
       await p.cdp.send("Network.enable");
       let termLines = 0;
@@ -230,27 +228,57 @@ const SCENARIOS: Scenario[] = [
         if (ev?.eventName === "lines" || ev?.eventName === "screen") termLines++;
       });
       try {
-        // 터미널 미리보기를 펴 둔 상태에서 큰 읽기 창을 열어, 덮인 미리보기가 실제로 멈추는지 함께 검증한다.
-        await p.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="false"]'); if (b) b.click(); })()`);
-        await Bun.sleep(800);
-        const clicked = await p.cdp.eval<boolean>(
-          `(() => { const b = [...document.querySelectorAll('#detail button')].find((x) => /크게 보기/.test(x.textContent || x.title || '')); if (!b) return false; b.click(); return true; })()`,
-        );
-        if (!clicked) throw new Error("상태 창에서 응답 '크게 보기' 단추를 찾지 못했다");
-        await Bun.sleep(900);
-        const state = await p.cdp.eval<{ open: boolean; blur: string }>(
-          `(() => { const d = document.querySelector('dialog.plan-dlg[open]'); return { open: !!d, blur: d ? getComputedStyle(d, '::backdrop').backdropFilter : '' }; })()`,
-        );
-        if (!state.open) throw new Error("큰 읽기 창(plan-dlg)이 열리지 않았다");
-        if (state.blur !== "none") throw new Error(`모바일 대화상자 배경 블러가 켜져 있다(backdrop-filter: ${state.blur})`);
+        await p.openPhoneReader();
         termLines = 0;
-        const s = await p.measure(6);
+        const s = await p.measureQuiet();
         if (termLines > 0) throw new Error(`큰 읽기 창에 덮인 터미널 미리보기가 멈추지 않았다(SSE 이벤트 ${termLines}건)`);
         return s;
       } finally {
         p.cdp.off("Network.eventSourceMessageReceived");
         await p.cdp.send("Network.disable").catch(() => {});
         await p.setMobile(false);
+      }
+    },
+  },
+  {
+    name: "휴대폰·큰 읽기 창·배경 갱신",
+    what: "390×844 터치 — 큰 읽기 창을 읽는 동안 다른 주민의 상태가 1초에 한 번 바뀐다",
+    scene: [0, 0.2],
+    maxOut: 2.8,
+    quiet: { styles: 12, timers: 4 },
+    run: async (p) => {
+      await p.cdp.send("Network.enable");
+      let patches = 0;
+      p.cdp.on("Network.eventSourceMessageReceived", (ev) => {
+        if (ev?.eventName === "patch") patches++;
+      });
+      try {
+        await p.openPhoneDetail();
+        await p.openPhoneReader();
+        patches = 0;
+        let flips = 0;
+        const s = await p.measureQuiet(async (until) => {
+          for (; performance.now() < until; flips++) {
+            flipOther(flips);
+            await Bun.sleep(1000);
+          }
+        });
+        // 갱신이 정말 닿았는지 — 아니면 앞 시나리오와 같은 것을 잰다.
+        if (patches < flips * 0.6) throw new Error(`배경 갱신이 화면에 닿지 않았다(바꿈 ${flips}회, 받은 patch ${patches}건)`);
+        // 창을 닫으면 밀린 상태가 목록에 반영돼야 한다.
+        const want = flipOther(flips);
+        await Bun.sleep(2500);
+        await p.cdp.eval(`document.querySelector("dialog.plan-dlg[open]")?.close()`);
+        await Bun.sleep(300);
+        const shown = await p.cdp.eval<number>(`document.querySelectorAll('#roster button.row[data-status="working"]').length`);
+        if (shown !== want) throw new Error(`큰 읽기 창을 닫은 뒤 목록이 최신 상태가 아니다(작업 중 ${shown}명, 실제 ${want}명)`);
+        return s;
+      } finally {
+        restoreMain();
+        p.cdp.off("Network.eventSourceMessageReceived");
+        await p.cdp.send("Network.disable").catch(() => {});
+        await p.setMobile(false);
+        await Bun.sleep(1500);
       }
     },
   },
@@ -321,6 +349,36 @@ class Page {
     await Bun.sleep(4000);
   }
 
+  /** 휴대폰 크기로 다시 열어 작업 중인 주민의 상태 창을 편다. 미리보기는 접는다(3D 덮임 + 로고 solo 박자만 남긴다). */
+  async openPhoneDetail(): Promise<void> {
+    await this.setMobile(true);
+    await this.load();
+    await this.cdp.eval(`document.getElementById("chips")?.click()`);
+    await Bun.sleep(400);
+    await this.cdp.eval(`document.querySelector('#roster button.row[data-status="working"]')?.click()`);
+    await Bun.sleep(1200);
+    await this.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="true"]'); if (b) b.click(); })()`);
+    await Bun.sleep(600);
+    const ok = await this.cdp.eval<boolean>(`!document.getElementById("detail")?.hidden && !!document.querySelector("#detail .logo-strip")`);
+    if (!ok) throw new Error("휴대폰 작업 중 상태 창 또는 로고 띠가 열리지 않았다");
+  }
+
+  /** 그 상태 창의 터미널 미리보기를 편 채 큰 읽기 창을 연다 — 덮인 미리보기가 실제로 멈추는지도 볼 수 있게. */
+  async openPhoneReader(): Promise<void> {
+    await this.cdp.eval(`(() => { const b = document.querySelector('#detail .term-toggle[aria-expanded="false"]'); if (b) b.click(); })()`);
+    await Bun.sleep(800);
+    const clicked = await this.cdp.eval<boolean>(
+      `(() => { const b = [...document.querySelectorAll('#detail button')].find((x) => /크게 보기/.test(x.textContent || x.title || '')); if (!b) return false; b.click(); return true; })()`,
+    );
+    if (!clicked) throw new Error("상태 창에서 응답 '크게 보기' 단추를 찾지 못했다");
+    await Bun.sleep(900);
+    const state = await this.cdp.eval<{ open: boolean; blur: string }>(
+      `(() => { const d = document.querySelector('dialog.plan-dlg[open]'); return { open: !!d, blur: d ? getComputedStyle(d, '::backdrop').backdropFilter : '' }; })()`,
+    );
+    if (!state.open) throw new Error("큰 읽기 창(plan-dlg)이 열리지 않았다");
+    if (state.blur !== "none") throw new Error(`모바일 대화상자 배경 블러가 켜져 있다(backdrop-filter: ${state.blur})`);
+  }
+
   async rect(selector: string): Promise<{ x: number; y: number; w: number; h: number }> {
     const r = await this.cdp.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
     if (!r) throw new Error(`${selector} 가 없다`);
@@ -360,12 +418,19 @@ class Page {
     await this.mouse("mouseReleased", x, y, 0);
   }
 
+  /** 3D 가 멈춘 화면을 잰다. 앞 시나리오가 남긴 쓰레기를 미리 치우고, 길게 재고, GC 를 따로 뗀다 — 일이 적어 GC 한 번이 값을 뒤집는다. */
+  async measureQuiet(act?: (until: number) => Promise<void>): Promise<Sample> {
+    await this.cdp.send("HeapProfiler.collectGarbage");
+    await Bun.sleep(SETTLE_MS);
+    return this.measure(QUIET_SECONDS, act, true);
+  }
+
   /** seconds 동안 잰다. act 는 그동안 할 일(끝낼 시각을 받는다). */
-  async measure(seconds: number, act?: (until: number) => Promise<void>): Promise<Sample> {
+  async measure(seconds: number, act?: (until: number) => Promise<void>, quiet = false): Promise<Sample> {
     const events: any[] = [];
     this.cdp.on("Tracing.dataCollected", (p) => events.push(...p.value));
     const done = new Promise<void>((r) => this.cdp.on("Tracing.tracingComplete", () => r()));
-    await this.cdp.send("Tracing.start", { traceConfig: { includedCategories: ["viz", "devtools.timeline"] }, transferMode: "ReportEvents" });
+    await this.cdp.send("Tracing.start", { traceConfig: { includedCategories: ["viz", "devtools.timeline", ...(quiet ? ["v8", "blink_gc"] : [])] }, transferMode: "ReportEvents" });
     const metrics = async () => Object.fromEntries((await this.cdp.send("Performance.getMetrics")).metrics.map((m: any) => [m.name, m.value]));
     // 전체 보기에서는 걷기 박자가 그린 장을 센다(web/all/walk.ts).
     const frames = "window.__all ? window.__all.frames : window.__renders";
@@ -408,7 +473,9 @@ class Page {
       counted++;
       if (at < frame.ts + frame.dur || at > next.ts - 2000) overlapped++;
     }
+    const mains = new Set([...names].filter(([, name]) => name === "CrRendererMain").map(([thread]) => thread));
     return {
+      ...(quiet ? { quiet: quietSample(events, mains, dt, (m1.TaskDuration - m0.TaskDuration) * 1000, m1.JSHeapUsedSize - m0.JSHeapUsedSize) } : {}),
       scene: (r1 - r0) / dt,
       out: swaps / dt,
       mainMs: ((m1.TaskDuration - m0.TaskDuration) * 1000) / renders,
@@ -498,20 +565,45 @@ function freePort(): number {
   return port;
 }
 
+interface MockState {
+  agents: Array<{ pane_id: string; agent_status: string; state_change_seq?: number }>;
+  panes: Array<{ pane_id: string; agent_status?: string; state_change_seq?: number }>;
+}
+/** 가상 herdr 의 시나리오 파일에서 주민 하나의 상태를 바꾼다. 가상 herdr 는 파일이 바뀌면 다시 읽는다. */
+function setStatus(state: MockState, paneId: string, status: string, seq: number): void {
+  for (const p of [state.agents.find((x) => x.pane_id === paneId), state.panes.find((x) => x.pane_id === paneId)]) {
+    if (!p) continue;
+    p.agent_status = status;
+    p.state_change_seq = seq;
+  }
+}
+
 /** 전체 보기 시나리오의 곁 월드: 제 가상 herdr(시나리오 사본)에 붙은 서버 하나. 사본의 상태를 바꿔 캐릭터를 걷게 한다. */
 let side: { origin: string; key: string; file: string } | undefined;
 function flipSide(i: number): void {
   if (!side) return;
-  const state = JSON.parse(readFileSync(side.file, "utf8")) as { agents: Array<{ pane_id: string; agent_status: string; state_change_seq?: number }>; panes: Array<{ pane_id: string; agent_status?: string; state_change_seq?: number }> };
+  const state = JSON.parse(readFileSync(side.file, "utf8")) as MockState;
   const agent = state.agents[i % state.agents.length]!;
   const next = ["working", "blocked", "done", "idle"].filter((s) => s !== agent.agent_status)[i % 3]!;
-  for (const p of [agent, state.panes.find((x) => x.pane_id === agent.pane_id)]) {
-    if (!p) continue;
-    p.agent_status = next;
-    p.state_change_seq = 1000 + i;
-  }
+  setStatus(state, agent.pane_id, next, 1000 + i);
   writeFileSync(side.file, JSON.stringify(state));
 }
+
+/** 재는 월드의 시나리오 사본. 배경 갱신 시나리오만 바꾸고 끝나면 되돌린다. */
+const mainFile = join(tmp, "scenario.json");
+let mainSeq = 1000;
+/**
+ * 대기 중이던 주민 하나를 작업 중으로, 다음 번에는 다시 대기로 바꾼다. 고른 주민(처음부터 작업 중)은 건드리지 않고, 알림이 뜨는
+ * 완료·확인 필요로도 바꾸지 않는다 — 알림을 그리는 비용이 섞이지 않게. 바꾼 뒤 작업 중인 주민 수를 돌려준다.
+ */
+function flipOther(i: number): number {
+  const state = JSON.parse(readFileSync(join(ROOT, "dev/perf/scenario.json"), "utf8")) as MockState;
+  const idle = state.agents.filter((a) => a.agent_status === "idle");
+  if (i % 2 === 0) setStatus(state, idle[(i / 2) % idle.length]!.pane_id, "working", ++mainSeq);
+  writeFileSync(mainFile, JSON.stringify(state));
+  return state.agents.filter((a) => a.agent_status === "working").length;
+}
+const restoreMain = (): void => copyFileSync(join(ROOT, "dev/perf/scenario.json"), mainFile);
 
 /**
  * 시나리오의 Claude 주민(perf_log)마다 가상 세션 로그를 쓴다 — 모델(체급)과 Code Mode(얼굴 띠)가 섞인 캐릭터를 그린 채로 재게 한다.
@@ -622,7 +714,7 @@ async function runBuild(cdp: CDP, build: Build, results: Results, scenarios: Sce
       sample = e instanceof Error ? e : new Error(String(e));
     }
     (byName.get(s.name) ?? byName.set(s.name, []).get(s.name)!).push(sample);
-    process.stdout.write(`  ${build.label} · ${s.name}: ${sample instanceof Error ? `오류 — ${sample.message}` : `장면 ${sample.scene.toFixed(1)}/s 출력 ${sample.out.toFixed(1)}/s`}\n`);
+    process.stdout.write(`  ${build.label} · ${s.name}: ${sample instanceof Error ? `오류 — ${sample.message}` : `장면 ${sample.scene.toFixed(1)}/s 출력 ${sample.out.toFixed(1)}/s${sample.quiet ? ` main ${sample.quiet.main.toFixed(1)}ms/s GC ${sample.quiet.gc.toFixed(1)}ms/s 스타일 ${sample.quiet.styles.toFixed(1)}/s 타이머 ${sample.quiet.timers.toFixed(1)}/s` : ""}`}\n`);
   }
 }
 
@@ -637,6 +729,7 @@ const verdict = (s: Scenario, x: Sample | Error): string | null => {
         : `화면 출력 ${x.out.toFixed(1)}/s 가 장면 ${x.scene.toFixed(1)}/s 보다 많다 — 장면 프레임 밖에서 화면이 나간다`,
     );
   }
+  if (s.quiet && x.quiet) problems.push(...quietProblems(x.quiet, s.quiet));
   return problems.length ? problems.join(", ") : null;
 };
 
@@ -650,7 +743,8 @@ async function main(): Promise<number> {
   if (!scenarios.length) throw new Error(`시나리오 이름: ${SCENARIOS.map((s) => s.name).join(", ")}`);
   // "끌기·박자 거르기"는 페이지를 다시 읽으니 맨 뒤에 둔다(SCENARIOS 의 차례 그대로).
 
-  children.push(Bun.spawn(["bun", "dev/mock-herdr.ts", socket, join(ROOT, "dev/perf/scenario.json")], { cwd: ROOT, stdout: "ignore", stderr: "ignore" }));
+  restoreMain();
+  children.push(Bun.spawn(["bun", "dev/mock-herdr.ts", socket, mainFile], { cwd: ROOT, stdout: "ignore", stderr: "ignore" }));
   for (let i = 0; i < 40 && !existsSync(socket); i++) await Bun.sleep(100);
 
   // 곁 월드를 먼저 띄우고, 이번 판의 서버가 그것을 모아 보는 중계를 겸하게 한다.
@@ -696,9 +790,14 @@ async function main(): Promise<number> {
   }
   cdp.close();
 
-  console.log(`\n${"시나리오".padEnd(14)}${"장면/s".padStart(8)}${"출력/s".padStart(8)}${"main ms/장".padStart(12)}${"스타일/장".padStart(10)}${"렌더러%".padStart(9)}${"GPU%".padStart(7)}${"겹침%".padStart(8)}`);
+  const HEAD = `${"시나리오".padEnd(14)}${"장면/s".padStart(8)}${"출력/s".padStart(8)}${"main ms/장".padStart(12)}${"스타일/장".padStart(10)}${"렌더러%".padStart(9)}${"GPU%".padStart(7)}${"겹침%".padStart(8)}`;
+  const QUIET_HEAD = `조용한 시나리오(3D 정지) — 초당 값, main 은 GC 를 뺀 것\n${"시나리오".padEnd(18)}${"장면/s".padStart(8)}${"출력/s".padStart(8)}${"main ms/s".padStart(11)}${"GC ms/s".padStart(9)}${"힙 +MB".padStart(8)}${"스타일/s".padStart(9)}${"요소/s".padStart(8)}${"타이머/s".padStart(9)}${"렌더러%".padStart(9)}${"GPU%".padStart(7)}`;
   let failed = 0;
-  for (const s of scenarios) {
+  // 활성 시나리오를 먼저, 조용한 시나리오는 단위가 달라 따로 묶어 적는다.
+  let head = "";
+  for (const s of [...scenarios.filter((x) => !x.quiet), ...scenarios.filter((x) => x.quiet)]) {
+    const want = s.quiet ? QUIET_HEAD : HEAD;
+    if (head !== want) console.log(`\n${(head = want)}`);
     const xs = mine.get(s.name)!;
     const bad = xs.map((x) => verdict(s, x));
     // 한 번 재면 두 번 다, 여러 번 재면 절반 넘게 어긋나야 실패.
@@ -706,7 +805,11 @@ async function main(): Promise<number> {
     const ok = xs.filter((x): x is Sample => !(x instanceof Error));
     const row = (label: string, list: Sample[]) => {
       if (!list.length) return `${label.padEnd(14)}(잰 값 없음)`;
-      const m = (k: keyof Sample) => median(list.map((x) => x[k]));
+      const m = (k: Exclude<keyof Sample, "quiet">) => median(list.map((x) => x[k]));
+      if (s.quiet) {
+        const q = (k: keyof QuietSample) => median(list.map((x) => x.quiet![k]));
+        return `${label.padEnd(18)}${m("scene").toFixed(1).padStart(8)}${m("out").toFixed(1).padStart(8)}${q("main").toFixed(1).padStart(11)}${q("gc").toFixed(1).padStart(9)}${q("heapMb").toFixed(1).padStart(8)}${q("styles").toFixed(1).padStart(9)}${q("styleEls").toFixed(0).padStart(8)}${q("timers").toFixed(1).padStart(9)}${m("renderer").toFixed(1).padStart(9)}${m("gpu").toFixed(1).padStart(7)}`;
+      }
       return `${label.padEnd(14)}${m("scene").toFixed(1).padStart(8)}${m("out").toFixed(1).padStart(8)}${m("mainMs").toFixed(2).padStart(12)}${m("styleEls").toFixed(0).padStart(10)}${m("renderer").toFixed(0).padStart(9)}${m("gpu").toFixed(0).padStart(7)}${m("overlap").toFixed(0).padStart(8)}`;
     };
     console.log(`${fail ? "✗" : "✓"} ${row(s.name, ok)}`);
@@ -717,13 +820,24 @@ async function main(): Promise<number> {
         // 화면 출력이 프레임과 겹친 상태가 두 판에서 다르면 비용 차이는 코드가 아니라 그 상태의 것이다.
         const lap = [median(base.map((x) => x.overlap)), median(ok.map((x) => x.overlap))] as const;
         const mixed = Math.abs(lap[0] - lap[1]) > 30;
-        if (mixed) console.log(`  ℹ 두 판의 프레임 상태가 다르다(겹침 기준 ${lap[0].toFixed(0)}% · 이번 ${lap[1].toFixed(0)}%) — 이 줄의 비용 차이는 믿지 않는다. 다시 잰다.`);
+        if (mixed && !s.quiet) console.log(`  ℹ 두 판의 프레임 상태가 다르다(겹침 기준 ${lap[0].toFixed(0)}% · 이번 ${lap[1].toFixed(0)}%) — 이 줄의 비용 차이는 믿지 않는다. 다시 잰다.`);
         const warn: string[] = [];
         for (const [k, name] of [["mainMs", "main ms/장"], ["renderer", "렌더러"], ["gpu", "GPU"], ["out", "출력"]] as const) {
-          if (mixed) break;
+          if (mixed && !s.quiet) break;
+          // 조용한 시나리오의 메인 스레드는 초당 값으로 따로 본다. 겹침도 장면 프레임이 없어 뜻이 없다.
+          if (s.quiet && k === "mainMs") continue;
           const a = median(base.map((x) => x[k]));
           const b = median(ok.map((x) => x[k]));
           if (a > 0 && b > a * 1.15 && b - a > (k === "mainMs" ? 0.3 : 2)) warn.push(`${name} +${(((b - a) / a) * 100).toFixed(0)}%`);
+        }
+        if (s.quiet) {
+          // 오류 난 회차가 있으면 회차 짝이 밀리지 않게 두 판이 다 잰 회차만 견준다.
+          const pairs = xs.flatMap((x, i) => {
+            const b = results.get("기준")!.get(s.name)?.[i];
+            return x instanceof Error || !b || b instanceof Error ? [] : [[b.quiet!.main, x.quiet!.main] as const];
+          });
+          const heavier = quietHeavier(pairs.map((p) => p[0]), pairs.map((p) => p[1]));
+          if (heavier) warn.unshift(heavier);
         }
         if (warn.length) console.log(`  ⚠ 기준보다 무겁다: ${warn.join(", ")} (헤드리스는 ±30% 흔들린다 — 여러 회차가 같은 쪽이면 원인을 찾는다)`);
       }
