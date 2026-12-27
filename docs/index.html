@@ -459,8 +459,8 @@ html.js .reveal.in { opacity: 1; transform: none; }
       <h2><span lang="ko">창을 옮기지 않고 지시하고 답합니다</span><span lang="en">Prompt and answer without switching windows</span></h2>
       <ul class="points">
         <li><span class="n">C</span><div>
-          <h3><span lang="ko">지시 보내기</span><span lang="en">Send a prompt</span></h3>
-          <p><span lang="ko">캐릭터를 눌러 상태 창을 열고 아래 입력창에 씁니다. 에이전트의 로그에 내 지시가 찍힌 것을 확인한 뒤에 전달됐다고 알려 줍니다. 마지막 응답은 복사 버튼으로 원문을 가져갑니다.</span><span lang="en">Click a character and type in the input at the bottom of its status window. Delivery is confirmed from the user turn that appears in the agent's log. A copy button takes the last reply as written.</span></p>
+          <h3><span lang="ko">지시 보내기와 초안 보존</span><span lang="en">Send a prompt &amp; keep drafts</span></h3>
+          <p><span lang="ko">캐릭터를 눌러 상태 창을 열고 아래 입력창에 씁니다. 에이전트의 로그에 내 지시가 찍힌 것을 확인한 뒤에 전달됐다고 알려 줍니다. 작성 중이던 입력·첨부·질문 답안·플랜/변경 줄 댓글 초안은 주민을 바꾸거나 창을 닫아도 최대 24시간 동안 유지됩니다.</span><span lang="en">Click a character and type in the input at the bottom of its status window. Delivery is confirmed from the user turn that appears in the agent's log. In-progress prompts, attachments, question answers, and plan or diff line comments are preserved across pane switches and closing for up to 24 hours.</span></p>
         </div></li>
         <li><span class="n">1</span><div>
           <h3><span lang="ko">질문과 권한 요청에 답하기</span><span lang="en">Answer questions and permission requests</span></h3>
@@ -477,6 +477,10 @@ html.js .reveal.in { opacity: 1; transform: none; }
         <li><span class="n">＋</span><div>
           <h3><span lang="ko">파일 건네기</span><span lang="en">Hand over a file</span></h3>
           <p><span lang="ko">입력창에 붙여 넣거나 끌어다 놓으면 지시와 함께 전달됩니다. 이미지(PNG·JPEG·GIF·WebP, 장당 10MB)든 PDF·로그 같은 다른 파일(개당 50MB)이든, 한 번에 8개까지. 10,000자 이상의 긴 글을 붙여 넣어도 자동으로 .txt 파일로 붙습니다.</span><span lang="en">Paste or drop it into the input and it goes with the prompt — images (PNG, JPEG, GIF, WebP; 10MB each) or any other file such as a PDF or a log (50MB each), 8 at a time. Pasting 10,000+ characters of text automatically attaches it as a .txt file.</span></p>
+        </div></li>
+        <li><span class="n">G</span><div>
+          <h3><span lang="ko">플랜·변경 읽기와 MR/PR 바로 열기</span><span lang="en">Plan &amp; change reader with direct MR/PR links</span></h3>
+          <p><span lang="ko">플랜 승인 카드나 브랜치 변경 사항(<kbd>G</kbd>)을 한 창에서 읽고 줄 댓글을 달아 에이전트에게 바로 전달합니다. 응답·플랜·MR 설명에 적힌 이 저장소의 MR·PR 링크(<code>!번호</code>, <code>PR #번호</code>, 주소)를 누르면 브랜치와 작업 폴더를 건드리지 않고 바로 변경 보기 창으로 이어져 줄 댓글을 달 수 있습니다.</span><span lang="en">Read plans or branch diffs (<kbd>G</kbd>) in one window and send line comments straight back to the agent. Clicking any MR or PR of this repository mentioned in a reply, plan, or MR description (<code>!number</code>, <code>PR #number</code>, or URL) opens its changes right there for line comments without touching your branches or working tree.</span></p>
         </div></li>
       </ul>
     </div>
@@ -511,24 +515,33 @@ html.js .reveal.in { opacity: 1; transform: none; }
         <span><kbd>A</kbd><span lang="ko">응답 크게 보기</span><span lang="en">read last reply</span></span>
         <span><kbd>G</kbd><span lang="ko">변경 읽기</span><span lang="en">read changes</span></span>
         <span><kbd>B</kbd><span lang="ko">집 짓기</span><span lang="en">build a house</span></span>
+        <span><kbd>P</kbd><span lang="ko">마을</span><span lang="en">villages</span></span>
         <span><kbd>Enter</kbd><span lang="ko">herdr 로 이동</span><span lang="en">open in herdr</span></span>
         <span><kbd>/</kbd><span lang="ko">찾기</span><span lang="en">search</span></span>
+        <span><kbd>H</kbd><span lang="ko">처음 화면</span><span lang="en">reset view</span></span>
         <span><kbd>T</kbd><span lang="ko">낮/밤</span><span lang="en">day/night</span></span>
+        <span><kbd>?</kbd><span lang="ko">단축키 안내</span><span lang="en">shortcuts</span></span>
       </div>
     </div>
   </div>
 </section>
 
-<!-- ───────── 집 짓기 ───────── -->
+<!-- ───────── 집 짓기와 마을 ───────── -->
 <section id="build">
   <div class="wrap split">
     <div class="text reveal">
-      <p class="kicker">Build</p>
-      <h2><span lang="ko">새 일의 시작은 집 짓기</span><span lang="en">Start new work by building a house</span></h2>
+      <p class="kicker">Build &amp; Villages</p>
+      <h2><span lang="ko">집을 짓고, 여러 저장소를 마을로 묶습니다</span><span lang="en">Build houses, then group repos into a village</span></h2>
       <div class="head" style="margin:0"><p>
         <span lang="ko">폴더, 이름, 워크트리 여부, 들일 에이전트와 그 모델·effort, 첫 지시까지 한 번에 정합니다. 지어 둔 집의 문패를 누르면 주민과 탭을 더하거나, 이름을 바꾸거나, 철거할 수 있습니다. 같은 저장소의 워크트리는 본채 옆 별채로 한 집터에 모이고, 집 패널의 ‘워크트리 추가’로 바로 지을 수 있습니다. 닫을 때는 함께 꺼지는 에이전트를 먼저 보여 주고 확인을 받습니다.</span>
         <span lang="en">Folder, name, worktree or not, the agent to add with its model and effort, and its first prompt, in one go. Click a house sign to add residents and tabs, rename it or demolish it. Worktrees of one repository gather on one lot as annexes beside the main house, and “Add worktree” in the house panel builds another. Closing anything lists the agents that will stop with it and asks first.</span>
       </p></div>
+      <ul class="points">
+        <li><span class="n">P</span><div>
+          <h3><span lang="ko">마을과 반장(코디네이터)</span><span lang="en">Villages &amp; coordinator lead</span></h3>
+          <p><span lang="ko">여러 로컬 저장소와 멀티 하네스(Claude Code·Codex·Antigravity·Sakana Code)를 한 마을로 묶어 반장과 주민으로 조율합니다. 각 주민은 자기 저장소의 워크트리 별채에서 돌아 로컬 설정·훅·환경이 그대로 유지되며, 마을 규칙(<code>INSTRUCTIONS.md</code>)과 수첩(<code>MEMORY.md</code>)을 공유합니다. 완료·막힘 자동 보고와 스코프 제한 코디네이터 CLI·세션 전용 MCP로 병렬 작업을 안전하게 지휘합니다.</span><span lang="en">Group multiple local repositories and harnesses (Claude Code, Codex, Antigravity, Sakana Code) into one village led by a coordinator. Each resident runs in its own local worktree annex so repo-level configs, hooks, and environments stay intact, sharing village rules (<code>INSTRUCTIONS.md</code>) and a notebook (<code>MEMORY.md</code>). Live auto-reporting and a scoped coordinator CLI / session-only MCP let the lead orchestrate work in parallel.</span></p>
+        </div></li>
+      </ul>
     </div>
     <figure class="reveal" style="max-width:420px;margin-inline:auto">
       <div class="shot"><img src="img/build.webp" width="760" height="932" loading="lazy" alt="집 짓기 대화상자. 폴더, 주민(에이전트), 모델과 Effort, 첫 지시 칸이 있고, 펼친 ‘더 보기’ 안에 집 이름, 워크트리, 주민 이름, 실행 인자 칸과 Code Mode 체크가 있다"></div>
@@ -547,8 +560,8 @@ html.js .reveal.in { opacity: 1; transform: none; }
       <p class="kicker">Phone</p>
       <h2><span lang="ko">휴대폰으로 이어 가기</span><span lang="en">Step away and carry on from your phone</span></h2>
       <div class="head" style="margin:0"><p>
-        <span lang="ko">좁은 화면에서는 막대가 엄지가 닿는 화면 아래로 내려오고, 상태별 숫자를 누르면 목록이 서랍으로 올라옵니다. 상태 창과 터미널은 화면 전체를 씁니다. 화면 자판에 없는 Esc·Tab·화살표·Ctrl+C 는 버튼 줄로 나오고, 버튼 줄의 Alt 를 걸고 Enter 를 누르면 Alt+Enter 가 갑니다. 홈 화면에 앱으로 설치하면 주소창 없이 뜹니다.</span>
-        <span lang="en">On a narrow screen the bar moves to the bottom, within reach of your thumb, and tapping the status counts brings the list up as a drawer. The status window and terminal take the whole screen. Keys the on-screen keyboard lacks (Esc, Tab, arrows, Ctrl+C) appear as a row of buttons, and its Alt sticks to the next key, so Alt then Enter sends Alt+Enter. Install it to the home screen and it opens without the address bar.</span>
+        <span lang="ko">좁은 화면에서는 막대가 엄지가 닿는 화면 아래로 내려오고, 상태별 숫자를 누르면 목록이 서랍으로 올라옵니다. 필터가 켜져 있으면 목록 단추가 파란 깔때기로 바뀌어 한눈에 알아보고 바로 풀 수 있습니다. 상태 창과 터미널은 화면 전체를 쓰며, 큰 읽기 창(변경·플랜·문서·마을)이나 터미널을 보는 동안에는 뒤에 가려진 3D 장면과 목록 갱신을 멈춰 배터리를 아낍니다. 읽기 창의 아래 글 칸과 줄 댓글 칸도 한 줄로 줄여 본문을 더 넓게 보여 줍니다. 화면 자판에 없는 Esc·Tab·화살표·Ctrl+C 는 버튼 줄로 나오고, 버튼 줄의 Alt 를 걸고 Enter 를 누르면 Alt+Enter 가 갑니다. 홈 화면에 앱으로 설치하면 주소창 없이 뜹니다.</span>
+        <span lang="en">On a narrow screen the bar moves to the bottom, within reach of your thumb, and tapping the status counts brings the list up as a drawer. When a filter is active, the list button switches to a blue funnel so you can spot and clear it at a glance. The status window and terminal take the whole screen, and while a full-screen reader (changes, plans, docs, villages) or terminal is open, hidden 3D and roster updates pause to save battery. Readers also compress the footer input and line-comment bar to a single row for more reading space. Keys the on-screen keyboard lacks (Esc, Tab, arrows, Ctrl+C) appear as a row of buttons, and its Alt sticks to the next key, so Alt then Enter sends Alt+Enter. Install it to the home screen and it opens without the address bar.</span>
       </p><p>
         <span lang="ko">종 단추를 켜 두면 에이전트가 끝났거나 확인을 기다릴 때 알림이 옵니다. 화면을 닫았거나 앱을 내려 둔 동안에도 옵니다. 기본은 꺼져 있고 기기마다 따로 켭니다. 안드로이드 크롬에서는 완료 알림에 바로 답장해 다음 지시를 보내고 플랜과 질문에도 답할 수 있으며, 짝지은 워치에서도 됩니다. 알림의 글은 그 브라우저만 풀 수 있게 잠가서 보냅니다.</span>
         <span lang="en">Turn on the bell button and you are notified when an agent finishes or needs input, even with the page closed or the app in the background. It is off by default and switched on per device. On Android Chrome you can reply to a "Done" notification to send the next prompt and answer plans and questions, also from a paired watch. The text is encrypted so that only your browser can read it.</span>
