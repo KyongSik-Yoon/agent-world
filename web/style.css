@@ -8390,31 +8390,31 @@ dialog.dlg .warn {
   font-size: 11px;
 }
 
-/* 반장 그룹에는 상태가 섞여 있다 — 머리글이 말해 주지 못하는 상태를 줄마다 시간 앞의 점으로 보인다. */
-.row[data-coord="1"] .age::before {
+/* 반장 그룹에는 상태가 섞여 있다 — 머리글이 말해 주지 못하는 상태를 줄마다 시간 뒤의 점으로 보인다. 오른쪽 끝이라 시간 길이가 달라도 점이 한 줄로 선다. */
+.row[data-coord="1"] .age::after {
   content: "";
   display: inline-block;
   width: 7px;
   height: 7px;
-  margin-right: 5px;
+  margin-left: 5px;
   border-radius: 50%;
   background: var(--idle);
   vertical-align: 1px;
 }
 
-.row[data-coord="1"] .age:empty::before {
-  margin-right: 0;
+.row[data-coord="1"] .age:empty::after {
+  margin-left: 0;
 }
 
-.row[data-coord="1"][data-status="blocked"] .age::before {
+.row[data-coord="1"][data-status="blocked"] .age::after {
   background: var(--blocked);
 }
 
-.row[data-coord="1"][data-status="done"] .age::before {
+.row[data-coord="1"][data-status="done"] .age::after {
   background: var(--done);
 }
 
-.row[data-coord="1"][data-status="working"] .age::before {
+.row[data-coord="1"][data-status="working"] .age::after {
   background: var(--working);
 }
 
