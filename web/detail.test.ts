@@ -526,6 +526,121 @@ describe("DetailPanel capInput · 닫기 정리 · 초안 디바운스", () => {
     }
   });
 
+  const all = (root: MiniNode, hit: (el: MiniNode) => boolean): MiniNode[] => root.children.flatMap((c) => [...(hit(c) ? [c] : []), ...all(c, hit)]);
+  const byClass = (root: MiniNode, cls: string) => all(root, (el) => el.classList.contains(cls));
+  const byTag = (root: MiniNode, tag: string) => all(root, (el) => el.tagName === tag);
+
+  /** 제보된 지시: 응답의 18째 줄에 단 댓글. */
+  async function quotedPrompt(kind: "reply" | "activity"): Promise<string> {
+    const { composeNotes } = await import("./plan-text.ts");
+    const reply = [...Array.from({ length: 17 }, (_, i) => `줄 ${i + 1}`), "`isBusy` 는 **GitLab 이슈로 등록** 하고 *나중에* [!1400](https://gitlab.example.com/farm/barn/-/merge_requests/1400) 과 `!1401`, `src/a.ts` 에서"].join("\n");
+    return composeNotes(kind, "", reply, [{ from: 18, to: 18, body: "**지금** 하자" }], "MR !1402 도 확인");
+  }
+
+  function expectQuoted(box: MiniNode): void {
+    expect(byClass(box, "cite-at").map((el) => el.textContent)).toEqual(["L18"]);
+    const quote = byClass(box, "cite-body")[0]!;
+    expect(quote.textContent).toStartWith("isBusy 는 GitLab 이슈로 등록 하고 나중에 !1400 과 !1401");
+    expect(byTag(quote, "B").map((el) => el.textContent)).toEqual(["GitLab 이슈로 등록"]);
+    expect(byTag(quote, "I").map((el) => el.textContent)).toEqual(["나중에"]);
+    expect(byTag(quote, "CODE").map((el) => el.textContent)).toEqual(["isBusy", "!1401", "src/a.ts"]);
+    expect(byTag(box, "PRE")).toEqual([]);
+    expect(all(box, (el) => "data-mr-open" in el.attrs).map((el) => el.attrs["data-mr-open"])).toEqual(["1400", "1401", "1402"]);
+    // 누른 링크가 어느 주민의 것인지 이 표식으로 찾는다. 파일 단추는 마지막 응답에만 둔다.
+    expect(box.dataset.fileAgent).toBe("a1");
+    expect(byClass(box, "file-ref")).toEqual([]);
+  }
+
+  /** 불러 본 주소와 복사한 글을 모은다. */
+  function watch(activityText = "") {
+    const g = globalThis as Record<string, unknown>;
+    const prevNav = g.navigator;
+    const urls: string[] = [];
+    const copied: string[] = [];
+    g.navigator = { clipboard: { writeText: async (text: string) => void copied.push(text) } };
+    const next = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      urls.push(String(input));
+      return String(input).startsWith("/api/activity?") ? Response.json({ text: activityText }) : next(input as string, init);
+    }) as unknown as typeof fetch;
+    return { urls, copied, restore: () => void (g.navigator = prevNav) };
+  }
+
+  const repo = { forge: "gitlab", host: "gitlab.example.com", path: "farm/barn" } as const;
+
+  test("마지막 지시의 줄 댓글 인용은 응답처럼 꾸며 그리고, 파일을 묻지 않은 채 MR 만 잇고, 복사는 원문이다", async () => {
+    const env = setupDetailEnv();
+    const seen = watch();
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const prompt = await quotedPrompt("reply");
+      const snap = (patch: object): WorldSnapshot => {
+        const s = makeSnapshot();
+        s.agents = [{ ...s.agents[0]!, status: "done", lastPrompt: prompt, lastReply: "", lastReplyTruncated: true, ...patch }];
+        return s;
+      };
+      const section = () => (panel as unknown as { sectionOf: { prompt?: { el: MiniNode } } }).sectionOf.prompt!.el;
+      panel.render(snap({ repo }), "a1");
+      const first = section();
+      expectQuoted(byClass(first, "prose")[0]!);
+      await Bun.sleep(5);
+      expect(seen.urls.filter((u) => /reply|file/.test(u))).toEqual([]);
+
+      // 같은 지시면 스냅샷이 새로 와도 다시 그리지 않는다. 저장소를 뒤늦게 알거나 잃었을 때만 다시 그린다.
+      panel.render(snap({ repo: { ...repo }, status: "working" }), "a1");
+      expect(section()).toBe(first);
+      byTag(first, "BUTTON").find((b) => b.textContent.includes("복사"))!.dispatch("click");
+      expect(seen.copied).toEqual([prompt]);
+      panel.render(snap({}), "a1");
+      expect(section()).not.toBe(first);
+      expect(all(section(), (el) => "data-mr-open" in el.attrs)).toEqual([]);
+    } finally {
+      seen.restore();
+      env.restore();
+    }
+  });
+
+  test("활동 로그에서 펼친 지시도 같은 모양이고, 응답은 MR 만 잇고, 한 번만 그린다", async () => {
+    const env = setupDetailEnv();
+    const prompt = await quotedPrompt("activity");
+    const seen = watch(prompt);
+    try {
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      env.body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const snap = makeSnapshot();
+      const items = [
+        { kind: "user", at: "2026-12-28T00:00:00Z", text: "Comments on lines" },
+        { kind: "text", at: "2026-12-28T00:00:01Z", text: "응답" },
+      ];
+      snap.agents = [{ ...snap.agents[0]!, repo, recent: items } as unknown as WorldSnapshot["agents"][number]];
+      panel.render(snap, "a1");
+      const log = (panel as unknown as { activityLog: { toggleLog(id: string, item: object, n: number): void; logDetail(id: string, item: object, n: number): MiniNode } }).activityLog;
+      log.toggleLog("a1", items[0]!, 0);
+      await Bun.sleep(5);
+      const detail = log.logDetail("a1", items[0]!, 0);
+      expectQuoted(byClass(detail, "prose")[0]!);
+      expect(log.logDetail("a1", items[0]!, 0)).toBe(detail);
+      byTag(detail, "BUTTON").find((b) => b.textContent.includes("복사"))!.dispatch("click");
+      expect(seen.copied).toEqual([prompt]);
+
+      // 에이전트가 쓴 글에는 줄 댓글을 풀지 않는다. MR 은 잇는다.
+      log.toggleLog("a1", items[1]!, 0);
+      await Bun.sleep(5);
+      const said = log.logDetail("a1", items[1]!, 0);
+      expect(byClass(said, "cite")).toEqual([]);
+      expect(all(said, (el) => "data-mr-open" in el.attrs).map((el) => el.attrs["data-mr-open"])).toEqual(["1402"]);
+      expect(seen.urls.filter((u) => /reply|file/.test(u))).toEqual([]);
+    } finally {
+      seen.restore();
+      env.restore();
+    }
+  });
+
   test("input 초안 저장은 300ms 디바운스되고 blur·세션 전환·submit·pagehide 시 즉시 동기 플러시된다", async () => {
     jest.useFakeTimers();
     const env = setupDetailEnv();

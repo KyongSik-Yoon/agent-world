@@ -2015,6 +2015,22 @@ body[data-theme="night"] .spec-top .orch-badge {
   color: var(--ink-2);
 }
 
+/* 보낸 줄 댓글의 인용 — 왼쪽에 어느 줄이었는지, 오른쪽에 그 글을 응답과 같은 모양으로. */
+.prose .cite {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.prose .cite-at {
+  flex: none;
+  margin: 0;
+  color: var(--accent);
+  font: 700 11.5px/1.4 var(--mono);
+}
+.prose .cite-body { flex: 1; min-width: 0; }
+.prose .cite-body > * { margin: 0 0 0.65em; }
+.prose .cite-body > :last-child { margin-bottom: 0; }
+
 .prose hr { border: 0; border-top: 1px solid var(--line); }
 
 /* 접는 글(<details>). 좌우 여백은 고른 블록의 칠이 내미는 폭(10px)과 같다 — 칠이 테두리까지 찬다. */

@@ -5,6 +5,7 @@ import type { AgentView } from "../../shared/types.ts";
 import { h, icon, prose } from "../dom.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, ensureFullReply, getCachedFullReply, getCachedReplyFiles, replyLinks, viewable } from "../filepreview.ts";
 import { t } from "../i18n.ts";
+import { promptProse } from "./prompt-prose.ts";
 import { type Action, detailButton } from "./types.ts";
 
 /** 응답 파일이 없는 경우 매 틱 새 배열을 만들지 않도록 공유하는 빈 목록. */
@@ -221,7 +222,7 @@ export class ReplySections {
         }
       }
     }
-    const repo = isReply && agent.repo ? `${agent.repo.host}/${agent.repo.path}` : "";
+    const repo = agent?.repo ? `${agent.repo.host}/${agent.repo.path}` : "";
     // 스냅샷이 올 때마다 다시 그리지만 글(또는 접힌 스트리밍 상단)은 거의 그대로다. 같은 내용이면 큰 문자열 결합·분할 없이
     // 섹션을 그대로 재사용하되, 복사 버튼이 최신 원문을 읽을 수 있게 displayText 등 메타데이터는 항상 최신으로 맞춘다.
     const sameBase =
@@ -250,8 +251,11 @@ export class ReplySections {
       return made.el;
     }
     made?.mark.nextElementSibling?.classList.remove("stuck");
-    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, prose(renderText, undefined, isReply ? { ...replyLinks(verified), repo: agent.repo } : undefined));
-    if (isReply) box.dataset.fileAgent = agentId;
+    // 지시에는 파일 링크를 걸지 않는다 — 서버에 파일을 묻는 것은 마지막 응답뿐이다.
+    const drawn = isReply ? prose(renderText, undefined, { ...replyLinks(verified), repo: agent.repo }) : promptProse(renderText, { repo: agent?.repo });
+    const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, drawn);
+    // 글 속의 파일·MR 을 누르면 이 표식으로 누구의 것인지 찾는다(main.ts).
+    if (agent) box.dataset.fileAgent = agentId;
     const acts = h("span", { class: "sec-acts" });
     if (isReply) {
       const n = verified ? viewable(verified).length : 0;

@@ -1065,7 +1065,7 @@ export class DetailPanel {
       ["actions", this.views.actions(a)],
       ["command", a.lastCommand && a.lastCommandOutput ? this.replySections.commandSection(a.lastCommand, a.lastCommandOutput) : null],
       ["summarized", a.summarized ? this.replySections.summarizedNote() : null],
-      ["prompt", a.lastPrompt ? this.replySections.textSection(t("마지막 지시"), a.lastPrompt, "prompt") : null],
+      ["prompt", a.lastPrompt ? this.replySections.textSection(t("마지막 지시"), a.lastPrompt, "prompt", a) : null],
       ["queued", a.queued?.length ? this.replySections.queuedSection(a.queued) : null],
       ["reply", a.lastReply ? this.replySections.textSection(t("마지막 응답"), a.lastReply, "reply", a) : null],
       // 질문을 양식으로 그렸으면 카드에 미리보기를 품지 않는다 — 터미널 화면은 평소처럼 접어 둔 줄로 둔다.

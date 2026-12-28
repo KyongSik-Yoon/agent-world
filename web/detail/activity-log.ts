@@ -15,6 +15,7 @@ import { headers } from "../api.ts";
 import { type IconName, h, icon, prose, store, stored } from "../dom.ts";
 import { activityParts, clock } from "../format.ts";
 import { t } from "../i18n.ts";
+import { promptProse } from "./prompt-prose.ts";
 import { type Action, detailButton } from "./types.ts";
 
 /** Codex 가 긴 지시를 기록할 때 가운데를 비우고 남기는 표식. */
@@ -1078,7 +1079,13 @@ export class ActivityLogController {
     }
     const raw = got.text;
     const text = raw.replace(OMITTED, (_, count: string) => t("…(약 {n}토큰 생략)…", { n: count }));
-    const body = item.kind === "tool" ? h("pre", {}, text || item.name) : h("div", { class: "prose" }, prose(text));
+    let body: HTMLElement;
+    if (item.kind === "tool") body = h("pre", {}, text || item.name);
+    else {
+      const repo = this.deps.getSnapshot()?.agents.find((x) => x.id === agentId)?.repo;
+      body = h("div", { class: "prose" }, item.kind === "user" ? promptProse(text, { repo }) : prose(text, undefined, { repo }));
+      body.dataset.fileAgent = agentId;
+    }
     const what = t("활동 원문");
     // 단추 줄은 긴 원문을 읽는 내내 위에 붙어 있어, 어디까지 내려가 있든 바로 접을 수 있다.
     const bar = h(

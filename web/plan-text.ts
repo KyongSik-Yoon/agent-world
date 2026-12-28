@@ -1,9 +1,15 @@
 // 읽기 창(plan.ts)의 글 조립 — 화면(DOM)에 닿지 않는 부분만 둔다. 테스트가 이 파일만 읽는다.
-import { codeSpot } from "../shared/code-box.ts";
-import { composeWithLeadingSlash } from "../shared/slash.ts";
+import { FENCE, codeSpot } from "../shared/code-box.ts";
+import { composeWithLeadingSlash, parseLeadingSlash } from "../shared/slash.ts";
 
 export type Range = { from: number; to: number };
 type Note = Range & { body: string };
+
+/** 파일이 아닌 글(마지막 응답·활동 로그)에 단 줄 댓글의 머리말. 보낸 지시를 화면에 그릴 때 이것으로 알아본다(splitQuotes). */
+const NOTE_HEADERS = {
+  reply: "Comments on lines of your last reply (each quoting the lines as they were):",
+  activity: "Comments on lines of the activity log entry (each quoting the lines as they were):",
+} as const;
 
 /** 줄 댓글과 덧붙인 말을 보낼 글로 합친다. 마지막 응답·활동 로그는 파일명 없이 줄 번호(`L12–14`)로 인용한다. */
 export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply" | "activity", name: string, text: string, notes: readonly Note[], extra: string): string {
@@ -13,11 +19,9 @@ export function composeNotes(kind: "plan" | "artifact" | "doc" | "reply" | "acti
   const noFile = kind === "reply" || kind === "activity";
   const blocks = notes.map((c) => noteBlock(noFile ? "" : name, c, src.slice(c.from - 1, c.to), codeSpot(text, c)));
   const header =
-    kind === "reply"
-      ? "Comments on lines of your last reply (each quoting the lines as they were):"
-      : kind === "activity"
-        ? "Comments on lines of the activity log entry (each quoting the lines as they were):"
-        : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
+    kind === "reply" || kind === "activity"
+      ? NOTE_HEADERS[kind]
+      : `Comments on lines of ${kind === "plan" ? "the plan file" : name} (line numbers are the file's, each quoting the lines as they were):`;
   const body = [header, ...blocks].join("\n\n");
   if (!wish) return body;
   return composeWithLeadingSlash(wish, body, "Also:") ?? `${body}\n\nAlso:\n\n${wish}`;
@@ -60,6 +64,63 @@ export function noteBlock(name: string, c: Note, quote: string[], spot?: string)
   const fence = "`".repeat(Math.max(3, longest + 1));
   const loc = `${name ? `${name}:${span(c)}` : `L${span(c)}`}${spot ? ` (${spot})` : ""}`;
   return `${loc}\n${fence}\n${quoted.join("\n")}\n${fence}\n${c.body}`;
+}
+
+/** 지시 글의 한 조각: 적힌 그대로 그릴 글, 또는 줄 번호를 뗀 본문 인용(at 은 `L12–14`). */
+export type PromptPart = { text: string } | { at: string; quote: string };
+
+/** 줄 댓글 머리말이 끝나는 자리. composeNotes 가 두는 곳(맨 앞, `/스킬` 바로 뒤, `/스킬 인자` 다음 문단)이 아니면 -1. */
+function notesStart(text: string): number {
+  for (const header of Object.values(NOTE_HEADERS)) {
+    const at = text.indexOf(`${header}\n`);
+    if (at < 0) continue;
+    const before = text.slice(0, at);
+    const own = !before.trim() || (parseLeadingSlash(before) !== undefined && (before.endsWith("\n\n") || /^\S+\s+$/.test(before.trimStart())));
+    if (own) return at + header.length;
+  }
+  return -1;
+}
+
+/**
+ * 마지막 응답·활동 로그에 단 줄 댓글을 화면에 그릴 조각으로 가른다. 보내는 글은 줄이 흐트러지지 않게 울타리를 치지만, 그대로 그리면
+ * 인용한 글의 꾸밈이 기호로 보인다. 인용 하나하나는 noteBlock 이 적은 꼴(위치, 울타리, 차례로 이어지는 줄 번호)과 꼭 맞을 때만 떼고,
+ * 코드의 자리가 붙었거나(`L4 (a.ts:10)`) 울타리가 든 인용은 글에 그대로 남겨 코드 상자로 그린다. 뗄 것이 없으면 undefined.
+ */
+export function splitQuotes(text: string): PromptPart[] | undefined {
+  const src = text.replace(/\r\n?/g, "\n");
+  const start = notesStart(src);
+  if (start < 0) return undefined;
+  const all = src.split("\n");
+  const parts: PromptPart[] = [];
+  let kept = 0;
+  const keep = (to: number) => {
+    const piece = all.slice(kept, to).join("\n");
+    if (piece.trim()) parts.push({ text: piece });
+  };
+  for (let i = src.slice(0, start).split("\n").length; i < all.length; i += 1) {
+    const loc = /^L(\d+)(?:–(\d+))?$/.exec(all[i]!);
+    if (!loc || all[i - 1] !== "" || all[i + 1] !== "```") continue;
+    const from = Number(loc[1]);
+    const count = Number(loc[2] ?? from) - from + 1;
+    // 긴 지시는 서버가 뒤를 자르고 `…` 를 붙인다. 인용 도중에 잘렸으면 있는 데까지 그린다.
+    const cut = i + 2 + count >= all.length && src.endsWith("…");
+    const end = cut ? all.length : i + 2 + count;
+    if (count < 1 || (!cut && all[end] !== "```")) continue;
+    const quote: string[] = [];
+    for (let n = i + 2; n < end; n += 1) {
+      const line = /^ *(\d+)(?: (.*))?$/.exec(all[n]!);
+      if (!line || Number(line[1]) !== from + quote.length || FENCE.test(line[2] ?? "")) break;
+      quote.push(line[2] ?? "");
+    }
+    if (quote.length === 0 || quote.length !== end - i - 2) continue;
+    keep(i);
+    parts.push({ at: all[i]!, quote: quote.join("\n") });
+    kept = end + 1;
+    i = end;
+  }
+  if (kept === 0) return undefined;
+  keep(all.length);
+  return parts;
 }
 
 /** 그 줄이 든 칸: 그 줄 이전에 시작한 마지막 칸(겹친 항목이면 가장 안쪽). 첫 칸보다 앞이면 0. */

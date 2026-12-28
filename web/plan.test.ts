@@ -1,5 +1,5 @@
 import { describe, expect, jest, test } from "bun:test";
-import { composeArtifactPrompt, composeNotes, noteBlock, replyFingerprint, unitAt } from "./plan-text.ts";
+import { composeArtifactPrompt, composeNotes, noteBlock, replyFingerprint, splitQuotes, unitAt } from "./plan-text.ts";
 
 describe("마지막 응답 줄 댓글 조합", () => {
   const reply = [
@@ -76,6 +76,61 @@ describe("마지막 응답 줄 댓글 조합", () => {
     const normal = composeArtifactPrompt("doc", "plan.md", reply, [{ from: 2, to: 2, body: "명확히" }], "나머지 확인", head);
     expect(normal).toStartWith("plan.md 에 대한 코멘트입니다.\n\nComments on lines of plan.md");
     expect(normal).toEndWith("Also:\n\n나머지 확인");
+  });
+});
+
+describe("보낸 줄 댓글을 화면에 그릴 조각으로 가르기", () => {
+  const src = ["머리", "**굵게** `코드`", "", "- *기울임*", ...Array.from({ length: 8 }, (_, i) => `줄 ${i + 5}`)].join("\n");
+  const quotes = (text: string) => splitQuotes(text)?.flatMap((p) => ("at" in p ? [[p.at, p.quote]] : []));
+  const texts = (text: string) => splitQuotes(text)?.flatMap((p) => ("text" in p ? [p.text.trim()] : []));
+
+  test("줄 번호와 울타리만 떼고, 번호 폭이 달라도 빈 줄이 있어도 인용한 글을 그대로 되돌린다", () => {
+    for (const kind of ["reply", "activity"] as const) {
+      const sent = composeNotes(kind, "", src, [{ from: 2, to: 4, body: "왜?\n\n둘째 문단" }, { from: 9, to: 10, body: "좋다" }], "");
+      expect(quotes(sent)).toEqual([["L2–4", "**굵게** `코드`\n\n- *기울임*"], ["L9–10", "줄 9\n줄 10"]]);
+      expect(texts(sent)).toEqual([sent.split("\n")[0]!, "왜?\n\n둘째 문단", "좋다"]);
+      expect(quotes(sent.replace(/\n/g, "\r\n"))).toEqual(quotes(sent));
+    }
+  });
+
+  test("/스킬 이 앞에 오거나 덧붙인 말이 있어도 알아본다", () => {
+    const note = [{ from: 1, to: 1, body: "댓글" }];
+    for (const [extra, first, last] of [
+      ["나머지는 그대로", "Comments on lines", "댓글\n\nAlso:\n\n나머지는 그대로"],
+      ["/kickoff", "/kickoff Comments on lines", "댓글"],
+      ["/kickoff\n- 덧붙임", "/kickoff Comments on lines", "댓글\n\nAlso:\n\n- 덧붙임"],
+      ["/kickoff 브리프 잡아 줘\n둘째 줄", "/kickoff 브리프 잡아 줘\n둘째 줄\n\nComments on lines", "댓글"],
+    ] as const) {
+      const sent = composeNotes("reply", "", src, note, extra);
+      expect(quotes(sent)).toEqual([["L1", "머리"]]);
+      expect(texts(sent)![0]).toStartWith(first);
+      expect(texts(sent)!.at(-1)).toBe(last);
+    }
+    // 붙여넣기 꼬리표를 뗀 자리에는 줄바꿈이 남는다.
+    expect(quotes(composeNotes("reply", "", src, note, "/kickoff").replace("/kickoff ", "/kickoff \n"))).toEqual([["L1", "머리"]]);
+  });
+
+  test("코드의 자리가 붙은 인용, 울타리가 든 인용, 파일의 줄 댓글은 떼지 않는다", () => {
+    const code = ["글", "```ts", "// src/a.ts", "10   const x = 1;", "```"].join("\n");
+    const mixed = composeNotes("reply", "", code, [{ from: 1, to: 1, body: "가" }, { from: 4, to: 4, body: "나" }, { from: 2, to: 5, body: "다" }], "");
+    expect(quotes(mixed)).toEqual([["L1", "글"]]);
+    expect(texts(mixed)!.at(-1)).toContain("L4 (src/a.ts:10)\n```\n4 10   const x = 1;\n```\n나");
+    expect(texts(mixed)!.at(-1)).toContain("\n````\n2 ```ts\n");
+    expect(splitQuotes(composeNotes("reply", "", "~~~\nx\n~~~", [{ from: 1, to: 2, body: "가" }], ""))).toBeUndefined();
+    for (const kind of ["plan", "doc", "artifact"] as const) expect(splitQuotes(composeNotes(kind, "plan.md", src, [{ from: 1, to: 1, body: "가" }], ""))).toBeUndefined();
+  });
+
+  test("머리말이 없거나 글 가운데 옮겨 적은 것, 번호가 맞지 않는 상자는 건드리지 않는다", () => {
+    const sent = composeNotes("reply", "", src, [{ from: 1, to: 2, body: "가" }], "");
+    expect(splitQuotes("L1\n```\n1 가\n```\n나")).toBeUndefined();
+    expect(splitQuotes(`이 지시가 이상해요:\n\n${sent}`)).toBeUndefined();
+    expect(splitQuotes(sent.replace("\n2 ", "\n7 "))).toBeUndefined();
+    expect(splitQuotes(sent.replace("L1–2", "L1–3"))).toBeUndefined();
+  });
+
+  test("서버가 인용 도중에 자른 긴 지시는 남은 데까지 뗀다", () => {
+    const sent = composeNotes("reply", "", src, [{ from: 1, to: 12, body: "가" }], "");
+    expect(quotes(`${sent.slice(0, sent.indexOf("줄 6") + 2)}…`)).toEqual([["L1–12", `${src.slice(0, src.indexOf("줄 6") + 2)}…`]]);
   });
 });
 
