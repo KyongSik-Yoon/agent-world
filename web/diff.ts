@@ -1997,7 +1997,7 @@ export class DiffReader {
 
   private footer(a: AgentView): HTMLElement {
     const note = h("textarea", { rows: "1", placeholder: footHint(t("코멘트 — 줄 댓글과 함께 에이전트에게 보냅니다"), t("코멘트")), "aria-label": t("코멘트") });
-    const send = h("button", { class: "btn primary foot-send", type: "button", title: t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("코멘트 보내기")));
+    const send = h("button", { class: "btn primary foot-send", type: "button", "data-short": t("보내기"), title: t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") }, icon("enter"), h("span", {}, t("코멘트 보내기")));
     const count = h("button", { class: "plan-count df-count", type: "button", hidden: "", title: t("누를 때마다 다음 댓글로 갑니다") });
     const slash = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
     const error = h("p", { class: "rv-error", role: "alert", hidden: "" });

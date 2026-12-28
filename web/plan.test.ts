@@ -418,6 +418,31 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
     }
   }
 
+  test("보내는 단추는 휴대폰에 보일 짧은 글(data-short)을 달고, 읽어 주는 문구와 그림은 그대로 둔다", async () => {
+    await withReader((reader) => {
+      reader.onApprove = () => {};
+      reader.onRevise = async () => {};
+      const ui = () => (reader as unknown as { ui: { send: MiniEl; approve?: MiniEl } }).ui;
+      const at = 1_700_000_000_000;
+      const cases = [
+        ["reply", "코멘트 보내기", undefined],
+        ["plan", "고쳐 달라고 하기", "승인하고 시작"],
+        ["artifact", "고쳐 달라고 하기", "승인하고 진행"],
+      ] as const;
+      for (const [kind, label, approve] of cases) {
+        reader.close();
+        reader.open(makeAgent({ status: "done", paneId: "p1", lastReply: "첫 줄", plan: at, artifact: at }), kind);
+        const { send, approve: ok } = ui();
+        expect(send.classList.contains("foot-send")).toBe(true);
+        expect(send.attrs["data-short"]).toBe("보내기");
+        expect(send.children.length).toBe(2); // 그림 + 문구
+        expect(send.textContent).toBe(label);
+        expect(ok?.textContent).toBe(approve as string);
+        expect(ok?.attrs["data-short"]).toBeUndefined();
+      }
+    });
+  });
+
   test("창을 닫거나 다른 글을 열어도 적던 줄 댓글이 남아 다시 열면 보인다", async () => {
     await withReader((reader, inside, open) => {
       write(inside, " 적던 말 ", true);

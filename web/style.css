@@ -7912,8 +7912,8 @@ dialog.dlg .warn {
   display: none;
 }
 
-/* 휴대폰에서는 아래 글 칸과 단추를 한 줄에 둔다 — 두 줄이면 읽는 글이 그만큼 가린다. 댓글 수는 숫자만, 보내기는 그림만 보이고
-   읽어 주는 이름은 그대로다. 말이 긴 단추가 겹쳐 글 칸이 96px 도 못 얻을 때만 단추가 다음 줄로 내려간다. */
+/* 휴대폰에서는 아래 글 칸과 단추를 한 줄에 둔다 — 두 줄이면 읽는 글이 그만큼 가린다. 댓글 수는 숫자만, 보내는 단추는 상태 창처럼
+   "보내기"로만 보이고 읽어 주는 이름은 그대로다. 말이 긴 단추가 겹쳐 글 칸이 96px 도 못 얻을 때만 단추가 다음 줄로 내려간다. */
 @media (max-width: 760px) {
   .plan-foot:is(.rv-foot, .df-foot) {
     gap: 6px;
@@ -7942,8 +7942,18 @@ dialog.dlg .warn {
 
   .plan-foot .foot-send {
     position: relative;
-    width: 40px;
-    padding-inline: 0;
+    flex: none;
+    width: auto;
+    padding-inline: 12px;
+    white-space: nowrap;
+  }
+
+  .plan-foot .foot-send::after {
+    content: attr(data-short) / "";
+  }
+
+  .plan-foot .foot-send > .ico {
+    display: none;
   }
 
   .plan-foot .foot-send > span {
@@ -7991,6 +8001,14 @@ dialog.dlg .warn {
     max-width: 84px;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+}
+
+/* 단추가 둘인 승인 창은 영어 문구가 길다 — 가장 좁은 휴대폰에서 줄 댓글 수까지 떠도 한 줄에 들도록 여백을 줄인다. */
+@media (max-width: 380px) {
+  .plan-foot .foot-send:not(:last-child),
+  .plan-foot .foot-send + .btn {
+    padding-inline: 8px;
   }
 }
 

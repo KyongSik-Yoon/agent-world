@@ -430,6 +430,15 @@ describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
     return stopped;
   }
 
+  test("보내는 단추는 휴대폰에 보일 짧은 글(data-short)을 달고, 읽어 주는 문구와 그림은 그대로 둔다", async () => {
+    await withReader((_reader, inside) => {
+      const send = inside.dlg!.querySelector(".foot-send")!;
+      expect(send.attrs["data-short"]).toBe("보내기");
+      expect(send.children.length).toBe(2); // 그림 + 문구
+      expect(send.textContent).toBe("코멘트 보내기");
+    });
+  });
+
   test("닫기 단추·바깥 클릭으로 닫아도 적던 댓글이 남아 다시 열면 보인다", async () => {
     await withReader(async (reader, inside) => {
       const ways = [

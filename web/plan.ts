@@ -508,6 +508,8 @@ export class PlanReader {
       {
         class: comment ? "btn primary foot-send" : "btn foot-send",
         type: "button",
+        // 휴대폰에서는 긴 문구 대신 이 짧은 글이 보인다(style.css). 읽어 주는 이름은 span 의 문구 그대로다.
+        "data-short": t("보내기"),
         title: plan ? t("적은 것을 플랜 카드의 고칠 점으로 보냅니다 (Ctrl+Enter)") : comment ? t("적은 코멘트와 줄 댓글을 에이전트에게 보냅니다 (Ctrl+Enter)") : t("적은 것을 고쳐 달라는 지시로 보냅니다 (Ctrl+Enter)"),
       },
       icon("enter"),
