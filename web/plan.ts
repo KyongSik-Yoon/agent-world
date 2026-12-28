@@ -21,7 +21,7 @@ import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
-import { type IconName, type ProseBlock, findStableProseSplit, fitCompose, growCompose, h, icon, prose, scanProseBlocks, unobserveCompose } from "./dom.ts";
+import { type IconName, type ProseBlock, findStableProseSplit, fitCompose, growCompose, h, icon, prose, scanProseBlocks, store, stored, unobserveCompose } from "./dom.ts";
 import { PLAN_DRAFTS_KEY, PlanDraftStore, type StoredPlanDraft } from "./draft.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
@@ -100,6 +100,8 @@ const MAX_REVISE = 16_000;
 const REPLY_THROTTLE_MS = 350;
 /** 플랜·문서 초안 localStorage 저장 디바운스 간격(ms). */
 const PLAN_DRAFT_DEBOUNCE_MS = 400;
+/** 큰 읽기 창(plan-dlg) 화면 꽉 채우기 상태 저장 키(diff-split.ts 의 agent-world.diff-big 과 같은 패턴). */
+const PLAN_BIG_KEY = "agent-world.plan-big";
 
 export { PLAN_DRAFTS_KEY };
 
@@ -124,6 +126,9 @@ export class PlanReader {
   /** 원문 복사 단추와 성공 표시 타이머. */
   private copyBtn: HTMLButtonElement | undefined;
   private copyTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 창을 화면에 꽉 차게 보는 토글 상태와 단추. */
+  private big = false;
+  private bigBtn: HTMLButtonElement | undefined;
   /** 원문 줄 보기인지. */
   private lines = false;
   /** 원문 줄 보기에서 댓글을 적으려고 고른 범위. */
@@ -296,9 +301,19 @@ export class PlanReader {
                 : "chat"
           : "file";
     // 키 안내는 이름 아래 줄에 둔다 — 바닥 줄에 두면 단추가 둘인 창에서 글 칸이 좁아진다.
-    const keys = mode === "readonly" ? null : h("span", { class: "plan-keys" }, kind === "reply" && this.canDiff?.(a) ? t("더블클릭 댓글 · J K 이동 · C 댓글 · G 변경 읽기 · L 줄 보기 · I 글 칸") : t("더블클릭 댓글 · J K 이동 · C 댓글 · L 줄 보기 · I 글 칸"));
+    const keys = h(
+      "span",
+      { class: "plan-keys" },
+      mode === "readonly"
+        ? t("F 크게")
+        : kind === "reply" && this.canDiff?.(a)
+          ? t("더블클릭 댓글 · J K 이동 · C 댓글 · G 변경 읽기 · L 줄 보기 · F 크게 · I 글 칸")
+          : t("더블클릭 댓글 · J K 이동 · C 댓글 · L 줄 보기 · F 크게 · I 글 칸"),
+    );
     const head = h("header", {}, icon(headIcon), h("div", { class: "names" }, h("b", {}, name), h("div", { class: "sub" }, file, keys)));
     const dlg = h("dialog", { class: "dlg plan-dlg" }, head, body);
+    const bigBtn = h("button", { class: "btn icon plan-big", type: "button" });
+    bigBtn.addEventListener("click", () => this.toggleBig());
     if (mode !== "readonly") {
       body.classList.add("notes");
       const lineBtn = h("button", { class: "btn", type: "button", "aria-pressed": "false", title: t("원문 줄에 번호를 붙여 보고, 줄 번호를 눌러 댓글을 답니다 (L)") }, icon("chat"), h("span", {}, t("줄 댓글")));
@@ -369,11 +384,14 @@ export class PlanReader {
     } else {
       dlg.append(h("p", { class: "plan-note" }, t("읽기만 하는 창입니다.")));
     }
-    head.append(copyBtn, close);
+    head.append(bigBtn, copyBtn, close);
     this.dlg = dlg;
     this.body = body;
     this.file = file;
     this.copyBtn = copyBtn;
+    this.bigBtn = bigBtn;
+    this.big = stored(PLAN_BIG_KEY) === "1";
+    this.paintBig();
     close.addEventListener("click", () => dlg.close());
     // 창 밖(뒤 배경)을 누르면 닫는다.
     dlg.addEventListener("click", (e) => {
@@ -451,7 +469,7 @@ export class PlanReader {
       this.skills?.close();
       this.skills = undefined;
       this.agentStatus = undefined;
-      this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = undefined;
+      this.dlg = this.body = this.file = this.ui = this.plan = this.copyBtn = this.bigBtn = undefined;
       this.onClose?.();
     });
     document.body.append(dlg);
@@ -720,12 +738,41 @@ export class PlanReader {
     body?.focus({ preventScroll: true });
   }
 
-  /** 글 칸 밖에서 누른 키: 커서 옮기기, 댓글 열기, 보기 바꾸기, 글 칸으로 가기, 보내기. */
+  /** 창을 화면에 꽉 차게 키우거나 처음 크기로 되돌린다(F). 읽던 문단 자리를 지키고 선택을 기억한다. */
+  private toggleBig(): void {
+    const { dlg, body } = this;
+    if (!dlg) return;
+    const at = body && this.unitEls.length > 0 ? this.unitEls[this.firstVisible()] : undefined;
+    const dy = at && body ? at.getBoundingClientRect().top - body.getBoundingClientRect().top : 0;
+    // 창을 줄일 때 본문 높이 감소가 가상 키보드 열림으로 오인되지 않게 기준 높이를 비운다.
+    this.bodyH = 0;
+    this.big = !this.big;
+    store(PLAN_BIG_KEY, this.big ? "1" : null);
+    this.paintBig();
+    if (body && at?.isConnected) body.scrollTop += at.getBoundingClientRect().top - body.getBoundingClientRect().top - dy;
+  }
+
+  private paintBig(): void {
+    const { dlg, bigBtn } = this;
+    if (!dlg || !bigBtn) return;
+    const label = this.big ? t("창을 처음 크기로 (F)") : t("창을 화면에 꽉 차게 (F)");
+    dlg.classList.toggle("big", this.big);
+    bigBtn.title = label;
+    bigBtn.setAttribute("aria-label", label);
+    bigBtn.replaceChildren(icon(this.big ? "shrink" : "expand"));
+  }
+
+  /** 글 칸 밖에서 누른 키: 커서 옮기기, 댓글 열기, 보기 바꾸기, 크게 보기, 글 칸으로 가기, 보내기. */
   private onKey(e: KeyboardEvent, a: AgentView): void {
     const target = e.target as HTMLElement;
     if (e.isComposing || target.matches("textarea, input, select")) return;
-    if (this.mode === "readonly" || !this.plan || !this.ui) return;
     const mod = e.ctrlKey || e.metaKey;
+    if (!mod && !e.altKey && e.code === "KeyF") {
+      e.preventDefault();
+      this.toggleBig();
+      return;
+    }
+    if (this.mode === "readonly" || !this.plan || !this.ui) return;
     if (e.key === "Enter" && mod) {
       e.preventDefault();
       void this.send(a);

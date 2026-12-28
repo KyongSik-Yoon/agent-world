@@ -3561,6 +3561,16 @@ dialog.dlg.plan-dlg {
   overflow: hidden;
 }
 
+/* 화면에 꽉 차게(F). 변경 읽기 창(.df-dlg)은 자체 901px 규칙을 쓴다. */
+@media (min-width: 761px) {
+  dialog.dlg.plan-dlg:not(.df-dlg, .proj-dlg).big {
+    width: calc(100vw - 20px);
+    max-width: none;
+    height: calc(100dvh - 20px);
+    max-height: none;
+  }
+}
+
 dialog.dlg.plan-dlg[open] {
   display: flex;
   flex-direction: column;
@@ -7566,6 +7576,11 @@ dialog.dlg .warn {
   dialog.dlg.plan-dlg {
     width: 100vw;
     height: 94dvh;
+  }
+
+  /* 휴대폰에서는 이미 화면 폭 전체를 쓰므로 크게 보기 단추를 숨긴다. */
+  .plan-dlg > header .btn.plan-big {
+    display: none;
   }
 
   dialog.dlg.shot-dlg {

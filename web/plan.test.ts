@@ -1671,4 +1671,55 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
       env.restore();
     }
   });
+
+  test("큰 읽기 창은 크게 보기 단추와 F 단축키로 .big 을 토글하고, 선택한 크기를 localStorage 에 기억한다", async () => {
+    const env = setupPersistEnv();
+    try {
+      const { PlanReader } = await import("./plan.ts");
+      const reader = new PlanReader();
+      reader.canApprove = () => true;
+      reader.onArtifactSend = async () => {};
+      reader.open(makeAgent("a1", { lastReply: "긴 응답 첫 줄\n둘째 줄" }), "reply");
+
+      const inside = reader as unknown as { dlg: StorageEl; bigBtn: StorageEl; bodyH: number };
+      expect(inside.dlg.classList.contains("big")).toBe(false);
+      expect(inside.bigBtn.attrs["aria-label"]).toBe("창을 화면에 꽉 차게 (F)");
+
+      // 단추 클릭으로 크게 보기 켜기 + bodyH 리셋 + localStorage 저장.
+      inside.bodyH = 500;
+      inside.bigBtn.dispatch("click");
+      expect(inside.dlg.classList.contains("big")).toBe(true);
+      expect(inside.bodyH).toBe(0);
+      expect(inside.bigBtn.attrs["aria-label"]).toBe("창을 처음 크기로 (F)");
+      expect(env.store.get("agent-world.plan-big")).toBe("1");
+      reader.close();
+
+      // 다시 열면(읽기 전용 모드 포함) 저장해 둔 .big 상태가 유지되고, F 키로 되돌릴 수 있다.
+      const reader2 = new PlanReader();
+      reader2.open(makeAgent("a1", { lastReply: "긴 응답 첫 줄\n둘째 줄" }), "reply");
+      const inside2 = reader2 as unknown as { dlg: StorageEl; bigBtn: StorageEl };
+      expect(inside2.dlg.classList.contains("big")).toBe(true);
+
+      let prevented = false;
+      inside2.dlg.dispatch("keydown", {
+        code: "KeyF",
+        key: "f",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        isComposing: false,
+        target: { matches: () => false },
+        stopPropagation() {},
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      expect(prevented).toBe(true);
+      expect(inside2.dlg.classList.contains("big")).toBe(false);
+      expect(env.store.has("agent-world.plan-big")).toBe(false);
+      reader2.close();
+    } finally {
+      env.restore();
+    }
+  });
 });
