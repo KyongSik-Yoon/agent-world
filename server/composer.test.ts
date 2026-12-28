@@ -206,4 +206,23 @@ describe("stripDimAnsi / claudeComposer", () => {
       expect(claudeComposerState(screen)).toMatchObject({ empty: false, hasDraft: true });
     }
   });
+
+  test("역방향 스캔은 상단 대량 ANSI 로그와 짧은 구분선을 건너뛰고 맨 아래 입력창 2개 가로줄만 정확히 읽는다", () => {
+    const noise = Array.from({ length: 120 }, (_, i) =>
+      i % 10 === 0
+        ? `\x1b[38;2;120;120;120m─── 섹션 ${i} ───\x1b[0m`
+        : `\x1b[38;2;33;33;33m대화 본문 ${i}: ! for shell mode 가 본문에 있어도 무시\x1b[0m`,
+    );
+    const screen = [...noise, RULE, "❯\u00a0마지막 지시 초안", RULE, "  ⏵⏵ auto mode on"].join("\n");
+    expect(claudeComposerState(screen)).toMatchObject({
+      overflow: false,
+      shellMode: false,
+      empty: false,
+      hasDraft: true,
+    });
+    expect(squash(claudeComposer(screen)!)).toBe("❯마지막지시초안");
+
+    // 가로줄이 1개뿐이면 입력창이 아직 그려지지 않은 것으로 undefined 를 돌려준다.
+    expect(claudeComposerState([...noise, RULE, "❯\u00a0미완성"].join("\n"))).toBeUndefined();
+  });
 });

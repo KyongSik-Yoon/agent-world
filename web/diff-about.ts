@@ -3,7 +3,7 @@
 // 손놀림은 크게 보기 창(plan.ts)의 그린 글과 같다: 누르면 고르고 Shift 로 범위, 더블클릭이면 댓글, 키로는 J/K 와 C. 단 댓글은 코드에 단
 // 것과 한 묶음으로 에이전트에게만 간다 — MR 에는 남지 않는다. 설명도 그 사이 고쳐질 수 있어, 줄 번호가 아니라 단 때의 글로 자리를 찾는다.
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
-import { fitCompose, h, icon } from "./dom.ts";
+import { fitCompose, h, icon, unobserveCompose } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { blockAt, escapeNote, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
@@ -75,6 +75,7 @@ export class AboutNotes {
     const away = this.edit?.contains(focused) === false;
     const writing = this.pick && this.noteOf(this.pick, typed);
     const top = this.el.scrollTop;
+    unobserveCompose(this.edit);
     this.src = text ? lines(text).map((l, i) => ({ k: "ctx", n: i + 1, t: l })) : [];
     this.mr = mr;
     this.el.replaceChildren(...nodes);
@@ -261,6 +262,7 @@ export class AboutNotes {
     const spot = pick && `${pick.from}-${pick.to}`;
     const keep = spot && this.edit?.isConnected && this.edit.dataset.at === spot ? this.edit : undefined;
     const typed = this.edit?.querySelector("textarea")?.value;
+    if (!keep) unobserveCompose(this.edit);
     for (const el of this.rows) if (el !== keep) el.remove();
     this.rows = keep ? [keep] : [];
     this.edit = keep;

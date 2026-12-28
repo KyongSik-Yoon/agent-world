@@ -21,7 +21,7 @@ import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
-import { type IconName, type ProseBlock, findStableProseSplit, fitCompose, growCompose, h, icon, prose, scanProseBlocks } from "./dom.ts";
+import { type IconName, type ProseBlock, findStableProseSplit, fitCompose, growCompose, h, icon, prose, scanProseBlocks, unobserveCompose } from "./dom.ts";
 import { PLAN_DRAFTS_KEY, PlanDraftStore, type StoredPlanDraft } from "./draft.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
@@ -420,6 +420,7 @@ export class PlanReader {
     dlg.addEventListener("close", () => {
       stop.abort();
       ro.disconnect();
+      unobserveCompose(dlg);
       dlg.remove();
       if (this.dlg !== dlg) return;
       cancelReplyAwait(this);
@@ -930,6 +931,7 @@ export class PlanReader {
     if (this.mode !== "readonly" && (Boolean(this.pick) || this.draft().notes.length > 0)) {
       this.decorate(typing);
     } else {
+      unobserveCompose(this.editRow);
       this.editRow = undefined;
     }
     this.paintCursor();
@@ -939,6 +941,7 @@ export class PlanReader {
   /** 본문에 삽입된 줄 댓글(`.plan-cmt`)과 강조(`.on`)를 떼어 내고, 열려 있던 편집 칸 참조를 돌려준다. */
   private clearDecorations(): HTMLElement | undefined {
     const edit = this.pick ? this.editRow : undefined;
+    if (!edit) unobserveCompose(this.editRow);
     for (const el of this.cmtEls) el.remove();
     this.cmtEls = [];
     this.editRow = undefined;
@@ -1026,6 +1029,7 @@ export class PlanReader {
       if (typing) queueMicrotask(() => was.querySelector("textarea")!.focus({ preventScroll: true }));
       return was;
     }
+    unobserveCompose(was);
     const row = noteEditor(lineLabel(this.unitEls, this.unitRanges, pick), {
       add: (body) => {
         this.addNote(pick, body);

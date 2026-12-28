@@ -87,6 +87,8 @@ function notesStart(text: string): number {
  * 코드의 자리가 붙었거나(`L4 (a.ts:10)`) 울타리가 든 인용은 글에 그대로 남겨 코드 상자로 그린다. 뗄 것이 없으면 undefined.
  */
 export function splitQuotes(text: string): PromptPart[] | undefined {
+  // 대다수 일반 지시에는 줄 댓글 머리말이 없으므로 전체 문자열 CRLF 정규화·분할을 건너뛴다.
+  if (!text.includes("Comments on lines of ")) return undefined;
   const src = text.replace(/\r\n?/g, "\n");
   const start = notesStart(src);
   if (start < 0) return undefined;

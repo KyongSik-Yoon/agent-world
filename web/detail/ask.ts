@@ -2,7 +2,7 @@
 import type { AgentView, PendingRequest, WorldSnapshot } from "../../shared/types.ts";
 import { post } from "../api.ts";
 import { type AskDraft, askForm, emptyDraft, hasAskDraftContent, restoreAskDraft } from "../askform.ts";
-import { h } from "../dom.ts";
+import { h, unobserveCompose } from "../dom.ts";
 import { AskDraftStore, type StoredAskDraft } from "../draft.ts";
 import { t } from "../i18n.ts";
 import { type Action, detailButton } from "./types.ts";
@@ -36,12 +36,16 @@ export class AskController {
 
   resetView(): void {
     this.asked = undefined;
+    unobserveCompose(this.formed?.el);
     this.formed = undefined;
   }
 
   syncBlocked(blocked: boolean, hasAsk: boolean): void {
     if (!blocked) this.asked = undefined;
-    if (!blocked || !hasAsk) this.formed = undefined;
+    if (!blocked || !hasAsk) {
+      unobserveCompose(this.formed?.el);
+      this.formed = undefined;
+    }
   }
 
   /** 저장소에 보관된 질문 카드 초안을 최초 1회 불러온다. */
@@ -205,6 +209,7 @@ export class AskController {
       },
       () => this.scheduleSave(key),
     );
+    unobserveCompose(this.formed?.el);
     this.formed = { key: formKey, el };
     return el;
   }

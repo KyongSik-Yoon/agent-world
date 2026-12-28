@@ -536,6 +536,65 @@ describe("fitCompose · growCompose maxed 캐시 무효화", () => {
       g.getComputedStyle = prevGcs;
     }
   });
+
+  test("unobserveCompose 와 growCompose 반환 함수는 textarea 직접 해제와 컨테이너 일괄 해제를 모두 처리한다", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevRO = g.ResizeObserver;
+    const prevRaf = g.requestAnimationFrame;
+    const prevGcs = g.getComputedStyle;
+    const observed = new Set<unknown>();
+    const unobserved: unknown[] = [];
+
+    g.ResizeObserver = class {
+      observe(target: unknown) {
+        observed.add(target);
+      }
+      unobserve(target: unknown) {
+        observed.delete(target);
+        unobserved.push(target);
+      }
+    };
+    g.requestAnimationFrame = (cb: () => void) => {
+      cb();
+      return 1;
+    };
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
+
+    try {
+      const { growCompose, unobserveCompose } = await import("./dom.ts");
+      const fxA = makeComposeFixture();
+      const fxB = makeComposeFixture();
+      const fxC = makeComposeFixture();
+      const disposeA = growCompose(fxA.input);
+      growCompose(fxB.input);
+      growCompose(fxC.input);
+      expect(observed.size).toBe(3);
+
+      // 반환 함수 호출로 단일 textarea 관찰 해제(중복 호출은 무해).
+      disposeA();
+      disposeA();
+      expect(observed.has(fxA.input)).toBe(false);
+      expect(unobserved).toEqual([fxA.input]);
+
+      // 컨테이너 요소(querySelectorAll) 전달 시 내부 관찰 대상 textarea 만 일괄 해제한다.
+      const fakeDialog = {
+        querySelectorAll: (sel: string) => (sel === "textarea" ? [fxA.input, fxB.input, fxC.input] : []),
+      } as unknown as Element;
+      unobserveCompose(fakeDialog);
+      expect(observed.size).toBe(0);
+      expect(unobserved).toEqual([fxA.input, fxB.input, fxC.input]);
+
+      // 해제한 뒤 재등록하면 다시 정상 관찰된다.
+      growCompose(fxB.input);
+      expect(observed.has(fxB.input)).toBe(true);
+      unobserveCompose(fxB.input);
+      expect(observed.size).toBe(0);
+    } finally {
+      g.ResizeObserver = prevRO;
+      g.requestAnimationFrame = prevRaf;
+      g.getComputedStyle = prevGcs;
+    }
+  });
 });
 
 describe("prose 최상위 블록 스캔 및 증분 분할 동치성", () => {

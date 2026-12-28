@@ -146,23 +146,43 @@ export interface ClaudeComposerState {
  */
 export function claudeComposerState(screen: string): ClaudeComposerState | undefined {
   const lines = screen.split(/\r?\n/);
-  const plainLines = lines.map(stripAnsi);
-  const rules: number[] = [];
-  for (let i = 0; i < plainLines.length; i += 1) {
-    if (isClaudeRule(plainLines[i]!)) rules.push(i);
+  // 입력창은 항상 화면 맨 아래쪽에 있으므로 뒤에서 앞으로 스캔해 가로줄 2개를 찾자마자 멈춘다.
+  // 위쪽 대화 본문 전체에 stripAnsi 정규식을 돌리지 않아 폴링당 CPU·임시 문자열 할당을 줄인다.
+  let topIdx = -1;
+  let bottomIdx = -1;
+  let topRule = "";
+  let bottomRule = "";
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const raw = lines[i]!;
+    if (!raw.includes("─")) continue;
+    const plain = stripAnsi(raw);
+    if (!isClaudeRule(plain)) continue;
+    if (bottomIdx < 0) {
+      bottomIdx = i;
+      bottomRule = plain;
+    } else {
+      topIdx = i;
+      topRule = plain;
+      break;
+    }
   }
-  if (rules.length < 2) return undefined;
-  const topIdx = rules[rules.length - 2]!;
-  const bottomIdx = rules[rules.length - 1]!;
-  const topRule = plainLines[topIdx]!;
-  const bottomRule = plainLines[bottomIdx]!;
+  if (topIdx < 0) return undefined;
   const overflow = OVERFLOW_TOP_RULE.test(topRule) || OVERFLOW_BOTTOM_RULE.test(bottomRule);
   const text = stripDimAnsi(lines.slice(topIdx + 1, bottomIdx).join("\n"), { keepLeadingPrompt: !overflow });
   const firstLine = text.split("\n")[0] ?? "";
   // 오버플로우 시 첫 줄이 화면 위로 넘어가므로 본문 중간의 `!` 를 오인하지 않도록 하단 힌트(`! for shell mode`)로만 판별한다.
-  const shellMode = overflow
-    ? plainLines.slice(bottomIdx + 1).some((l) => /^\s*!\s+for\s+shell\s+mode\b/i.test(l))
-    : /^\s*!/.test(firstLine);
+  let shellMode = false;
+  if (overflow) {
+    for (let i = bottomIdx + 1; i < lines.length; i += 1) {
+      const raw = lines[i]!;
+      if (raw.includes("!") && /^\s*!\s+for\s+shell\s+mode\b/i.test(stripAnsi(raw))) {
+        shellMode = true;
+        break;
+      }
+    }
+  } else {
+    shellMode = /^\s*!/.test(firstLine);
+  }
   const body = overflow ? text.trim() : text.replace(/^\s*[❯!]\s?/, "").trim();
   const empty = !overflow && (body === "" || EMPTY_PLACEHOLDER.test(body));
   return {

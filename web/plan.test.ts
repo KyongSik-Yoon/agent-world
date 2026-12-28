@@ -132,6 +132,13 @@ describe("보낸 줄 댓글을 화면에 그릴 조각으로 가르기", () => {
     const sent = composeNotes("reply", "", src, [{ from: 1, to: 12, body: "가" }], "");
     expect(quotes(`${sent.slice(0, sent.indexOf("줄 6") + 2)}…`)).toEqual([["L1–12", `${src.slice(0, src.indexOf("줄 6") + 2)}…`]]);
   });
+
+  test("CRLF 가 섞인 일반 지시는 빠르게 탈출하고, CRLF 줄 댓글 인용은 동일하게 뗀다", () => {
+    expect(splitQuotes("일반 브리프 첫 줄\r\n둘째 줄\r\n셋째 줄")).toBeUndefined();
+    const sentCrlf = composeNotes("reply", "", src, [{ from: 1, to: 2, body: "고쳐 주세요" }], "").replace(/\n/g, "\r\n");
+    expect(quotes(sentCrlf)).toEqual([["L1–2", "머리\n**굵게** `코드`"]]);
+    expect(texts(sentCrlf)).toEqual(["Comments on lines of your last reply (each quoting the lines as they were):", "고쳐 주세요"]);
+  });
 });
 
 describe("줄이 든 칸 찾기", () => {

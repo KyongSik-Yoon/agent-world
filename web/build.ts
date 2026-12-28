@@ -7,7 +7,7 @@ import { holdBeat } from "./beat.ts";
 import { brandFor } from "./brands.ts";
 import { type TargetKind, workspaceKey } from "./detail.ts";
 import { dirCombo } from "./dir-combo.ts";
-import { type Child, growCompose, h, selectBox, setSelectOptions as setOptions } from "./dom.ts";
+import { type Child, growCompose, h, selectBox, setSelectOptions as setOptions, unobserveCompose } from "./dom.ts";
 import { STATUS_LABEL } from "./format.ts";
 import { t } from "./i18n.ts";
 
@@ -325,6 +325,7 @@ export class Builder {
     dlg.addEventListener("close", () => {
       stop.abort();
       stopBeat();
+      unobserveCompose(dlg);
       dlg.remove();
     });
     // 대화상자 안에서 친 글자가 월드의 단축키로 새지 않게 한다.

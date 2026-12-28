@@ -6,7 +6,7 @@
 import { composeWithLeadingSlash, parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView, ReviewItem, ReviewReport } from "../shared/types.ts";
 import { get } from "./api.ts";
-import { fitCompose, growCompose, h, icon, prose } from "./dom.ts";
+import { fitCompose, growCompose, h, icon, prose, unobserveCompose } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -101,6 +101,7 @@ export class ReviewReader {
       this.skills.close();
     });
     dlg.addEventListener("close", () => {
+      unobserveCompose(dlg);
       dlg.remove();
       if (this.dlg !== dlg) return;
       this.skills?.close();
@@ -269,6 +270,7 @@ export class ReviewReader {
     if (!foot) return;
     this.report = report;
     if (!canPick) {
+      unobserveCompose(this.note);
       this.skills?.close();
       this.sendBtn = this.note = this.error = this.slashBadge = this.skills = undefined;
       foot.replaceChildren(h("span", { class: "plan-note" }, t("읽기만 하는 창입니다. 고치게 하려면 터미널에서 답하세요.")));
@@ -276,6 +278,7 @@ export class ReviewReader {
     }
     // 다시 그려도 적던 말은 지킨다.
     const draft = this.note?.value ?? "";
+    unobserveCompose(this.note);
     const note = h("textarea", { rows: "1", placeholder: t("덧붙일 말 (선택)"), "aria-label": t("덧붙일 말 (선택)") });
     note.value = draft;
     const agent = this.agent;

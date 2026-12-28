@@ -865,8 +865,33 @@ function getComposeObserver(): ResizeObserver {
   return composeObserver;
 }
 
-/** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. */
-export function growCompose(input: HTMLTextAreaElement): void {
+function unobserveComposeInput(input: HTMLTextAreaElement): void {
+  if (!composeObserved.delete(input)) return;
+  composeObserver?.unobserve?.(input);
+  composeObservedCount = Math.max(0, composeObservedCount - 1);
+  composeSeenWidth.delete(input);
+  composeState.delete(input);
+  if (composeFallbackTarget?.deref() === input) composeFallbackTarget = undefined;
+}
+
+/**
+ * growCompose 로 등록한 textarea(또는 이를 품은 대화상자·편집 행)의 ResizeObserver 관찰을 해제한다.
+ * 모달·줄 댓글·질문 카드가 닫히거나 교체될 때 WebKit 등의 detached textarea 참조 잔류를 막는다.
+ */
+export function unobserveCompose(target?: Element | null): void {
+  if (!target) return;
+  if (composeObserved.has(target as HTMLTextAreaElement)) {
+    unobserveComposeInput(target as HTMLTextAreaElement);
+    return;
+  }
+  if (typeof target.querySelectorAll !== "function") return;
+  for (const el of target.querySelectorAll<HTMLTextAreaElement>("textarea")) {
+    if (composeObserved.has(el)) unobserveComposeInput(el);
+  }
+}
+
+/** 글 칸이 글을 칠 때와 폭이 바뀔 때 스스로 높이를 맞추게 한다. 반환한 함수로 관찰을 해제할 수 있다. */
+export function growCompose(input: HTMLTextAreaElement): () => void {
   input.addEventListener("input", () => fitCompose(input));
   // 폭이 바뀌면 줄바꿈이 달라지므로 높이를 다시 맞춘다(높이 변화에는 반응하지 않는다). 화면에 처음 놓일 때도 여기로 온다.
   // 관찰 콜백 안에서 크기를 바꾸면 관찰 고리 오류가 나므로 다음 프레임에 맞춘다.
@@ -878,4 +903,5 @@ export function growCompose(input: HTMLTextAreaElement): void {
   }
   if (!composeSeenWidth.has(input)) composeSeenWidth.set(input, 0);
   observer.observe(input);
+  return () => unobserveComposeInput(input);
 }

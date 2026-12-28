@@ -31,7 +31,7 @@ import { SliceNav, counts } from "./diff-slice-nav.ts";
 import { type Cut, type Part, type Rest, cutParts, inSpans, isGap, isRest, placeSlices } from "./diff-slices.ts";
 import { DiffSplit, type Side } from "./diff-split.ts";
 import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, locate, markChanges, minified, rowSpan } from "./diff-text.ts";
-import { fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { fitCompose, growCompose, h, icon, prose, store, stored, unobserveCompose } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
 import { escapeNote, footHint, noteEditor, noteRow, typedNote } from "./line-notes.ts";
@@ -372,6 +372,7 @@ export class DiffReader {
     dlg.addEventListener("close", () => {
       stop.abort();
       ro.disconnect();
+      unobserveCompose(dlg);
       dlg.remove();
       if (this.dlg !== dlg) return;
       this.keepEdits();
@@ -1831,6 +1832,7 @@ export class DiffReader {
     const pick = this.pick;
     const keepEdit = pick && this.editRow?.isConnected && this.editRow.dataset.at === `${pick.a.u.i}:${pick.a.i}-${pick.b.i}` ? this.editRow : undefined;
     const typed = !keepEdit && pick ? this.editRow?.querySelector("textarea")?.value : undefined;
+    if (!keepEdit) unobserveCompose(this.editRow);
     for (const el of this.cmtEls) if (el !== keepEdit) el.remove();
     this.cmtEls = keepEdit ? [keepEdit] : [];
     for (const el of this.onEls) el.classList.remove("on");

@@ -10,7 +10,7 @@ import { ApiError, get, post, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
 import { type DirCombo, dirCombo } from "./dir-combo.ts";
 import { type ProjectDraftKind, ProjectDraftStore, type ProjectSpawnKind, type SpawnDraftFields, type StoredProjectDraft, hasSpawnContent, projectDraftKey, remainingAfterSubmit, splitProjectDraftKey } from "./draft.ts";
-import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored } from "./dom.ts";
+import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored, unobserveCompose } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
 import { footHint } from "./line-notes.ts";
@@ -471,6 +471,7 @@ export class ProjectsModal {
     this.workersEmptyEl = undefined;
     this.workerRows.clear();
     this.workerOrder = [];
+    unobserveCompose(this.composeInput);
     this.composeInput = undefined;
     this.composeSendBtn = undefined;
     this.composeHoldEl = undefined;
@@ -1456,6 +1457,7 @@ export class ProjectsModal {
 
         const nextComposeKey = `${project.id}\0${coord.paneId}\0${control ? 1 : 0}`;
         if (nextComposeKey !== this.composeKey || !this.coordComposeEl) {
+          unobserveCompose(this.composeInput);
           this.composeKey = nextComposeKey;
           const fileInput = h("input", { type: "file", multiple: "", hidden: "" });
           const attachBtn = h("button", { class: "attach", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
@@ -1560,6 +1562,7 @@ export class ProjectsModal {
         this.composeKey = "";
         this.coordComposeEl = undefined;
         this.composePaneId = undefined;
+        unobserveCompose(this.composeInput);
         this.composeInput = undefined;
         this.composeSendBtn = undefined;
         this.composeHoldEl = undefined;
@@ -1585,6 +1588,7 @@ export class ProjectsModal {
     this.composeKey = "";
     this.coordComposeEl = undefined;
     this.composePaneId = undefined;
+    unobserveCompose(this.composeInput);
     this.composeInput = undefined;
     this.composeSendBtn = undefined;
     this.composeHoldEl = undefined;
