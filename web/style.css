@@ -3844,7 +3844,9 @@ dialog.dlg p.plan-note {
   overflow-wrap: anywhere;
 }
 
+/* --cmt-h: 지우는 단추의 높이. 줄 번호와 글의 첫 줄을 그 가운데에 맞춘다 — 한 줄이면 셋이 나란하고, 여러 줄이면 첫 줄에 나란하다. */
 .plan-cmt {
+  --cmt-h: 30px;
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -3854,6 +3856,10 @@ dialog.dlg p.plan-note {
   border-radius: 0 8px 8px 0;
   background: var(--soft);
   font: 13px/1.5 var(--font);
+}
+
+.plan-cmt > :is(.where, .say) {
+  padding-block: calc((var(--cmt-h) - 1lh) / 2);
 }
 
 .plan-cmt .where {
@@ -3870,6 +3876,14 @@ dialog.dlg p.plan-note {
 
 .plan-cmt .btn.icon {
   flex: none;
+  height: var(--cmt-h);
+}
+
+/* 손가락 기기의 단추는 36px 이다(.btn 의 min-height). */
+@media (pointer: coarse) {
+  .plan-cmt {
+    --cmt-h: 36px;
+  }
 }
 
 .plan-cmt.edit {
