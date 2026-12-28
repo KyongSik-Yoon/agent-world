@@ -1902,6 +1902,32 @@ describe("Claude 입력창 안전 전송(오버플로우·사전 점검·선두 
     expect(calls.some((c) => c.method === "pane.send_input")).toBe(false);
   });
 
+  test("(2-1) 전송 전 입력창에 Claude 회색 제안 문구(38;2;120;120;120 / 95;95;95 / 90m)가 떠 있어도 빈 입력창으로 보고 정상 전송한다", async () => {
+    for (const ghostLine of [
+      "❯\u00a0\x1b[0m\x1b[38;2;120;120;120m파이프라인 48547 결과 확인해 주세요\x1b[0m",
+      "❯\u00a0\x1b[38;2;95;95;95m이 이름표로 확정하고 1단계 시작해줘\x1b[39m",
+      "❯\u00a0\x1b[90mCI 결과를 지금 확인해 드릴까요?\x1b[39m",
+    ]) {
+      let boxLine = ghostLine;
+      const { calls } = await startMockHerdr((method, params) => {
+        if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+        if (method === "pane.send_input") {
+          if (typeof params.text === "string") boxLine = `❯\u00a0${params.text}`;
+          if (Array.isArray(params.keys) && params.keys.includes("enter")) boxLine = "❯\u00a0";
+        }
+        if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n${boxLine}\n${"─".repeat(40)}\n` } } };
+        return { result: {} };
+      });
+      const routes = makeRoutes();
+      const res = await routes["/api/prompt"]!.POST!(
+        new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "다른 지시 보내기" }) }),
+      );
+      expect(res.status).toBe(200);
+      const inputs = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+      expect(inputs).toEqual(["다른 지시 보내기", ["enter"]]);
+    }
+  });
+
   test("(3) '!1398' 한 줄·여러 줄 지시는 Claude 대상 모든 경로에서 'MR !1398...' 으로 변환된다", async () => {
     expect(sanitizeClaudePrompt("!1398이 실패해요")).toBe("MR !1398이 실패해요");
     expect(sanitizeClaudePrompt("  !1400 머지해 주세요")).toBe("MR !1400 머지해 주세요");

@@ -20,28 +20,106 @@ function stripAnsi(s: string): string {
 }
 
 /**
- * ANSI SGR dim(2) 속성이 켜진 동안의 글자(추천 답변·안내 문구 등 사용자가 입력하지 않은 고스트 텍스트)를
- * 빼고 나머지 글자만 남긴다. 평문이 들어와도 그대로 통과한다.
+ * 트루컬러 RGB 가 Claude Code 라이트/자동 테마의 제안 답변·안내 문구(고스트 텍스트) 회색인지 판별한다.
+ * - `light`/`light-daltonized` 실측 `95,95,95`, 라이트 자동 테마 실세션 `120,120,120` 등 무채색 중간 회색(`80..185`).
+ * - 실제 본문 검정(`33,33,33` 등 `<= 79`), 밝은 흰색(`>= 186`), 유채색 강조(`/model` 파랑 등)는 배제한다.
  */
-export function stripDimAnsi(s: string): string {
+function isMutedGrayRgb(r: number, g: number, b: number): boolean {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  return max - min <= 16 && min >= 80 && max <= 185;
+}
+
+/** 256색 팔레트에서 bright black(`8`) 또는 xterm 중간 회색(`240..250`: rgb `88..188`)인지 판별한다. */
+function isMutedGray256(c: number): boolean {
+  return c === 8 || (c >= 240 && c <= 250);
+}
+
+/**
+ * ANSI SGR dim(2) 또는 라이트·ANSI 테마의 흐린 회색 전경색(`90m`, `38;5;8`/`240..250`, 무채색 `38;2;80..185`)으로
+ * 그려진 고스트 텍스트(추천 답변·자동완성 꼬리·안내 문구)를 빼고 사용자가 입력한 글만 남긴다.
+ * 평문이 들어와도 그대로 통과한다.
+ */
+export function stripDimAnsi(s: string, opts?: { keepLeadingPrompt?: boolean }): string {
   if (!s.includes("\x1b")) return s;
   let out = "";
   let last = 0;
   let dim = false;
+  let mutedGray = false;
+  let needLeadingPrompt = opts?.keepLeadingPrompt === true;
+
+  const emit = (chunk: string): void => {
+    if (!chunk) return;
+    if (needLeadingPrompt) {
+      // 비-오버플로우 첫 줄에서 `working` 중 회색으로 그려진 선두 프롬프트 기호(`❯` / `!`)는 보존하되,
+      // 같은 회색 span 안에 이어지는 제안 문구는 그대로 제거한다.
+      const m = /^(\s*)([❯!])(\s?)/.exec(chunk);
+      if (m) {
+        needLeadingPrompt = false;
+        const headLen = m[0].length;
+        out += m[0];
+        if (!dim && !mutedGray) out += chunk.slice(headLen);
+        return;
+      }
+      if (/\S/.test(chunk)) needLeadingPrompt = false;
+    }
+    if (!dim && !mutedGray) out += chunk;
+  };
+
   for (const m of s.matchAll(ANSI)) {
-    if (!dim) out += s.slice(last, m.index);
+    emit(s.slice(last, m.index));
     last = m.index + m[0].length;
     if (m[2] !== "m") continue;
-    const params = (m[1] || "0").split(/[;:]/).map((x) => Number(x) || 0);
-    for (let i = 0; i < params.length; i += 1) {
-      const p = params[i]!;
-      if (p === 0 || p === 22) dim = false;
-      else if (p === 2) dim = true;
-      // 38;2;r;g;b / 48;2;r;g;b 의 2 는 트루컬러 표식이지 dim 이 아니다.
-      else if (p === 38 || p === 48) i += params[i + 1] === 2 ? 4 : params[i + 1] === 5 ? 2 : 0;
+    const rawParts = (m[1] || "0").split(";");
+    for (let i = 0; i < rawParts.length; i += 1) {
+      const part = rawParts[i]!;
+      if (part.includes(":")) {
+        const sub = part.split(":").map((x) => (x === "" ? -1 : Number(x)));
+        const code = sub[0] ?? 0;
+        if (code === 38) {
+          if (sub[1] === 5 && sub.length >= 3) {
+            mutedGray = isMutedGray256(sub[2]!);
+          } else if (sub[1] === 2 && sub.length >= 5) {
+            const offset = sub.length >= 6 ? 3 : 2;
+            mutedGray = isMutedGrayRgb(sub[offset] ?? 0, sub[offset + 1] ?? 0, sub[offset + 2] ?? 0);
+          } else {
+            mutedGray = false;
+          }
+        }
+        // 48:... 배경색 등 기타 콜론 서브파라미터는 전경색 상태를 건드리지 않는다.
+        continue;
+      }
+      const p = Number(part) || 0;
+      if (p === 0) {
+        dim = false;
+        mutedGray = false;
+      } else if (p === 22) {
+        dim = false;
+      } else if (p === 2) {
+        dim = true;
+      } else if (p === 39 || (p >= 30 && p <= 37) || (p >= 91 && p <= 97)) {
+        mutedGray = false;
+      } else if (p === 90) {
+        mutedGray = true;
+      } else if (p === 38) {
+        const mode = Number(rawParts[i + 1]) || 0;
+        if (mode === 2 && i + 4 < rawParts.length) {
+          mutedGray = isMutedGrayRgb(Number(rawParts[i + 2]) || 0, Number(rawParts[i + 3]) || 0, Number(rawParts[i + 4]) || 0);
+          i += 4;
+        } else if (mode === 5 && i + 2 < rawParts.length) {
+          mutedGray = isMutedGray256(Number(rawParts[i + 2]) || 0);
+          i += 2;
+        } else {
+          mutedGray = false;
+        }
+      } else if (p === 48) {
+        // 48;2;r;g;b / 48;5;c 배경색의 2 는 트루컬러 표식이지 dim 이 아니다.
+        const mode = Number(rawParts[i + 1]) || 0;
+        i += mode === 2 ? 4 : mode === 5 ? 2 : 0;
+      }
     }
   }
-  if (!dim) out += s.slice(last);
+  emit(s.slice(last));
   return out;
 }
 
@@ -79,7 +157,7 @@ export function claudeComposerState(screen: string): ClaudeComposerState | undef
   const topRule = plainLines[topIdx]!;
   const bottomRule = plainLines[bottomIdx]!;
   const overflow = OVERFLOW_TOP_RULE.test(topRule) || OVERFLOW_BOTTOM_RULE.test(bottomRule);
-  const text = stripDimAnsi(lines.slice(topIdx + 1, bottomIdx).join("\n"));
+  const text = stripDimAnsi(lines.slice(topIdx + 1, bottomIdx).join("\n"), { keepLeadingPrompt: !overflow });
   const firstLine = text.split("\n")[0] ?? "";
   // 오버플로우 시 첫 줄이 화면 위로 넘어가므로 본문 중간의 `!` 를 오인하지 않도록 하단 힌트(`! for shell mode`)로만 판별한다.
   const shellMode = overflow

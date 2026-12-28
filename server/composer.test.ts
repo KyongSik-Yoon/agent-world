@@ -143,4 +143,67 @@ describe("stripDimAnsi / claudeComposer", () => {
     expect(composerDraft("!\u00a0hello", "hello")).toBe(true);
     expect(composerDraft("!\u00a0[Pasted text #1 +5 lines]", "hello")).toBe(true);
   });
+
+  test("라이트·자동·ANSI·256색 테마의 비-dim 회색 제안 문구를 사용자 초안으로 오인하지 않는다", () => {
+    const cases = [
+      // 라이트 자동 테마 실세션(wG4·wG5·wH4)
+      "❯\u00a0\x1b[0m\x1b[38;2;120;120;120m파이프라인 48547 결과 확인해 주세요\x1b[0m",
+      // light / light-daltonized 테마 실측
+      "❯\u00a0\x1b[38;2;95;95;95m이 이름표로 확정하고 1단계 시작해줘\x1b[39m",
+      // light-ansi 테마 실측
+      "❯\u00a0\x1b[90mCI 결과를 지금 확인해 드릴까요?\x1b[39m",
+      // 256색 회색(bright black 8, grayscale ramp 244)
+      "❯\u00a0\x1b[38;5;244m테스트 돌려줘\x1b[39m",
+      "❯\u00a0\x1b[38;5;8m테스트 돌려줘\x1b[0m",
+      // 커서 역상(7m) + 회색 제안 조합
+      "❯\u00a0\x1b[7m\x1b[38;2;120;120;120m이\x1b[27m 이름들로 바꿀 곳 전부 찾아줘\x1b[0m",
+      // 프롬프트 기호와 제안 문구가 하나의 회색 span 으로 묶인 경우
+      "\x1b[0m\x1b[38;2;120;120;120m❯\u00a0다음 단계 진행해줘\x1b[0m",
+      // 콜론 서브파라미터 표기(ISO-8613-6)
+      "❯\u00a0\x1b[38:2::120:120:120m제안 문구\x1b[0m",
+    ];
+    for (const line of cases) {
+      const state = claudeComposerState([RULE, line, RULE].join("\n"));
+      expect(state).toMatchObject({ overflow: false, shellMode: false, empty: true, hasDraft: false });
+      expect(squash(state!.text)).toBe("❯");
+    }
+
+    // 여러 줄에 걸친 회색 제안 문구도 비어 있는 것으로 인식한다.
+    const multiLine = [
+      RULE,
+      "❯\u00a0\x1b[0m\x1b[38;2;120;120;120m첫 줄 제안 문구",
+      "둘째 줄 제안 문구\x1b[0m",
+      RULE,
+    ].join("\n");
+    expect(claudeComposerState(multiLine)).toMatchObject({ empty: true, hasDraft: false });
+
+    // 사용자가 일부 입력한 뒤 붙은 회색 자동완성 꼬리만 제거하고 사용자 입력은 유지한다.
+    const tail = [RULE, "❯\u00a0시작\x1b[0m\x1b[38;2;120;120;120m해줘\x1b[0m", RULE].join("\n");
+    const tailState = claudeComposerState(tail)!;
+    expect(tailState).toMatchObject({ empty: false, hasDraft: true });
+    expect(squash(tailState.text)).toBe("❯시작");
+    expect(composerDraft(tailState.text, "시작")).toBe(false);
+  });
+
+  test("working 중 회색 프롬프트 기호(❯)와 실제 본문색·유채색 사용자 입력은 정확히 보존한다", () => {
+    // wH6:p1 실세션: 작업 중 빈 입력창의 회색 프롬프트 기호
+    const workingEmpty = [RULE, "\x1b[0m\x1b[38;2;120;120;120m❯\u00a0\x1b[0m", RULE].join("\n");
+    const emptyState = claudeComposerState(workingEmpty)!;
+    expect(emptyState).toMatchObject({ overflow: false, shellMode: false, empty: true, hasDraft: false });
+    expect(squash(emptyState.text)).toBe("❯");
+
+    // 회색 ❯ 뒤에 사용자가 /model(파랑 강조)이나 !로 시작하는 평문을 입력한 경우에도 ❯ 를 유지한다.
+    const workingSlash = [RULE, "\x1b[0m\x1b[38;2;120;120;120m❯\u00a0\x1b[0m\x1b[38;2;76;76;238m/model\x1b[0m", RULE].join("\n");
+    expect(squash(claudeComposer(workingSlash)!)).toBe("❯/model");
+
+    const workingBang = [RULE, "\x1b[0m\x1b[38;2;120;120;120m❯\u00a0\x1b[0m!1402 확인", RULE].join("\n");
+    expect(claudeComposerState(workingBang)).toMatchObject({ shellMode: false, empty: false, hasDraft: true });
+    expect(squash(claudeComposer(workingBang)!)).toBe("❯!1402확인");
+
+    // 어두운 검정 본문(33,33,33), 밝은 흰색 본문(230,230,230), ANSI 37m 은 고스트로 오인하지 않는다.
+    for (const fg of ["38;2;33;33;33", "38;2;230;230;230", "37", "38;2;76;76;238"]) {
+      const screen = [RULE, `❯\u00a0\x1b[${fg}m사용자가 친 초안\x1b[0m`, RULE].join("\n");
+      expect(claudeComposerState(screen)).toMatchObject({ empty: false, hasDraft: true });
+    }
+  });
 });
