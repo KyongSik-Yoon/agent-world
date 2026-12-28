@@ -49,6 +49,7 @@ import { askNotice } from "./push.ts";
 import type { ControlBridge } from "./projects.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
 import type { World } from "./world.ts";
+import { trustPromptDetail } from "./world-terminal.ts";
 import { appendRecord, deviceOf } from "./record.ts";
 import { termAsked } from "./slowterm.ts";
 
@@ -102,11 +103,13 @@ const SUBMIT_CHECK_MS = 20_000;
 const SUBMIT_POLL_MS = 100;
 /**
  * 갓 띄운 에이전트에 첫 지시를 넣을 때, herdr 가 기동 중(launch_pending)이라 거절하는 동안 다시 해 보는 상한과 간격.
- * agy 가 거절을 멈추기까지 4초쯤 걸렸다(herdr 0.9.5).
+ * MCP 서버 여럿이 동시에 뜨는 agy 도 충분히 준비될 수 있도록 20초까지 기다린다.
  */
-const BOOT_PROMPT_MS = 12_000;
+const BOOT_PROMPT_MS = 20_000;
 const BOOT_RETRY_MS = 250;
 const BOOT_RETRY_MAX_MS = 1_000;
+/** 삭제된 디렉터리 inode 를 물고 있는 기존 워크트리 pane 의 cwd 를 새 경로로 복구할 때 기다리는 상한(ms). */
+const CWD_RECOVER_MS = 2_000;
 /** 플랜 승인 키를 보낸 뒤 카드가 내려가기를(desk-plan 이 표식 파일을 지우기를) 기다리는 시간. */
 const PLAN_APPROVE_MS = 3_000;
 
@@ -840,6 +843,18 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     }
   };
 
+  const BLOCKED_ERROR = L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question.");
+  const TRUST_BLOCKED_ERROR = L(
+    "새 폴더/저장소 신뢰 승인을 기다리는 중입니다. 터미널에서 신뢰를 승인한 뒤 다시 보내 주세요.",
+    "Waiting for folder/repository trust confirmation. Approve trust in the terminal, then try again.",
+  );
+
+  /** blocked 거절 시 화면을 1회 확인해 신뢰 승인창 대기인지 일반 질문 대기인지 구분된 안내를 돌려준다(코드는 agent_blocked 유지). */
+  const rejectBlocked = async (paneId: string): Promise<never> => {
+    const screen = await herdrScreen(paneId).catch(() => "");
+    throw new Reject(trustPromptDetail(screen) ? TRUST_BLOCKED_ERROR : BLOCKED_ERROR, 409, "agent_blocked");
+  };
+
   /**
    * 질문 카드(desk-look·desk-plan)가 답을 기다리면 지시를 막는다. herdr 는 그 pane 을 working 으로 알아 `agent_blocked` 로
    * 거절해 주지 않는다. 그대로 넣으면 글이 입력창에 차서, 입력창이 비어 있을 때만 받는 카드의 숫자 키가 먹지 않는다.
@@ -847,7 +862,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
    */
   const refuseIfAsking = async (paneId: string): Promise<void> => {
     await agySwitchDone(paneId);
-    if (await world.waitingOnCard(paneId)) throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+    if (await world.waitingOnCard(paneId)) await rejectBlocked(paneId);
   };
 
   /**
@@ -873,7 +888,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       await Bun.sleep(wait);
       const pane = (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
       if (!pane) throw new Reject(NO_PANE, 404);
-      if (pane.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+      if (pane.agent_status === "blocked") await rejectBlocked(paneId);
       await refuseIfAsking(paneId);
     }
   };
@@ -940,8 +955,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
    * 누른다 — 다른 것이 떠 있을 때 누르면 그것을 고른다.
    */
   const submitToClaude = async (paneId: string, prompt: string, status: string | undefined, opts: { booting?: boolean; allowLeadingImages?: boolean } = {}): Promise<void> => {
-    // agent.prompt 가 해 주던 거절. 질문이 떠 있으면 글이 대화상자로 들어간다.
-    if (status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+    // agent.prompt 가 해 주던 거절. 질문·신뢰 창이 떠 있으면 글이 대화상자로 들어간다.
+    if (status === "blocked") await rejectBlocked(paneId);
     // ANSI 로 읽어 추천 답변 같은 흐린(SGR dim) 고스트 텍스트를 빼고 사용자가 친 글만 본다.
     const composer = async (): Promise<ClaudeComposerState | undefined> => claudeComposerState(await herdrTerm(paneId, "visible", 200));
     // 전송 전 사전 점검: 입력창이 이미 보이는데 초안이 있거나 `!` 셸 모드라면 붙여넣지 않고 즉시 거절한다.
@@ -1069,10 +1084,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     let prompt = rawPrompt;
     if (!prompt.trim()) throw new Reject(L("보낼 말이 비어 있습니다.", "There is nothing to send."), 400);
     if (!pane && world.shellStatus?.(paneId) === "blocked") {
-      throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+      await rejectBlocked(paneId);
     }
     if (pane?.agent_status === "blocked") {
-      throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
+      await rejectBlocked(paneId);
     }
     const isTwin = pane?.agent === "agy" && world.isTwin(paneId);
     if (isLargeText(prompt)) {
@@ -1129,9 +1144,21 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     throw new Reject(L("멈춤 키를 보냈지만 아직 일하는 중으로 보입니다. 터미널 화면을 확인해 주세요.", "The stop key was sent but it still looks busy. Check the terminal."), 504, "stop_unconfirmed");
   };
 
-  /** 지정 pane 에 에이전트를 띄운다(기존 /api/agent/start 와 프로젝트 스폰 공용). */
-  const startAgentInPane = async (opts: {
-    paneId: string;
+  interface PreparedAgentStart {
+    kind: string;
+    requestedName: string;
+    model: string;
+    effort: string;
+    codeMode: boolean;
+    twin: boolean;
+    fullArgs: string[];
+  }
+
+  /**
+   * 에이전트 기동 인자(kind·name·args·model·effort·codeMode·yolo)를 워크트리/워크스페이스 생성 전에 먼저 검증·조립한다.
+   * 카탈로그에 없는 모델이나 잘못된 인자로 실패할 때 빈 워크트리·브랜치가 고아로 남는 것을 막는다.
+   */
+  const prepareAgentStart = async (opts: {
     kind: string;
     name?: string;
     autoName?: boolean;
@@ -1141,26 +1168,16 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     twin?: boolean;
     yolo?: boolean;
     args?: string[];
-  }): Promise<{ name: string }> => {
-    const paneId = opts.paneId;
-    const snap = await needSnap("pane", paneId, true);
+  }): Promise<PreparedAgentStart> => {
     const kind = opts.kind;
     if (!/^[a-z][a-z0-9_-]*$/.test(kind)) throw new Reject(L("에이전트 종류가 올바르지 않습니다.", "That agent kind is not valid."), 400);
-    const collectUsedNames = (s: HerdrSnapshot): Set<string> => {
-      const used = new Set<string>();
-      for (const a of s.agents) if (a.name) used.add(a.name);
-      for (const p of s.panes) {
-        const shell = world.shellAgent?.(p.pane_id);
-        if (shell?.name) used.add(shell.name);
-      }
-      return used;
-    };
-    const autoName = opts.autoName === true;
-    const usedNames = autoName ? collectUsedNames(snap) : undefined;
-    let name = opts.name?.trim() ?? "";
-    if (!name && usedNames) name = pickFreeAgentName(kind, usedNames);
-    if (!AGENT_NAME.test(name)) throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
-    if (usedNames) name = pickFreeAgentName(kind, usedNames, name);
+    const requestedName = opts.name?.trim() ?? "";
+    if (requestedName && !AGENT_NAME.test(requestedName)) {
+      throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
+    }
+    if (!requestedName && opts.autoName !== true) {
+      throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
+    }
     const args = opts.args ?? [];
     if (args.length > 32 || args.some((a) => typeof a !== "string" || a.length > 2000)) throw new Reject(L("args 가 올바르지 않습니다.", "args is not valid."), 400);
     const model = opts.model ?? "";
@@ -1173,7 +1190,63 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     if (yolo && !args.some((a) => a === "--yolo" || a === "--permission-mode" || a.startsWith("--permission-mode="))) {
       flags.push("--yolo");
     }
-    const fullArgs = [...flags, ...args];
+    return { kind, requestedName, model, effort, codeMode, twin, fullArgs: [...flags, ...args] };
+  };
+
+  /**
+   * 외부에서 `git worktree remove` 후 같은 경로로 재스폰해 `herdr` 가 삭제된 디렉터리(`... (deleted)`)를 cwd 로 물고 있는
+   * 기존 빈 셸 pane 을 돌려줬을 때, 실제 경로가 다시 만들어져 있으면 `cd` 로 셸의 작업 폴더를 새 inode 로 맞춘다.
+   */
+  const recoverDeletedPaneCwd = async (paneId: string): Promise<void> => {
+    const snap = await herdrSnapshot().catch(() => undefined);
+    const pane = snap?.panes.find((p) => p.pane_id === paneId);
+    if (!pane || snap?.agents.some((a) => a.pane_id === paneId && a.agent)) return;
+    const rawCwd = pane.foreground_cwd || pane.cwd || "";
+    const suffix = " (deleted)";
+    if (!rawCwd.endsWith(suffix)) return;
+    const target = rawCwd.slice(0, -suffix.length);
+    if (!target || !(await isDir(target))) return;
+    await herdrInput(paneId, `cd ${shellQuote(target)}`, ["enter"]).catch(() => {});
+    for (const until = Date.now() + CWD_RECOVER_MS; Date.now() < until; await Bun.sleep(100)) {
+      const latest = (await herdrSnapshot().catch(() => undefined))?.panes.find((p) => p.pane_id === paneId);
+      const cur = latest?.foreground_cwd || latest?.cwd || "";
+      if (cur && !cur.endsWith(suffix)) return;
+    }
+  };
+
+  /** 지정 pane 에 에이전트를 띄운다(기존 /api/agent/start 와 프로젝트 스폰 공용). */
+  const startAgentInPane = async (opts: {
+    paneId: string;
+    kind: string;
+    name?: string;
+    autoName?: boolean;
+    model?: string;
+    effort?: string;
+    codeMode?: boolean;
+    twin?: boolean;
+    yolo?: boolean;
+    args?: string[];
+    prepared?: PreparedAgentStart;
+  }): Promise<{ name: string }> => {
+    const paneId = opts.paneId;
+    const snap = await needSnap("pane", paneId, true);
+    const prepared = opts.prepared ?? (await prepareAgentStart(opts));
+    const { kind, model, effort, codeMode, twin, fullArgs } = prepared;
+    const collectUsedNames = (s: HerdrSnapshot): Set<string> => {
+      const used = new Set<string>();
+      for (const a of s.agents) if (a.name) used.add(a.name);
+      for (const p of s.panes) {
+        const shell = world.shellAgent?.(p.pane_id);
+        if (shell?.name) used.add(shell.name);
+      }
+      return used;
+    };
+    const autoName = opts.autoName === true;
+    const usedNames = autoName ? collectUsedNames(snap) : undefined;
+    let name = prepared.requestedName;
+    if (!name && usedNames) name = pickFreeAgentName(kind, usedNames);
+    if (!AGENT_NAME.test(name)) throw new Reject(L("이름은 영문 소문자로 시작하고 소문자·숫자·-·_ 만 32자까지 쓸 수 있습니다.", "A name starts with a lowercase letter and may use lowercase letters, digits, - and _ (32 characters at most)."), 400);
+    if (usedNames) name = pickFreeAgentName(kind, usedNames, name);
     const useShellFallback = SHELL_FALLBACK_KINDS.has(kind) && !(await herdrAgentKinds().catch((): string[] => [])).includes(kind);
     if (useShellFallback && (snap.agents.some((p) => p.pane_id === paneId && p.agent) || world.shellAgent?.(paneId))) {
       throw new Reject(L("이 pane 에는 이미 에이전트가 떠 있습니다.", "An agent is already running in this pane."), 409, "agent_pane_busy");
@@ -1261,8 +1334,23 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       refresh();
       return { closed: true, scope };
     },
+    readScreen: async (paneId) => herdrScreen(paneId).catch(() => undefined),
     spawnAgent: async (opts) => {
+      // 워크트리·워크스페이스를 만들기 전에 폴더·브랜치·모델·effort·args 를 먼저 검증해 고아 워크트리 생성을 막는다.
       const dir = await directory(opts.repoPath);
+      const branch = opts.worktree ? gitName(opts.branch ?? "") : undefined;
+      const base = opts.worktree ? gitName(opts.base ?? "") : undefined;
+      const prepared = await prepareAgentStart({
+        kind: opts.kind,
+        name: opts.name,
+        autoName: true,
+        model: opts.model,
+        effort: opts.effort,
+        codeMode: opts.codeMode,
+        twin: opts.twin,
+        yolo: opts.yolo,
+        args: opts.args,
+      });
       let workspaceId = "";
       let tabId: string | undefined;
       let paneId = "";
@@ -1272,8 +1360,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         const created = await herdrCreateWorktree({
           workspaceId: mainWs?.workspace_id,
           cwd: mainWs ? undefined : dir,
-          branch: gitName(opts.branch ?? ""),
-          base: gitName(opts.base ?? ""),
+          branch,
+          base,
           label: opts.label?.trim() || undefined,
           trust: opts.trust === true,
         });
@@ -1304,6 +1392,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         }
       }
       if (!paneId) throw new Reject(L("새 pane 을 만들지 못했습니다.", "Could not create a new pane."), 502);
+      if (opts.worktree) await recoverDeletedPaneCwd(paneId);
       invalidateSnapCache();
       const started = await startAgentInPane({
         paneId,
@@ -1316,6 +1405,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         twin: opts.twin,
         yolo: opts.yolo,
         args: opts.args,
+        prepared,
       });
       invalidateSnapCache();
       refresh();

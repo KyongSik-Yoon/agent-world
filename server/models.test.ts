@@ -17,7 +17,7 @@ const kept = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOM
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.XDG_STATE_HOME = state;
 
-const { agyModelAlias, agyPresetLabel, defaultModel, expireConfigCacheForTest, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
+const { ModelError, agyModelAlias, agyPresetLabel, defaultModel, expireConfigCacheForTest, groupAgyModels, modelCatalog, parseKeptAgyModels, resetAgyModelsForTest, startFlags } = await import("./models.ts");
 afterAll(() => {
   for (const [name, value] of Object.entries(kept)) {
     if (value === undefined) delete process.env[name];
@@ -339,4 +339,31 @@ test("agyModelAlias 는 agy 카탈로그의 id·label 불일치 짝을 양방향
     else process.env.XDG_STATE_HOME = prevState;
     await rm(tmpState, { recursive: true, force: true });
   }
+});
+
+test("목록에 없는 모델과 받지 않는 effort 오류 메시지에 해당 하네스의 허용 목록을 함께 안내한다", async () => {
+  let badModel: unknown;
+  try {
+    await startFlags("claude", "claude-opus-5-6", "high");
+  } catch (e) {
+    badModel = e;
+  }
+  expect(badModel).toBeInstanceOf(ModelError);
+  const modelErr = badModel as InstanceType<typeof ModelError>;
+  expect(modelErr.status).toBe(400);
+  expect(modelErr.text.ko).toContain("목록에 없는 모델입니다: claude-opus-5-6");
+  expect(modelErr.text.ko).toContain("허용: opus, fable, sonnet, haiku");
+  expect(modelErr.text.en).toContain("allowed: opus, fable, sonnet, haiku");
+
+  let badEffort: unknown;
+  try {
+    await startFlags("claude", "opus", "ultra");
+  } catch (e) {
+    badEffort = e;
+  }
+  expect(badEffort).toBeInstanceOf(ModelError);
+  const effortErr = badEffort as InstanceType<typeof ModelError>;
+  expect(effortErr.status).toBe(400);
+  expect(effortErr.text.ko).toContain("허용: low, medium, high, xhigh, max");
+  expect(effortErr.text.en).toContain("allowed: low, medium, high, xhigh, max");
 });

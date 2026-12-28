@@ -767,3 +767,191 @@ describe("푸시 집계(suppressedWorkerDone) 및 Claude MCP 자동 주입", () 
     expect(store.get(p1.id)?.members.some((m) => m.paneId === "w-offline")).toBe(false);
   });
 });
+
+describe("스폰 진단·offline 구분·trust 전달 회귀 검증", () => {
+  test("overview·read 는 pane 생존 여부(no_agent vs pane_closed)와 screenTail·trust_prompt 원인을 구분해 내려준다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state-diag") });
+    const p = await store.create({ name: "진단 마을", repos: [repoA] });
+    await store.addMembers(p.id, [
+      { paneId: "w-alive-no-agent", role: "빈 셸" },
+      { paneId: "w-closed", role: "닫힌 패인" },
+      { paneId: "w-trust-blocked", role: "신뢰 대기" },
+    ]);
+
+    const agyTrustScreen = [
+      "Accessing workspace:",
+      "/home/sam/.herdr/worktrees/clara-apm/feat-a",
+      "Do you trust the contents of this project?",
+      "> Yes, I trust this folder",
+      "  No, exit",
+      "  ↑/↓ Navigate · enter Confirm",
+    ].join("\n");
+    const deletedCwdScreen = [
+      "sam-p14s ❯ claude --effort high",
+      "The current directory no longer exists (it was deleted or moved).",
+      "sam-p14s ✗",
+    ].join("\n");
+
+    const snap: WorldSnapshot = {
+      ...makeSnapshot([makeAgent("w-trust-blocked", "blocked")]),
+      panes: [
+        { id: "w-alive-no-agent", workspaceId: "ws-orphan", tabId: "t1", cwd: "/tmp/wt (deleted)", title: "bash" },
+        { id: "w-trust-blocked", workspaceId: "ws-1", tabId: "t1", cwd: "/tmp/wt-a", title: "agy" },
+      ],
+    };
+
+    const bridge: ControlBridge = {
+      sendPrompt: async () => {},
+      stopAgent: async () => {},
+      spawnAgent: async () => ({ workspaceId: "ws-x", paneId: "w-x", name: "claude-x" }),
+      readScreen: async (paneId) => (paneId === "w-alive-no-agent" ? deletedCwdScreen : paneId === "w-trust-blocked" ? agyTrustScreen : undefined),
+    };
+    const worldStub = {
+      has: async () => false,
+      snapshot: async () => snap,
+      replyText: async () => undefined,
+      diffView: async () => undefined,
+      planText: async () => undefined,
+    } as unknown as World;
+
+    const routes = projectRoutes({
+      store,
+      world: worldStub,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+      refresh: () => {},
+      fresh: async () => snap,
+    });
+
+    // 1) overview: pane 생존(no_agent) vs pane 닫힘(pane_closed) 구분
+    const ov = await routes["/api/projects/ctl/overview"]!.GET!(new Request(`http://127.0.0.1/api/projects/ctl/overview?project=${p.id}`));
+    expect(ov.status).toBe(200);
+    const ovJson = (await ov.json()) as { workers: Array<Record<string, unknown>> };
+    expect(ovJson.workers.find((w) => w.paneId === "w-alive-no-agent")).toMatchObject({
+      online: false,
+      paneAlive: true,
+      status: "offline",
+      offlineReason: "no_agent",
+      workspaceId: "ws-orphan",
+      cwd: "/tmp/wt (deleted)",
+    });
+    expect(ovJson.workers.find((w) => w.paneId === "w-closed")).toMatchObject({
+      online: false,
+      paneAlive: false,
+      status: "offline",
+      offlineReason: "pane_closed",
+    });
+
+    // 2) read (no_agent): screenTail 로 종료 원인 화면 노출
+    const rNoAgent = await routes["/api/projects/ctl/read"]!.GET!(
+      new Request(`http://127.0.0.1/api/projects/ctl/read?project=${p.id}&pane=w-alive-no-agent`),
+    );
+    expect(await rNoAgent.json()).toMatchObject({
+      worker: { paneId: "w-alive-no-agent", online: false, paneAlive: true, offlineReason: "no_agent" },
+      screenTail: expect.stringContaining("current directory no longer exists"),
+    });
+
+    // 3) read (blocked + pending/ask/plan 없음): trust_prompt + screenTail 노출
+    const rTrust = await routes["/api/projects/ctl/read"]!.GET!(
+      new Request(`http://127.0.0.1/api/projects/ctl/read?project=${p.id}&pane=w-trust-blocked`),
+    );
+    expect(await rTrust.json()).toMatchObject({
+      worker: { paneId: "w-trust-blocked", online: true, status: "blocked" },
+      blockedReason: "trust_prompt",
+      screenTail: expect.stringContaining("Do you trust the contents of this project?"),
+    });
+  });
+
+  test("스폰 시 trust 옵션 전달 및 브리핑 실패(신뢰 대기·타임아웃·패인 종료) 진단을 정확히 돌려준다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state-spawn-diag") });
+    const p = await store.create({ name: "스폰 진단", repos: [repoA] });
+
+    const trustFlags: boolean[] = [];
+    let readyResult = true;
+    let panePresent = true;
+    let screenText = "";
+    let sendErr: (Error & { code?: string }) | undefined;
+
+    const bridge: ControlBridge = {
+      sendPrompt: async () => {
+        if (sendErr) throw sendErr;
+      },
+      stopAgent: async () => {},
+      readScreen: async () => screenText,
+      spawnAgent: async (opts) => {
+        trustFlags.push(opts.trust === true);
+        return { workspaceId: "ws-n", paneId: `w-n-${trustFlags.length}`, name: `agy-${trustFlags.length}` };
+      },
+    };
+    const worldStub = {
+      has: async () => readyResult,
+      snapshot: async () => makeSnapshot([]),
+      replyText: async () => undefined,
+      diffView: async () => undefined,
+      planText: async () => undefined,
+    } as unknown as World;
+
+    const routes = projectRoutes({
+      store,
+      world: worldStub,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+      refresh: () => {},
+      fresh: async () => ({
+        ...makeSnapshot([]),
+        panes: panePresent ? [{ id: `w-n-${trustFlags.length}`, workspaceId: "ws-n", tabId: "t1", cwd: repoA, title: "" }] : [],
+      }),
+      spawnReadyMs: 30,
+      spawnPollMs: 10,
+    });
+
+    const doSpawn = (extra: Record<string, unknown> = {}) =>
+      routes["/api/projects/ctl/spawn"]!.POST!(
+        new Request("http://127.0.0.1/api/projects/ctl/spawn", {
+          method: "POST",
+          body: JSON.stringify({ project: p.id, repo: repoA, worktree: true, kind: "agy", prompt: "작업", ...extra }),
+        }),
+      );
+
+    // 1) trust: true 전달 + 신뢰 프롬프트 agent_blocked 시 blockedReason/screenTail 포함
+    sendErr = Object.assign(new Error("새 폴더/저장소 신뢰 승인을 기다리는 중입니다."), { code: "agent_blocked" });
+    screenText = "Do you trust the contents of this project?\n> Yes, I trust this folder\n↑/↓ Navigate · enter Confirm";
+    const r1 = await doSpawn({ trust: true });
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toMatchObject({
+      briefed: false,
+      briefCode: "agent_blocked",
+      blockedReason: "trust_prompt",
+      screenTail: expect.stringContaining("Yes, I trust this folder"),
+    });
+    expect(trustFlags).toEqual([true]);
+
+    // 2) waitAgentReady 타임아웃 + pane 살아있고 신뢰 프롬프트 화면 → agent_blocked + trust_prompt
+    sendErr = undefined;
+    readyResult = false;
+    panePresent = true;
+    screenText = "Trust this repository?\n❯ No, exit\n  Yes, I trust this repository\nenter to confirm · esc to cancel";
+    const r2 = await doSpawn();
+    expect(await r2.json()).toMatchObject({
+      briefed: false,
+      briefCode: "agent_blocked",
+      blockedReason: "trust_prompt",
+      screenTail: expect.stringContaining("Trust this repository?"),
+    });
+    expect(trustFlags).toEqual([true, false]);
+
+    // 3) waitAgentReady 타임아웃 + pane 자체가 닫힘 → pane_closed
+    panePresent = false;
+    screenText = "";
+    const r3 = await doSpawn();
+    expect(await r3.json()).toMatchObject({
+      briefed: false,
+      briefCode: "pane_closed",
+      briefError: expect.stringContaining("닫혔습니다"),
+    });
+  });
+});

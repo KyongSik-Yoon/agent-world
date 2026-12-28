@@ -12,7 +12,8 @@ function usage(): never {
   overview      --project <id>
   read          --project <id> --pane <paneId>
   spawn         --project <id> --repo <경로> [--kind claude|codex|agy|sakana] [--model <id>] [--effort <수준>]
-                [--worktree] [--branch <이름>] [--base <브랜치>] [--role <역할>] [--label <집이름>] --prompt "<지시>"
+                [--worktree] [--branch <이름>] [--base <브랜치>] [--trust] [--role <역할>] [--label <집이름>] --prompt "<지시>"
+                (--trust 는 herdr 가 워크트리 생성 시 저장소 Git 신뢰를 요구할 때만 사용)
   send          --project <id> --pane <paneId> --prompt "<지시>"
   stop          --project <id> --pane <paneId>
   retire        --project <id> --pane <paneId> [--close]
@@ -24,7 +25,9 @@ function usage(): never {
   process.exit(1);
 }
 
-function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string | boolean> } {
+const BOOLEAN_FLAGS = new Set(["worktree", "trust", "close", "code-mode", "codeMode", "twin", "yolo"]);
+
+export function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string | boolean> } {
   const [cmd = "", ...rest] = argv;
   if (!cmd || cmd === "-h" || cmd === "--help") usage();
   const flags: Record<string, string | boolean> = {};
@@ -33,10 +36,16 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string 
     if (!token.startsWith("--")) continue;
     const eq = token.indexOf("=");
     if (eq >= 0) {
-      flags[token.slice(2, eq)] = token.slice(eq + 1);
+      const key = token.slice(2, eq);
+      const raw = token.slice(eq + 1);
+      flags[key] = BOOLEAN_FLAGS.has(key) ? raw === "true" || raw === "1" : raw;
       continue;
     }
     const key = token.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true;
+      continue;
+    }
     const next = rest[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       flags[key] = next;
@@ -103,89 +112,96 @@ async function request(method: "GET" | "POST", path: string, body?: Record<strin
   return data;
 }
 
-const { cmd, flags } = parseArgs(process.argv.slice(2));
-const project = needFlag(flags, "project", "id");
+export function buildSpawnBody(project: string, flags: Record<string, string | boolean>): Record<string, unknown> {
+  const repo = needFlag(flags, "repo", "repoPath");
+  const prompt = needFlag(flags, "prompt");
+  return {
+    project,
+    repo,
+    prompt,
+    kind: optStr(flags, "kind") ?? "claude",
+    ...(optStr(flags, "model") ? { model: optStr(flags, "model") } : {}),
+    ...(optStr(flags, "effort") ? { effort: optStr(flags, "effort") } : {}),
+    ...(optStr(flags, "role") ? { role: optStr(flags, "role") } : {}),
+    ...(optStr(flags, "label") ? { label: optStr(flags, "label") } : {}),
+    ...(optStr(flags, "branch") ? { branch: optStr(flags, "branch") } : {}),
+    ...(optStr(flags, "base") ? { base: optStr(flags, "base") } : {}),
+    ...(optStr(flags, "name") ? { name: optStr(flags, "name") } : {}),
+    worktree: flags.worktree === true || Boolean(optStr(flags, "branch")),
+    ...(flags.trust === true ? { trust: true } : {}),
+    codeMode: flags["code-mode"] === true || flags.codeMode === true,
+    twin: flags.twin === true,
+    yolo: flags.yolo === true,
+  };
+}
 
-switch (cmd) {
-  case "overview": {
-    const data = await request("GET", `/api/projects/ctl/overview?project=${encodeURIComponent(project)}`);
-    console.log(JSON.stringify(data, null, 2));
-    break;
+if (import.meta.main) {
+  const { cmd, flags } = parseArgs(process.argv.slice(2));
+  const project = needFlag(flags, "project", "id");
+
+  switch (cmd) {
+    case "overview": {
+      const data = await request("GET", `/api/projects/ctl/overview?project=${encodeURIComponent(project)}`);
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "read": {
+      const pane = needFlag(flags, "pane", "paneId");
+      const data = await request("GET", `/api/projects/ctl/read?project=${encodeURIComponent(project)}&pane=${encodeURIComponent(pane)}`);
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "spawn": {
+      const data = await request("POST", "/api/projects/ctl/spawn", buildSpawnBody(project, flags));
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "send": {
+      const paneId = needFlag(flags, "pane", "paneId");
+      const prompt = needFlag(flags, "prompt");
+      const data = await request("POST", "/api/projects/ctl/send", { project, paneId, prompt });
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "stop": {
+      const paneId = needFlag(flags, "pane", "paneId");
+      const data = await request("POST", "/api/projects/ctl/stop", { project, paneId });
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "retire": {
+      const paneId = needFlag(flags, "pane", "paneId");
+      const data = await request("POST", "/api/projects/ctl/retire", {
+        project,
+        paneId,
+        ...(flags.close === true ? { close: true } : {}),
+      });
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "instructions": {
+      const data = (await request("GET", `/api/projects/detail?id=${encodeURIComponent(project)}`)) as { instructions?: string };
+      console.log(data.instructions ?? "");
+      break;
+    }
+    case "memory-read": {
+      const data = (await request("GET", `/api/projects/detail?id=${encodeURIComponent(project)}`)) as { memory?: string };
+      console.log(data.memory ?? "");
+      break;
+    }
+    case "memory-append": {
+      const text = needFlag(flags, "text");
+      const data = await request("POST", "/api/projects/ctl/memory", { project, mode: "append", text });
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    case "memory-set": {
+      const text = needFlag(flags, "text");
+      const data = await request("POST", "/api/projects/ctl/memory", { project, mode: "replace", text });
+      console.log(JSON.stringify(data, null, 2));
+      break;
+    }
+    default:
+      usage();
   }
-  case "read": {
-    const pane = needFlag(flags, "pane", "paneId");
-    const data = await request("GET", `/api/projects/ctl/read?project=${encodeURIComponent(project)}&pane=${encodeURIComponent(pane)}`);
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "spawn": {
-    const repo = needFlag(flags, "repo", "repoPath");
-    const prompt = needFlag(flags, "prompt");
-    const data = await request("POST", "/api/projects/ctl/spawn", {
-      project,
-      repo,
-      prompt,
-      kind: optStr(flags, "kind") ?? "claude",
-      ...(optStr(flags, "model") ? { model: optStr(flags, "model") } : {}),
-      ...(optStr(flags, "effort") ? { effort: optStr(flags, "effort") } : {}),
-      ...(optStr(flags, "role") ? { role: optStr(flags, "role") } : {}),
-      ...(optStr(flags, "label") ? { label: optStr(flags, "label") } : {}),
-      ...(optStr(flags, "branch") ? { branch: optStr(flags, "branch") } : {}),
-      ...(optStr(flags, "base") ? { base: optStr(flags, "base") } : {}),
-      ...(optStr(flags, "name") ? { name: optStr(flags, "name") } : {}),
-      worktree: flags.worktree === true || Boolean(optStr(flags, "branch")),
-      codeMode: flags["code-mode"] === true || flags.codeMode === true,
-      twin: flags.twin === true,
-      yolo: flags.yolo === true,
-    });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "send": {
-    const paneId = needFlag(flags, "pane", "paneId");
-    const prompt = needFlag(flags, "prompt");
-    const data = await request("POST", "/api/projects/ctl/send", { project, paneId, prompt });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "stop": {
-    const paneId = needFlag(flags, "pane", "paneId");
-    const data = await request("POST", "/api/projects/ctl/stop", { project, paneId });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "retire": {
-    const paneId = needFlag(flags, "pane", "paneId");
-    const data = await request("POST", "/api/projects/ctl/retire", {
-      project,
-      paneId,
-      ...(flags.close === true ? { close: true } : {}),
-    });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "instructions": {
-    const data = (await request("GET", `/api/projects/detail?id=${encodeURIComponent(project)}`)) as { instructions?: string };
-    console.log(data.instructions ?? "");
-    break;
-  }
-  case "memory-read": {
-    const data = (await request("GET", `/api/projects/detail?id=${encodeURIComponent(project)}`)) as { memory?: string };
-    console.log(data.memory ?? "");
-    break;
-  }
-  case "memory-append": {
-    const text = needFlag(flags, "text");
-    const data = await request("POST", "/api/projects/ctl/memory", { project, mode: "append", text });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  case "memory-set": {
-    const text = needFlag(flags, "text");
-    const data = await request("POST", "/api/projects/ctl/memory", { project, mode: "replace", text });
-    console.log(JSON.stringify(data, null, 2));
-    break;
-  }
-  default:
-    usage();
 }

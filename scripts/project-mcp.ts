@@ -54,6 +54,7 @@ const TOOLS = [
         worktree: { type: "boolean", description: "새 워크트리 별채로 격리할지 (기본 true)" },
         branch: { type: "string", description: "새 브랜치 이름 (선택)" },
         base: { type: "string", description: "기준 브랜치 (선택)" },
+        trust: { type: "boolean", description: "herdr 가 워크트리 생성 시 저장소 Git 신뢰를 요구할 때만 true 지정 (기본 false)" },
         label: { type: "string", description: "집 또는 탭 이름 (선택)" },
       },
       required: ["repo", "prompt"],
@@ -181,6 +182,7 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<st
         ...(typeof args.role === "string" && args.role ? { role: args.role } : {}),
         ...(typeof args.branch === "string" && args.branch ? { branch: args.branch } : {}),
         ...(typeof args.base === "string" && args.base ? { base: args.base } : {}),
+        ...(args.trust === true ? { trust: true } : {}),
         ...(typeof args.label === "string" && args.label ? { label: args.label } : {}),
       });
       return JSON.stringify(data, null, 2);

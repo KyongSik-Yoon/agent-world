@@ -2254,3 +2254,145 @@ describe("ControlBridge.closePane 및 /api/projects/ctl/retire 닫기 통합", (
     expect(calls.some((c) => c.method === "pane.close" || c.method === "workspace.close" || c.method === "worktree.remove")).toBe(false);
   });
 });
+
+describe("ControlBridge.spawnAgent 사전 검증·삭제된 cwd 복구·신뢰 프롬프트 구분", () => {
+  test("모델·effort·codeMode 충돌·잘못된 브랜치 검증 실패 시 worktree/workspace 생성을 호출하지 않는다", async () => {
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") return { result: { snapshot: { workspaces: [], tabs: [], panes: [], agents: [] } } };
+      return { result: {} };
+    });
+    const repo = await mkdtemp(join(tmpdir(), "aw-spawn-precheck-"));
+    cleanups.push(() => rm(repo, { recursive: true, force: true }));
+
+    let bridge!: ControlBridge;
+    makeRoutes({}, { registerBridge: (b) => (bridge = b) });
+
+    // 1) 카탈로그에 없는 모델 ID → worktree.create 0회
+    await expect(
+      bridge.spawnAgent({ repoPath: repo, worktree: true, branch: "feat/x", kind: "claude", model: "claude-opus-5-6", effort: "high" }),
+    ).rejects.toThrow(/allowed: opus, fable, sonnet, haiku/);
+    expect(calls.some((c) => c.method === "worktree.create" || c.method === "workspace.create" || c.method === "tab.create")).toBe(false);
+
+    // 2) 받지 않는 effort → workspace.create 0회
+    await expect(
+      bridge.spawnAgent({ repoPath: repo, worktree: false, kind: "claude", model: "opus", effort: "ultra" }),
+    ).rejects.toThrow(/allowed: low, medium, high, xhigh, max/);
+    expect(calls.some((c) => c.method === "worktree.create" || c.method === "workspace.create" || c.method === "tab.create")).toBe(false);
+
+    // 3) Code Mode + --settings 충돌 → worktree.create 0회
+    await expect(
+      bridge.spawnAgent({ repoPath: repo, worktree: true, branch: "feat/y", kind: "claude", codeMode: true, args: ["--settings", "{}"] }),
+    ).rejects.toThrow(/--settings/);
+    expect(calls.some((c) => c.method === "worktree.create" || c.method === "workspace.create" || c.method === "tab.create")).toBe(false);
+
+    // 4) - 로 시작하는 브랜치명 → worktree.create 0회
+    await expect(
+      bridge.spawnAgent({ repoPath: repo, worktree: true, branch: "-bad", kind: "claude" }),
+    ).rejects.toThrow(/-/);
+    expect(calls.some((c) => c.method === "worktree.create")).toBe(false);
+  });
+
+  test("worktree.create 가 삭제된 cwd 를 물고 있는 기존 빈 셸 pane 을 재반환하면 cd 로 복구한 뒤 agent.start 를 실행한다", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "aw-spawn-recover-"));
+    const wtDir = join(repo, "wt-reborn");
+    await mkdir(wtDir);
+    cleanups.push(() => rm(repo, { recursive: true, force: true }));
+
+    let cwdRecovered = false;
+    const order: string[] = [];
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "worktree.create") {
+        order.push("worktree.create");
+        return { result: { workspace: { workspace_id: "ws-wt" }, tab: { tab_id: "t-wt" }, root_pane: { pane_id: "p-wt" } } };
+      }
+      if (method === "pane.send_input") {
+        order.push(`cd:${String(params?.text ?? "")}`);
+        if (String(params?.text ?? "").includes(wtDir)) cwdRecovered = true;
+        return { result: {} };
+      }
+      if (method === "agent.start") {
+        order.push(`agent.start:${JSON.stringify(params?.args ?? [])}`);
+        return { result: {} };
+      }
+      if (method === "session.snapshot") {
+        const curCwd = cwdRecovered ? wtDir : `${wtDir} (deleted)`;
+        return {
+          result: {
+            snapshot: {
+              workspaces: [{ workspace_id: "ws-wt", number: 1, label: "wt" }],
+              tabs: [{ tab_id: "t-wt", workspace_id: "ws-wt" }],
+              panes: [{ pane_id: "p-wt", workspace_id: "ws-wt", tab_id: "t-wt", cwd: curCwd, foreground_cwd: curCwd }],
+              agents: [],
+            },
+          },
+        };
+      }
+      return { result: {} };
+    });
+
+    let bridge!: ControlBridge;
+    makeRoutes({}, { registerBridge: (b) => (bridge = b) });
+
+    const out = await bridge.spawnAgent({ repoPath: repo, worktree: true, branch: "feat/reborn", trust: true, kind: "claude", effort: "high" });
+    expect(out).toMatchObject({ workspaceId: "ws-wt", paneId: "p-wt", name: "claude-1" });
+    expect(calls.find((c) => c.method === "worktree.create")?.params).toMatchObject({ trust_repository: true });
+    expect(order[0]).toBe("worktree.create");
+    expect(order[1]).toBe(`cd:cd ${wtDir}`);
+    expect(order[2]).toBe('agent.start:["--effort","high"]');
+  });
+
+  test("blocked 거절 시 신뢰 승인 프롬프트 화면이면 agent_blocked 코드를 유지하면서 신뢰 안내 문구를 돌려준다", async () => {
+    const agyTrustScreen = [
+      "Accessing workspace:",
+      "/home/sam/.herdr/worktrees/clara-apm/feat-new",
+      "Do you trust the contents of this project?",
+      "Antigravity CLI requires permission to read, edit, and execute files here.",
+      "> Yes, I trust this folder",
+      "  No, exit",
+      "  ↑/↓ Navigate · enter Confirm",
+    ].join("\n");
+    const questionScreen = "Question 1/1: 계속할까요?\n> 1. 예\n  ↑/↓ Navigate · enter Select · esc Skip";
+    let screen = agyTrustScreen;
+
+    await startMockHerdr((method) => {
+      if (method === "pane.read") return { result: { read: { text: screen } } };
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [],
+              tabs: [],
+              panes: [{ pane_id: "p-agy", workspace_id: "w1", tab_id: "t1" }],
+              agents: [{ pane_id: "p-agy", workspace_id: "w1", tab_id: "t1", agent: "agy", agent_status: "blocked" }],
+            },
+          },
+        };
+      }
+      return { result: {} };
+    });
+
+    let bridge!: ControlBridge;
+    makeRoutes({}, { registerBridge: (b) => (bridge = b) });
+
+    // 1) 신뢰 프롬프트 화면
+    let trustErr: unknown;
+    try {
+      await bridge.sendPrompt("p-agy", "브리프", { booting: true });
+    } catch (e) {
+      trustErr = e;
+    }
+    expect(trustErr).toMatchObject({ code: "agent_blocked", status: 409 });
+    expect((trustErr as Error).message).toContain("신뢰 승인을 기다리는 중");
+
+    // 2) 일반 질문 화면은 기존 질문 안내 문구 유지
+    screen = questionScreen;
+    let askErr: unknown;
+    try {
+      await bridge.sendPrompt("p-agy", "브리프", { booting: true });
+    } catch (e) {
+      askErr = e;
+    }
+    expect(askErr).toMatchObject({ code: "agent_blocked", status: 409 });
+    expect((askErr as Error).message).toContain("질문에 대한 답을 기다리는 중");
+  });
+});

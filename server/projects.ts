@@ -13,11 +13,12 @@ import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
-import type { AgentStatus, AgentView, ProjectMember, ProjectRepo, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
+import type { AgentStatus, AgentView, PaneView, ProjectMember, ProjectRepo, ProjectSummary, WorldSnapshot } from "../shared/types.ts";
 import { herdrSessionTag } from "./herdr.ts";
 import { stateDir, writePrivate } from "./key.ts";
 import { L, asText, langOf, say, type Lang, type Text } from "./text.ts";
 import type { World } from "./world.ts";
+import { screenTail, trustPromptDetail } from "./world-terminal.ts";
 
 export const PROJECT_INSTRUCTIONS_MAX = 16_000;
 export const PROJECT_MEMORY_MAX = 32_000;
@@ -65,6 +66,8 @@ export interface ControlBridge {
   stopAgent(paneId: string): Promise<void>;
   /** 완료·대기 상태의 워커 패인을 닫는다(단독 워크스페이스면 워크스페이스 닫기, 다중 패인이면 해당 패인만 닫기, 워크트리 미삭제). */
   closePane?(paneId: string): Promise<{ closed: boolean; scope?: "pane" | "workspace" }>;
+  /** 단건 진단(스폰 실패·offline/blocked 상세 조회) 시 pane 의 현재 보이는 화면을 읽는다. */
+  readScreen?(paneId: string): Promise<string | undefined>;
   /** 지정 폴더(또는 워크트리)에 새 에이전트를 띄운다. */
   spawnAgent(opts: {
     repoPath: string;
@@ -912,6 +915,9 @@ export interface ProjectRouteDeps {
   json(body: unknown, status?: number): Response;
   refresh(): void;
   fresh(): Promise<WorldSnapshot | undefined>;
+  /** 스폰 준비 대기 상한·간격(ms). 시험에서만 짧게 줄인다. */
+  spawnReadyMs?: number;
+  spawnPollMs?: number;
 }
 
 const READONLY_TEXT = L("보기 전용으로 띄운 서버입니다(AGENT_WORLD_READONLY=1).", "This server is read-only (AGENT_WORLD_READONLY=1).");
@@ -962,8 +968,10 @@ async function waitAgentReady(
   world: Pick<World, "has">,
   fresh: () => Promise<WorldSnapshot | undefined>,
   paneId: string,
+  readyMs = SPAWN_READY_MS,
+  pollMs = SPAWN_POLL_MS,
 ): Promise<boolean> {
-  for (const until = Date.now() + SPAWN_READY_MS; Date.now() < until; await Bun.sleep(SPAWN_POLL_MS)) {
+  for (const until = Date.now() + readyMs; Date.now() < until; await Bun.sleep(pollMs)) {
     let ready = false;
     try {
       ready = await world.has("agent", paneId);
@@ -978,15 +986,32 @@ async function waitAgentReady(
   return false;
 }
 
-function summarizeWorker(agent: AgentView | undefined, member: ProjectMember) {
+function summarizeWorker(agent: AgentView | undefined, member: ProjectMember, pane?: PaneView) {
   if (!agent) {
+    if (pane) {
+      return {
+        paneId: member.paneId,
+        role: member.role,
+        joinedAt: member.joinedAt,
+        briefedAt: member.briefedAt,
+        online: false,
+        paneAlive: true,
+        status: "offline" as const,
+        offlineReason: "no_agent" as const,
+        workspaceId: pane.workspaceId,
+        cwd: pane.cwd || undefined,
+        title: pane.title || pane.label || undefined,
+      };
+    }
     return {
       paneId: member.paneId,
       role: member.role,
       joinedAt: member.joinedAt,
       briefedAt: member.briefedAt,
       online: false,
+      paneAlive: false,
       status: "offline" as const,
+      offlineReason: "pane_closed" as const,
     };
   }
   return {
@@ -995,6 +1020,7 @@ function summarizeWorker(agent: AgentView | undefined, member: ProjectMember) {
     joinedAt: member.joinedAt,
     briefedAt: member.briefedAt,
     online: true,
+    paneAlive: true,
     title: agent.title,
     vendor: agent.vendor,
     model: agent.model,
@@ -1015,7 +1041,7 @@ function summarizeWorker(agent: AgentView | undefined, member: ProjectMember) {
 }
 
 export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Handler; POST?: Handler }> {
-  const { store, world, bridge, readonly, guarded, json, refresh, fresh } = deps;
+  const { store, world, bridge, readonly, guarded, json, refresh, fresh, spawnReadyMs, spawnPollMs } = deps;
 
   const fail = (e: unknown, lang: Lang): Response => {
     if (e instanceof ProjectError) return json({ error: say(e.text, lang), code: e.code }, e.status);
@@ -1103,18 +1129,46 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
 
     let briefed = false;
     let briefError: string | undefined;
+    let briefCode: string | undefined;
+    let blockedReason: "trust_prompt" | undefined;
+    let tail: string | undefined;
     if (body.sendBrief !== false) {
-      const ready = await waitAgentReady(world, fresh, spawned.paneId);
+      const ready = await waitAgentReady(world, fresh, spawned.paneId, spawnReadyMs, spawnPollMs);
       if (ready) {
         try {
           await bridge.sendPrompt(spawned.paneId, brief, { booting: true, naturalLanguage: true });
           briefed = true;
           if (!opts.asCoordinator) updated = await store.markBriefed(project.id, spawned.paneId);
         } catch (e) {
-          briefError = (e as Error).message;
+          const err = e as { message?: string; code?: string };
+          briefError = err.message ?? "error";
+          briefCode = err.code;
+          if (err.code === "agent_blocked") {
+            const raw = await bridge.readScreen?.(spawned.paneId).catch(() => undefined);
+            if (raw) {
+              if (trustPromptDetail(raw)) blockedReason = "trust_prompt";
+              tail = screenTail(raw);
+            }
+          }
         }
       } else {
-        briefError = "에이전트 준비 대기 시간을 넘겼습니다. 잠시 뒤 맥락 주입으로 보내세요.";
+        const snap = await fresh().catch(() => undefined);
+        const pane = snap?.panes?.find((p) => p.id === spawned.paneId);
+        if (snap && !pane) {
+          briefCode = "pane_closed";
+          briefError = "새로 연 pane 이 준비 전에 닫혔습니다.";
+        } else {
+          const raw = await bridge.readScreen?.(spawned.paneId).catch(() => undefined);
+          tail = raw ? screenTail(raw) : undefined;
+          if (raw && trustPromptDetail(raw)) {
+            briefCode = "agent_blocked";
+            blockedReason = "trust_prompt";
+            briefError = "새 폴더/저장소 신뢰 승인을 기다리는 중입니다. 터미널에서 신뢰를 승인한 뒤 다시 보내 주세요.";
+          } else {
+            briefCode = "agent_not_ready";
+            briefError = "에이전트 준비 대기 시간을 넘겼습니다. 잠시 뒤 맥락 주입으로 보내세요.";
+          }
+        }
       }
     }
 
@@ -1123,6 +1177,9 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       spawned,
       briefed,
       ...(briefError ? { briefError } : {}),
+      ...(briefCode ? { briefCode } : {}),
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(tail ? { screenTail: tail } : {}),
     };
   };
 
@@ -1295,6 +1352,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
           const project = store.need(projectId);
           const snap = (await fresh()) ?? (await world.snapshot(true));
           const byId = new Map(snap.agents.map((a) => [a.id, a]));
+          const paneById = new Map((snap.panes ?? []).map((p) => [p.id, p]));
           const coord = project.coordinatorPaneId ? byId.get(project.coordinatorPaneId) : undefined;
           return json({
             project: {
@@ -1316,7 +1374,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
                   status: coord?.status ?? "offline",
                 }
               : null,
-            workers: project.members.map((m) => summarizeWorker(byId.get(m.paneId), m)),
+            workers: project.members.map((m) => summarizeWorker(byId.get(m.paneId), m, paneById.get(m.paneId))),
           });
         } catch (e) {
           return fail(e, lang);
@@ -1335,22 +1393,39 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
           const member = assertProjectWorker(project, paneId);
           const snap = (await fresh()) ?? (await world.snapshot(true));
           const agent = snap.agents.find((a) => a.id === paneId);
+          const pane = (snap.panes ?? []).find((p) => p.id === paneId);
           if (!agent) {
-            return json({ worker: summarizeWorker(undefined, member), reply: null, recent: [], diff: null });
+            const raw = pane ? await bridge.readScreen?.(paneId).catch(() => undefined) : undefined;
+            const tail = raw ? screenTail(raw) : undefined;
+            const blockedReason = raw && trustPromptDetail(raw) ? ("trust_prompt" as const) : undefined;
+            return json({
+              worker: summarizeWorker(undefined, member, pane),
+              reply: null,
+              recent: [],
+              diff: null,
+              ...(blockedReason ? { blockedReason } : {}),
+              ...(tail ? { screenTail: tail } : {}),
+            });
           }
-          const [reply, diff, plan] = await Promise.all([
+          const needsBlockedScreen = agent.status === "blocked" && !agent.pending && !agent.ask && !agent.plan;
+          const [reply, diff, plan, rawScreen] = await Promise.all([
             world.replyText(agent.id).catch(() => undefined),
             world.diffView(agent.id, undefined, false).catch(() => undefined),
             agent.plan ? world.planText(agent.id).catch(() => undefined) : Promise.resolve(undefined),
+            needsBlockedScreen ? bridge.readScreen?.(agent.id).catch(() => undefined) : Promise.resolve(undefined),
           ]);
+          const tail = rawScreen ? screenTail(rawScreen) : undefined;
+          const blockedReason = rawScreen && trustPromptDetail(rawScreen) ? ("trust_prompt" as const) : undefined;
           return json({
-            worker: summarizeWorker(agent, member),
+            worker: summarizeWorker(agent, member, pane),
             reply: reply?.text ?? agent.lastReply ?? null,
             replyTruncated: reply?.truncated ?? false,
             recent: agent.recent.slice(-12),
             pending: agent.pending ?? null,
             ask: agent.ask ?? null,
             plan: plan ? { name: plan.name, preview: plan.text.slice(0, 4000) } : null,
+            ...(blockedReason ? { blockedReason } : {}),
+            ...(tail ? { screenTail: tail } : {}),
             diff: diff
               ? {
                   branch: diff.branch,

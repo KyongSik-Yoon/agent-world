@@ -684,9 +684,24 @@ async function validate(kind: string, model: string, effort: string): Promise<{ 
   const catalog = await modelCatalog(kind);
   if (!catalog) throw new ModelError(L("이 하네스는 모델을 고를 수 없습니다.", "This harness has no model choice."), 400);
   const choice = model ? catalog.models.find((m) => m.id === model) : undefined;
-  if (model && !choice) throw new ModelError(L(`목록에 없는 모델입니다: ${model}`, `Not a listed model: ${model}`), 400);
-  if (effort && !(choice ? choice.efforts : catalog.efforts).includes(effort)) {
-    throw new ModelError(L(`이 모델이 받지 않는 수준입니다: ${effort}`, `This model does not take that effort: ${effort}`), 400);
+  if (model && !choice) {
+    const allowed = catalog.models.map((m) => m.id).join(", ");
+    throw new ModelError(
+      allowed
+        ? L(`목록에 없는 모델입니다: ${model} (허용: ${allowed})`, `Not a listed model: ${model} (allowed: ${allowed})`)
+        : L(`목록에 없는 모델입니다: ${model}`, `Not a listed model: ${model}`),
+      400,
+    );
+  }
+  const allowedEfforts = choice ? choice.efforts : catalog.efforts;
+  if (effort && !allowedEfforts.includes(effort)) {
+    const list = allowedEfforts.join(", ");
+    throw new ModelError(
+      list
+        ? L(`이 모델이 받지 않는 수준입니다: ${effort} (허용: ${list})`, `This model does not take that effort: ${effort} (allowed: ${list})`)
+        : L(`이 모델이 받지 않는 수준입니다: ${effort}`, `This model does not take that effort: ${effort}`),
+      400,
+    );
   }
   return { catalog, choice };
 }
