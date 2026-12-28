@@ -4470,23 +4470,6 @@ button.df-slice {
   outline: none;
 }
 
-/* 고른 블록 끝에 뜨는 댓글 단추. 마우스는 더블클릭으로 달므로 손가락 기기에서만 보인다. */
-.df-here.btn {
-  position: absolute;
-  right: 12px;
-  z-index: 1;
-  display: none;
-  background: var(--panel-solid);
-  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
-  color: var(--accent);
-}
-
-@media (pointer: coarse) {
-  .df-here.btn:not([hidden]) {
-    display: inline-flex;
-  }
-}
-
 .df-about .df-lost:not(:empty) {
   margin-bottom: 12px;
   padding: 0 0 8px;

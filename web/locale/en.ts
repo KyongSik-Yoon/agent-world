@@ -674,7 +674,6 @@ export const en: Record<string, string> = {
   "답하러 가기": "Go answer",
   "보냈습니다. 에이전트가 읽고 있어요…": "Sent. The agent is reading it…",
   "이 브랜치의 MR 설명에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.": "These are comments on this branch's MR description. Just answer the questions; only edit where I ask for a change.",
-  "댓글": "Comment",
   "지금 설명에 없는 글입니다. 단 때의 글을 그대로 인용해 보냅니다.": "This text is no longer in the description. The comment quotes it as it was.",
   "이미 들어간 변경에 단 코멘트입니다. 묻는 것에는 답만 하고, 고쳐 달라는 것만 고쳐 주세요.": "These are comments on changes that have already landed. Just answer the questions; only edit where I ask for a change.",
   "이미 합침": "Merged",

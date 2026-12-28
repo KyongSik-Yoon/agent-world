@@ -3,7 +3,7 @@
 // 손놀림은 크게 보기 창(plan.ts)의 그린 글과 같다: 누르면 고르고 Shift 로 범위, 더블클릭이면 댓글, 키로는 J/K 와 C. 단 댓글은 코드에 단
 // 것과 한 묶음으로 에이전트에게만 간다 — MR 에는 남지 않는다. 설명도 그 사이 고쳐질 수 있어, 줄 번호가 아니라 단 때의 글로 자리를 찾는다.
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
-import { fitCompose, h, icon, unobserveCompose } from "./dom.ts";
+import { fitCompose, h, unobserveCompose } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { blockAt, escapeNote, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
@@ -19,8 +19,6 @@ interface Hooks {
 
 /** 이 안에서 누른 것은 블록을 고르는 것이 아니다. */
 const OWN = "a, button, input, textarea, select, .plan-cmt";
-/** `.df-here` 단추는 손가락 기기(pointer: coarse)에서만 보인다 — 데스크톱에서는 숨은 요소의 좌표를 재지 않는다. */
-const touchDevice = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : undefined;
 
 export class AboutNotes {
   /** 그린 설명의 원문 줄과 그 MR(`MR !12`). MR 이 없으면 비어 있다. */
@@ -36,8 +34,6 @@ export class AboutNotes {
   private rows: HTMLElement[] = [];
   private edit: HTMLElement | undefined;
   private readonly rowOf = new WeakMap<DiffNote, HTMLElement>();
-  /** 손가락으로는 더블클릭이 어렵다 — 고른 블록 끝에 뜨는 댓글 단추. */
-  private readonly say = h("button", { class: "btn df-here", type: "button", hidden: "" }, icon("chat"), h("span", {}, t("댓글")));
 
   constructor(
     private readonly el: HTMLElement,
@@ -79,7 +75,6 @@ export class AboutNotes {
     this.src = text ? lines(text).map((l, i) => ({ k: "ctx", n: i + 1, t: l })) : [];
     this.mr = mr;
     this.el.replaceChildren(...nodes);
-    if (this.can) this.el.append(this.say);
     this.units = [...this.el.querySelectorAll<HTMLElement>("[data-l]")];
     this.ranges = this.units.map(rangeOf);
     this.cur = this.anchor = this.pick = this.edit = undefined;
@@ -158,9 +153,6 @@ export class AboutNotes {
       kept = undefined;
       this.open();
     });
-    this.say.addEventListener("click", () => this.open());
-    // 접는 글을 펴고 접으면 그 아래가 밀린다. toggle 은 위로 올라오지 않아 내려갈 때 받는다.
-    this.el.addEventListener("toggle", () => this.placeSay(), true);
   }
 
   private index(line: number): number {
@@ -214,7 +206,6 @@ export class AboutNotes {
   setPick(pick: Range | undefined): void {
     this.pick = pick;
     this.decorate();
-    this.placeSay();
     if (!pick) this.el.focus({ preventScroll: true });
   }
 
@@ -228,21 +219,6 @@ export class AboutNotes {
       this.painted = this.units.slice(Math.min(a, b), Math.max(a, b) + 1);
       for (const el of this.painted) el.classList.add("cur");
     }
-    this.placeSay();
-  }
-
-  private placeSay(): void {
-    if (!touchDevice?.matches) {
-      this.say.hidden = true;
-      return;
-    }
-    const end = this.painted.at(-1);
-    this.say.hidden = !end || this.pick !== undefined || tucked(end);
-    if (!end || this.say.hidden) return;
-    // 항목 안에 든 댓글이나 딸린 목록은 그 항목의 글이 아니다 — 글이 끝나는 곳에 둔다.
-    const inner = end.tagName === "LI" ? end.querySelector(":scope > .plan-cmt, :scope > ul, :scope > ol") : null;
-    const y = inner ? inner.getBoundingClientRect().top : end.getBoundingClientRect().bottom;
-    this.say.style.top = `${Math.round(y - this.el.getBoundingClientRect().top + this.el.scrollTop)}px`;
   }
 
   /** 보이는 데까지만 굴린다. scrollIntoView 는 바깥(창)까지 굴릴 수 있다. */
