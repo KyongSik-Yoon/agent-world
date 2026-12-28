@@ -1062,7 +1062,7 @@ chipsEl.addEventListener("keydown", (e) => {
 // (style.css 의 body.roster-leaving) — 다 내려간 뒤에 거두면 서랍이 사라진 자리에서 그것들만 한 박자 늦게 툭 꺼진다.
 swipeToClose(
   rosterEl,
-  document.getElementById("roster-list")!,
+  [document.getElementById("roster-list")!, document.getElementById("project-bar")!],
   () => document.body.dataset.roster === "open" && phoneLayout.matches,
   () => setRoster(false),
   () => document.body.classList.add("roster-leaving"),

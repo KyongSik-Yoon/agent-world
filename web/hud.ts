@@ -9,6 +9,11 @@ import { lang, t } from "./i18n.ts";
 import { bindSearchInput, bindSearchKeys } from "./search.ts";
 import { UsageChip } from "./usage.ts";
 
+/** 상태 그룹 안의 순서: 작업 중은 집 번호 순, 나머지는 상태가 바뀐 지 얼마 안 된 것부터. 같으면 id 순. */
+function byRecency(a: AgentView, b: AgentView): number {
+  return (a.status === "working" ? a.workspaceNumber - b.workspaceNumber : b.statusSince - a.statusSince) || a.id.localeCompare(b.id);
+}
+
 function matches(a: AgentView, tokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
   const hay = [a.title, a.workspaceLabel, a.vendor, a.model, a.orchestrator ? "orchestrator" : "", a.cwd, a.branch, a.paneLabel, a.tabLabel, brandFor(a.vendor).name]
@@ -251,6 +256,8 @@ export class Hud {
   private readonly matchCache = new WeakMap<AgentView, { query: string; hit: boolean }>();
   private readonly rows = new Map<string, RowEntry>();
   private readonly groupHeads = new Map<AgentStatus, { el: HTMLDivElement; label: Text }>();
+  /** 목록 맨 위 반장 그룹의 머리글. 상태 그룹처럼 한 번 만들어 두고 수만 고친다. */
+  private coordHead: { el: HTMLDivElement; label: Text } | undefined;
   private readonly chips = document.getElementById("chips")!;
   private readonly projectBar = document.getElementById("project-bar");
   private readonly filterBar = document.getElementById("filter-bar")!;
@@ -823,10 +830,25 @@ export class Hud {
     const agents = all.filter((a) => this.pass(a));
     const children: Node[] = [];
     const shown = new Set<string>();
+    // 반장은 상태와 상관없이 맨 위에 모은다 — 마을마다 말을 걸 상대를 상태 그룹 사이에서 찾지 않게.
+    const coords = agents
+      .filter((a) => this.coordinatorIds.has(a.id))
+      .sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || byRecency(a, b));
+    if (coords.length > 0) {
+      if (!this.coordHead) {
+        const label = document.createTextNode("");
+        this.coordHead = { el: h("div", { class: "group-head coord-head" }, h("i"), label), label };
+      }
+      const heading = `${t("반장")} ${coords.length}`;
+      if (this.coordHead.label.data !== heading) this.coordHead.label.data = heading;
+      children.push(this.coordHead.el);
+      for (const a of coords) {
+        shown.add(a.id);
+        children.push(this.row(a));
+      }
+    }
     for (const status of STATUS_ORDER) {
-      const group = agents
-        .filter((a) => a.status === status)
-        .sort((a, b) => (status === "working" ? a.workspaceNumber - b.workspaceNumber : b.statusSince - a.statusSince) || a.id.localeCompare(b.id));
+      const group = agents.filter((a) => a.status === status && !this.coordinatorIds.has(a.id)).sort(byRecency);
       if (group.length === 0) continue;
       let head = this.groupHeads.get(status);
       if (!head) {

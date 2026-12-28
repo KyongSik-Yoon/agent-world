@@ -9,13 +9,13 @@ const FLICK = 0.5;
 const FLICK_WINDOW = 100;
 
 /**
- * 서랍을 아래로 끌어 닫게 한다. 손잡이나 검색칸을 잡으면 늘 서랍이 끌리고, 목록 안에서 시작하면
- * 목록이 맨 위까지 올라가 있을 때만 끌린다 — 그 밖에는 목록이 스크롤된다.
+ * 서랍을 아래로 끌어 닫게 한다. 손잡이나 검색칸을 잡으면 늘 서랍이 끌리고, 안에서 스크롤되는 곳(`scrollers` —
+ * 목록, 마을 칩)에서 시작하면 그곳이 맨 위까지 올라가 있을 때만 끌린다 — 그 밖에는 그곳이 스크롤된다.
  * `active` 가 거짓이면(넓은 화면, 닫힌 서랍) 아무것도 하지 않는다.
  * `leaving` 은 닫기로 정해져 서랍이 화면 밖으로 내려가기 시작하는 순간에 부른다 — 서랍과 함께 움직일 것을 그때 같이 보낸다.
  * `close` 는 다 내려간 뒤다.
  */
-export function swipeToClose(sheet: HTMLElement, scroller: HTMLElement, active: () => boolean, close: () => void, leaving?: () => void): void {
+export function swipeToClose(sheet: HTMLElement, scrollers: readonly HTMLElement[], active: () => boolean, close: () => void, leaving?: () => void): void {
   let state: "idle" | "maybe" | "drag" = "idle";
   let startX = 0;
   let startY = 0;
@@ -31,7 +31,7 @@ export function swipeToClose(sheet: HTMLElement, scroller: HTMLElement, active: 
       const touch = e.touches[0]!;
       startX = touch.clientX;
       startY = touch.clientY;
-      canPull = !scroller.contains(e.target as Node) || scroller.scrollTop <= 0;
+      canPull = scrollers.every((s) => !s.contains(e.target as Node) || s.scrollTop <= 0);
       samples = [{ y: touch.clientY, t: e.timeStamp }];
       state = canPull ? "maybe" : "idle";
     },

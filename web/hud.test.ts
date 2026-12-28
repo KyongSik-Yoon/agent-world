@@ -465,7 +465,7 @@ describe("Hud 프로젝트 필터 · 프로젝트 바 캐시 동치성 (항목 5
       expect(activeFilter!(agents1[0]!)).toBe(true);
       expect(activeFilter!(agents1[1]!)).toBe(true);
       expect(activeFilter!(agents1[2]!)).toBe(false);
-      expect(hud.rosterOrder).toEqual(["w1", "c1"]);
+      expect(hud.rosterOrder).toEqual(["c1", "w1"]); // 반장이 맨 위 그룹
 
       // 3) 빈 마을(pEmpty) 필터는 모든 에이전트를 제외한다.
       hud.setProjectFilter("pEmpty");
@@ -935,5 +935,154 @@ describe("Hud 마을 필터 칩 DOM 재사용 및 원탭 마을 열기 단추 (1
       doc.dispatchVisibility();
       expect(calls).toBe(4);
       expect(internal.ageTimer).toBeDefined();
+    }));
+});
+
+describe("Hud 목록 맨 위의 반장 그룹", () => {
+  const village = (id: string, coordinatorPaneId: string | undefined, memberIds: string[] = []): ProjectSummary => ({
+    id,
+    name: id,
+    repos: [],
+    ...(coordinatorPaneId ? { coordinatorPaneId } : {}),
+    members: memberIds.map((paneId) => ({ paneId, joinedAt: 1 })),
+    autoReport: true,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const agent = (id: string, status: AgentView["status"], over: Partial<AgentView> = {}): AgentView => ({ ...makeHudAgent(id, status), ...over });
+  const setup = async () => {
+    const { Hud } = await import("./hud.ts");
+    return new Hud({ onSelect: () => {}, onHover: () => {}, onFilter: () => {}, onAction: () => {} });
+  };
+  const isHead = (n: HudMiniNode): boolean => n.classList.contains("group-head");
+  /** 가짜 화면의 글 노드는 객체라 textContent 로 합쳐지지 않는다 — 머리글의 글 노드를 직접 읽는다. */
+  const headText = (n: HudMiniNode): string => (n.childNodes[1] as unknown as { data: string }).data;
+  /** 화면에 선 그대로: 머리글은 글, 줄은 제목(= id). */
+  const layout = (list: HudMiniNode): string[] => list.children.map((n) => (isHead(n) ? `[${headText(n)}]` : n.children[1]!.textContent));
+
+  test("반장은 상태 순서(같으면 작업 중은 집 번호, 나머지는 최근 순, id 순)로 맨 위에 모이고 rosterOrder 가 화면과 같다", () =>
+    withHudDom(async (byId) => {
+      const hud = await setup();
+      const coords = [
+        agent("c-unknown", "unknown"),
+        agent("c-idle-b", "idle", { statusSince: 5000 }),
+        agent("c-idle-a", "idle", { statusSince: 5000 }),
+        agent("c-idle-new", "idle", { statusSince: 9000 }),
+        agent("c-work-9", "working", { workspaceNumber: 9, statusSince: 9000 }),
+        agent("c-work-2", "working", { workspaceNumber: 2, statusSince: 1000 }),
+        agent("c-done", "done"),
+        agent("c-blocked", "blocked"),
+      ];
+      const others = [agent("w-idle", "idle"), agent("w-blocked", "blocked"), agent("w-work", "working")];
+      hud.update(snapOf([...others, ...coords], { projects: coords.map((c, i) => village(`p${i}`, c.id)) }));
+
+      expect(layout(byId.get("roster-list")!)).toEqual([
+        "[반장 8]",
+        "c-blocked",
+        "c-done",
+        "c-work-2",
+        "c-work-9",
+        "c-idle-new",
+        "c-idle-a",
+        "c-idle-b",
+        "c-unknown",
+        "[확인 필요 1]",
+        "w-blocked",
+        "[작업 중 1]",
+        "w-work",
+        "[대기 1]",
+        "w-idle",
+      ]);
+      expect(hud.rosterOrder).toEqual(layout(byId.get("roster-list")!).filter((x) => !x.startsWith("[")));
+      // Alt+숫자와 검색의 Enter·↓ 가 쓰는 길.
+      expect(hud.rosterAt(0)).toBe("c-blocked");
+      expect(hud.rosterAt(8)).toBe("w-blocked");
+      expect(hud.rosterStep(1)).toBe("c-blocked");
+      expect(hud.rosterStep(-1)).toBe("w-idle");
+    }));
+
+  test("마을·상태·검색으로 거르면 통과한 반장만 세고, 하나도 없으면 머리글을 세우지 않는다", () =>
+    withHudDom(async (byId) => {
+      const hud = await setup();
+      const list = byId.get("roster-list")!;
+      const projects = [village("p1", "c1", ["w1"]), village("p2", "c2"), village("p3", undefined, ["w3"])];
+      hud.update(snapOf([agent("c1", "working"), agent("c2", "idle"), agent("w1", "working"), agent("w3", "idle")], { projects }));
+      expect(layout(list)).toEqual(["[반장 2]", "c1", "c2", "[작업 중 1]", "w1", "[대기 1]", "w3"]);
+
+      hud.setProjectFilter("p1");
+      expect(layout(list)).toEqual(["[반장 1]", "c1", "[작업 중 1]", "w1"]);
+      hud.setProjectFilter("p3"); // 반장이 없는 마을
+      expect(layout(list)).toEqual(["[대기 1]", "w3"]);
+      expect(hud.rosterOrder).toEqual(["w3"]);
+      hud.setProjectFilter(null);
+
+      const statusChips = byId.get("chips")!.children;
+      click(statusChips[4]); // 깔때기·확인 필요·완료·작업 중 다음의 대기
+      expect(layout(list)).toEqual(["[반장 1]", "c2", "[대기 1]", "w3"]);
+      click(statusChips[4]);
+
+      const search = byId.get("search")!;
+      const type = (q: string): void => {
+        search.value = q;
+        for (const fn of search.listeners.input!) fn({});
+      };
+      type("w");
+      expect(layout(list).some((x) => x.startsWith("[반장"))).toBe(false);
+      type("c2");
+      expect(layout(list)).toEqual(["[반장 1]", "c2"]);
+      type("");
+
+      // 반장 없는 월드에는 그룹이 없다.
+      hud.update(snapOf([agent("c1", "working")], { projects: [] }));
+      expect(layout(list)).toEqual(["[작업 중 1]", "c1"]);
+    }));
+
+  test("반장을 세우고 거두고 넘겨도 머리글과 줄은 같은 노드로 자리만 옮긴다", () =>
+    withHudDom(async (byId) => {
+      const hud = await setup();
+      const list = byId.get("roster-list")!;
+      const agents = [agent("a1", "working", { workspaceNumber: 1 }), agent("a2", "working", { workspaceNumber: 2 })];
+      const rowOf = (id: string): HudMiniNode => list.children.find((n) => !isHead(n) && n.children[1]!.textContent === id)!;
+
+      hud.update(snapOf(agents, { projects: [village("p1", undefined, ["a1", "a2"])] }));
+      expect(layout(list)).toEqual(["[작업 중 2]", "a1", "a2"]);
+      const [row1, row2] = [rowOf("a1"), rowOf("a2")];
+      expect(row2.dataset.coord).toBe("");
+
+      // 세우기: 에이전트 객체는 그대로고 마을만 바뀐 스냅샷이다.
+      hud.update(snapOf(agents, { projects: [village("p1", "a2", ["a1"])] }));
+      expect(layout(list)).toEqual(["[반장 1]", "a2", "[작업 중 1]", "a1"]);
+      const head = list.children[0]!;
+      expect(head.classList.contains("coord-head")).toBe(true);
+      expect(rowOf("a1")).toBe(row1);
+      expect(rowOf("a2")).toBe(row2);
+      expect(row2.dataset.coord).toBe("1");
+
+      // 넘기기.
+      hud.update(snapOf(agents, { projects: [village("p1", "a1", ["a2"])] }));
+      expect(layout(list)).toEqual(["[반장 1]", "a1", "[작업 중 1]", "a2"]);
+      expect(list.children[0]).toBe(head);
+      expect(rowOf("a1")).toBe(row1);
+      expect([row1.dataset.coord, row2.dataset.coord]).toEqual(["1", ""]);
+
+      // 거뒀다가 다시 둘을 세워도 머리글은 처음 그 노드다.
+      hud.update(snapOf(agents, { projects: [village("p1", undefined, ["a1", "a2"])] }));
+      expect(layout(list)).toEqual(["[작업 중 2]", "a1", "a2"]);
+      expect(list.children.includes(head)).toBe(false);
+      hud.update(snapOf(agents, { projects: [village("p1", "a1"), village("p2", "a2")] }));
+      expect(layout(list)).toEqual(["[반장 2]", "a1", "a2"]);
+      expect(list.children[0]).toBe(head);
+      expect(rowOf("a1")).toBe(row1);
+      expect(rowOf("a2")).toBe(row2);
+
+      // 순서가 그대로인 스냅샷은 목록을 다시 끼우지 않는다.
+      let replaced = 0;
+      const replace = list.replaceChildren.bind(list);
+      list.replaceChildren = (...nodes) => {
+        replaced += 1;
+        replace(...nodes);
+      };
+      hud.update(snapOf(agents.map((a) => ({ ...a, title: a.title })), { projects: [village("p1", "a1"), village("p2", "a2")] }));
+      expect(replaced).toBe(0);
     }));
 });
