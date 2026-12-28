@@ -58,8 +58,9 @@ export interface ProjectDocs {
 
 export interface ControlBridge {
   /** 에이전트 pane 에 지시를 전달한다(긴 글 자동 .txt 변환, Claude 입력창 확인, blocked/asking 거부 포함).
-   *  booting: 갓 띄운 에이전트라, 아직 기동 중이라는 거절이면 몇 초까지 다시 해 본다. */
-  sendPrompt(paneId: string, prompt: string, opts?: { booting?: boolean }): Promise<void>;
+   *  booting: 갓 띄운 에이전트라, 아직 기동 중이라는 거절이면 몇 초까지 다시 해 본다.
+   *  naturalLanguage: 코디네이터·브리프 같은 자연어 전용 경로(기본 true) — Claude 선두 `!` 셸 모드 진입을 차단한다. */
+  sendPrompt(paneId: string, prompt: string, opts?: { booting?: boolean; naturalLanguage?: boolean }): Promise<void>;
   /** 작업 중인 에이전트 pane 의 현재 턴을 멈춘다(blocked/asking 이면 거절). */
   stopAgent(paneId: string): Promise<void>;
   /** 지정 폴더(또는 워크트리)에 새 에이전트를 띄운다. */
@@ -1102,7 +1103,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       const ready = await waitAgentReady(world, fresh, spawned.paneId);
       if (ready) {
         try {
-          await bridge.sendPrompt(spawned.paneId, brief, { booting: true });
+          await bridge.sendPrompt(spawned.paneId, brief, { booting: true, naturalLanguage: true });
           briefed = true;
           if (!opts.asCoordinator) updated = await store.markBriefed(project.id, spawned.paneId);
         } catch (e) {
@@ -1196,7 +1197,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
         const docs = await store.readDocs(id);
         const brief = buildCoordinatorBrief(project, docs, { initialGoal: str(body, "goal", 20_000) });
         try {
-          await bridge.sendPrompt(paneId, brief);
+          await bridge.sendPrompt(paneId, brief, { naturalLanguage: true });
           briefed = true;
         } catch (e) {
           briefError = (e as Error).message;
@@ -1229,7 +1230,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
           if (entry.paneId === project.coordinatorPaneId) continue;
           const brief = buildWorkerBrief(project, docs, { role: entry.role });
           try {
-            await bridge.sendPrompt(entry.paneId, brief);
+            await bridge.sendPrompt(entry.paneId, brief, { naturalLanguage: true });
             project = await store.markBriefed(id, entry.paneId);
             briefed.push(entry.paneId);
           } catch {
@@ -1265,7 +1266,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       const prompt = isCoord
         ? buildCoordinatorBrief(project, docs, { initialGoal: str(body, "task", 20_000) })
         : buildWorkerBrief(project, docs, { role: member?.role, task: str(body, "task", 20_000) });
-      await bridge.sendPrompt(paneId, prompt);
+      await bridge.sendPrompt(paneId, prompt, { naturalLanguage: true });
       const updated = isCoord ? project : await store.markBriefed(id, paneId);
       return { project: updated };
     }),
@@ -1367,7 +1368,7 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       if (!prompt) throw new ProjectError(L("보낼 지시가 비어 있습니다.", "Prompt is empty."), 400);
       const project = store.need(projectId);
       assertProjectWorker(project, paneId);
-      await bridge.sendPrompt(paneId, prompt);
+      await bridge.sendPrompt(paneId, prompt, { naturalLanguage: true });
       return { paneId };
     }),
     "/api/projects/ctl/stop": mutate(async (body) => {

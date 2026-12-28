@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { claudeComposer, composerDraft, squash, stripDimAnsi } from "./composer.ts";
+import { claudeComposer, claudeComposerState, composerDraft, squash, stripDimAnsi } from "./composer.ts";
 
 const RULE = "\x1b[0m\x1b[38;2;50;100;235m" + "─".repeat(80) + "\x1b[0m\r";
 
@@ -60,5 +60,87 @@ describe("stripDimAnsi / claudeComposer", () => {
     expect(squash(box)).toBe("❯hello");
     expect(composerDraft(box, "hello")).toBe(false);
     expect(composerDraft(box, "world")).toBe(true);
+  });
+
+  test("상단 가로줄이 '─── ↑ 41 more ───…' 로 바뀐 오버플로우 입력창을 인식한다", () => {
+    const topOverflow = "\x1b[38;2;50;100;235m─── ↑ 41 more " + "─".repeat(60) + "\x1b[0m";
+    const screen = [
+      "이전 응답 줄",
+      topOverflow,
+      "42번째 줄 내용",
+      "! 본문 중간의 느낌표 줄",
+      "마지막 줄 꼬리표식",
+      RULE,
+      "  ⏵⏵ auto mode on (shift+tab to cycle)",
+    ].join("\n");
+    const state = claudeComposerState(screen);
+    expect(state).toBeDefined();
+    expect(state!.overflow).toBe(true);
+    expect(state!.shellMode).toBe(false);
+    expect(state!.empty).toBe(false);
+    expect(state!.hasDraft).toBe(true);
+    expect(state!.text).toContain("마지막 줄 꼬리표식");
+    expect(claudeComposer(screen)).toBe(state!.text);
+
+    // 오버플로우 상태에서 하단 힌트가 `! for shell mode` 이면 shellMode=true 로 판별한다.
+    const shellOverflowScreen = [
+      topOverflow,
+      "echo line 42",
+      RULE,
+      "  ! for shell mode",
+    ].join("\n");
+    expect(claudeComposerState(shellOverflowScreen)).toMatchObject({
+      overflow: true,
+      shellMode: true,
+      empty: false,
+      hasDraft: true,
+    });
+  });
+
+  test("claudeComposerState 는 빈 입력창·내장 안내 문구·셸 모드('!')·초안을 정확히 구분한다", () => {
+    // 빈 일반 입력창 + 회색 내장 안내 문구(2.1.358 실측 38;2;120;120;120)
+    const placeholder = [
+      RULE,
+      '❯\u00a0\x1b[38;2;120;120;120mTry "fix typecheck errors"\x1b[39m',
+      RULE,
+    ].join("\n");
+    expect(claudeComposerState(placeholder)).toMatchObject({
+      overflow: false,
+      shellMode: false,
+      empty: true,
+      hasDraft: false,
+    });
+
+    // 빈 셸 모드 입력창
+    const emptyShell = [
+      RULE,
+      '!\u00a0\x1b[38;2;120;120;120mTry "fix typecheck errors"\x1b[39m',
+      RULE,
+      "  ! for shell mode",
+    ].join("\n");
+    expect(claudeComposerState(emptyShell)).toMatchObject({
+      overflow: false,
+      shellMode: true,
+      empty: true,
+      hasDraft: false,
+    });
+
+    // 초안이 있는 셸 모드 입력창
+    const dirtyShell = [RULE, "!\u00a0git status", RULE, "  ! for shell mode"].join("\n");
+    expect(claudeComposerState(dirtyShell)).toMatchObject({
+      overflow: false,
+      shellMode: true,
+      empty: false,
+      hasDraft: true,
+    });
+  });
+
+  test("composerDraft 는 셸 모드('!') 프롬프트에서 허용된 셸 명령과 일반 지시 충돌·기존 초안을 구분한다", () => {
+    expect(composerDraft("!\u00a0git pull", "!gitpull")).toBe(false);
+    expect(composerDraft("!\u00a0[Pasted text #1 +5 lines]", "!gitpull")).toBe(false);
+    expect(composerDraft("!\u00a0ls !git pull", "!gitpull")).toBe(true);
+    // 일반 지시(선두 '!' 아님)인데 셸 모드라면 무조건 초안·모드 충돌로 거절한다.
+    expect(composerDraft("!\u00a0hello", "hello")).toBe(true);
+    expect(composerDraft("!\u00a0[Pasted text #1 +5 lines]", "hello")).toBe(true);
   });
 });

@@ -38,7 +38,7 @@ import { codex } from "./adapters/codex.ts";
 import { agyLinesBelow, agyToBottom } from "./agyscroll.ts";
 import { fitAnswers, readAnswer } from "./ask.ts";
 import { AnswerError } from "./asking.ts";
-import { claudeComposer, composerDraft, squash } from "./composer.ts";
+import { claudeComposerState, composerDraft, squash, type ClaudeComposerState } from "./composer.ts";
 import { MAX_FILE_BYTES, MAX_FILES, MAX_IMAGE_BYTES, filePath, isImage, saveFile } from "./files.ts";
 import { agySwitchDone } from "./agymodel.ts";
 import { ModelError, agyPresetLabel, codeModeFlags, modelCatalog, startFlags, switchModel } from "./models.ts";
@@ -117,6 +117,27 @@ const PLAN_APPROVE_MS = 3_000;
 export function withTwinPrefix(prompt: string): string {
   if (!prompt.trim() || /^\s*[/!]/.test(prompt)) return prompt;
   return `/twin ${prompt}`;
+}
+
+/**
+ * Claude Code 입력창은 맨 앞 `!` 를 셸 명령 실행 모드로 해석한다.
+ * - 모든 경로에서 선두(앞 공백 제외)의 GitLab MR 번호(`!1398` 등)는 `MR !1398` 로 바꿔 오실행을 막는다.
+ * - 코디네이터·프로젝트 같은 자연어 전용 경로(`allowShell: false`)에서는 그 밖의 선두 `!` 도 `\!` 로 안전화한다.
+ * - 웹 UI 등 사람이 직접 셸 명령을 치는 경로(`allowShell: true`)에서는 `!git pull` 같은 일반 셸 명령을 유지한다.
+ */
+export function sanitizeClaudePrompt(prompt: string, opts?: { allowShell?: boolean }): string {
+  if (/^\s*!\d+/.test(prompt)) return prompt.replace(/^\s*(!\d+)/, "MR $1");
+  if (opts?.allowShell === false && /^\s*!/.test(prompt)) return prompt.replace(/^\s*!/, "\\!");
+  return prompt;
+}
+
+/** 전송 전 Claude 입력창에 초안이나 셸 모드가 남아 있어 붙여넣기를 막아야 하는지 판별한다. */
+function composerHasDraftBeforeSend(state: ClaudeComposerState, allowLeadingImages: boolean): boolean {
+  if (state.shellMode || state.overflow) return true;
+  if (state.empty) return false;
+  if (!allowLeadingImages) return state.hasDraft;
+  const body = squash(state.text).replace(/^❯/, "").replace(/^(\[Image#\d+\])+/, "");
+  return body !== "";
 }
 
 /** POSIX 셸 한 단어 인용. 안전한 문자만 있으면 그대로 두고, 나머지는 작은따옴표로 감싼다. */
@@ -857,26 +878,40 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     }
   };
 
+  interface DeliverOpts {
+    booting?: boolean;
+    allowShell?: boolean;
+    allowLeadingImages?: boolean;
+  }
+
   /**
    * 지시를 보낸다. herdr 가 제때 답하지 않은 것은 "못 보냈다"가 아니다 — 늦게라도 들어갔을 수 있어서,
    * 실패로만 알리면 다시 보내 같은 지시가 두 번 들어간다.
    */
-  const deliver = async (paneId: string, prompt: string, knownPane?: HerdrPane, booting = false): Promise<void> => {
+  const deliver = async (paneId: string, prompt: string, knownPane?: HerdrPane, opts: DeliverOpts = {}): Promise<string> => {
     await refuseIfAsking(paneId);
     try {
       const pane = knownPane ?? (await herdrSnapshot()).agents.find((p) => p.pane_id === paneId);
-      if (pane?.agent === "claude") await submitToClaude(paneId, prompt, pane.agent_status);
-      else if (!pane && world.shellAgent?.(paneId)) {
+      if (pane?.agent === "claude") {
+        const safePrompt = sanitizeClaudePrompt(prompt, { allowShell: opts.allowShell ?? true });
+        await submitToClaude(paneId, safePrompt, pane.agent_status, {
+          booting: opts.booting === true,
+          allowLeadingImages: opts.allowLeadingImages === true,
+        });
+        return safePrompt;
+      }
+      if (!pane && world.shellAgent?.(paneId)) {
         // herdr 가 에이전트로 모르는 셸 폴백 pane 은 agent.prompt 대신 일반 입력으로 넣고 제출한다.
         await herdrInput(paneId, prompt, undefined);
         await Bun.sleep(SHELL_SUBMIT_DELAY_MS);
         await herdrInput(paneId, undefined, ["enter"]);
-      } else {
-        // 위로 넘겨 둔 agy 는 지시를 받아도 그 자리에 머물러, 보낸 지시와 그 답이 pane 화면에도 미리보기에도 안 보인다.
-        if (agy.matches(pane?.agent ?? "")) await agyToBottom(paneId).catch(() => {});
-        if (booting) await promptBooting(paneId, prompt);
-        else await herdrPrompt(paneId, prompt);
+        return prompt;
       }
+      // 위로 넘겨 둔 agy 는 지시를 받아도 그 자리에 머물러, 보낸 지시와 그 답이 pane 화면에도 미리보기에도 안 보인다.
+      if (agy.matches(pane?.agent ?? "")) await agyToBottom(paneId).catch(() => {});
+      if (opts.booting) await promptBooting(paneId, prompt);
+      else await herdrPrompt(paneId, prompt);
+      return prompt;
     } catch (e) {
       if (e instanceof HerdrError && e.code === "timeout") {
         throw new Reject(
@@ -892,6 +927,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     }
   };
 
+  const DRAFT_ERROR = L(
+    "에이전트의 입력창에 쓰던 글이 남아 있어 보내지 않았습니다. 터미널 화면에서 그 글을 보내거나 지운 뒤 다시 보내 주세요.",
+    "There is unsent text in the agent's input, so this was not sent. Send or clear it in the terminal, then try again.",
+  );
+
   /**
    * Claude Code 에는 herdr 의 agent.prompt 를 쓰지 않는다. 그것은 글을 넣고 잠깐 뒤 Enter 를 누를 뿐이라, 막 뜬 Claude 가
    * 아직 받을 준비가 안 됐으면(herdr 가 idle·interactive_ready 를 알린 뒤에도 몇 초) 글은 나중에 입력창에 채워지고 Enter 는
@@ -899,15 +939,23 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
    * 그래서 글을 넣고, 입력창에 그 글이 보인 뒤에 Enter 를 누르고, 글이 입력창을 떠났는지 본다. 입력창에 그 글이 보일 때만
    * 누른다 — 다른 것이 떠 있을 때 누르면 그것을 고른다.
    */
-  const submitToClaude = async (paneId: string, prompt: string, status: string | undefined): Promise<void> => {
+  const submitToClaude = async (paneId: string, prompt: string, status: string | undefined, opts: { booting?: boolean; allowLeadingImages?: boolean } = {}): Promise<void> => {
     // agent.prompt 가 해 주던 거절. 질문이 떠 있으면 글이 대화상자로 들어간다.
     if (status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
     // ANSI 로 읽어 추천 답변 같은 흐린(SGR dim) 고스트 텍스트를 빼고 사용자가 친 글만 본다.
-    const composer = async () => claudeComposer(await herdrTerm(paneId, "visible", 200));
+    const composer = async (): Promise<ClaudeComposerState | undefined> => claudeComposerState(await herdrTerm(paneId, "visible", 200));
+    // 전송 전 사전 점검: 입력창이 이미 보이는데 초안이 있거나 `!` 셸 모드라면 붙여넣지 않고 즉시 거절한다.
+    const before = await composer();
+    if (before !== undefined && composerHasDraftBeforeSend(before, opts.allowLeadingImages === true)) {
+      throw new Reject(DRAFT_ERROR, 409, "composer_draft");
+    }
+    const wasEmptyBefore = before !== undefined;
+    const startedInShellMode = before?.shellMode === true;
+
     const until = Date.now() + SUBMIT_CHECK_MS;
-    const waitComposer = async (ready: (box: string | undefined) => boolean): Promise<string | undefined> => {
-      let box: string | undefined;
-      while (!ready((box = await composer()))) {
+    const waitComposer = async (ready: (state: ClaudeComposerState | undefined) => boolean): Promise<ClaudeComposerState | undefined> => {
+      let state: ClaudeComposerState | undefined;
+      while (!ready((state = await composer()))) {
         if (Date.now() > until) {
           throw new Reject(
             L("지시가 에이전트의 입력창에 나타나지 않았습니다. 다시 보내기 전에 터미널 화면을 확인해 주세요.", "The prompt did not show up in the agent's input. Check the terminal before sending it again."),
@@ -917,58 +965,82 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         }
         await Bun.sleep(SUBMIT_POLL_MS);
       }
-      return box;
+      return state;
     };
     const rejectDraft = async (chars: number): Promise<never> => {
       for (let left = chars; left > 0; left -= 64) await herdrInput(paneId, undefined, Array<string>(Math.min(64, left)).fill("backspace"));
-      throw new Reject(
-        L(
-          "에이전트의 입력창에 쓰던 글이 남아 있어 보내지 않았습니다. 터미널 화면에서 그 글을 보내거나 지운 뒤 다시 보내 주세요.",
-          "There is unsent text in the agent's input, so this was not sent. Send or clear it in the terminal, then try again.",
-        ),
-        409,
-        "composer_draft",
-      );
+      // 전송 전에는 셸 모드가 아니었는데 지운 뒤 빈 `!` 셸 모드만 남았다면 Backspace 1회로 `❯` 까지 복구한다(Claude 2.1.358 실측).
+      // 원래 있던 사람 초안이 남아 있으면(`!left.empty`) 절대 건드리지 않는다.
+      if (!startedInShellMode) {
+        const left = await composer();
+        if (left?.shellMode && left.empty) {
+          await herdrInput(paneId, undefined, ["backspace"]);
+        }
+      }
+      throw new Reject(DRAFT_ERROR, 409, "composer_draft");
     };
 
     const slashSplit = /[\r\n]/.test(prompt) || prompt.length >= CLAUDE_SLASH_SPLIT_CHARS ? splitLargeSlashPrompt(prompt) : undefined;
-    let holds: (box: string | undefined) => boolean;
+    let holds: (state: ClaudeComposerState | undefined) => boolean;
     if (slashSplit) {
       // 여러 줄·긴 슬래시 프롬프트를 한 번에 붙여넣으면 Claude Code 가 전체를 [Pasted text #N](<pasted_content>) 으로
       // 접어 `/스킬` 호출이 무시된다. `/스킬 ` 을 먼저 넣어 입력창 맨 앞에 평문으로 자리 잡게 한 뒤 인자 본문을 붙인다.
       const head = `${slashSplit.prefix} `;
       const fullHead = squash(slashSplit.prefix);
-      const bodyMark = squash(slashSplit.body.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
-      const holdsHead = (box: string | undefined): boolean => box !== undefined && squash(box).includes(fullHead);
-      const holdsBody = (box: string | undefined): boolean => {
-        if (box === undefined) return false;
-        if (PASTED_MARK.test(box)) return true;
-        const flat = squash(box);
+      const bodyLines = slashSplit.body
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const bodyMark = squash(bodyLines[0] ?? "").slice(0, SUBMIT_MARK_CHARS);
+      const bodyTailMark = squash(bodyLines[bodyLines.length - 1] ?? "").slice(-SUBMIT_MARK_CHARS);
+      const holdsHead = (state: ClaudeComposerState | undefined): boolean => state !== undefined && !state.empty && squash(state.text).includes(fullHead);
+      const holdsBody = (state: ClaudeComposerState | undefined): boolean => {
+        if (state === undefined || state.empty) return false;
+        if (PASTED_MARK.test(state.text)) return true;
+        const flat = squash(state.text);
+        if (state.overflow) return (bodyTailMark !== "" && flat.includes(bodyTailMark)) || (bodyMark !== "" && flat.includes(bodyMark));
         const idx = flat.indexOf(fullHead);
-        return idx >= 0 && bodyMark !== "" && flat.slice(idx + fullHead.length).includes(bodyMark);
+        if (idx < 0) return false;
+        const rest = flat.slice(idx + fullHead.length);
+        return (bodyMark !== "" && rest.includes(bodyMark)) || (bodyTailMark !== "" && rest.includes(bodyTailMark));
       };
       await herdrInput(paneId, head, undefined);
-      const headBox = await waitComposer(holdsHead);
-      // 짧은 `/스킬 ` 자체는 [Pasted text #N] 으로 접히지 않으므로, 이 시점에 PASTED_MARK 가 보이면 기존 초안이 있던 것이다.
-      if (headBox !== undefined && (composerDraft(headBox, fullHead) || PASTED_MARK.test(headBox))) {
+      const headState = await waitComposer(holdsHead);
+      // 짧은 `/스킬 ` 자체는 [Pasted text #N] 으로 접히지 않으므로, 이 시점에 PASTED_MARK 나 셸 모드가 보이면 기존 초안이 있던 것이다.
+      if (headState !== undefined && (headState.shellMode || composerDraft(headState.text, fullHead) || PASTED_MARK.test(headState.text))) {
         await rejectDraft(Math.min(256, [...new Intl.Segmenter().segment(head)].length));
       }
       await herdrInput(paneId, slashSplit.body, undefined);
       await waitComposer(holdsBody);
-      holds = (box) => holdsHead(box) || holdsBody(box);
+      holds = (state) => holdsHead(state) || holdsBody(state);
     } else {
-      const mark = squash(prompt.split("\n").find((l) => l.trim()) ?? "").slice(0, SUBMIT_MARK_CHARS);
-      holds = (box: string | undefined): boolean => box !== undefined && ((mark !== "" && squash(box).includes(mark)) || PASTED_MARK.test(box));
+      const nonEmptyLines = prompt
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const mark = squash(nonEmptyLines[0] ?? "").slice(0, SUBMIT_MARK_CHARS);
+      const tailMark = squash(nonEmptyLines[nonEmptyLines.length - 1] ?? "").slice(-SUBMIT_MARK_CHARS);
+      const allowsLeadingShell = /^\s*!/.test(prompt);
+      holds = (state: ClaudeComposerState | undefined): boolean => {
+        if (state === undefined || state.empty) return false;
+        if (PASTED_MARK.test(state.text)) return true;
+        const flat = squash(state.text);
+        return (mark !== "" && flat.includes(mark)) || (tailMark !== "" && flat.includes(tailMark));
+      };
       await herdrInput(paneId, prompt, undefined);
-      const box = await waitComposer(holds);
+      const state = await waitComposer(holds);
       // 입력창에 쓰던 글이 있었으면 넣은 글이 그 뒤에 붙는다. 그대로 Enter 를 누르면 둘이 한 지시로 들어가고, 화면은 보낸 글로
       // 시작하는 지시를 기다리다 "받은 흔적이 없다"고 한다(응답 전에 끊은 지시를 Claude Code 가 입력창에 되돌려 놓았을 때 그랬다).
       // 넣은 글만 지우고 알린다 — 쓰던 글은 사람이 터미널에서 치던 것일 수 있어 건드리지 않는다.
-      if (box !== undefined && composerDraft(box, mark)) {
+      // 단, 사전 점검에서 비어 있었거나 갓 기동한 세션(booting)에서 오버플로우로 첫 줄이 잘렸을 때는 composerDraft 오탐 롤백을 막는다.
+      const unexpectedShell = state !== undefined && state.shellMode && !allowsLeadingShell;
+      const draftDetected = state !== undefined && !(state.overflow && (wasEmptyBefore || opts.booting === true)) && composerDraft(state.text, mark);
+      if (state !== undefined && (unexpectedShell || draftDetected)) {
         // 긴 붙여넣기가 [Pasted text #N] 으로 접혔으면 Backspace 한 번으로 통째로 지워진다.
         // 평문이어도 수백 회 연속 RPC 를 막기 위해 롤백 Backspace 횟수에 상한을 둔다.
-        const pasted = PASTED_MARK.test(box);
-        const typed = !pasted && mark !== "" && squash(box).includes(mark);
+        const pasted = PASTED_MARK.test(state.text);
+        const flat = squash(state.text);
+        const typed = !pasted && ((mark !== "" && flat.includes(mark)) || (tailMark !== "" && flat.includes(tailMark)));
         const chars = typed ? Math.min(256, [...new Intl.Segmenter().segment(prompt.trimEnd())].length) : 1;
         await rejectDraft(chars);
       }
@@ -991,7 +1063,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     json({ error: e instanceof HerdrError ? say(e.text, langOf(req)) : (e as Error).message, code: (e as HerdrError).code }, 502);
 
   /** 에이전트 pane 에 평문 지시를 보낸다(긴 글 .txt 변환, Twin 접두사, blocked/asking 거부 포함). */
-  const sendPlainPrompt = async (paneId: string, rawPrompt: string, booting = false): Promise<void> => {
+  const sendPlainPrompt = async (paneId: string, rawPrompt: string, opts: { booting?: boolean; allowShell?: boolean } = {}): Promise<void> => {
     const snap = await needSnap("agent", paneId, true);
     const pane = snap.agents.find((p) => p.pane_id === paneId);
     let prompt = rawPrompt;
@@ -1010,15 +1082,14 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const resolved = await filePath(saved.id);
       if (resolved) {
         const textWithPath = split ? `${split.prefix} ${resolved.path}` : resolved.path;
-        await deliver(paneId, isTwin ? withTwinPrefix(textWithPath) : textWithPath, pane, booting);
+        await deliver(paneId, isTwin ? withTwinPrefix(textWithPath) : textWithPath, pane, { booting: opts.booting, allowShell: opts.allowShell });
         world.markSeen(paneId, false);
         world.promptSent(paneId, undefined);
         poke(paneId);
         return;
       }
     }
-    const sentText = isTwin ? withTwinPrefix(prompt) : prompt;
-    await deliver(paneId, sentText, pane, booting);
+    const sentText = await deliver(paneId, isTwin ? withTwinPrefix(prompt) : prompt, pane, { booting: opts.booting, allowShell: opts.allowShell });
     world.markSeen(paneId, false);
     world.promptSent(paneId, sentText);
     poke(paneId);
@@ -1146,7 +1217,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
 
   registerBridge?.({
     sendPrompt: async (paneId, prompt, opts) => {
-      await sendPlainPrompt(paneId, prompt, opts?.booting === true);
+      await sendPlainPrompt(paneId, prompt, {
+        booting: opts?.booting === true,
+        // 브리지 경로(코디네이터·브리프·자동 보고)는 자연어 전용이므로 Claude 선두 `!` 셸 모드 진입을 차단한다.
+        allowShell: opts?.naturalLanguage === false,
+      });
       refresh();
     },
     stopAgent: async (paneId) => {
@@ -1423,8 +1498,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       }
       let sentText = prompt;
       if (files.length === 0) {
-        sentText = isTwin ? withTwinPrefix(prompt) : prompt;
-        await deliver(paneId, sentText, pane);
+        sentText = await deliver(paneId, isTwin ? withTwinPrefix(prompt) : prompt, pane, { allowShell: true });
       } else {
         // 질문에 막혀 있으면 붙여넣은 경로가 대화상자로 들어간다. agent.prompt 가 거절하는 것과 같은 이유로 먼저 막는다.
         if (pane?.agent_status === "blocked") throw new Reject(L("에이전트가 질문에 대한 답을 기다리는 중입니다.", "The agent is waiting for an answer to its question."), 409, "agent_blocked");
@@ -1447,6 +1521,10 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           // 붙지 않았다면 입력창이 아닌 무언가(herdr 가 못 알아본 대화상자 등)가 떠 있는 것이라, Enter 가 엉뚱한 것을 누른다.
           const images = files.filter((f) => f.image).map((f) => f.path);
           if (images.length > 0) {
+            const beforeImages = claudeComposerState(await herdrTerm(paneId, "visible", 200));
+            if (beforeImages !== undefined && composerHasDraftBeforeSend(beforeImages, false)) {
+              throw new Reject(DRAFT_ERROR, 409, "composer_draft");
+            }
             const marks = async () => new Set((await herdrScreen(paneId)).match(IMAGE_MARK) ?? []);
             const before = await marks();
             for (const path of images) await herdrInput(paneId, path, undefined);
@@ -1459,11 +1537,11 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
           }
           // 이미지가 아닌 파일은 붙임으로 바뀌지 않는다 — 다른 하네스처럼 경로를 글에 싣는다.
           const said = withPaths(files.filter((f) => !f.image).map((f) => f.path));
-          if (said.trim()) await deliver(paneId, said, pane);
+          if (said.trim()) await deliver(paneId, said, pane, { allowShell: true, allowLeadingImages: images.length > 0 });
           else await herdrInput(paneId, undefined, ["enter"]);
         } else {
           const combined = withPaths(files.map((f) => f.path));
-          await deliver(paneId, isTwin ? withTwinPrefix(combined) : combined, pane);
+          await deliver(paneId, isTwin ? withTwinPrefix(combined) : combined, pane, { allowShell: true });
         }
       }
       // 지시를 보냈으면 그 전의 완료는 읽은 것이다.
@@ -1490,9 +1568,9 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       replied.delete(paneId);
       replied.set(paneId, ticket);
       while (replied.size > MAX_REPLIED) replied.delete(replied.keys().next().value!);
-      const sentText = agent.vendor === "agy" && world.isTwin(paneId) ? withTwinPrefix(prompt) : prompt;
+      let sentText = agent.vendor === "agy" && world.isTwin(paneId) ? withTwinPrefix(prompt) : prompt;
       try {
-        await deliver(paneId, sentText);
+        sentText = await deliver(paneId, sentText, undefined, { allowShell: true });
       } catch (e) {
         // 들어가지 않은 것이 분명할 때만 같은 알림에서 다시 보낼 수 있게 둔다.
         if (e instanceof Reject && e.status !== 504) replied.delete(paneId);

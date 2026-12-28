@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { controlRoutes, diffScreen, shellQuote, withTwinPrefix } from "./control.ts";
-import type { ControlBridge } from "./projects.ts";
+import { controlRoutes, diffScreen, sanitizeClaudePrompt, shellQuote, withTwinPrefix } from "./control.ts";
+import { ProjectStore, projectRoutes, type ControlBridge } from "./projects.ts";
 import { appendRecord } from "./record.ts";
 import type { ShellAgentMark } from "./seen.ts";
 import { sakanaTrustState, World } from "./world.ts";
@@ -573,6 +573,7 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
   });
 
   test("submitToClaude 의 composerDraft 롤백은 [Pasted text #N] 표시일 때 Backspace 를 1회만 보낸다", async () => {
+    let sent = false;
     const { calls } = await startMockHerdr((method) => {
       if (method === "session.snapshot") {
         return {
@@ -586,8 +587,10 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
           },
         };
       }
+      if (method === "pane.send_input") sent = true;
       if (method === "pane.read") {
-        // 기존 초안 뒤에 [Pasted text #1] 이 붙고, 앞부분에도 mark 와 우연히 겹치는 글이 있는 최악의 상황.
+        // 사전 점검 시점에는 입력창이 아직 그려지지 않았고, 붙여넣기 직후 기존 초안 뒤에 [Pasted text #1] 이 붙은 경합 상황.
+        if (!sent) return { result: { read: { text: "" } } };
         return { result: { read: { text: `${"─".repeat(40)}\n❯ 기존초안 hello [Pasted text #1 +50 lines]\n${"─".repeat(40)}\n` } } };
       }
       return { result: {} };
@@ -658,6 +661,7 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
   });
 
   test("submitToClaude 의 슬래시 분할 전송 중 기존 초안이 있으면 본문을 보내지 않고 `/스킬 ` 만 롤백한다", async () => {
+    let sent = false;
     let box = "[Pasted text #1 +5 lines] ";
     const { calls } = await startMockHerdr((method, params) => {
       if (method === "session.snapshot") {
@@ -672,8 +676,14 @@ describe("대용량 텍스트 자동 파일 전환 및 롤백 안전장치", () 
           },
         };
       }
-      if (method === "pane.send_input" && typeof params.text === "string") box += params.text;
-      if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+      if (method === "pane.send_input" && typeof params.text === "string") {
+        sent = true;
+        box += params.text;
+      }
+      if (method === "pane.read") {
+        if (!sent) return { result: { read: { text: "" } } };
+        return { result: { read: { text: `${"─".repeat(40)}\n❯ ${box}\n${"─".repeat(40)}\n` } } };
+      }
       return { result: {} };
     });
 
@@ -1795,5 +1805,349 @@ describe("닫은 pane 의 마을 정리", () => {
     } finally {
       console.error = quiet;
     }
+  });
+});
+
+describe("Claude 입력창 안전 전송(오버플로우·사전 점검·선두 ! 차단·셸 모드 원복)", () => {
+  const CLAUDE_SNAP = {
+    workspaces: [],
+    tabs: [],
+    panes: [
+      { pane_id: "claude", workspace_id: "w", tab_id: "t" },
+      { pane_id: "codex", workspace_id: "w", tab_id: "t" },
+    ],
+    agents: [
+      { pane_id: "claude", workspace_id: "w", tab_id: "t", agent: "claude", agent_status: "idle" },
+      { pane_id: "codex", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "idle" },
+    ],
+  };
+
+  test("(1) '─── ↑ 41 more ───' 오버플로우 입력창을 tailMark 로 확인해 롤백 없이 정상 제출한다", async () => {
+    let pastedLines: string[] = [];
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") pastedLines = params.text.split("\n");
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) pastedLines = [];
+      }
+      if (method === "pane.read") {
+        if (pastedLines.length > 20) {
+          const hidden = pastedLines.length - 12;
+          return {
+            result: {
+              read: {
+                text: `─── ↑ ${hidden} more ${"─".repeat(50)}\n${pastedLines.slice(-12).join("\n")}\n${"─".repeat(70)}\n`,
+              },
+            },
+          };
+        }
+        return { result: { read: { text: `${"─".repeat(70)}\n❯\u00a0${pastedLines.join("\n")}\n${"─".repeat(70)}\n` } } };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const longBrief = Array.from({ length: 53 }, (_, i) => `브리프 항목 ${i + 1}: 세부 지시 내용`).join("\n");
+    const res = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: longBrief }) }),
+    );
+    expect(res.status).toBe(200);
+    const inputs = calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys);
+    expect(inputs).toEqual([longBrief, ["enter"]]);
+  });
+
+  test("(2) 전송 전 입력창에 초안이나 셸 모드('!')가 있으면 herdrInput 호출 없이 즉시 409 composer_draft 로 거절한다", async () => {
+    let screen = "";
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.read") return { result: { read: { text: screen } } };
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const send = () =>
+      routes["/api/prompt"]!.POST!(
+        new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "새 지시" }) }),
+      );
+
+    // 2a) 기존 텍스트 초안
+    screen = `${"─".repeat(40)}\n❯\u00a0사람이 치던 초안\n${"─".repeat(40)}\n`;
+    const rDraft = await send();
+    expect(rDraft.status).toBe(409);
+    expect(((await rDraft.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(calls.some((c) => c.method === "pane.send_input")).toBe(false);
+
+    // 2b) 빈 셸 모드('!') + 내장 플레이스홀더
+    calls.length = 0;
+    screen = `${"─".repeat(40)}\n!\u00a0Try "fix typecheck errors"\n${"─".repeat(40)}\n  ! for shell mode\n`;
+    const rEmptyShell = await send();
+    expect(rEmptyShell.status).toBe(409);
+    expect(((await rEmptyShell.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(calls.some((c) => c.method === "pane.send_input")).toBe(false);
+
+    // 2c) 초안이 있는 셸 모드('! git status')
+    calls.length = 0;
+    screen = `${"─".repeat(40)}\n!\u00a0git status\n${"─".repeat(40)}\n  ! for shell mode\n`;
+    const rDirtyShell = await send();
+    expect(rDirtyShell.status).toBe(409);
+    expect(((await rDirtyShell.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(calls.some((c) => c.method === "pane.send_input")).toBe(false);
+
+    // 2d) 오버플로우된 기존 초안
+    calls.length = 0;
+    screen = `─── ↑ 12 more ${"─".repeat(30)}\n이전 긴 초안 마지막 줄\n${"─".repeat(40)}\n`;
+    const rOverflow = await send();
+    expect(rOverflow.status).toBe(409);
+    expect(((await rOverflow.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(calls.some((c) => c.method === "pane.send_input")).toBe(false);
+  });
+
+  test("(3) '!1398' 한 줄·여러 줄 지시는 Claude 대상 모든 경로에서 'MR !1398...' 으로 변환된다", async () => {
+    expect(sanitizeClaudePrompt("!1398이 실패해요")).toBe("MR !1398이 실패해요");
+    expect(sanitizeClaudePrompt("  !1400 머지해 주세요")).toBe("MR !1400 머지해 주세요");
+    expect(sanitizeClaudePrompt("!1398\n리뷰 반영\n테스트 추가")).toBe("MR !1398\n리뷰 반영\n테스트 추가");
+    expect(sanitizeClaudePrompt("!git pull", { allowShell: true })).toBe("!git pull");
+    expect(sanitizeClaudePrompt("!git pull", { allowShell: false })).toBe("\\!git pull");
+
+    let box = "";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") box += params.text;
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) box = "";
+      }
+      if (method === "pane.read") return { result: { read: { text: `${"─".repeat(40)}\n❯\u00a0${box}\n${"─".repeat(40)}\n` } } };
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    // 한 줄 MR 지시
+    const r1 = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "!1398이 깨졌어요" }) }),
+    );
+    expect(r1.status).toBe(200);
+    // 여러 줄 MR 지시(앞 공백 포함)
+    const r2 = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "  !1400 머지해 주세요\nCI 확인 후 진행" }) }),
+    );
+    expect(r2.status).toBe(200);
+    // 비-Claude(Codex) 는 변환하지 않는다.
+    const r3 = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "codex", text: "!1398 확인" }) }),
+    );
+    expect(r3.status).toBe(200);
+
+    const claudeTexts = calls
+      .filter((c) => c.method === "pane.send_input" && typeof c.params.text === "string")
+      .map((c) => c.params.text);
+    expect(claudeTexts).toEqual(["MR !1398이 깨졌어요", "MR !1400 머지해 주세요\nCI 확인 후 진행"]);
+    expect(calls.find((c) => c.method === "agent.prompt")?.params.text).toBe("!1398 확인");
+  });
+
+  test("(4) 코디네이터 경로의 일반 선두 '!' 는 안전화하고, 웹 UI 의 '!git pull' 셸 명령은 유지한다", async () => {
+    // 실제 Claude Code 2.1.358 동작 모사: 빈 입력창에 '!' 로 시작하는 문자열이 들어가면 '!' 셸 모드로 전환된다.
+    let shellMode = false;
+    let body = "";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") {
+          if (!shellMode && body === "" && params.text.startsWith("!")) {
+            shellMode = true;
+            body = params.text.slice(1);
+          } else {
+            body += params.text;
+          }
+        }
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) {
+          shellMode = false;
+          body = "";
+        }
+      }
+      if (method === "pane.read") {
+        const promptGlyph = shellMode ? "!" : "❯";
+        const footer = shellMode ? "  ! for shell mode\n" : "";
+        return { result: { read: { text: `${"─".repeat(40)}\n${promptGlyph}\u00a0${body}\n${"─".repeat(40)}\n${footer}` } } };
+      }
+      return { result: {} };
+    });
+
+    let bridge!: ControlBridge;
+    const routes = makeRoutes({}, { registerBridge: (b) => (bridge = b) });
+
+    // 4a) 웹 UI `/api/prompt`: '!git pull' 은 그대로 전달돼 셸 모드로 정상 제출된다.
+    const webRes = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "!git pull" }) }),
+    );
+    expect(webRes.status).toBe(200);
+    expect(calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys)).toEqual([
+      "!git pull",
+      ["enter"],
+    ]);
+
+    // 4b) 코디네이터 `/api/projects/ctl/send` 경로: 일반 선두 '!' 와 '!숫자' 모두 셸 모드 진입을 차단한다.
+    const tmp = await mkdtemp(join(tmpdir(), "aw-proj-safety-"));
+    const repo = join(tmp, "repo");
+    await mkdir(repo);
+    cleanups.push(() => rm(tmp, { recursive: true, force: true }));
+
+    const store = new ProjectStore({ dir: join(tmp, "state") });
+    const proj = await store.create({ name: "안전 마을", repos: [repo] });
+    await store.addMembers(proj.id, [{ paneId: "claude", role: "워커" }]);
+    const pRoutes = projectRoutes({
+      store,
+      world: { has: async () => true, snapshot: async () => ({ agents: [] }) } as unknown as World,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } }),
+      refresh: () => {},
+      fresh: async () => undefined,
+    });
+
+    calls.length = 0;
+    const ctlShellRes = await pRoutes["/api/projects/ctl/send"]!.POST!(
+      new Request("http://localhost/api/projects/ctl/send", {
+        method: "POST",
+        body: JSON.stringify({ project: proj.id, paneId: "claude", prompt: "!git pull" }),
+      }),
+    );
+    expect(ctlShellRes.status).toBe(200);
+    expect(calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys)).toEqual([
+      "\\!git pull",
+      ["enter"],
+    ]);
+
+    calls.length = 0;
+    const ctlMrRes = await pRoutes["/api/projects/ctl/send"]!.POST!(
+      new Request("http://localhost/api/projects/ctl/send", {
+        method: "POST",
+        body: JSON.stringify({ project: proj.id, paneId: "claude", prompt: "!1398 확인해 주세요" }),
+      }),
+    );
+    expect(ctlMrRes.status).toBe(200);
+    expect(calls.filter((c) => c.method === "pane.send_input").map((c) => c.params.text ?? c.params.keys)).toEqual([
+      "MR !1398 확인해 주세요",
+      ["enter"],
+    ]);
+  });
+
+  test("(5) 롤백 시 전송 전 셸 모드가 아니었다면 빈 '!' 셸 모드까지 해제하고, 원래 있던 사람 초안은 절대 지우지 않는다", async () => {
+    // 5a) 전송 전에는 일반 빈 입력창('❯ ')이었는데 붙여넣기 후 뜻밖의 '!' 셸 모드 + [Pasted text #1] 이 된 경우:
+    // Backspace 1회로 [Pasted text #1] 삭제 -> 빈 '! Try "..."' 남음 -> 추가 Backspace 1회로 '❯ ' 복구.
+    let shellMode = false;
+    let pasted = false;
+    let body = "";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") {
+          shellMode = true;
+          pasted = true;
+        }
+        if (Array.isArray(params.keys)) {
+          for (const k of params.keys as string[]) {
+            if (k !== "backspace") continue;
+            if (pasted) {
+              pasted = false;
+            } else if (body.length > 0) {
+              body = body.slice(0, -1);
+            } else if (shellMode) {
+              shellMode = false;
+            }
+          }
+        }
+      }
+      if (method === "pane.read") {
+        const glyph = shellMode ? "!" : "❯";
+        const content = pasted ? "[Pasted text #1 +5 lines]" : body || 'Try "fix typecheck errors"';
+        const footer = shellMode ? "  ! for shell mode\n" : "";
+        return { result: { read: { text: `${"─".repeat(40)}\n${glyph}\u00a0${content}\n${"─".repeat(40)}\n${footer}` } } };
+      }
+      return { result: {} };
+    });
+
+    const routes = makeRoutes();
+    const resReset = await routes["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "일반 지시" }) }),
+    );
+    expect(resReset.status).toBe(409);
+    expect(((await resReset.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(shellMode).toBe(false);
+    expect(pasted).toBe(false);
+    const resetBackspaces = calls
+      .filter((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys))
+      .flatMap((c) => c.params.keys as string[]);
+    expect(resetBackspaces).toEqual(["backspace", "backspace"]);
+
+    // 5b) 사전 점검에서 입력창이 안 보인 경합 상황에서 사람이 셸 모드에 적어 둔 초안('! git status ')이 이미 있던 경우:
+    // 방금 넣은 'hello'(5글자)만 지우고 사람 초안('git status ')과 셸 모드는 그대로 보존한다.
+    let sent = false;
+    let humanShell = true;
+    let humanText = "git status ";
+    await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") {
+          sent = true;
+          humanText += params.text;
+        }
+        if (Array.isArray(params.keys)) {
+          for (const k of params.keys as string[]) {
+            if (k !== "backspace") continue;
+            if (humanText.length > 0) humanText = humanText.slice(0, -1);
+            else if (humanShell) humanShell = false;
+          }
+        }
+      }
+      if (method === "pane.read") {
+        if (!sent) return { result: { read: { text: "" } } };
+        const glyph = humanShell ? "!" : "❯";
+        return { result: { read: { text: `${"─".repeat(40)}\n${glyph}\u00a0${humanText}\n${"─".repeat(40)}\n` } } };
+      }
+      return { result: {} };
+    });
+
+    const routes2 = makeRoutes();
+    const resKeep = await routes2["/api/prompt"]!.POST!(
+      new Request("http://localhost/api/prompt", { method: "POST", body: JSON.stringify({ paneId: "claude", text: "hello" }) }),
+    );
+    expect(resKeep.status).toBe(409);
+    expect(((await resKeep.json()) as { code?: string }).code).toBe("composer_draft");
+    expect(humanShell).toBe(true);
+    expect(humanText).toBe("git status ");
+  });
+
+  test("갓 기동한(booting) Claude 세션에서 초기 화면이 비어 있다가 긴 브리프가 오버플로우돼도 오탐 롤백 없이 제출한다", async () => {
+    let phase: string = "booting";
+    const { calls } = await startMockHerdr((method, params) => {
+      if (method === "session.snapshot") return { result: { snapshot: CLAUDE_SNAP } };
+      if (method === "pane.send_input") {
+        if (typeof params.text === "string") phase = "overflow";
+        if (Array.isArray(params.keys) && params.keys.includes("enter")) phase = "submitted";
+      }
+      if (method === "pane.read") {
+        if (phase === "booting") return { result: { read: { text: "" } } };
+        if (phase === "overflow") {
+          return {
+            result: {
+              read: {
+                text: `─── ↑ 41 more ${"─".repeat(40)}\n  마지막 작업 지시 끝줄입니다.\n${"─".repeat(54)}\n`,
+              },
+            },
+          };
+        }
+        return { result: { read: { text: `${"─".repeat(54)}\n❯ \n${"─".repeat(54)}\n` } } };
+      }
+      return { result: {} };
+    });
+
+    let bridge!: ControlBridge;
+    makeRoutes({}, { registerBridge: (b) => (bridge = b) });
+    const longBrief = Array.from({ length: 45 }, (_, i) => (i === 44 ? "마지막 작업 지시 끝줄입니다." : `지시 라인 ${i + 1}`)).join("\n");
+    await bridge.sendPrompt("claude", longBrief, { booting: true, naturalLanguage: true });
+    expect(phase).toBe("submitted");
+    expect(calls.some((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys) && c.params.keys.includes("backspace"))).toBe(false);
+    expect(calls.some((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys) && c.params.keys.includes("enter"))).toBe(true);
   });
 });
