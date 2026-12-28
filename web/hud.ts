@@ -3,7 +3,7 @@ import type { AgentStatus, AgentView, UsageView, WorldSnapshot } from "../shared
 import { brandFor, brandTile, tileLook } from "./brands.ts";
 import { setLogoActive } from "./logos.ts";
 import { type Action, DetailPanel, workspaceKey } from "./detail.ts";
-import { STATUS_VAR, filterMark, h, icon } from "./dom.ts";
+import { STATUS_VAR, filterMark, h, icon, selectBox } from "./dom.ts";
 import { STATUS_LABEL, STATUS_ORDER, bubbleText, needsAttention, statusAge } from "./format.ts";
 import { lang, t } from "./i18n.ts";
 import { bindSearchInput, bindSearchKeys } from "./search.ts";
@@ -103,11 +103,8 @@ interface RowEntry {
   agent?: AgentView;
 }
 
-interface ProjectChipEntry {
-  wrap: HTMLDivElement;
-  chip: HTMLButtonElement;
-  name: HTMLSpanElement;
-  count: HTMLElement;
+interface ProjectSelect {
+  sel: HTMLSelectElement;
   open: HTMLButtonElement;
 }
 
@@ -244,8 +241,9 @@ export class Hud {
   private projectFilter: string | null = null;
   private projectBarSig = "";
   private projectBarCache: { projects: WorldSnapshot["projects"]; filter: string | null; agentsKey: string } | undefined;
-  private allChipEl: HTMLButtonElement | undefined;
-  private readonly projectChips = new Map<string, ProjectChipEntry>();
+  private projectSelect: ProjectSelect | undefined;
+  /** 고르기 칸의 항목. 열쇠는 마을 id, 전체는 "". */
+  private readonly projectOptions = new Map<string, { el: HTMLOptionElement; label: string }>();
   private lastProjects: WorldSnapshot["projects"];
   private projectFilterIds: Set<string> | null = null;
   private coordinatorIds = new Set<string>();
@@ -714,7 +712,8 @@ export class Hud {
       if (!bar.hidden) {
         bar.hidden = true;
         bar.replaceChildren();
-        this.projectChips.clear();
+        this.projectSelect = undefined;
+        this.projectOptions.clear();
         this.projectBarSig = "";
       }
       return;
@@ -751,58 +750,59 @@ export class Hud {
     if (sig === this.projectBarSig) return;
     this.projectBarSig = sig;
 
-    if (!this.allChipEl) {
-      const allBtn = h("button", { class: "pchip", type: "button", "aria-pressed": "false" }, t("전체"));
-      allBtn.addEventListener("click", () => this.setProjectFilter(null));
-      this.allChipEl = allBtn;
-    }
-    const allPressed = String(this.projectFilter === null);
-    if (this.allChipEl.getAttribute("aria-pressed") !== allPressed) {
-      this.allChipEl.setAttribute("aria-pressed", allPressed);
-    }
-
-    const desired: HTMLElement[] = [this.allChipEl];
-    const aliveIds = new Set<string>();
+    const { sel, open } = (this.projectSelect ??= this.buildProjectSelect(bar));
+    const active = projects.find((p) => p.id === this.projectFilter);
+    const value = active?.id ?? "";
+    const entries: Array<readonly [value: string, label: string]> = [["", t("전체 마을 ({n})", { n: projects.length })]];
     for (const p of projects) {
-      aliveIds.add(p.id);
-      let entry = this.projectChips.get(p.id);
-      if (!entry) {
-        const name = h("span");
-        const count = h("b");
-        const chip = h("button", { class: "pchip", type: "button", "aria-pressed": "false" }, name, count);
-        const open = h("button", { class: "pchip-open", type: "button" }, icon("open"));
-        const wrap = h("div", { class: "pchip-wrap" }, chip, open);
-        const id = p.id;
-        chip.addEventListener("click", () => this.setProjectFilter(this.projectFilter === id ? null : id));
-        chip.addEventListener("dblclick", () => this.callbacks.onOpenProject?.(id));
-        open.addEventListener("click", (e) => {
-          e?.stopPropagation();
-          this.callbacks.onOpenProject?.(id);
-        });
-        entry = { wrap, chip, name, count, open };
-        this.projectChips.set(id, entry);
-      }
       const n = counts.get(p.id) ?? 0;
-      const active = this.projectFilter === p.id;
-      const pressed = String(active);
-      if (entry.name.textContent !== p.name) entry.name.textContent = p.name;
-      const countText = n > 0 ? String(n) : "";
-      if (entry.count.textContent !== countText) entry.count.textContent = countText;
-      const hideCount = n === 0;
-      if (entry.count.hidden !== hideCount) entry.count.hidden = hideCount;
-      if (entry.chip.getAttribute("aria-pressed") !== pressed) entry.chip.setAttribute("aria-pressed", pressed);
-      entry.wrap.classList.toggle("active", active);
-      const tip = t("{name} 마을 소속만 보기 (더블클릭으로 열기)", { name: p.name });
-      if (entry.chip.title !== tip) entry.chip.title = tip;
-      const openLabel = t("{name} 마을 열기", { name: p.name });
-      if (entry.open.title !== openLabel) entry.open.title = openLabel;
-      if (entry.open.getAttribute("aria-label") !== openLabel) entry.open.setAttribute("aria-label", openLabel);
-      desired.push(entry.wrap);
+      entries.push([p.id, n > 0 ? `${p.name} (${n})` : p.name]);
     }
-    for (const id of this.projectChips.keys()) {
-      if (!aliveIds.has(id)) this.projectChips.delete(id);
+    // 펼쳐 둔 목록이 스냅샷마다 닫히지 않게 항목은 같은 노드를 두고 글자만 고친다. selectBox 가 넣은 첫 단추도 그대로 둔다.
+    const face = sel.firstElementChild?.tagName === "BUTTON" ? sel.firstElementChild : null;
+    const desired: Node[] = face ? [face] : [];
+    for (const [id, label] of entries) {
+      let opt = this.projectOptions.get(id);
+      if (!opt) {
+        opt = { el: h("option", { value: id }, label), label };
+        this.projectOptions.set(id, opt);
+      } else if (opt.label !== label) {
+        opt.el.textContent = label;
+        opt.label = label;
+      }
+      desired.push(opt.el);
     }
-    syncChildren(bar, desired);
+    const alive = new Set(entries.map(([id]) => id));
+    for (const id of this.projectOptions.keys()) if (!alive.has(id)) this.projectOptions.delete(id);
+    syncChildren(sel, desired);
+    if (sel.value !== value) sel.value = value;
+    // 접힌 칸에 비치는 글은 고를 때 떠 둔 사본이라, 고른 항목의 글자가 바뀌면 따로 맞춘다.
+    const shown = sel.querySelector("selectedcontent");
+    const label = this.projectOptions.get(value)!.label;
+    if (shown && shown.textContent !== label) shown.textContent = label;
+    const on = active ? "true" : "";
+    if (sel.dataset.active !== on) sel.dataset.active = on;
+    const tip = active?.name ?? "";
+    if (sel.title !== tip) sel.title = tip;
+    if (open.hidden !== !active) open.hidden = !active;
+    if (active) {
+      const openLabel = t("{name} 마을 열기", { name: active.name });
+      if (open.title !== openLabel) {
+        open.title = openLabel;
+        open.setAttribute("aria-label", openLabel);
+      }
+    }
+  }
+
+  /** 마을 고르기 칸과 고른 마을을 여는 단추. 한 번만 만든다. */
+  private buildProjectSelect(bar: HTMLElement): ProjectSelect {
+    const sel = selectBox({ class: "project-filter-sel", "aria-label": t("마을별 보기") });
+    sel.addEventListener("change", () => this.setProjectFilter(sel.value || null));
+    const open = h("button", { class: "project-open", type: "button" }, icon("open"));
+    open.hidden = true;
+    open.addEventListener("click", () => this.projectFilter && this.callbacks.onOpenProject?.(this.projectFilter));
+    bar.replaceChildren(sel, open);
+    return { sel, open };
   }
 
   private renderRoster(): void {

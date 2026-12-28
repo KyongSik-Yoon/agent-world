@@ -14,12 +14,12 @@ function setup() {
     getBoundingClientRect: () => ({ height: 500, top: 300 }),
   };
   const area = () => {
-    const el = { scrollTop: 0, contains: (n: unknown) => n === el };
+    const el = { scrollTop: 0, contains: (n: unknown) => n === el, closest: () => null };
     return el;
   };
   const list = area();
-  const chips = area();
-  swipeToClose(sheet as unknown as HTMLElement, [list, chips] as unknown as HTMLElement[], () => true, () => {});
+  const other = area();
+  swipeToClose(sheet as unknown as HTMLElement, [list, other] as unknown as HTMLElement[], () => true, () => {});
   const pull = (target: unknown): boolean => {
     const at = (y: number, timeStamp: number) => ({ touches: [{ clientX: 10, clientY: y }], target, timeStamp, preventDefault: () => {} });
     on.touchstart!(at(100, 0));
@@ -29,23 +29,28 @@ function setup() {
     on.touchcancel!({ timeStamp: 500 });
     return dragged;
   };
-  return { list, chips, pull };
+  return { list, other, pull };
 }
 
 describe("swipeToClose", () => {
   test("스크롤되는 곳이 맨 위에 있거나 그 밖을 잡으면 서랍이 끌린다", () => {
-    const { list, chips, pull } = setup();
+    const { list, other, pull } = setup();
     expect(pull(list)).toBe(true);
-    expect(pull(chips)).toBe(true);
+    expect(pull(other)).toBe(true);
     list.scrollTop = 50;
-    chips.scrollTop = 50;
-    expect(pull({})).toBe(true); // 손잡이·검색칸
+    other.scrollTop = 50;
+    expect(pull({ closest: () => null })).toBe(true); // 손잡이·검색칸
   });
 
-  test("여러 줄로 접힌 마을 칩을 내려 보던 중이면, 거슬러 올리는 손가락에 서랍이 닫히지 않는다", () => {
-    const { list, chips, pull } = setup();
-    chips.scrollTop = 30;
-    expect(pull(chips)).toBe(false);
+  test("펼친 고르기 목록을 넘기는 손가락에는 서랍이 끌려가지 않는다", () => {
+    const { pull } = setup();
+    expect(pull({ closest: (q: string) => (q === "select" ? {} : null) })).toBe(false);
+  });
+
+  test("안에서 내려 보던 중이면, 거슬러 올리는 손가락에 서랍이 닫히지 않는다", () => {
+    const { list, other, pull } = setup();
+    other.scrollTop = 30;
+    expect(pull(other)).toBe(false);
     expect(pull(list)).toBe(true); // 다른 곳의 스크롤 자리는 상관없다
   });
 });

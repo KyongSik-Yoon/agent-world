@@ -1062,7 +1062,7 @@ chipsEl.addEventListener("keydown", (e) => {
 // (style.css 의 body.roster-leaving) — 다 내려간 뒤에 거두면 서랍이 사라진 자리에서 그것들만 한 박자 늦게 툭 꺼진다.
 swipeToClose(
   rosterEl,
-  [document.getElementById("roster-list")!, document.getElementById("project-bar")!],
+  [document.getElementById("roster-list")!],
   () => document.body.dataset.roster === "open" && phoneLayout.matches,
   () => setRoster(false),
   () => document.body.classList.add("roster-leaving"),
@@ -1373,8 +1373,9 @@ window.addEventListener(
 for (const type of ["gesturestart", "gesturechange"]) window.addEventListener(type, (e) => e.preventDefault(), { passive: false });
 
 // Space 를 누른 채 드래그하면 맵이 이동한다. 글을 치는 중의 Space 는 그냥 띄어쓰기다.
-function isTyping(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && (target.matches("input, textarea, select, [contenteditable]") || target.closest("dialog") !== null);
+// 펼친 고르기 칸에서는 초점이 select 가 아니라 그 안의 option 에 있다 — 항목을 찾는 글자와 Space·Enter 도 월드의 것이 아니다.
+function isTyping(target: EventTarget | null): target is HTMLElement {
+  return target instanceof HTMLElement && (target.matches("input, textarea, [contenteditable]") || target.closest("select, dialog") !== null);
 }
 window.addEventListener("keydown", (e) => {
   if (e.code !== "Space" || isTyping(e.target) || terminal.isOpen || document.querySelector("dialog[open]")) return;
@@ -1470,7 +1471,7 @@ function toggleHelpDialog(): void {
 window.addEventListener("keydown", (e) => {
   // 글을 치는 중이면(입력란, 터미널, 대화상자) 그 키는 월드의 단축키가 아니다.
   const target = e.target instanceof HTMLElement ? e.target : null;
-  const typing = target !== null && (target.matches("input, textarea, select, [contenteditable]") || target.closest("dialog") !== null);
+  const typing = isTyping(target);
   if (e.isComposing || terminal.isOpen || document.querySelector("dialog[open]")) return;
   if (e.key === "Escape") {
     if (typing) target.blur();

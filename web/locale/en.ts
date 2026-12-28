@@ -708,8 +708,7 @@ export const en: Record<string, string> = {
   "새로 보기 (R)": "Refresh (R)",
 
   // ── 마을 ──
-  "전체": "All",
-  "{name} 마을 소속만 보기 (더블클릭으로 열기)": "Filter to village {name} (double-click to open)",
+  "전체 마을 ({n})": "All villages ({n})",
   "마을": "Villages",
   "마을 선택": "Select village",
   "새 마을 만들기": "Create village",

@@ -10,7 +10,7 @@ const FLICK_WINDOW = 100;
 
 /**
  * 서랍을 아래로 끌어 닫게 한다. 손잡이나 검색칸을 잡으면 늘 서랍이 끌리고, 안에서 스크롤되는 곳(`scrollers` —
- * 목록, 마을 칩)에서 시작하면 그곳이 맨 위까지 올라가 있을 때만 끌린다 — 그 밖에는 그곳이 스크롤된다.
+ * 주민 목록)에서 시작하면 그곳이 맨 위까지 올라가 있을 때만 끌린다 — 그 밖에는 그곳이 스크롤된다.
  * `active` 가 거짓이면(넓은 화면, 닫힌 서랍) 아무것도 하지 않는다.
  * `leaving` 은 닫기로 정해져 서랍이 화면 밖으로 내려가기 시작하는 순간에 부른다 — 서랍과 함께 움직일 것을 그때 같이 보낸다.
  * `close` 는 다 내려간 뒤다.
@@ -31,6 +31,8 @@ export function swipeToClose(sheet: HTMLElement, scrollers: readonly HTMLElement
       const touch = e.touches[0]!;
       startX = touch.clientX;
       startY = touch.clientY;
+      // 펼친 고르기 목록은 화면에서는 서랍 위에 뜨지만 문서에서는 서랍 안이다 — 그 목록을 넘기는 손가락에 서랍이 끌려가지 않게.
+      if ((e.target as Element).closest("select")) return void (state = "idle");
       canPull = scrollers.every((s) => !s.contains(e.target as Node) || s.scrollTop <= 0);
       samples = [{ y: touch.clientY, t: e.timeStamp }];
       state = canPull ? "maybe" : "idle";
