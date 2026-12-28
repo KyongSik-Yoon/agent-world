@@ -88,6 +88,12 @@ function stampOf(a: AgentView, kind: Exclude<Kind, "activity">): number | string
   return kind === "plan" ? a.plan : kind === "doc" ? a.doc : kind === "reply" ? a.lastReply || undefined : a.artifact;
 }
 
+/** 같은 응답이 이어진 글인지 — 앞 글로 시작하거나, 잘려 "…" 로 끝난 앞 글의 나머지까지 실렸다. */
+function continues(prev: string, text: string): boolean {
+  if (text.startsWith(prev)) return true;
+  return prev.length > 1 && prev.endsWith("…") && text.startsWith(prev.slice(0, -1));
+}
+
 /** 서버가 받는 길이(control.ts MAX_REVISE). */
 const MAX_REVISE = 16_000;
 /** 열린 마지막 응답 창에 스트리밍으로 글이 이어 붙을 때 다시 그리기를 모으는 간격(ms). */
@@ -141,6 +147,11 @@ export class PlanReader {
   private replyRenderedAt = 0;
   /** 직전 렌더(마지막 응답 그린 글)의 원문·검증 링크·최상위 블록 스냅샷 — 스트리밍 증분 갱신에 쓴다. */
   private renderedProse: { text: string; verified: ReplyFiles | undefined; repo: AgentView["repo"]; blocks: ProseBlock[] } | undefined;
+  /** 읽는 도중 도착한 다른 응답(가장 새것 하나)과 그것을 알리는 줄. 읽던 글은 [새 응답 보기] 를 누를 때까지 바꾸지 않는다. */
+  private held: { stamp: string; truncated: boolean } | undefined;
+  private heldBar: HTMLElement | undefined;
+  /** 직전에 잰 본문 높이. 0 이면 다음에 줄어드는 것은 가상 키보드 탓이 아니라고 보고 댓글 칸으로 굴리지 않는다. */
+  private bodyH = 0;
   private sending = false;
   /**
    * 답을 적던 AGY 의 승인 요청 글이 열어 둔 사이 다른 곳에서(다른 기기, 터미널) 답해졌다 — 단추를 잠그고 읽던 글과 적던 것은
@@ -236,6 +247,8 @@ export class PlanReader {
     this.replyRenderedAt = 0;
     this.renderedProse = undefined;
     this.awaitingFullReply = false;
+    this.dropHeld();
+    this.bodyH = 0;
     this.sending = false;
     this.locked = false;
     const canSend = this.canApprove() && this.onArtifactSend !== undefined && a.paneId !== undefined;
@@ -385,11 +398,10 @@ export class PlanReader {
     // 모바일 가상 키보드가 올라오면 포커스 직후보다 늦게 본문(.plan-body) 높이가 줄어든다.
     // 본문이 줄어든 시점에 열려 있는 줄댓글 입력 칸을 다시 보이게 굴린다.
     const stop = new AbortController();
-    let lastBodyH = 0;
     const ro = new ResizeObserver((entries) => {
       const h = entries[0]?.contentRect.height ?? body.clientHeight;
-      const shrank = lastBodyH > 0 && h < lastBodyH - 1;
-      lastBodyH = h;
+      const shrank = this.bodyH > 0 && h < this.bodyH - 1;
+      this.bodyH = h;
       if (shrank) this.revealEdit();
     });
     ro.observe(body);
@@ -422,6 +434,7 @@ export class PlanReader {
       this.flushDrafts();
       this.locked = false;
       this.awaitingFullReply = false;
+      this.dropHeld();
       clearTimeout(this.copyTimer);
       this.copyTimer = undefined;
       this.clearReplyTimer();
@@ -447,10 +460,7 @@ export class PlanReader {
     // 글에 초점을 둔다 — 화살표·PageDown·Space 로 바로 굴릴 수 있다.
     body.focus();
     if (kind === "reply" && typeof stamp === "string") {
-      const full = a.lastReplyTruncated ? getCachedFullReply(a.id, stamp) : undefined;
-      this.awaitingFullReply = Boolean(a.lastReplyTruncated && full === undefined);
-      this.applyReply(full ?? stamp, stamp);
-      if (this.awaitingFullReply) this.loadFullReply(a.id, stamp);
+      this.takeReply(stamp, a.lastReplyTruncated === true);
     } else if (kind === "activity" && activity) {
       if (activity.initialText !== undefined) this.applyActivity(activity.initialText);
       else this.loadActivity(a.id, activity);
@@ -1233,14 +1243,21 @@ export class PlanReader {
       // 잠긴 창은 읽던 글을 그대로 둔다 — 뒤에 쓰인 보고서로 바꾸면 적어 둔 줄 댓글이 엉뚱한 글에 붙는다.
       if (this.locked) return;
     }
+    let back = false;
+    if (this.kind === "reply" && typeof stamp === "string") {
+      if (stamp !== this.at && this.plan && !continues(this.plan.text, stamp)) {
+        this.holdReply(stamp, agent.lastReplyTruncated === true);
+        return;
+      }
+      // 읽던 응답으로 되돌아왔거나 그 뒤가 이어졌다 — 미뤄 둔 것은 이제 최신이 아니다.
+      back = this.held !== undefined;
+      this.dropHeld();
+      if (back && stamp === this.at && this.awaitingFullReply) this.loadFullReply(agent.id, stamp);
+    }
     if (stamp !== this.at) {
-      if (this.kind === "reply" && typeof stamp === "string") {
-        const full = agent.lastReplyTruncated ? getCachedFullReply(agent.id, stamp) : undefined;
-        this.awaitingFullReply = Boolean(agent.lastReplyTruncated && full === undefined);
-        this.applyReply(full ?? stamp, stamp);
-        if (this.awaitingFullReply) this.loadFullReply(agent.id, stamp);
-      } else if (typeof stamp === "number") this.load(stamp);
-    } else if (this.kind === "reply" && prevStatus === "working" && agent.status !== "working") {
+      if (typeof stamp === "string") this.takeReply(stamp, agent.lastReplyTruncated === true);
+      else this.load(stamp);
+    } else if (this.kind === "reply" && (back || prevStatus === "working") && agent.status !== "working") {
       // 스트리밍 완료 전환 시점: 대기 중이던 마지막 청크가 있으면 즉시 반영하고, 이미 반영됐으면 파일 링크를 1회 검증한다.
       if (this.pendingReply !== undefined && typeof stamp === "string") {
         const next = this.pendingReply;
@@ -1252,15 +1269,68 @@ export class PlanReader {
     }
   }
 
+  /** 응답을 창에 싣는다. 잘린 것이면 받아 둔 전문을 쓰고, 없으면 잘린 글을 먼저 보이고 전문을 받아 온다. */
+  private takeReply(stamp: string, truncated: boolean): void {
+    const full = truncated ? getCachedFullReply(this.agentId, stamp) : undefined;
+    this.awaitingFullReply = truncated && full === undefined;
+    this.applyReply(full ?? stamp, stamp);
+    if (this.awaitingFullReply) this.loadFullReply(this.agentId, stamp);
+  }
+
+  /** 읽는 도중 다른 응답이 왔다: 읽던 글은 그대로 두고 왔다는 것만 알린다. 또 오면 미뤄 둔 것만 새것으로 바꾼다. */
+  private holdReply(stamp: string, truncated: boolean): void {
+    this.held = { stamp, truncated };
+    const { body } = this;
+    if (this.heldBar || !body) return;
+    const show = h("button", { class: "btn", type: "button" }, t("새 응답 보기"));
+    show.addEventListener("click", () => this.showHeld());
+    const bar = h("div", { class: "plan-fresh", role: "status" }, h("span", {}, t("새 응답이 도착했습니다")), show);
+    const top = body.scrollTop;
+    this.bodyH = 0;
+    body.before(bar);
+    this.heldBar = bar;
+    // 줄이 들어선 만큼 본문이 내려간다 — 굴려 읽던 중이면 그만큼 더 굴려 읽던 줄을 제자리에 둔다.
+    if (top > 0) body.scrollTop = top + bar.offsetHeight;
+  }
+
+  private dropHeld(): void {
+    this.held = undefined;
+    this.heldBar?.remove();
+    this.heldBar = undefined;
+  }
+
+  /** 미뤄 둔 응답을 처음 연 것처럼 맨 위부터 보인다. 줄 댓글은 앞 응답의 줄 번호라 놓고, 코멘트는 남긴다. */
+  private showHeld(): void {
+    const { held } = this;
+    if (!held) return;
+    this.dropHeld();
+    this.pick = undefined;
+    this.cur = this.anchor = undefined;
+    this.prevMulti = undefined;
+    const d = this.draft();
+    if (d.notes.length > 0) {
+      d.notes = [];
+      d.at = Date.now();
+      this.saveSoon();
+    }
+    this.plan = undefined;
+    // 전문을 기다리는 동안은 draft() 가 판을 맞추지 않는다 — 여기서 새 응답의 것으로 옮겨 둔다.
+    d.rev = replyFingerprint(held.stamp);
+    this.takeReply(held.stamp, held.truncated);
+    this.body?.focus({ preventScroll: true });
+  }
+
   /** 마지막 응답의 파일 링크를 1회 검증한다. 발견된 파일·추가 줄이 없으면 불필요한 재렌더를 건너뛴다. */
   private verifyReplyFiles(agentId: string, replyText: string): void {
+    // 서버는 가장 새 응답의 파일만 안다 — 미뤄 둔 것이 있을 때 물으면 읽던 글에 남의 목록이 붙는다.
+    if (this.held) return;
     if (getCachedReplyFiles(agentId, replyText) !== undefined) return;
     if (extractReplyFiles(replyText).length === 0) return;
     void awaitReplyFiles(
       this,
       agentId,
       replyText,
-      () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.plan?.text === replyText,
+      () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && !this.held && this.plan?.text === replyText,
       () => {
         const resolved = getCachedReplyFiles(agentId, replyText);
         if (!resolved || (resolved.files.length === 0 && !resolved.added?.length)) return;
@@ -1279,8 +1349,7 @@ export class PlanReader {
   private stageReply(text: string, stamp: string = text): boolean {
     const prev = this.plan?.text;
     const again = prev !== undefined;
-    const prevPrefix = prev?.endsWith("…") ? prev.slice(0, -1) : prev;
-    const grew = prev !== undefined && (text.startsWith(prev) || (prevPrefix !== undefined && prevPrefix.length > 0 && text.startsWith(prevPrefix)));
+    const grew = prev !== undefined && continues(prev, text);
     if (grew) {
       const existing = this.drafts.get(this.draftKey());
       if (existing && existing.rev === replyFingerprint(prev)) {
@@ -1341,7 +1410,10 @@ export class PlanReader {
 
   private loadFullReply(agentId: string, stamp: string): void {
     // 닫았다 다시 연 창도 이 물음이 채운다(창마다 하나만 돈다) — 그래서 어느 dlg 였는지는 보지 않는다.
-    void awaitFullReply(this, agentId, stamp, () => this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.at === stamp, (full) => {
+    // 다른 응답이 와서 미뤄 두었으면 서버가 이 응답의 전문을 더는 주지 않는다 — 이미 받은 것만 싣고 다시 묻지는 않는다.
+    const still = (): boolean =>
+      this.dlg !== undefined && this.kind === "reply" && this.agentId === agentId && this.at === stamp && (!this.held || getCachedFullReply(agentId, stamp) !== undefined);
+    void awaitFullReply(this, agentId, stamp, still, (full) => {
       this.awaitingFullReply = false;
       if (full === this.plan?.text) return;
       this.clearReplyTimer();

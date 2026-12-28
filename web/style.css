@@ -3602,6 +3602,30 @@ dialog.dlg.plan-dlg[open] {
   white-space: nowrap;
 }
 
+/* 읽는 도중 새 응답이 왔다고 알리는 한 줄. 본문 밖이라 굴려도 그 자리에 있다. */
+.plan-fresh {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px 6px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  font-size: 12.5px;
+}
+
+.plan-fresh > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-fresh > .btn {
+  flex: none;
+}
+
 /* 응답 글과 같은 그림(.prose)을 읽기 좋은 크기로 키운다 — 좁은 상태 창이 아니라 화면 가운데의 넓은 창이다. */
 .prose.plan-body {
   flex: 1;

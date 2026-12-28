@@ -69,6 +69,8 @@ export const en: Record<string, string> = {
   "문서": "Document",
   "문서 — {title}": "Document — {title}",
   "마지막 응답 — {title}": "Last reply — {title}",
+  "새 응답이 도착했습니다": "A new reply has arrived",
+  "새 응답 보기": "Show new reply",
   "마지막 응답을 큰 창으로 읽고 코멘트를 보냅니다 (A)": "Read the last reply in a larger view and send comments (A)",
   "1줄": "1 line",
   "{n}줄": "{n} lines",

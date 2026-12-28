@@ -382,10 +382,10 @@ describe("PlanReader 스트리밍 응답 /api/reply-files 및 중복 재렌더 �
       // 4) 실제 파일이 발견된 응답에서는 1회 재렌더해 링크를 반영한다.
       filesPayload = { files: [{ path: "src/app.ts", name: "app.ts", rel: "src/app.ts", ext: "ts", kind: "text", size: 10, mtime: 1 }] };
       const countBeforeFound = bodyEl.replaceCount;
-      reader.sync([makeAgent({ status: "done", lastReply: "완료: `src/app.ts` 수정" })]);
+      reader.sync([makeAgent({ status: "done", lastReply: "분석 시작\n`src/missing.ts` 확인 중\n완료: `src/app.ts` 수정" })]);
       await new Promise((r) => setTimeout(r, 10));
       expect(calls.length).toBe(2);
-      // 새 응답 렌더(1) + 파일 검증 완료 후 링크 반영 재렌더(1) = +2
+      // 이어진 응답 렌더(1) + 파일 검증 완료 후 링크 반영 재렌더(1) = +2
       expect(bodyEl.replaceCount).toBe(countBeforeFound + 2);
 
       reader.close();
@@ -561,6 +561,8 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
     style: { maxHeight?: string; setProperty: (k: string, v: string) => void } = { setProperty() {} };
     scrollTop = 0;
     clientHeight = 400;
+    offsetHeight = 36;
+    scrollHeight = 36;
     disabled = false;
     hidden = false;
     value = "";
@@ -680,6 +682,7 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
       return { top: 0, bottom: 20 };
     }
     focus(): void {}
+    scrollIntoView(): void {}
     showModal(): void {}
     close(): void {
       for (const fn of this.listeners.close ?? []) fn();
@@ -739,6 +742,7 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
       ResizeObserver: g.ResizeObserver,
       window: g.window,
       location: g.location,
+      getComputedStyle: g.getComputedStyle,
       visualViewport: g.visualViewport,
       hasVv: "visualViewport" in g,
     };
@@ -762,6 +766,7 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
       observe(): void {}
       disconnect(): void {}
     };
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "0px", paddingBottom: "0px" });
     g.fetch = (input: unknown) => fetchMock(String(input));
     return {
       body,
@@ -771,6 +776,7 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
         g.ResizeObserver = prev.ResizeObserver;
         g.window = prev.window;
         g.location = prev.location;
+        g.getComputedStyle = prev.getComputedStyle;
         if (prev.hasVv) g.visualViewport = prev.visualViewport;
         else delete g.visualViewport;
       },
@@ -868,11 +874,13 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
         fullUnits.map((el) => [el.tagName, el.dataset.l, el.dataset.e, el.textContent]),
       );
 
-      // prefix 불일치(앞부분 변경) 시 전체 렌더로 깔끔히 폴백한다.
+      // 다른 응답은 [새 응답 보기] 를 눌러야 전체 렌더로 바뀐다.
       const replaceBeforeFallback = bodyEl.replaceCount;
       internal.replyRenderedAt = -1000;
       const altText = "# 완전히 다른 응답\n\n새 본문 `src/main.ts`";
       reader.sync([makeAgent({ status: "working", lastReply: altText })]);
+      expect(bodyEl.replaceCount).toBe(replaceBeforeFallback);
+      env.body.querySelector(".plan-fresh")!.querySelector("button")!.listeners.click![0]!();
       expect(bodyEl.replaceCount).toBe(replaceBeforeFallback + 1);
       expect(bodyEl.children[0]).not.toBe(keptHeading);
       const fullAfter = new RichEl("div");
@@ -888,9 +896,10 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
         )) as unknown as typeof fetch;
       try {
         const replaceBeforeDone = bodyEl.replaceCount;
-        reader.sync([makeAgent({ status: "done", lastReply: altText })]);
+        reader.sync([makeAgent({ status: "done", lastReply: `${altText}\n\n끝` })]);
         await new Promise((r) => setTimeout(r, 10));
-        expect(bodyEl.replaceCount).toBe(replaceBeforeDone + 1);
+        // 이어진 응답 렌더(1) + 파일 검증 뒤 링크 반영(1)
+        expect(bodyEl.replaceCount).toBe(replaceBeforeDone + 2);
         expect(bodyEl.querySelector(".file-ref")?.textContent).toBe("src/main.ts");
       } finally {
         globalThis.fetch = envFetch;
@@ -900,6 +909,215 @@ describe("PlanReader 스트리밍 응답 증분 갱신 동치성 및 폴백", ()
     } finally {
       env.restore();
     }
+  });
+
+  describe("읽는 도중 도착한 다른 응답", () => {
+    interface Inner {
+      body: RichEl;
+      plan: { text: string } | undefined;
+      cur: number | undefined;
+      pick: { from: number; to: number } | undefined;
+      editRow: RichEl | undefined;
+      held: { stamp: string; truncated: boolean } | undefined;
+      replyRenderedAt: number;
+      ui: { note: RichEl };
+      draft: () => { text: string; notes: Array<{ from: number; to: number; body: string }> };
+      setPick: (pick: { from: number; to: number } | undefined) => void;
+      paintCursor: () => void;
+    }
+    const json = (value: unknown): Response => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+    const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 10));
+
+    async function withReader(
+      reply: Record<string, unknown>,
+      run: (ctx: { inner: Inner; calls: string[]; sync: (over: Record<string, unknown>) => void; bar: () => RichEl | null; show: () => void; reader: import("./plan.ts").PlanReader }) => Promise<void>,
+      answer: (url: string) => unknown = () => ({ files: [] }),
+    ): Promise<void> {
+      const calls: string[] = [];
+      const env = setupRichEnv(async (url) => {
+        calls.push(url);
+        return json(answer(url));
+      });
+      const { clearReplyCachesForTest } = await import("./filepreview.ts");
+      const { PlanReader } = await import("./plan.ts");
+      clearReplyCachesForTest();
+      const reader = new PlanReader();
+      try {
+        reader.canApprove = () => true;
+        reader.onArtifactSend = async () => {};
+        reader.open(makeAgent(reply), "reply");
+        const bar = (): RichEl | null => env.body.querySelector(".plan-fresh");
+        await run({
+          inner: reader as unknown as Inner,
+          calls,
+          sync: (over) => reader.sync([makeAgent(over)]),
+          bar,
+          show: () => bar()!.querySelector("button")!.listeners.click![0]!(),
+          reader,
+        });
+      } finally {
+        reader.close();
+        env.restore();
+      }
+    }
+
+    const first = "# 첫 응답\n\n읽던 문단\n\n둘째 문단";
+
+    test("이어 붙는 응답은 알림 줄 없이 바로 바뀐다", async () => {
+      await withReader({ lastReply: first }, async ({ inner, sync, bar }) => {
+        inner.replyRenderedAt = -1000;
+        sync({ lastReply: `${first} 이어짐` });
+        expect(inner.plan!.text).toBe(`${first} 이어짐`);
+        // 스로틀로 아직 안 그린 것이 있어도 이어진 응답으로 본다.
+        sync({ lastReply: `${first} 이어짐 더` });
+        sync({ lastReply: `${first} 이어짐 더 더` });
+        expect(bar()).toBeNull();
+        sync({ status: "done", lastReply: `${first} 이어짐 더 더` });
+        expect(inner.plan!.text).toBe(`${first} 이어짐 더 더`);
+        expect(bar()).toBeNull();
+      });
+    });
+
+    test("다른 응답이 오면 본문·커서·스크롤·적던 댓글·코멘트를 그대로 두고 본문 위에 알린다", async () => {
+      await withReader({ status: "done", lastReply: first }, async ({ inner, calls, sync, bar }) => {
+        const nodes = [...inner.body.children];
+        const drawn = inner.body.replaceCount;
+        inner.draft().text = "남길 코멘트";
+        inner.draft().notes.push({ from: 1, to: 1, body: "단 댓글" });
+        inner.cur = 3;
+        inner.paintCursor();
+        inner.setPick({ from: 3, to: 3 });
+        const edit = inner.editRow!;
+        edit.querySelector("textarea")!.value = "적던 댓글";
+        inner.body.scrollTop = 120;
+
+        sync({ status: "working", lastReply: "전혀 다른 `src/a.ts` 응답" });
+        sync({ status: "done", lastReply: "전혀 다른 `src/a.ts` 응답" });
+        await settle();
+
+        const dlg = inner.body.parentElement!;
+        expect(dlg.children.indexOf(bar()!)).toBe(dlg.children.indexOf(inner.body) - 1);
+        expect(bar()!.textContent).toBe("새 응답이 도착했습니다새 응답 보기");
+        expect(inner.plan!.text).toBe(first);
+        expect(inner.body.replaceCount).toBe(drawn);
+        for (const el of nodes) expect(inner.body.children).toContain(el);
+        expect(inner.cur).toBe(3);
+        // 알림 줄(36px)이 들어선 만큼만 더 굴려 읽던 줄이 화면의 같은 자리에 있다.
+        expect(inner.body.scrollTop).toBe(156);
+        expect(inner.editRow).toBe(edit);
+        expect(edit.isConnected).toBe(true);
+        expect(edit.querySelector("textarea")!.value).toBe("적던 댓글");
+        expect(inner.draft()).toMatchObject({ text: "남길 코멘트", notes: [{ from: 1, to: 1, body: "단 댓글" }] });
+        // 서버는 새 응답의 파일만 안다 — 읽던 글의 것으로 묻지 않는다.
+        expect(calls).toEqual([]);
+      });
+    });
+
+    test("연속으로 와도 가장 새것만 미뤄 두고 화면은 다시 건드리지 않으며, 읽던 응답으로 돌아오면 알림을 내린다", async () => {
+      await withReader({ lastReply: first }, async ({ inner, sync, bar }) => {
+        sync({ lastReply: "둘째 응답" });
+        const shown = bar()!;
+        const dlg = inner.body.parentElement!;
+        const kids = [...dlg.children];
+        const drawn = inner.body.replaceCount;
+        const bodyKids = [...inner.body.children];
+        sync({ lastReply: "둘째 응답" });
+        sync({ lastReply: "둘째 응답이 길어짐" });
+        sync({ lastReply: "셋째…", lastReplyTruncated: true });
+        expect(inner.held).toEqual({ stamp: "셋째…", truncated: true });
+        expect(bar()).toBe(shown);
+        expect(dlg.children).toEqual(kids);
+        expect(inner.body.children).toEqual(bodyKids);
+        expect(inner.body.replaceCount).toBe(drawn);
+
+        sync({ lastReply: first });
+        expect(bar()).toBeNull();
+        expect(inner.held).toBeUndefined();
+        expect(inner.body.replaceCount).toBe(drawn);
+      });
+    });
+
+    test("[새 응답 보기] 를 누르면 최신 응답을 맨 위부터 보이고 잘린 것은 전문을 받는다. 코멘트는 남고 앞 응답의 줄 댓글은 놓는다", async () => {
+      const full = "# 새 응답\n\n앞부분 그리고 나머지 전부";
+      const clipped = "# 새 응답\n\n앞부분…";
+      await withReader(
+        { status: "done", lastReply: first },
+        async ({ inner, calls, sync, bar, show }) => {
+          inner.draft().text = "남길 코멘트";
+          inner.draft().notes.push({ from: 3, to: 3, body: "앞 응답의 댓글" });
+          inner.setPick({ from: 3, to: 3 });
+          inner.cur = 3;
+          inner.body.scrollTop = 200;
+          sync({ status: "done", lastReply: "지나간 응답" });
+          sync({ status: "done", lastReply: clipped, lastReplyTruncated: true });
+          expect(calls).toEqual([]);
+
+          show();
+          expect(bar()).toBeNull();
+          expect(inner.held).toBeUndefined();
+          expect(inner.plan!.text).toBe(clipped);
+          expect(inner.body.scrollTop).toBe(0);
+          expect(inner.pick).toBeUndefined();
+          expect(inner.editRow).toBeUndefined();
+          expect(inner.cur).toBeUndefined();
+          expect(inner.draft()).toMatchObject({ text: "남길 코멘트", notes: [] });
+          // 전문을 기다리는 사이 새 글에 단 댓글은 전문이 와도 남는다.
+          inner.draft().notes.push({ from: 1, to: 1, body: "새 댓글" });
+
+          await settle();
+          expect(calls.filter((u) => u.includes("/api/reply-text"))).toHaveLength(1);
+          expect(inner.plan!.text).toBe(full);
+          expect(inner.draft().notes).toEqual([{ from: 1, to: 1, body: "새 댓글" }]);
+          sync({ status: "done", lastReply: clipped, lastReplyTruncated: true });
+          expect(bar()).toBeNull();
+          expect(inner.plan!.text).toBe(full);
+        },
+        (url) => (url.includes("/api/reply-text") ? { text: full, truncated: false } : { files: [] }),
+      );
+    });
+
+    test("읽던 응답의 전문이 늦게 와도 싣고, 새 응답 탓에 못 받게 되면 되묻지 않는다", async () => {
+      const full = `${first} 나머지`;
+      const open = { status: "done", lastReply: `${first}…`, lastReplyTruncated: true };
+      await withReader(
+        open,
+        async ({ inner, sync, bar }) => {
+          sync({ status: "done", lastReply: "다른 응답" });
+          await settle();
+          expect(inner.plan!.text).toBe(full);
+          expect(bar()).not.toBeNull();
+        },
+        () => ({ text: full }),
+      );
+      await withReader(
+        open,
+        async ({ inner, calls, sync }) => {
+          sync({ status: "done", lastReply: "다른 응답" });
+          await settle();
+          const { retryReplies } = await import("./filepreview.ts");
+          retryReplies();
+          await settle();
+          expect(calls).toHaveLength(1);
+          expect(inner.plan!.text).toBe(`${first}…`);
+        },
+        () => ({ text: "다른 응답" }),
+      );
+    });
+
+    test("창을 닫거나 다시 열면 미뤄 둔 것과 알림이 남지 않는다", async () => {
+      await withReader({ lastReply: first }, async ({ inner, sync, bar, reader }) => {
+        sync({ lastReply: "다른 응답" });
+        expect(bar()).not.toBeNull();
+        reader.open(makeAgent({ lastReply: "다른 응답" }), "reply");
+        expect(bar()).toBeNull();
+        expect(inner.held).toBeUndefined();
+        expect(inner.plan!.text).toBe("다른 응답");
+        sync({ lastReply: "또 다른 응답" });
+        reader.close();
+        expect(bar()).toBeNull();
+        expect(inner.held).toBeUndefined();
+      });
+    });
   });
 });
 
