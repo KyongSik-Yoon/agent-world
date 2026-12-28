@@ -7275,7 +7275,8 @@ dialog.dlg .warn {
     /* 막대 바로 위에 붙는다. 서랍이 보이는 동안 막대는 늘 두 줄이다. 틀의 바닥(막대 한 줄의 가운데)에서 잰 높이다. */
     bottom: calc(var(--bar-h2) - var(--bar-h1) / 2 + 6px);
     width: auto;
-    max-height: min(62dvh, calc(100dvh - var(--bar-bottom) - var(--bar-h2) - 12px - env(safe-area-inset-top)));
+    /* 줄이 많으면 상태 표시줄 바로 아래(12px 여유, 하단 막대 틈 6px 포함 18px)까지 올라온다. 적으면 줄 수만큼만 선다. */
+    max-height: calc(100dvh - var(--bar-bottom) - var(--bar-h2) - 18px - env(safe-area-inset-top));
     /* 휴대폰 서랍은 불투명 패널로 그려 스크롤·전환 중 매 프레임 배경 재블러 GPU 비용을 없앤다. */
     background: var(--panel-solid);
     backdrop-filter: none;
@@ -7287,7 +7288,7 @@ dialog.dlg .warn {
      찾는 동안(자판이 뜬 동안) 막대를 치우는 안은 기각: 줄을 누르는 순간 막대가 돌아오며 서랍이 밀려 누름이 빗나간다. */
   body:has(#detail:not([hidden])) #roster {
     bottom: var(--bar-bottom);
-    max-height: 62dvh;
+    max-height: calc(100dvh - var(--bar-bottom) - 12px - env(safe-area-inset-top));
   }
 
   body[data-roster="open"] #roster {
