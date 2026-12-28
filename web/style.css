@@ -7984,7 +7984,6 @@ dialog.dlg .warn {
     --compose-in: 36px;
     flex: 1 1 0;
     min-width: 160px;
-    padding: 0;
   }
 
   /* 단추가 둘이거나 문구가 길면(승인, 리뷰 보고) 상자가 더 넓어야 글 칸이 남는다 — 모자라면 댓글 수·스킬 표시가 윗줄에 선다. */
@@ -8074,7 +8073,6 @@ dialog.dlg .warn {
 
   .plan-cmt.edit .compose {
     --compose-in: 36px;
-    padding: 0;
   }
 
   .plan-cmt.edit .btn {
