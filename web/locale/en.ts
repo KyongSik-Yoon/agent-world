@@ -748,6 +748,7 @@ export const en: Record<string, string> = {
   "반장": "Lead",
   "반장에게 조언을 구하거나 목표를 지시하세요…": "Ask the lead for advice or assign a goal…",
   "반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)": "Ask the lead for advice or assign a goal… (Enter to send · Shift+Enter for newline)",
+  "반장에게 지시하기": "Message the lead",
   "반장에게 보냈습니다": "Sent to lead",
   "지정된 반장({pane})이 현재 실행 중이 아닙니다. 아래에서 다른 주민을 반장으로 세우거나 새 반장을 띄워 주세요.": "The assigned lead ({pane}) is not running. Make another resident the lead below or launch a new lead.",
   "아직 반장이 없습니다. 이미 있는 주민을 반장으로 세우거나 새 반장을 띄우면, 한 창에서 조언과 병렬 지시를 주고받을 수 있습니다.": "No lead yet. Make an existing resident the lead or launch a new lead to get advice and delegate work from one place.",

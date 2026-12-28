@@ -13,6 +13,7 @@ import { type ProjectDraftKind, ProjectDraftStore, type StoredProjectDraft, proj
 import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
+import { footHint } from "./line-notes.ts";
 
 export interface ProjectsCallbacks {
   snapshot(): WorldSnapshot | undefined;
@@ -1404,7 +1405,7 @@ export class ProjectsModal {
         if (nextComposeKey !== this.composeKey || !this.coordComposeEl) {
           this.composeKey = nextComposeKey;
           const fileInput = h("input", { type: "file", multiple: "", hidden: "" });
-          const attachBtn = h("button", { class: "btn icon sm", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
+          const attachBtn = h("button", { class: "attach", type: "button", title: t("파일 붙이기 — 입력창에 붙여넣거나 끌어다 놓아도 됩니다"), "aria-label": t("파일 붙이기") }, icon("plus"));
           attachBtn.addEventListener("click", () => fileInput.click());
           fileInput.addEventListener("change", () => {
             if (fileInput.files && this.addPendingFiles(fileInput.files)) this.refreshOverview();
@@ -1413,10 +1414,15 @@ export class ProjectsModal {
 
           const input = h("textarea", {
             class: "proj-compose-in",
-            rows: "2",
-            placeholder: touchFirst.matches
-              ? t("반장에게 조언을 구하거나 목표를 지시하세요…")
-              : t("반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)"),
+            rows: "1",
+            // 글 칸은 한 줄에서 시작하므로 휴대폰 폭에서는 한 줄에 드는 짧은 것을 쓴다. 읽어 주는 이름은 늘 온전한 문장이다.
+            placeholder: footHint(
+              touchFirst.matches
+                ? t("반장에게 조언을 구하거나 목표를 지시하세요…")
+                : t("반장에게 조언을 구하거나 목표를 지시하세요… (Enter 전송 · Shift+Enter 줄바꿈)"),
+              t("반장에게 지시하기"),
+            ),
+            "aria-label": t("반장에게 조언을 구하거나 목표를 지시하세요…"),
           });
           const draftId = project.id;
           input.value = this.composeDrafts.get(draftId) ?? "";
@@ -1488,7 +1494,7 @@ export class ProjectsModal {
           this.composePaneId = coord.id;
           this.composeInput = input;
           this.composeSendBtn = sendBtn;
-          this.coordComposeEl = h("div", { class: "proj-compose" }, fileInput, attachBtn, input, sendBtn);
+          this.coordComposeEl = h("div", { class: "compose proj-compose" }, fileInput, attachBtn, input, sendBtn);
         }
         // 답을 기다리는 반장에게 보낸 지시는 서버가 거절한다. 적기는 두고 보내기만 미리 막는다.
         const held = coord.status === "blocked";

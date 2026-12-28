@@ -31,7 +31,7 @@ import { SliceNav, counts } from "./diff-slice-nav.ts";
 import { type Cut, type Part, type Rest, cutParts, inSpans, isGap, isRest, placeSlices } from "./diff-slices.ts";
 import { DiffSplit, type Side } from "./diff-split.ts";
 import { type DiffNote, type Gap, type Row, codeLink, composeDiffPrompt, filesIn, gapsOf, hunkRows, locate, markChanges, minified, rowSpan } from "./diff-text.ts";
-import { growCompose, h, icon, prose, store, stored } from "./dom.ts";
+import { fitCompose, growCompose, h, icon, prose, store, stored } from "./dom.ts";
 import { type HighlightLang, createHighlightState, langOfExt } from "./highlight.ts";
 import { t } from "./i18n.ts";
 import { escapeNote, footHint, noteEditor, noteRow, typedNote } from "./line-notes.ts";
@@ -743,7 +743,10 @@ export class DiffReader {
     this.arrange();
     if (this.ui) {
       const d = this.draft();
-      if (d && this.ui.note.value !== d.text) this.ui.note.value = d.text;
+      if (d && this.ui.note.value !== d.text) {
+        this.ui.note.value = d.text;
+        fitCompose(this.ui.note);
+      }
     }
 
     const at = mark ? this.page.find((u) => u.f.path === mark.path) : undefined;
@@ -757,7 +760,11 @@ export class DiffReader {
     // 그 줄이 사라졌으면 적던 글을 댓글로 남긴다 — 단 때의 줄과 함께 파일 머리 밑에 보인다.
     else if (editing?.body.trim()) this.draft()?.notes.push({ ...editing, body: editing.body.trim() });
     this.decorate();
-    if (spot && this.editRow) this.editRow.querySelector("textarea")!.value = editing!.body;
+    if (spot && this.editRow) {
+      const input = this.editRow.querySelector("textarea")!;
+      input.value = editing!.body;
+      fitCompose(input);
+    }
     // 댓글까지 놓은 뒤에 굴린다 — 그 전에는 아래가 모자라 끝까지 못 굴릴 수 있다.
     if (at && mark) {
       const line = this.linesOf({ path: mark.path, rows: [mark.row], body: "" })?.[0];

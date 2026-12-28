@@ -3701,18 +3701,32 @@ dialog.dlg p.plan-note {
   flex: none;
 }
 
-/* 고칠 점 칸이 한 줄을 다 쓰고, 단추들이 그 오른쪽(좁으면 아래 줄 오른쪽)에 붙는다. */
-.plan-foot.rv-foot .rv-note {
-  flex: 1 1 260px;
-  max-height: 168px;
+/* 글 칸과 보내는 단추는 상태 창의 입력줄과 같은 한 상자(.compose)다. 댓글 수·스킬 표시는 그 앞에 서고, 모자라면 윗줄로 간다. */
+.plan-foot:is(.rv-foot, .df-foot) {
+  flex-wrap: wrap;
 }
 
-.plan-acts {
+.plan-foot .compose {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+/* 앞에 ＋ 단추가 없는 상자라 글을 가장자리에서 띄운다. */
+.plan-foot:is(.rv-foot, .df-foot) .compose textarea,
+.plan-cmt.edit .compose textarea {
+  padding-left: 9px;
+}
+
+.plan-foot .rv-error {
+  flex-basis: 100%;
+}
+
+/* 단추가 둘이면 묶어서 보내기 자리에 둔다 — 한 줄이면 글 옆에, 여러 줄(.tall)이면 글 아래 오른쪽에 나란히 선다. */
+.compose > :is(.plan-acts, .compose-acts) {
+  grid-area: send;
   display: flex;
-  flex: none;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  gap: 6px;
 }
 
 .plan-count {
@@ -3819,13 +3833,16 @@ dialog.dlg p.plan-note {
 }
 
 .plan-cmt.edit {
-  align-items: flex-end;
   scroll-margin-block: 12px;
 }
 
-.plan-cmt.edit .rv-note {
+.plan-cmt.edit .compose {
+  flex: 1;
+  min-width: 0;
+}
+
+.plan-cmt.edit .compose textarea {
   max-height: 120px;
-  background: var(--panel-solid);
 }
 
 @media (hover: hover) {
@@ -4970,23 +4987,6 @@ button.df-slice {
 
 .df-say.ask {
   --c: var(--blocked);
-}
-
-.df-foot {
-  flex-wrap: wrap;
-}
-
-.df-foot .compose {
-  flex: 1 1 320px;
-}
-
-/* 앞에 ＋ 단추가 없는 상자라 글을 가장자리에서 띄운다. */
-.plan-foot.df-foot .compose textarea {
-  padding-left: 9px;
-}
-
-.df-foot .rv-error {
-  flex-basis: 100%;
 }
 
 .df-count {
@@ -7349,7 +7349,6 @@ dialog.dlg .warn {
   .field input[type="text"],
   .field select,
   .field textarea,
-  .proj-compose-in,
   .proj-more textarea,
   .proj-doc-area,
   .proj-repo-add input,
@@ -7828,10 +7827,6 @@ dialog.dlg .warn {
   font-size: 13px;
 }
 
-.rv-foot {
-  align-items: flex-end;
-}
-
 .rv-note {
   flex: 1;
   min-width: 0;
@@ -7898,12 +7893,7 @@ dialog.dlg .warn {
   white-space: nowrap;
 }
 
-.rv-foot {
-  flex-wrap: wrap;
-}
-
 .rv-foot .rv-error {
-  flex-basis: 100%;
   color: var(--blocked);
   font-size: 12px;
 }
@@ -7920,24 +7910,17 @@ dialog.dlg .warn {
     padding: 5px 8px;
   }
 
-  .plan-foot.rv-foot .rv-note,
-  .df-foot .compose {
-    flex: 1 1 0;
-    min-width: 96px;
-  }
-
-  .plan-foot.rv-foot .rv-note {
-    padding-block: 7px;
-    line-height: 1.5;
-  }
-
-  .df-foot .compose {
+  .plan-foot .compose {
     --compose-in: 36px;
+    flex: 1 1 0;
+    min-width: 160px;
     padding: 0;
   }
 
-  .plan-foot .plan-acts {
-    gap: 6px;
+  /* 단추가 둘이거나 문구가 길면(승인, 리뷰 보고) 상자가 더 넓어야 글 칸이 남는다 — 모자라면 댓글 수·스킬 표시가 윗줄에 선다. */
+  .plan-foot .compose:has(> .plan-acts),
+  .rv-dlg .plan-foot .compose {
+    min-width: 260px;
   }
 
   .plan-foot .foot-send {
@@ -7964,8 +7947,9 @@ dialog.dlg .warn {
     clip-path: inset(50%);
   }
 
-  /* 승인 단추는 글만 둔다 — 그림까지 두면 영어에서 글 칸의 안내가 잘린다. */
-  .plan-foot .foot-send + .btn > .ico {
+  /* 승인·리뷰 단추는 글만 둔다 — 그림까지 두면 영어에서 글 칸의 안내가 잘린다. */
+  .plan-foot .foot-send + .btn > .ico,
+  .rv-dlg .plan-foot .btn > .ico {
     display: none;
   }
 
@@ -8015,26 +7999,16 @@ dialog.dlg .warn {
 /* 줄에 다는 댓글 칸도 한 줄 높이로. */
 @media (max-width: 760px), (pointer: coarse) {
   .plan-cmt.edit {
-    align-items: center;
-    gap: 6px;
     padding: 4px 4px 4px 6px;
   }
 
-  .plan-cmt.edit .rv-note {
-    padding-block: 7px;
-    line-height: 1.5;
+  .plan-cmt.edit .compose {
+    --compose-in: 36px;
+    padding: 0;
   }
 
   .plan-cmt.edit .btn {
-    flex: none;
     padding-inline: 9px;
-  }
-
-  .plan-foot .rv-note::placeholder,
-  .plan-cmt.edit .rv-note::placeholder {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
   }
 }
 
@@ -8920,26 +8894,6 @@ dialog.dlg.plan-dlg.proj-dlg {
   margin: 8px 0;
 }
 
-.proj-compose {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-}
-
-.proj-compose-in {
-  flex: 1;
-  min-width: 0;
-  min-height: 38px;
-  max-height: 160px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel-solid);
-  color: var(--ink);
-  font: inherit;
-  resize: none;
-}
-
 .proj-promote-row {
   display: flex;
   flex-wrap: wrap;
@@ -9774,10 +9728,6 @@ dialog.dlg.plan-dlg.proj-dlg {
 
   .proj-repo-add .proj-alias-in {
     grid-column: 1 / -1;
-  }
-
-  .proj-compose {
-    gap: 6px;
   }
 
   .proj-role-in {

@@ -3,7 +3,7 @@
 // 손놀림은 크게 보기 창(plan.ts)의 그린 글과 같다: 누르면 고르고 Shift 로 범위, 더블클릭이면 댓글, 키로는 J/K 와 C. 단 댓글은 코드에 단
 // 것과 한 묶음으로 에이전트에게만 간다 — MR 에는 남지 않는다. 설명도 그 사이 고쳐질 수 있어, 줄 번호가 아니라 단 때의 글로 자리를 찾는다.
 import { type DiffNote, type Row, locate } from "./diff-text.ts";
-import { h, icon } from "./dom.ts";
+import { fitCompose, h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { blockAt, escapeNote, firstShown, nextShown, noteEditor, notePlacer, noteRow, numberPick, rangeOf, tucked, typedNote, unfold } from "./line-notes.ts";
 import { type Range, lines, unitAt } from "./plan-text.ts";
@@ -89,7 +89,11 @@ export class AboutNotes {
     if (at) this.pick = at;
     else if (writing && typed.trim()) this.on.add({ ...writing, body: typed.trim() });
     this.decorate();
-    if (at && this.edit) (this.edit as HTMLElement).querySelector("textarea")!.value = typed;
+    if (at && this.edit) {
+      const input = (this.edit as HTMLElement).querySelector("textarea")!;
+      input.value = typed;
+      fitCompose(input);
+    }
     // 새로 놓은 칸은 초점을 잡는다. 다른 칸에 적던 중이었으면 돌려준다.
     if (at && away && focused instanceof HTMLElement) queueMicrotask(() => focused.focus({ preventScroll: true }));
     else if (writing && !at && !away) this.el.focus({ preventScroll: true });

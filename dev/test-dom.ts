@@ -70,6 +70,9 @@ class FakeContainer extends FakeNode {
   get children(): FakeNode[] {
     return this.childNodes.filter((n) => n.nodeType === 1);
   }
+  get lastElementChild(): FakeNode | null {
+    return this.children.at(-1) ?? null;
+  }
   prepend(...items: Array<FakeNode | string>): void {
     const first = this.childNodes[0] ?? null;
     for (const item of items) {
@@ -164,6 +167,7 @@ g.document = {
   addEventListener: () => {},
   removeEventListener: () => {},
   createElement: (tag: string) => new FakeElement(tag),
+  createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
   createTextNode: (data: string) => new FakeNode(3, data),
   createDocumentFragment: () => new FakeContainer(11),
 };

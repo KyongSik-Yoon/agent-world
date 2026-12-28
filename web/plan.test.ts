@@ -858,7 +858,12 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
     parentNode: StorageEl | null = null;
     style: { maxHeight?: string; setProperty: (k: string, v: string) => void } = { setProperty() {} };
     scrollTop = 0;
-    clientHeight = 400;
+    clientHeight = 40;
+    offsetHeight = 42;
+    /** 글 줄 수를 따라 늘어나는 높이(한 줄 20px + 여백 20px). */
+    get scrollHeight(): number {
+      return 20 + 20 * this.value.split("\n").length;
+    }
     disabled = false;
     readOnly = false;
     hidden = false;
@@ -997,6 +1002,7 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
       localStorage: g.localStorage,
       fetch: g.fetch,
       ResizeObserver: g.ResizeObserver,
+      getComputedStyle: g.getComputedStyle,
       location: g.location,
       visualViewport: g.visualViewport,
       hasVv: "visualViewport" in g,
@@ -1050,6 +1056,7 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
       observe(): void {}
       disconnect(): void {}
     };
+    g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" });
     g.fetch = (async () => new Response(JSON.stringify({ files: [], skills: [] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
 
     return {
@@ -1080,6 +1087,7 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
         g.localStorage = prev.localStorage;
         g.fetch = prev.fetch;
         g.ResizeObserver = prev.ResizeObserver;
+        g.getComputedStyle = prev.getComputedStyle;
         g.location = prev.location;
         if (prev.hasVv) g.visualViewport = prev.visualViewport;
         else delete g.visualViewport;
@@ -1285,6 +1293,101 @@ describe("PlanReader 초안·줄 댓글 localStorage 영속화", () => {
       expect(env.store.has(PLAN_DRAFTS_KEY)).toBe(false);
     } finally {
       jest.useRealTimers();
+      env.restore();
+    }
+  });
+
+  type FootInside = {
+    ui: { note: StorageEl; send: StorageEl; approve?: StorageEl; count: StorageEl; slash: StorageEl; error: StorageEl };
+    skills?: { opts: { onPick: (value: string) => void } };
+    carry: (d: object, plan: object) => void;
+    draft: () => object;
+  };
+  async function openFoot(kind: "reply" | "plan" | "artifact", over: Record<string, unknown> = {}) {
+    const { PlanReader } = await import("./plan.ts");
+    const reader = new PlanReader();
+    reader.canApprove = () => true;
+    reader.onApprove = () => {};
+    reader.onRevise = async () => {};
+    reader.onArtifactSend = async () => {};
+    reader.open(makeAgent("a1", { plan: 1_700_000_000_000, artifact: 1_700_000_000_000, ...over }), kind);
+    return { reader, inside: reader as unknown as FootInside };
+  }
+
+  test("푸터는 글 칸과 단추를 한 상자(.compose)에 담고, 승인 창의 두 단추는 묶어 두며, 댓글 수·스킬 표시는 상자 밖에 둔다", async () => {
+    const env = setupPersistEnv();
+    try {
+      for (const kind of ["reply", "plan", "artifact"] as const) {
+        const { reader, inside } = await openFoot(kind);
+        const { note, send, approve, count, slash, error } = inside.ui;
+        const box = note.parentElement!;
+        expect(box.className).toBe("compose");
+        expect(box.children[0]).toBe(note);
+        expect(box.children.length).toBe(2);
+        if (kind === "reply") {
+          expect(box.children[1]).toBe(send);
+          expect(approve).toBeUndefined();
+        } else {
+          expect(box.children[1]!.className).toBe("plan-acts");
+          expect(box.children[1]!.children).toEqual([send, approve!]);
+        }
+        const foot = box.parentElement!;
+        expect(foot.classList.contains("plan-foot")).toBe(true);
+        for (const el of [error, count, slash]) expect(el.parentElement).toBe(foot);
+        reader.close();
+      }
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("글이 여러 줄이 되면 상자가 .tall 로 바뀌고, 지우면 한 줄로 돌아온다", async () => {
+    const env = setupPersistEnv();
+    try {
+      const { reader, inside } = await openFoot("artifact");
+      const { note } = inside.ui;
+      const box = note.parentElement!;
+      const type = (value: string): void => {
+        note.value = value;
+        note.dispatch("input");
+      };
+      type("한 줄");
+      expect(box.classList.contains("tall")).toBe(false);
+      type("첫 줄\n둘째 줄");
+      expect(box.classList.contains("tall")).toBe(true);
+      expect((note.style as { height?: string }).height).toBe("62px");
+      type("");
+      expect(box.classList.contains("tall")).toBe(false);
+      expect((note.style as { height?: string }).height).toBe("");
+      reader.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("입력 이벤트 없이 글을 바꾸는 길(되살린 초안·스킬 고르기·옮겨 온 댓글)도 높이를 바로 맞춘다", async () => {
+    const env = setupPersistEnv();
+    try {
+      const { PLAN_DRAFTS_KEY } = await import("./plan.ts");
+      const stamp = replyFingerprint("첫 줄\n둘째 줄\n셋째 줄");
+      env.store.set(PLAN_DRAFTS_KEY, JSON.stringify({ "a1:reply": { agentId: "a1", kind: "reply", stamp, note: "되살린\n초안", notes: [], at: Date.now() } }));
+      const tall = (inside: FootInside): boolean => inside.ui.note.parentElement!.classList.contains("tall");
+
+      const restored = await openFoot("reply");
+      expect(restored.inside.ui.note.value).toBe("되살린\n초안");
+      expect(tall(restored.inside)).toBe(true);
+      restored.inside.skills!.opts.onPick("/kickoff ");
+      expect(tall(restored.inside)).toBe(false);
+      restored.reader.close();
+
+      const carried = await openFoot("plan");
+      expect(tall(carried.inside)).toBe(false);
+      const d = Object.assign(carried.inside.draft(), { notes: [{ from: 1, to: 1, body: "왜?", sent: { name: "plan.md", lines: ["옛 줄"] } }] });
+      carried.inside.carry(d, { name: "plan.md", text: "새 줄", at: 1 });
+      expect(carried.inside.ui.note.value).toContain("왜?");
+      expect(tall(carried.inside)).toBe(true);
+      carried.reader.close();
+    } finally {
       env.restore();
     }
   });

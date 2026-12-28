@@ -362,7 +362,7 @@ describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
 
   async function withReader(run: (reader: import("./diff.ts").DiffReader, inside: Inside, doc: { activeElement: unknown }) => Promise<void> | void): Promise<void> {
     const g = globalThis as Record<string, unknown>;
-    const names = ["document", "window", "localStorage", "fetch", "location", "ResizeObserver", "matchMedia", "visualViewport"];
+    const names = ["document", "window", "localStorage", "fetch", "location", "ResizeObserver", "matchMedia", "getComputedStyle", "visualViewport"];
     const prev = names.map((n) => [n, n in g, g[n]] as const);
     const store = new Map<string, string>();
     const doc = {
@@ -390,6 +390,7 @@ describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
         disconnect(): void {}
       },
       matchMedia: () => ({ matches: false }),
+      getComputedStyle: () => ({ lineHeight: "20px", paddingTop: "10px", paddingBottom: "10px" }),
       visualViewport: undefined,
       fetch: async (url: string) => new Response(JSON.stringify(String(url).includes("/api/diff/mr") ? { why: "none" } : VIEW), { status: 200, headers: { "content-type": "application/json" } }),
     });
@@ -436,6 +437,25 @@ describe("DiffReader 적던 줄 댓글 지키기와 답하러 가기", () => {
       expect(send.attrs["data-short"]).toBe("보내기");
       expect(send.children.length).toBe(2); // 그림 + 문구
       expect(send.textContent).toBe("코멘트 보내기");
+    });
+  });
+
+  test("줄 댓글 칸은 글 칸과 [달기][취소]를 한 상자(.compose)에 담고, 범위를 넓혀도 적던 글을 옮긴다", async () => {
+    await withReader(async (_reader, inside) => {
+      const input = await write(inside, "적던 말");
+      const box = input.parentNode!;
+      expect(box.className).toBe("compose");
+      expect(box.parentNode).toBe(inside.editRow!);
+      const acts = box.children[1] as MiniEl;
+      expect(acts.className).toBe("compose-acts");
+      expect(acts.children.map((c) => (c as MiniEl).textContent)).toEqual(["달기", "취소"]);
+
+      const [a, b] = inside.files[0]!.lines;
+      inside.setPick({ a: a!, b: b! });
+      await flush();
+      const wider = inside.editRow!.querySelector("textarea")!;
+      expect(wider).not.toBe(input);
+      expect(wider.value).toBe("적던 말");
     });
   });
 

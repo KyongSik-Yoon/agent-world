@@ -6,7 +6,7 @@
 import { composeWithLeadingSlash, parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView, ReviewItem, ReviewReport } from "../shared/types.ts";
 import { get } from "./api.ts";
-import { h, icon, prose } from "./dom.ts";
+import { fitCompose, growCompose, h, icon, prose } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { SkillPicker, supportsSkills } from "./skills.ts";
 
@@ -276,7 +276,7 @@ export class ReviewReader {
     }
     // 다시 그려도 적던 말은 지킨다.
     const draft = this.note?.value ?? "";
-    const note = h("textarea", { class: "rv-note", rows: "1", placeholder: t("덧붙일 말 (선택)"), "aria-label": t("덧붙일 말 (선택)") });
+    const note = h("textarea", { rows: "1", placeholder: t("덧붙일 말 (선택)"), "aria-label": t("덧붙일 말 (선택)") });
     note.value = draft;
     const agent = this.agent;
     const skills =
@@ -285,6 +285,7 @@ export class ReviewReader {
             availableHeight: () => (this.body?.clientHeight ?? 280) - 16,
             onPick: (value) => {
               note.value = value;
+              fitCompose(note);
               this.updateSlash();
             },
           })
@@ -306,7 +307,9 @@ export class ReviewReader {
     this.slashBadge = slashBadge;
     this.skills = skills;
     this.error = h("p", { class: "rv-error", role: "alert", hidden: "" });
-    foot.replaceChildren(...(skills ? [skills.el] : []), this.error, note, h("div", { class: "plan-acts" }, slashBadge, send));
+    growCompose(note);
+    foot.replaceChildren(...(skills ? [skills.el] : []), this.error, slashBadge, h("div", { class: "compose" }, note, send));
+    fitCompose(note);
     this.updateSend();
     this.updateSlash();
   }

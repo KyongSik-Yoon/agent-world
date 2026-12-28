@@ -553,6 +553,12 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
       const composeBox = dlg.querySelector(".proj-compose")!;
       const sendBtn = composeBox.querySelectorAll("button").at(-1)!;
 
+      // 상태 창의 입력줄과 같은 상자: 붙이기 단추·한 줄에서 시작하는 글 칸·보내기가 모두 .compose 의 바로 아래에 있다.
+      expect(composeBox.classList.contains("compose")).toBe(true);
+      expect(input.attrs.rows).toBe("1");
+      expect(composeBox.querySelector(".attach")!.parentElement).toBe(composeBox);
+      for (const el of [input, sendBtn]) expect(el.parentElement).toBe(composeBox);
+
       // input 이벤트를 여러 번 발생시켜도 ResizeObserver 가 추가 생성되지 않는다.
       for (let i = 1; i <= 5; i += 1) {
         input.value = `지시 ${i}`;

@@ -1,6 +1,6 @@
 // 줄에 단 댓글과 댓글을 적는 칸, 그린 글(prose)에서 댓글을 달 블록 찾기 — 크게 보기 창(plan.ts)과 변경 읽기 창(diff.ts·diff-about.ts)이
 // 같은 것을 쓴다. 다는 손놀림이 창마다 달라지지 않게 한 벌만 둔다(Enter 로 달기, Shift+Enter 줄바꿈, 취소·Esc 로 접기).
-import { h, icon } from "./dom.ts";
+import { fitCompose, growCompose, h, icon } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { type Range, span, unitAt } from "./plan-text.ts";
 
@@ -44,11 +44,13 @@ export function escapeNote(e: Event, edit: HTMLElement | undefined, home: HTMLEl
 
 /** 댓글을 적는 칸. 화면에 놓인 뒤 초점을 잡고, 놓이거나 글이 늘어 높이가 바뀔 때마다 onReveal 을 부른다. */
 export function noteEditor(where: string | undefined, on: { add: (body: string) => void; cancel: () => void; reveal: () => void }): HTMLElement {
-  const input = h("textarea", { class: "rv-note", rows: "1", placeholder: noteHint(where), "aria-label": t("줄 댓글") });
+  const input = h("textarea", { rows: "1", placeholder: noteHint(where), "aria-label": t("줄 댓글") });
   const add = (): void => {
     const body = input.value.trim();
     if (body) on.add(body);
   };
+  // 높이를 먼저 맞춘 뒤 굴린다 — 거꾸로면 늘어난 만큼 칸이 가린다.
+  growCompose(input);
   input.addEventListener("input", on.reveal);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -61,11 +63,13 @@ export function noteEditor(where: string | undefined, on: { add: (body: string) 
   const cancel = h("button", { class: "btn", type: "button" }, t("취소"));
   cancel.addEventListener("click", on.cancel);
   // 키로 열면 커서가 화면 끝에 있을 수 있다 — 칸이 잘리지 않게 보이는 데까지만 굴린다.
+  // 부른 쪽이 옮겨 적은 글(범위를 넓히거나 다시 그린 칸)도 이때는 들어와 있어 높이를 함께 맞춘다.
   queueMicrotask(() => {
+    fitCompose(input);
     input.focus({ preventScroll: true });
     on.reveal();
   });
-  return h("div", { class: "plan-cmt edit" }, input, ok, cancel);
+  return h("div", { class: "plan-cmt edit" }, h("div", { class: "compose" }, input, h("div", { class: "compose-acts" }, ok, cancel)));
 }
 
 // ── 그린 글의 블록 ─────────────────────────────────────────────────────

@@ -21,7 +21,7 @@ import { extractReplyFiles, type ReplyFiles } from "../shared/reply-files.ts";
 import { parseLeadingSlash } from "../shared/slash.ts";
 import type { AgentView } from "../shared/types.ts";
 import { ApiError, get } from "./api.ts";
-import { type IconName, type ProseBlock, findStableProseSplit, h, icon, prose, scanProseBlocks } from "./dom.ts";
+import { type IconName, type ProseBlock, findStableProseSplit, fitCompose, growCompose, h, icon, prose, scanProseBlocks } from "./dom.ts";
 import { PLAN_DRAFTS_KEY, PlanDraftStore, type StoredPlanDraft } from "./draft.ts";
 import { awaitFullReply, awaitReplyFiles, cancelReplyAwait, getCachedFullReply, getCachedReplyFiles, replyLinks } from "./filepreview.ts";
 import { clock } from "./format.ts";
@@ -442,6 +442,8 @@ export class PlanReader {
     });
     document.body.append(dlg);
     dlg.showModal();
+    // 되살린 초안이 여러 줄이면 처음 보일 때부터 그 높이로 둔다.
+    if (this.ui) fitCompose(this.ui.note);
     // 글에 초점을 둔다 — 화살표·PageDown·Space 로 바로 굴릴 수 있다.
     body.focus();
     if (kind === "reply" && typeof stamp === "string") {
@@ -459,7 +461,6 @@ export class PlanReader {
     const plan = this.mode === "plan";
     const comment = this.mode === "comment";
     const note = h("textarea", {
-      class: "rv-note",
       rows: "1",
       maxlength: String(MAX_REVISE),
       placeholder: footHint(
@@ -475,6 +476,7 @@ export class PlanReader {
             availableHeight: () => (this.body?.clientHeight ?? 280) - 16,
             onPick: (value) => {
               note.value = value;
+              fitCompose(note);
               const d = this.draft();
               d.text = value;
               d.at = Date.now();
@@ -526,8 +528,11 @@ export class PlanReader {
     const slash = h("span", { class: "plan-slash", hidden: "", title: t("스킬이 호출되도록 프롬프트 맨 앞에 실어 보냅니다") });
     const error = h("p", { class: "rv-error", role: "alert", hidden: "" });
     this.ui = { lineBtn, note, send, approve, count, slash, error };
+    growCompose(note);
     this.updateFoot();
-    return h("footer", { class: "plan-foot rv-foot" }, skills?.el ?? null, error, note, h("div", { class: "plan-acts" }, slash, count, send, approve ?? null));
+    // 글 칸과 그것을 보내는 단추는 변경 읽기 창·상태 창의 입력줄과 같은 한 상자다. 단추가 둘인 승인 창은 둘을 묶어 보내기 자리에 둔다.
+    const box = h("div", { class: "compose" }, note, approve ? h("div", { class: "plan-acts" }, send, approve) : send);
+    return h("footer", { class: "plan-foot rv-foot" }, skills?.el ?? null, error, count, slash, box);
   }
 
   /** 현재 글의 판 식별자. */
@@ -1085,7 +1090,9 @@ export class PlanReader {
     d.at = Date.now();
     this.saveSoon();
     // 글 칸은 창을 열 때 초안을 읽었다 — 옮긴 것이 보이게 고쳐 둔다.
-    if (this.ui) this.ui.note.value = d.text;
+    if (!this.ui) return;
+    this.ui.note.value = d.text;
+    fitCompose(this.ui.note);
   }
 
   private async send(a: AgentView, approve = false): Promise<void> {
