@@ -9,7 +9,7 @@ import type { AgentStatus, AgentView, ModelCatalog, ProjectRepo, ProjectSummary,
 import { ApiError, get, post, uploadFile } from "./api.ts";
 import { brandFor, brandTile, shortModelLabel, tileLook } from "./brands.ts";
 import { type DirCombo, dirCombo } from "./dir-combo.ts";
-import { type ProjectDraftKind, ProjectDraftStore, type StoredProjectDraft, projectDraftKey, remainingAfterSubmit, splitProjectDraftKey } from "./draft.ts";
+import { type ProjectDraftKind, ProjectDraftStore, type ProjectSpawnKind, type SpawnDraftFields, type StoredProjectDraft, hasSpawnContent, projectDraftKey, remainingAfterSubmit, splitProjectDraftKey } from "./draft.ts";
 import { STATUS_VAR, fitCompose, growCompose, h, icon, prose, selectBox, setSelectOptions, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, shortPath, statusAge } from "./format.ts";
 import { t } from "./i18n.ts";
@@ -59,7 +59,8 @@ interface KindInfo {
 }
 
 type TabKey = "overview" | "instructions" | "memory" | "settings";
-type SubMode = null | "attach" | "spawn-worker" | "spawn-coord";
+type WorkerSubMode = null | "attach" | "spawn-worker";
+type SubMode = WorkerSubMode | "spawn-coord";
 
 const LAST_PROJECT_KEY = "agent-world.project-last";
 const INSTRUCTIONS_MAX = 16_000;
@@ -342,7 +343,9 @@ export class ProjectsModal {
   private selectedProjectId: string | null = stored(LAST_PROJECT_KEY);
   private tab: TabKey = "overview";
   private creating = false;
-  private subMode: SubMode = null;
+  /** 반장 칸의 띄우기 폼과 주민 칸의 폼은 따로 열리고 닫힌다 — 한쪽을 여닫아도 다른 쪽에 적던 것이 남는다. */
+  private coordSpawnOpen = false;
+  private workerSubMode: WorkerSubMode = null;
   private editingMemberPane: string | null = null;
   private memoryPreview = true;
   private detailCache = new Map<string, ProjectDetailPayload>();
@@ -385,8 +388,10 @@ export class ProjectsModal {
   private coordFilesEl: HTMLElement | undefined;
   private composeKey = "";
   private coordComposeEl: HTMLElement | undefined;
-  private subFormSig = "";
-  private subFormEl: HTMLElement | undefined;
+  private coordSubFormSig = "";
+  private coordSubFormEl: HTMLElement | undefined;
+  private workerSubFormSig = "";
+  private workerSubFormEl: HTMLElement | undefined;
   private attachUpdate: ((candidates: readonly AgentView[]) => void) | undefined;
   private promoteUpdate: ((candidates: readonly AgentView[]) => void) | undefined;
   private memberEdit: MemberEdit | undefined;
@@ -408,6 +413,10 @@ export class ProjectsModal {
   private docsDraft = new Map<string, { instructions?: DocDraft; memory?: DocDraft }>();
   /** 마을마다 반장에게 적다 만 지시. */
   private readonly composeDrafts = new Map<string, string>();
+  /** 띄우기 폼에 적다 만 것(projectDraftKey 로 찾는다). */
+  private readonly spawnDrafts = new Map<string, { text: string; spawn: SpawnDraftFields }>();
+  /** 띄우는 중인 폼(projectDraftKey). 두 폼은 서로를 막지 않는다. */
+  private readonly spawning = new Set<string>();
   private readonly draftStore = new ProjectDraftStore();
   private draftsLoaded = false;
   /** 아직 localStorage 에 쓰지 않은 초안의 열쇠와 마지막으로 고친 시각. */
@@ -449,8 +458,10 @@ export class ProjectsModal {
     this.coordFilesEl = undefined;
     this.composeKey = "";
     this.coordComposeEl = undefined;
-    this.subFormSig = "";
-    this.subFormEl = undefined;
+    this.coordSubFormSig = "";
+    this.coordSubFormEl = undefined;
+    this.workerSubFormSig = "";
+    this.workerSubFormEl = undefined;
     this.attachUpdate = undefined;
     this.promoteUpdate = undefined;
     this.memberEdit = undefined;
@@ -477,6 +488,7 @@ export class ProjectsModal {
       if (!parts) continue;
       const { projectId, kind } = parts;
       if (kind === "compose") this.composeDrafts.set(projectId, saved.text);
+      else if (kind === "spawn-coord" || kind === "spawn-worker") this.spawnDrafts.set(key, { text: saved.text, spawn: saved.spawn ?? {} });
       else if (saved.base !== undefined) this.docsDraft.set(projectId, { ...this.docsDraft.get(projectId), [kind]: { text: saved.text, base: saved.base } });
     }
   }
@@ -511,6 +523,9 @@ export class ProjectsModal {
       if (kind === "compose") {
         const text = this.composeDrafts.get(projectId);
         changes.set(key, text === undefined ? undefined : { text, at });
+      } else if (kind === "spawn-coord" || kind === "spawn-worker") {
+        const draft = this.spawnDrafts.get(key);
+        changes.set(key, draft && { ...draft, at });
       } else {
         const draft = this.docsDraft.get(projectId)?.[kind];
         changes.set(key, draft && { ...draft, at });
@@ -528,11 +543,37 @@ export class ProjectsModal {
     this.markDraft(projectId, "compose", !text.trim());
   }
 
+  /** 띄우기 폼의 초안. 손으로 적은 것이 하나도 없으면 지운다. */
+  private setSpawnDraft(projectId: string, kind: ProjectSpawnKind, text: string, spawn: SpawnDraftFields): void {
+    const key = projectDraftKey(projectId, kind);
+    const keep = hasSpawnContent(text, spawn);
+    if (keep) this.spawnDrafts.set(key, { text, spawn });
+    else if (!this.spawnDrafts.delete(key)) return;
+    this.markDraft(projectId, kind, !keep);
+  }
+
   /** 없앤 마을의 초안을 모두 지운다. */
   private dropDrafts(projectId: string): void {
     this.setComposeDraft(projectId, "");
+    this.setSpawnDraft(projectId, "spawn-coord", "", {});
+    this.setSpawnDraft(projectId, "spawn-worker", "", {});
     this.setDraft(projectId, "instructions", undefined);
     this.setDraft(projectId, "memory", undefined);
+  }
+
+  /** 아래 폼들을 접는다. 띄우기 폼에 적던 것은 초안에 남아 다시 열면 나온다. */
+  private closeSubForms(): void {
+    this.coordSpawnOpen = false;
+    this.workerSubMode = null;
+  }
+
+  /** 제출을 마친 폼만 접는다. 기다리는 사이 다른 마을로 옮겼거나 다른 폼을 열었으면 그것은 그대로 둔다. */
+  private finishSubForm(projectId: string, mode: Exclude<SubMode, null>): void {
+    if (this.currentProject()?.id === projectId) {
+      if (mode === "spawn-coord") this.coordSpawnOpen = false;
+      else if (this.workerSubMode === mode) this.workerSubMode = null;
+    }
+    this.refreshOverview();
   }
 
   private refreshOverview(): void {
@@ -583,7 +624,9 @@ export class ProjectsModal {
     }
     this.creating = projects.length === 0;
     this.tab = "overview";
-    this.subMode = opts?.subMode ?? null;
+    const subMode = opts?.subMode ?? null;
+    this.coordSpawnOpen = subMode === "spawn-coord";
+    this.workerSubMode = subMode === "spawn-coord" ? null : subMode;
     this.editingMemberPane = null;
     this.coordReplyExpanded = false;
     this.clearPendingFiles();
@@ -603,7 +646,7 @@ export class ProjectsModal {
       this.selectedProjectId = select.value || null;
       if (this.selectedProjectId) store(LAST_PROJECT_KEY, this.selectedProjectId);
       this.creating = false;
-      this.subMode = null;
+      this.closeSubForms();
       this.editingMemberPane = null;
       // 읽기를 먼저 떠나보내야 문서 탭이 '불러오는 중'으로 그려진다.
       void this.ensureDetail(false);
@@ -613,7 +656,7 @@ export class ProjectsModal {
     const newBtn = h("button", { class: "btn proj-new-btn", type: "button", title: t("새 마을 만들기") }, icon("plus"), h("span", {}, t("새 마을")));
     newBtn.addEventListener("click", () => {
       this.creating = !this.creating || (this.deps.snapshot()?.projects?.length ?? 0) === 0;
-      this.subMode = null;
+      this.closeSubForms();
       this.editingMemberPane = null;
       this.renderAll();
     });
@@ -683,7 +726,7 @@ export class ProjectsModal {
     if (!this.creating && this.selectedProjectId && !projects.some((p) => p.id === this.selectedProjectId) && this.pendingProject?.id !== this.selectedProjectId) {
       this.selectedProjectId = projects[0]?.id ?? null;
       this.creating = projects.length === 0;
-      this.subMode = null;
+      this.closeSubForms();
       this.editingMemberPane = null;
       this.renderAll();
       return;
@@ -846,7 +889,7 @@ export class ProjectsModal {
         btn.addEventListener("click", () => {
           if (this.tab === item.key) return;
           this.tab = item.key;
-          this.subMode = null;
+          this.closeSubForms();
           this.editingMemberPane = null;
           if (item.key !== "overview") void this.ensureDetail(false);
           this.renderTabs();
@@ -1092,7 +1135,8 @@ export class ProjectsModal {
     const coord = project.coordinatorPaneId ? byId.get(project.coordinatorPaneId) : undefined;
 
     this.updateMetaSlot(project, coord, reposSig);
-    this.updateSubForm(project, coord, snap, control, reposSig);
+    this.updateCoordForm(project, coord, control, reposSig);
+    this.updateWorkerForm(project, snap, control, reposSig);
     this.updateCoordSlot(project, coord, snap, control);
     this.updateWorkersSlot(project, byId, snap, control);
   }
@@ -1117,39 +1161,48 @@ export class ProjectsModal {
     slot.replaceChildren(...children);
   }
 
-  private updateSubForm(
-    project: ProjectSummary,
-    coord: AgentView | undefined,
-    snap: WorldSnapshot,
-    control: boolean,
-    reposSig: string,
-  ): void {
-    if (!this.subMode || (this.subMode === "spawn-coord" && coord)) {
-      this.subFormSig = "";
-      this.subFormEl = undefined;
-      this.attachUpdate = undefined;
+  /** 반장 칸의 띄우기 폼. 반장이 생기면 접는다. */
+  private updateCoordForm(project: ProjectSummary, coord: AgentView | undefined, control: boolean, reposSig: string): void {
+    if (coord) this.coordSpawnOpen = false;
+    if (!this.coordSpawnOpen) {
+      this.coordSubFormSig = "";
+      this.coordSubFormEl = undefined;
       return;
     }
     // 조작이 잠깐 끊긴 동안에는 폼을 감추기만 한다. 다시 이어지면 적던 것이 그대로 나온다.
     if (!control) return;
-    if (this.subMode === "attach") {
+    const nextSig = `${project.id}\0${reposSig}`;
+    if (nextSig === this.coordSubFormSig && this.coordSubFormEl) return;
+    this.coordSubFormSig = nextSig;
+    this.coordSubFormEl = this.buildSpawnForm(project, true);
+  }
+
+  /** 주민 칸의 합류·새 주민 폼. 둘 가운데 하나만 열린다. */
+  private updateWorkerForm(project: ProjectSummary, snap: WorldSnapshot, control: boolean, reposSig: string): void {
+    if (!this.workerSubMode) {
+      this.workerSubFormSig = "";
+      this.workerSubFormEl = undefined;
+      this.attachUpdate = undefined;
+      return;
+    }
+    if (!control) return;
+    if (this.workerSubMode === "attach") {
       const memberIds = new Set(project.members.map((m) => m.paneId));
       const candidates = snap.agents.filter((a) => Boolean(a.paneId) && a.id !== project.coordinatorPaneId && !memberIds.has(a.id));
       // 후보의 제목·브랜치는 폼을 둔 채 제자리에서 고친다. 새로 만드는 것은 후보가 아예 없다가 생기거나 그 반대일 때뿐이다.
       const nextSig = `attach\0${project.id}\0${candidates.length > 0 ? 1 : 0}`;
-      if (nextSig !== this.subFormSig || !this.subFormEl) {
-        this.subFormSig = nextSig;
-        this.subFormEl = this.buildAttachForm(project, candidates);
+      if (nextSig !== this.workerSubFormSig || !this.workerSubFormEl) {
+        this.workerSubFormSig = nextSig;
+        this.workerSubFormEl = this.buildAttachForm(project, candidates);
       } else {
         this.attachUpdate?.(candidates);
       }
       return;
     }
-    const nextSig = `${this.subMode}\0${project.id}\0${reposSig}`;
-    if (nextSig !== this.subFormSig || !this.subFormEl) {
-      this.subFormSig = nextSig;
-      this.subFormEl = this.buildSpawnForm(project, this.subMode === "spawn-coord");
-    }
+    const nextSig = `spawn-worker\0${project.id}\0${reposSig}`;
+    if (nextSig === this.workerSubFormSig && this.workerSubFormEl) return;
+    this.workerSubFormSig = nextSig;
+    this.workerSubFormEl = this.buildSpawnForm(project, false);
   }
 
   private updateCoordSlot(
@@ -1189,7 +1242,7 @@ export class ProjectsModal {
         } else {
           const spawnBtn = h("button", { class: "btn sm primary", type: "button" }, icon("plus"), h("span", {}, t("새 반장")));
           spawnBtn.addEventListener("click", () => {
-            this.subMode = this.subMode === "spawn-coord" ? null : "spawn-coord";
+            this.coordSpawnOpen = !this.coordSpawnOpen;
             this.refreshOverview();
           });
           headActions.append(spawnBtn);
@@ -1551,7 +1604,7 @@ export class ProjectsModal {
 
     const coordChildren: HTMLElement[] = [this.coordHeadEl, this.coordOfflineEl];
     if (this.coordPromoteEl && candidates.length > 0) coordChildren.push(this.coordPromoteEl);
-    if (control && this.subMode === "spawn-coord" && this.subFormEl) coordChildren.push(this.subFormEl);
+    if (control && this.coordSubFormEl) coordChildren.push(this.coordSubFormEl);
     syncChildren(slot, coordChildren);
   }
 
@@ -1597,12 +1650,12 @@ export class ProjectsModal {
       if (control) {
         const attachBtn = h("button", { class: "btn sm", type: "button", title: t("기존 주민을 이 마을에 합류시킵니다") }, icon("plus"), h("span", {}, t("합류")));
         attachBtn.addEventListener("click", () => {
-          this.subMode = this.subMode === "attach" ? null : "attach";
+          this.workerSubMode = this.workerSubMode === "attach" ? null : "attach";
           this.refreshOverview();
         });
         const spawnBtn = h("button", { class: "btn sm primary", type: "button", title: t("이 마을에 새 주민을 띄웁니다") }, icon("plus"), h("span", {}, t("새 주민")));
         spawnBtn.addEventListener("click", () => {
-          this.subMode = this.subMode === "spawn-worker" ? null : "spawn-worker";
+          this.workerSubMode = this.workerSubMode === "spawn-worker" ? null : "spawn-worker";
           this.refreshOverview();
         });
         actions.append(attachBtn, spawnBtn);
@@ -1621,9 +1674,7 @@ export class ProjectsModal {
     }
 
     const workerChildren: HTMLElement[] = [this.workersHeadEl];
-    if (control && (this.subMode === "attach" || this.subMode === "spawn-worker") && this.subFormEl) {
-      workerChildren.push(this.subFormEl);
-    }
+    if (control && this.workerSubFormEl) workerChildren.push(this.workerSubFormEl);
 
     if (this.memberEdit && this.memberEdit.paneId !== this.editingMemberPane) this.memberEdit = undefined;
     if (project.members.length === 0) {
@@ -2072,7 +2123,7 @@ export class ProjectsModal {
     const submitBtn = h("button", { class: "btn sm primary", type: "button" }, t("선택한 주민 합류"));
     const cancelBtn = h("button", { class: "btn sm", type: "button" }, t("닫기"));
     cancelBtn.addEventListener("click", () => {
-      this.subMode = null;
+      this.workerSubMode = null;
       this.refreshOverview();
     });
 
@@ -2090,8 +2141,7 @@ export class ProjectsModal {
       submitBtn.disabled = true;
       try {
         await post("/api/projects/members/add", { id: project.id, members, sendBrief: briefCheck.checked });
-        this.subMode = null;
-        this.refreshOverview();
+        this.finishSubForm(project.id, "attach");
         this.deps.toast(t("마을에 합류했습니다"), t("주민 {n}명이 마을에 합류했습니다.", { n: members.length }), "var(--accent)");
       } catch (e) {
         this.deps.toast(t("합류시키지 못했습니다"), (e as Error).message, "var(--blocked)");
@@ -2114,12 +2164,17 @@ export class ProjectsModal {
   // ── 새 워커 / 새 코디네이터 띄우기 폼 ──────────────────────────────────────────────────────────
 
   private buildSpawnForm(project: ProjectSummary, asCoordinator: boolean): HTMLElement {
+    const mode: ProjectSpawnKind = asCoordinator ? "spawn-coord" : "spawn-worker";
+    const key = projectDraftKey(project.id, mode);
+    const draft = this.spawnDrafts.get(key);
+    const kept = draft?.spawn ?? {};
     const repoSelect = selectBox(
       {},
       ...project.repos.map((r) => h("option", { value: r.path }, `${repoDisplay(r)} (${shortPath(r.path)})`)),
     );
+    if (kept.repoPath && project.repos.some((r) => r.path === kept.repoPath)) repoSelect.value = kept.repoPath;
     const worktreeCheck = h("input", { type: "checkbox" });
-    worktreeCheck.checked = !asCoordinator;
+    worktreeCheck.checked = kept.worktree ?? !asCoordinator;
     const branchInput = h("input", { type: "text", maxlength: "120", placeholder: t("새 브랜치 이름 (비우면 자동)") });
     const baseInput = h("input", { type: "text", maxlength: "120", placeholder: t("기준 브랜치 (선택)") });
     const roleInput = h("input", { type: "text", maxlength: "80", placeholder: t("역할 (예: 백엔드 API, 프론트 UI)") });
@@ -2132,6 +2187,10 @@ export class ProjectsModal {
         ? t("반장에게 넘길 첫 목표나 논의 주제 (선택)")
         : t("이 주민이 수행할 첫 작업 지시 (마을 규칙·수첩이 자동으로 함께 실립니다)"),
     });
+    branchInput.value = kept.branch ?? "";
+    baseInput.value = kept.base ?? "";
+    roleInput.value = kept.role ?? "";
+    promptInput.value = draft?.text ?? "";
     const errEl = h("p", { class: "dlg-error" });
     errEl.hidden = true;
 
@@ -2141,38 +2200,75 @@ export class ProjectsModal {
       wtRow.hidden = !worktreeCheck.checked;
     });
 
+    // 고른 하네스·모델·Effort 는 칸이 아니라 여기에 적어 둔다 — 목록은 늦게 오고, 그 전에 글을 적으면 빈 칸이 초안을 덮는다.
+    const want = { kind: kept.kind ?? "", model: kept.model ?? "", effort: kept.effort ?? "" };
+    const save = () =>
+      this.setSpawnDraft(project.id, mode, promptInput.value, {
+        ...(repoSelect.value ? { repoPath: repoSelect.value } : {}),
+        ...(asCoordinator ? {} : { worktree: worktreeCheck.checked }),
+        ...(branchInput.value ? { branch: branchInput.value } : {}),
+        ...(baseInput.value ? { base: baseInput.value } : {}),
+        ...(roleInput.value ? { role: roleInput.value } : {}),
+        ...(want.kind ? { kind: want.kind } : {}),
+        ...(want.model ? { model: want.model } : {}),
+        ...(want.effort ? { effort: want.effort } : {}),
+      });
+    for (const el of [promptInput, branchInput, baseInput, roleInput]) el.addEventListener("input", save);
+    for (const el of [repoSelect, worktreeCheck]) el.addEventListener("change", save);
+
+    let cat: ModelCatalog | null = null;
+    /** 지금 하네스의 모델 목록이 와 있는지. 오기 전에 띄우면 칸의 값 대신 고른 것(want)을 보낸다. */
+    let listed = false;
+    /** 고른 모델·Effort 가 지금 하네스의 것인지. 초안의 하네스가 그사이 없어졌으면 아니다. */
+    const own = () => !want.kind || !kindSelect.value || want.kind === kindSelect.value;
+    /** 목록을 채우고, 초안에서 고른 것이 이 하네스의 것이고 목록에 있으면 되살린다. */
+    const fill = (sel: HTMLSelectElement, blank: string, items: ReadonlyArray<readonly [value: string, label: string]>, picked: string) => {
+      setSelectOptions(sel, h("option", { value: "" }, blank), ...items.map(([value, label]) => h("option", { value }, label)));
+      sel.value = own() && items.some(([value]) => value === picked) ? picked : "";
+    };
+    const fillEfforts = () => {
+      const chosen = cat?.models.find((m) => m.id === modelSelect.value);
+      const levels = chosen ? chosen.efforts : (cat?.efforts ?? []);
+      fill(effortSelect, t("기본 Effort"), levels.map((lv) => [lv, lv] as const), want.effort);
+    };
     const loadModelsFor = async (kind: string) => {
-      const cat = await this.catalog(kind);
-      setSelectOptions(
-        modelSelect,
-        h("option", { value: "" }, t("기본 모델")),
-        ...(cat?.models ?? []).map((m) => h("option", { value: m.id }, m.label)),
-      );
-      const fillEfforts = () => {
-        const chosen = cat?.models.find((m) => m.id === modelSelect.value);
-        const levels = chosen ? chosen.efforts : (cat?.efforts ?? []);
-        setSelectOptions(
-          effortSelect,
-          h("option", { value: "" }, t("기본 Effort")),
-          ...levels.map((lv) => h("option", { value: lv }, lv)),
-        );
-      };
-      modelSelect.onchange = fillEfforts;
+      const got = await this.catalog(kind);
+      // 기다리는 사이 하네스를 바꿨으면 그쪽 목록이 따로 온다.
+      if (kindSelect.value !== kind) return;
+      cat = got;
+      listed = true;
+      fill(modelSelect, t("기본 모델"), (cat?.models ?? []).map((m) => [m.id, m.label] as const), want.model);
       fillEfforts();
     };
+    kindSelect.addEventListener("change", () => {
+      Object.assign(want, { kind: kindSelect.value, model: "", effort: "" });
+      listed = false;
+      save();
+      void loadModelsFor(kindSelect.value);
+    });
+    modelSelect.addEventListener("change", () => {
+      Object.assign(want, { kind: kindSelect.value, model: modelSelect.value, effort: "" });
+      fillEfforts();
+      save();
+    });
+    effortSelect.addEventListener("change", () => {
+      Object.assign(want, { kind: kindSelect.value, model: modelSelect.value, effort: effortSelect.value });
+      save();
+    });
 
     void this.loadKinds().then((kinds) => {
       const installed = kinds.filter((k) => k.installed);
       const list = installed.length > 0 ? installed : [{ kind: "claude", installed: true }];
       setSelectOptions(kindSelect, ...list.map((k) => h("option", { value: k.kind }, brandFor(k.kind).name)));
-      kindSelect.onchange = () => void loadModelsFor(kindSelect.value);
+      if (list.some((k) => k.kind === want.kind)) kindSelect.value = want.kind;
       void loadModelsFor(kindSelect.value);
     });
 
     const submitBtn = h("button", { class: "btn sm primary", type: "submit" }, asCoordinator ? t("반장 띄우기") : t("주민 띄우기"));
     const cancelBtn = h("button", { class: "btn sm", type: "button" }, t("닫기"));
     cancelBtn.addEventListener("click", () => {
-      this.subMode = null;
+      if (asCoordinator) this.coordSpawnOpen = false;
+      else this.workerSubMode = null;
       this.refreshOverview();
     });
 
@@ -2201,8 +2297,8 @@ export class ProjectsModal {
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (this.busy || project.repos.length === 0) return;
-      this.busy = true;
+      if (this.spawning.has(key) || project.repos.length === 0) return;
+      this.spawning.add(key);
       submitBtn.disabled = true;
       errEl.hidden = true;
       try {
@@ -2214,14 +2310,14 @@ export class ProjectsModal {
           branch: branchInput.value.trim(),
           base: baseInput.value.trim(),
           role: roleInput.value.trim(),
-          kind: kindSelect.value || "claude",
-          model: modelSelect.value,
-          effort: effortSelect.value,
+          kind: kindSelect.value || want.kind || "claude",
+          model: listed ? modelSelect.value : own() ? want.model : "",
+          effort: listed ? effortSelect.value : own() ? want.effort : "",
           prompt: promptInput.value.trim(),
           sendBrief: true,
         });
-        this.subMode = null;
-        this.refreshOverview();
+        this.setSpawnDraft(project.id, mode, "", {});
+        this.finishSubForm(project.id, mode);
         const label = res.spawned?.name ?? (asCoordinator ? t("반장") : t("주민"));
         if (res.briefError) {
           this.deps.toast(t("{name} 을 띄웠습니다 (안내 미전송)", { name: label }), res.briefError, "var(--working)");
@@ -2232,7 +2328,7 @@ export class ProjectsModal {
         errEl.textContent = (err as Error).message;
         errEl.hidden = false;
       } finally {
-        this.busy = false;
+        this.spawning.delete(key);
         submitBtn.disabled = false;
       }
     });

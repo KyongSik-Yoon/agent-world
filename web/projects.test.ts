@@ -652,12 +652,14 @@ describe("ProjectsModal 회귀 검증 (항목 1·3·4)", () => {
       const internal = modal as unknown as {
         coordProseCache: unknown;
         workerRows: Map<string, unknown>;
-        subFormEl: unknown;
+        coordSubFormEl: unknown;
+        workerSubFormEl: unknown;
         coordComposeEl: unknown;
       };
       expect(internal.coordProseCache).toBeUndefined();
       expect(internal.workerRows.size).toBe(0);
-      expect(internal.subFormEl).toBeUndefined();
+      expect(internal.coordSubFormEl).toBeUndefined();
+      expect(internal.workerSubFormEl).toBeUndefined();
       expect(internal.coordComposeEl).toBeUndefined();
     } finally {
       env.restore();
@@ -1216,6 +1218,325 @@ describe("마을 창 초안 영속화", () => {
       remove.click();
       await settle();
       expect(saved(env)).toEqual({ "p-9:compose": other });
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("반장·주민 띄우기 폼", () => {
+  const KEY = "agent-world.project-drafts";
+  type Env = ReturnType<typeof setupProjectsDomEnv>;
+  type SavedSpawn = { text: string; spawn?: Record<string, unknown> };
+  const saved = (env: Env) => JSON.parse(env.store.get(KEY) ?? "{}") as Record<string, SavedSpawn>;
+  const tab = (dlg: ProjMiniNode, name: string) => dlg.querySelectorAll(".proj-tab").find((b) => b.textContent === name)!;
+  const coordForm = (dlg: ProjMiniNode) => dlg.querySelector(".proj-coord")!.querySelector(".proj-subpanel")!;
+  const workerForm = (dlg: ProjMiniNode) => dlg.querySelector(".proj-workers")!.querySelector(".proj-subpanel")!;
+  const coordBtn = (dlg: ProjMiniNode) => byText(dlg.querySelector(".proj-coord")!.querySelector(".proj-sec-head")!, "새 반장");
+  const headBtn = (dlg: ProjMiniNode, name: string) => byText(dlg.querySelector(".proj-workers")!.querySelector(".proj-sec-head")!, name);
+  const field = (form: ProjMiniNode, name: string) => {
+    const label = form.querySelectorAll(".field").find((f) => f.children[0]!.textContent.startsWith(name))!;
+    return label.children[1]!;
+  };
+  const set = (el: ProjMiniNode, value: string) => {
+    el.value = value;
+    el.dispatch(el.tagName === "SELECT" ? "change" : "input");
+  };
+
+  /** 반장이 없고 폴더가 둘인 마을과, 똑같이 생긴 다른 마을. */
+  function noLead(patch: Partial<ProjectSummary> = {}): WorldSnapshot {
+    const base = makeRichSnapshot();
+    const { coordinatorPaneId: _none, ...rest } = base.projects![0]!;
+    const project: ProjectSummary = { ...rest, repos: [{ path: "/tmp/app", label: "app" }, { path: "/tmp/web", label: "web" }], members: [rest.members[0]!], ...patch };
+    return { ...base, projects: [project, { ...project, id: "p-2", name: "다른 마을" }] };
+  }
+
+  /** 하네스 둘과 codex 모델 하나를 주고, 띄우기 요청의 본문을 모은다. */
+  function spawnServer(): { bodies: Array<Record<string, unknown>>; fail?: string } {
+    const state: { bodies: Array<Record<string, unknown>>; fail?: string } = { bodies: [] };
+    const next = globalThis.fetch;
+    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/kinds") return json({ kinds: [{ kind: "claude", installed: true }, { kind: "codex", installed: true }] });
+      if (url === "/api/models?kind=codex") return json({ models: [{ id: "gpt-x", label: "GPT X", efforts: ["low", "high"] }], efforts: [] });
+      if (url === "/api/projects/spawn") {
+        state.bodies.push(JSON.parse(String(init!.body)));
+        return state.fail ? json({ error: state.fail }, 502) : json({ ok: true, spawned: { name: "새 이름" } });
+      }
+      return next(input as string, init);
+    }) as unknown as typeof fetch;
+    return state;
+  }
+
+  async function pickModel(form: ProjMiniNode): Promise<void> {
+    set(field(form, "하네스"), "codex");
+    await settle();
+    set(field(form, "모델"), "gpt-x");
+    set(field(form, "Effort"), "high");
+  }
+  const picks = (form: ProjMiniNode) => ["대상 집", "하네스", "모델", "Effort"].map((n) => field(form, n).value);
+  const PICKED = ["/tmp/web", "codex", "gpt-x", "high"];
+  const submit = async (form: ProjMiniNode) => {
+    form.dispatch("submit", { preventDefault() {} });
+    await settle();
+  };
+
+  test("반장 폼을 적는 중에 아래에서 합류·새 주민을 여닫거나 제출해도 반장 폼은 자리도 글도 그대로다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      spawnServer();
+      const { modal, dlg, push } = await openModal(env, noLead());
+      coordBtn(dlg).click();
+      await settle();
+      const form = coordForm(dlg);
+      const goal = field(form, "첫 목표");
+      set(goal, "결제 개편을 이끌어 줘");
+      const moved = countDetach(form);
+      const same = () => {
+        expect(coordForm(dlg)).toBe(form);
+        expect(goal.value).toBe("결제 개편을 이끌어 줘");
+        expect(moved()).toBe(0);
+      };
+
+      headBtn(dlg, "합류").click();
+      expect(workerForm(dlg).textContent).toContain("기존 주민 합류");
+      same();
+      headBtn(dlg, "새 주민").click();
+      expect(workerForm(dlg).textContent).toContain("새 주민 추가");
+      same();
+      byText(workerForm(dlg), "닫기").click();
+      expect(workerForm(dlg)).toBeNull();
+      same();
+
+      headBtn(dlg, "합류").click();
+      const check = workerForm(dlg).querySelector(".proj-pick-item")!.querySelector("input")!;
+      check.checked = true;
+      byText(workerForm(dlg), "선택한 주민 합류").click();
+      await settle();
+      expect(workerForm(dlg)).toBeNull();
+      same();
+
+      headBtn(dlg, "새 주민").click();
+      await settle();
+      await submit(workerForm(dlg));
+      expect(workerForm(dlg)).toBeNull();
+      same();
+
+      // 조작이 잠깐 끊겨 폼이 감춰졌다가도 같은 것이 나온다.
+      push({ ...noLead(), control: false });
+      expect(coordForm(dlg)).toBeNull();
+      push(noLead());
+      expect(coordForm(dlg)).toBe(form);
+      expect(goal.value).toBe("결제 개편을 이끌어 줘");
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("새 주민을 적는 중에 새 반장을 여닫아도, 반장이 생겨 반장 폼만 접혀도 주민 폼은 그대로다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      spawnServer();
+      const { modal, dlg, push } = await openModal(env, noLead());
+      headBtn(dlg, "새 주민").click();
+      await settle();
+      const form = workerForm(dlg);
+      set(field(form, "첫 지시"), "API 를 맡아 줘");
+      const moved = countDetach(form);
+      coordBtn(dlg).click();
+      expect(coordForm(dlg).textContent).toContain("새 반장 띄우기");
+      byText(coordForm(dlg), "닫기").click();
+      expect(coordForm(dlg)).toBeNull();
+      coordBtn(dlg).click();
+      push(noLead({ coordinatorPaneId: "coord" }));
+      expect(coordForm(dlg)).toBeNull();
+      // 반장이 다시 없어져도 접힌 채다.
+      push(noLead());
+      expect(coordForm(dlg)).toBeNull();
+      expect(workerForm(dlg)).toBe(form);
+      expect(field(form, "첫 지시").value).toBe("API 를 맡아 줘");
+      expect(moved()).toBe(0);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("반장 폼의 글과 고른 것은 닫기·탭·마을 전환·새로 연 창에서도 되살아나고, 띄우기에 성공해야 지워진다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = spawnServer();
+      const { modal, dlg } = await openModal(env, noLead());
+      coordBtn(dlg).click();
+      await settle();
+      const first = coordForm(dlg);
+      set(field(first, "대상 집"), "/tmp/web");
+      await pickModel(first);
+      // 고르기만 한 것은 초안이 아니다.
+      env.emitWindow("pagehide");
+      expect(env.store.has(KEY)).toBe(false);
+      set(field(first, "첫 목표"), "이끌어 줘");
+      expect(env.store.has(KEY)).toBe(false);
+      await Bun.sleep(450);
+      expect(saved(env)["p-1:spawn-coord"]).toMatchObject({ text: "이끌어 줘", spawn: { repoPath: "/tmp/web", kind: "codex", model: "gpt-x", effort: "high" } });
+
+      const reopened = async (root: ProjMiniNode) => {
+        expect(coordForm(root)).toBeNull();
+        coordBtn(root).click();
+        await settle();
+        const form = coordForm(root);
+        expect(field(form, "첫 목표").value).toBe("이끌어 줘");
+        expect(picks(form)).toEqual(PICKED);
+        return form;
+      };
+      byText(first, "닫기").click();
+      await reopened(dlg);
+      tab(dlg, "설정").click();
+      tab(dlg, "개요 · 반장").click();
+      await reopened(dlg);
+
+      const village = dlg.querySelector(".proj-select")!;
+      set(village, "p-2");
+      coordBtn(dlg).click();
+      await settle();
+      expect(field(coordForm(dlg), "첫 목표").value).toBe("");
+      set(village, "p-1");
+      await reopened(dlg);
+      modal.close();
+
+      const again = await openModal(env, noLead());
+      const form = await reopened(again.dlg);
+      server.fail = "herdr 가 거절했습니다";
+      await submit(form);
+      expect(coordForm(again.dlg)).toBe(form);
+      expect(form.querySelector(".dlg-error")!.textContent).toBe("herdr 가 거절했습니다");
+      expect(saved(env)["p-1:spawn-coord"]?.text).toBe("이끌어 줘");
+
+      server.fail = undefined;
+      await submit(form);
+      expect(server.bodies.at(-1)).toMatchObject({ projectId: "p-1", asCoordinator: true, repoPath: "/tmp/web", kind: "codex", model: "gpt-x", effort: "high", prompt: "이끌어 줘" });
+      expect(env.store.has(KEY)).toBe(false);
+      expect(coordForm(again.dlg)).toBeNull();
+      coordBtn(again.dlg).click();
+      await settle();
+      expect(field(coordForm(again.dlg), "첫 목표").value).toBe("");
+      again.modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("새 주민 폼은 워크트리·브랜치·역할까지 되살리고, 목록이 오기 전에 글을 고쳐도 고른 모델을 잃지 않는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = spawnServer();
+      const first = await openModal(env, noLead());
+      headBtn(first.dlg, "새 주민").click();
+      await settle();
+      const form = workerForm(first.dlg);
+      set(field(form, "대상 집"), "/tmp/web");
+      await pickModel(form);
+      set(field(form, "브랜치"), "feat/pay");
+      set(field(form, "기준 브랜치"), "develop");
+      set(field(form, "역할"), "백엔드");
+      first.modal.close();
+      expect(saved(env)["p-1:spawn-worker"]).toMatchObject({ text: "", spawn: { worktree: true, branch: "feat/pay", base: "develop", role: "백엔드" } });
+
+      const { modal, dlg } = await openModal(env, noLead());
+      // 새로 연 창의 첫 폼: 하네스 목록은 아직 오지 않았다.
+      modal.open("p-1", { subMode: "spawn-worker" });
+      const next = workerForm(dlg);
+      expect(field(next, "하네스").value).toBe("");
+      set(field(next, "첫 지시"), "API 부터");
+      const wt = next.querySelector(".check")!.querySelector("input")!;
+      expect(wt.checked).toBe(true);
+      wt.checked = false;
+      wt.dispatch("change");
+      expect(next.querySelector(".field-pair")!.hidden).toBe(true);
+      await settle();
+      expect(picks(next)).toEqual(PICKED);
+      byText(next, "닫기").click();
+
+      headBtn(dlg, "새 주민").click();
+      await settle();
+      const last = workerForm(dlg);
+      expect(["브랜치", "기준 브랜치", "역할", "첫 지시"].map((n) => field(last, n).value)).toEqual(["feat/pay", "develop", "백엔드", "API 부터"]);
+      expect(last.querySelector(".check")!.querySelector("input")!.checked).toBe(false);
+      expect(last.querySelector(".field-pair")!.hidden).toBe(true);
+      expect(picks(last)).toEqual(PICKED);
+      await submit(last);
+      expect(server.bodies.at(-1)).toMatchObject({ asCoordinator: false, worktree: false, branch: "feat/pay", role: "백엔드", model: "gpt-x", effort: "high" });
+      expect(env.store.has(KEY)).toBe(false);
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("목록이 오기 전에 띄워도 초안에서 고른 것을 보내되, 없어진 하네스의 모델은 보내지 않는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const server = spawnServer();
+      const draft = (kind: string) => ({ text: "지시", spawn: { repoPath: "/tmp/gone", kind, model: "gpt-x", effort: "high" }, at: Date.now() });
+      env.store.set(KEY, JSON.stringify({ "p-1:spawn-coord": draft("codex"), "p-1:spawn-worker": draft("removed") }));
+      const { modal, dlg } = await openModal(env, noLead());
+      coordBtn(dlg).click();
+      expect(field(coordForm(dlg), "하네스").value).toBe("");
+      await submit(coordForm(dlg));
+      // 마을에서 빠진 폴더는 되살리지 않는다.
+      expect(server.bodies.at(-1)).toMatchObject({ kind: "codex", model: "gpt-x", effort: "high" });
+      expect(server.bodies.at(-1)!.repoPath).not.toBe("/tmp/gone");
+
+      headBtn(dlg, "새 주민").click();
+      const form = workerForm(dlg);
+      // 브라우저는 목록의 첫 하네스를 고른 채로 둔다(가짜 DOM 은 비워 둔다).
+      field(form, "하네스").value = "claude";
+      await submit(form);
+      expect(server.bodies.at(-1)).toMatchObject({ kind: "claude", model: "", effort: "", prompt: "지시" });
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("마을을 없애면 그 마을의 띄우기 초안도 지운다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      const draft = { text: "지시", spawn: {}, at: Date.now() };
+      env.store.set(KEY, JSON.stringify({ "p-1:spawn-coord": draft, "p-1:spawn-worker": draft, "p-2:spawn-coord": draft }));
+      const { modal, dlg } = await openModal(env, noLead());
+      tab(dlg, "설정").click();
+      const remove = byText(dlg, "마을 없애기");
+      remove.click();
+      remove.click();
+      await settle();
+      expect(saved(env)).toEqual({ "p-2:spawn-coord": draft });
+      modal.close();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("띄우는 사이 다른 마을로 옮겼으면 그 마을에서 적던 폼은 접지 않는다", async () => {
+    const env = setupProjectsDomEnv();
+    try {
+      spawnServer();
+      const { modal, dlg } = await openModal(env, noLead());
+      coordBtn(dlg).click();
+      await settle();
+      set(field(coordForm(dlg), "첫 목표"), "첫 마을");
+      coordForm(dlg).dispatch("submit", { preventDefault() {} });
+      set(dlg.querySelector(".proj-select")!, "p-2");
+      coordBtn(dlg).click();
+      const other = coordForm(dlg);
+      set(field(other, "첫 목표"), "둘째 마을");
+      await settle();
+      expect(coordForm(dlg)).toBe(other);
+      env.emitWindow("pagehide");
+      expect(Object.keys(saved(env))).toEqual(["p-2:spawn-coord"]);
       modal.close();
     } finally {
       env.restore();

@@ -445,6 +445,51 @@ describe("ProjectDraftStore", () => {
     expect(storage.data.has(PROJECT_DRAFTS_KEY)).toBe(false);
   });
 
+  test("띄우기 폼은 첫 지시·브랜치·기준·역할 가운데 하나라도 적었을 때만 고른 것과 함께 남긴다", () => {
+    const storage = new MemoryStorage();
+    const now = 1_000;
+    const store = new ProjectDraftStore({ storage, now: () => now });
+    const coord = projectDraftKey("p-1", "spawn-coord");
+    const worker = projectDraftKey("p-1", "spawn-worker");
+    expect(splitProjectDraftKey(coord)).toEqual({ projectId: "p-1", kind: "spawn-coord" });
+    expect(splitProjectDraftKey(worker)).toEqual({ projectId: "p-1", kind: "spawn-worker" });
+
+    const picked = { repoPath: "/tmp/app", kind: "codex", model: "gpt-x", effort: "high" };
+    const all = { ...picked, worktree: false, branch: "feat/x", base: "main", role: "API" };
+    store.update(new Map([[coord, { text: "이끌어 줘", spawn: picked, at: now }], [worker, { text: "", spawn: all, at: now }]]));
+    expect(Object.fromEntries(new ProjectDraftStore({ storage, now: () => now }).loadAll())).toEqual({
+      [coord]: { text: "이끌어 줘", spawn: picked, at: now },
+      [worker]: { text: "", spawn: all, at: now },
+    });
+    for (const field of ["branch", "base", "role"] as const) {
+      store.update(one(worker, { text: "", spawn: { [field]: "값" }, at: now }));
+      expect(store.loadAll().get(worker)?.spawn).toEqual({ [field]: "값" });
+    }
+
+    // 고르기만 했거나 빈칸뿐이면 지운다.
+    store.update(new Map([[coord, { text: " \n", spawn: picked, at: now }], [worker, { text: "", spawn: { ...picked, worktree: true, role: "  " }, at: now }]]));
+    expect(storage.data.has(PROJECT_DRAFTS_KEY)).toBe(false);
+  });
+
+  test("띄우기 초안이 생기기 전에 저장한 글은 그대로 읽고 다시 쓰지 않으며, 띄우기 칸의 모양이 틀린 값만 버린다", () => {
+    const storage = new MemoryStorage();
+    const now = 1_000;
+    const old = JSON.stringify({ "p-1:compose": { text: "지시", at: 3 }, "p-1:instructions": { text: "새 글", base: "옛 글", at: 2 }, "p-1:memory": { text: "", base: "수첩", at: 1 } });
+    storage.data.set(PROJECT_DRAFTS_KEY, old);
+    const store = new ProjectDraftStore({ storage, now: () => now });
+    expect(Object.fromEntries(store.loadAll())).toEqual(JSON.parse(old));
+    expect(storage.data.get(PROJECT_DRAFTS_KEY)).toBe(old);
+
+    storage.data.set(PROJECT_DRAFTS_KEY, JSON.stringify({ "p-1:spawn-worker": { text: "지시", spawn: { kind: 3, model: "m", worktree: "yes", role: null, extra: "x" }, at: 2 }, "p-2:spawn-coord": { text: "글만", at: 1 } }));
+    expect(Object.fromEntries(store.loadAll())).toEqual({ "p-1:spawn-worker": { text: "지시", spawn: { model: "m" }, at: 2 }, "p-2:spawn-coord": { text: "글만", spawn: {}, at: 1 } });
+
+    // 띄우기 칸에 적은 글자도 총량에 든다.
+    const small = new ProjectDraftStore({ storage: new MemoryStorage(), maxChars: 10, now: () => now });
+    small.update(one("p-1:compose", { text: "12345", at: 1 }));
+    small.update(one("p-1:spawn-worker", { text: "123", spawn: { branch: "1234" }, at: 2 }));
+    expect([...small.loadAll().keys()]).toEqual(["p-1:spawn-worker"]);
+  });
+
   test("TTL·개수·글자 수 상한, 손상 데이터, QuotaExceededError, 메모리 폴백을 안전하게 처리한다", () => {
     const storage = new MemoryStorage();
     let now = 100_000;

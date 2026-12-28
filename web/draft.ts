@@ -685,7 +685,7 @@ export class PlanDraftStore {
   }
 }
 
-// ── 마을 창(반장 빠른 지시·규칙·수첩) 초안 저장소 ──────────────────────────────────────────
+// ── 마을 창(반장 빠른 지시·규칙·수첩·띄우기 폼) 초안 저장소 ──────────────────────────────────────────
 
 /** 마을 창 초안을 저장하는 localStorage 키. */
 export const PROJECT_DRAFTS_KEY = "agent-world.project-drafts";
@@ -696,12 +696,27 @@ export const PROJECT_DRAFT_MAX_ENTRIES = 24;
 /** 함께 보관하는 마을 창 초안 총 글자 수 상한. 수첩 하나가 글과 기준 본문으로 64,000자까지 든다. */
 export const PROJECT_DRAFT_MAX_CHARS = 300_000;
 
-export type ProjectDraftKind = "compose" | "instructions" | "memory";
+export type ProjectSpawnKind = "spawn-coord" | "spawn-worker";
+export type ProjectDraftKind = "compose" | "instructions" | "memory" | ProjectSpawnKind;
+
+/** 새 반장·새 주민 띄우기 폼에서 첫 지시 말고 고르거나 적은 것. 비었거나 기본값 그대로인 칸은 없다. */
+export interface SpawnDraftFields {
+  repoPath?: string;
+  worktree?: boolean;
+  branch?: string;
+  base?: string;
+  role?: string;
+  kind?: string;
+  model?: string;
+  effort?: string;
+}
 
 export interface StoredProjectDraft {
   text: string;
   /** 규칙·수첩만: 이 글을 쓰기 시작할 때의 서버 본문. 다시 열었을 때 그사이 바뀌었는지 이것으로 가린다. */
   base?: string;
+  /** 띄우기 폼만: 첫 지시와 함께 고른 것. */
+  spawn?: SpawnDraftFields;
   at: number;
 }
 
@@ -714,7 +729,7 @@ export interface ProjectDraftStoreOptions {
   now?: () => number;
 }
 
-const PROJECT_DRAFT_KEY_RE = /^(.+):(compose|instructions|memory)$/;
+const PROJECT_DRAFT_KEY_RE = /^(.+):(compose|instructions|memory|spawn-coord|spawn-worker)$/;
 
 export function projectDraftKey(projectId: string, kind: ProjectDraftKind): string {
   return `${projectId}:${kind}`;
@@ -725,14 +740,44 @@ export function splitProjectDraftKey(key: string): { projectId: string; kind: Pr
   return m ? { projectId: m[1]!, kind: m[2] as ProjectDraftKind } : null;
 }
 
-/** 문서를 통째로 비운 것도 초안이다 — 문서는 기준 본문과 다른지로, 지시는 글이 있는지로 가린다. */
+/** 띄우기 폼에 손으로 적은 것이 있는지. 고르기만 한 집·하네스는 잃어도 다시 고르면 되므로 초안으로 치지 않는다. */
+export function hasSpawnContent(text: string, spawn: SpawnDraftFields | undefined): boolean {
+  return [text, spawn?.branch, spawn?.base, spawn?.role].some((v) => Boolean(v?.trim()));
+}
+
+const SPAWN_TEXT_FIELDS = ["repoPath", "branch", "base", "role", "kind", "model", "effort"] as const;
+
+/** 모양이 맞는 칸만 추린다. */
+function cleanSpawnFields(raw: unknown): SpawnDraftFields {
+  const out: SpawnDraftFields = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const src = raw as Record<string, unknown>;
+  for (const key of SPAWN_TEXT_FIELDS) {
+    const v = src[key];
+    if (typeof v === "string" && v) out[key] = v;
+  }
+  if (typeof src.worktree === "boolean") out.worktree = src.worktree;
+  return out;
+}
+
+/** 문서를 통째로 비운 것도 초안이다 — 문서는 기준 본문과 다른지로, 지시와 띄우기 폼은 적은 것이 있는지로 가린다. */
 function cleanProjectDraft(key: string, raw: unknown): StoredProjectDraft | null {
   const parts = splitProjectDraftKey(key);
   if (!parts || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const { text, base, at } = raw as { text?: unknown; base?: unknown; at?: unknown };
+  const { text, base, spawn, at } = raw as { text?: unknown; base?: unknown; spawn?: unknown; at?: unknown };
   if (typeof text !== "string" || typeof at !== "number" || !Number.isFinite(at)) return null;
   if (parts.kind === "compose") return text.trim() ? { text, at } : null;
+  if (parts.kind === "spawn-coord" || parts.kind === "spawn-worker") {
+    const fields = cleanSpawnFields(spawn);
+    return hasSpawnContent(text, fields) ? { text, spawn: fields, at } : null;
+  }
   return typeof base === "string" && text !== base ? { text, base, at } : null;
+}
+
+function projectDraftChars(d: StoredProjectDraft): number {
+  let n = d.text.length + (d.base?.length ?? 0);
+  if (d.spawn) for (const key of SPAWN_TEXT_FIELDS) n += d.spawn[key]?.length ?? 0;
+  return n;
 }
 
 export class ProjectDraftStore {
@@ -816,7 +861,7 @@ export class ProjectDraftStore {
     const kept = new Map<string, StoredProjectDraft>();
     let chars = 0;
     for (const [k, v] of [...entries].sort((a, b) => b[1].at - a[1].at)) {
-      const len = v.text.length + (v.base?.length ?? 0);
+      const len = projectDraftChars(v);
       if (now - v.at >= this.ttlMs || kept.size >= this.maxEntries || chars + len > this.maxChars) continue;
       kept.set(k, v);
       chars += len;
