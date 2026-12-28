@@ -1215,6 +1215,26 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     return { name };
   };
 
+  /** 기존 닫기 경로 공용: herdr 닫기 후 함께 사라진 pane 들을 마을 명단에서 정리한다. */
+  const closeAndNotify = async (
+    snap: HerdrSnapshot,
+    kind: "pane" | "tab" | "workspace",
+    id: string,
+    opts: { group?: boolean; removeWorktree?: boolean; force?: boolean } = {},
+  ): Promise<{ replaced?: boolean }> => {
+    const group = opts.group === true;
+    const removeWorktree = opts.removeWorktree === true;
+    const doomed = closingPanes(snap, kind, id, group && !removeWorktree);
+    const result = await herdrClose(kind, id, { group, removeWorktree, force: opts.force === true });
+    try {
+      await panesClosed?.(doomed);
+    } catch (e) {
+      // 이미 닫혔다. 명단을 못 고쳤다고 닫기가 실패한 것으로 알리지 않는다.
+      console.error(say(L("닫은 주민을 마을에서 빼지 못했습니다:", "Could not remove closed residents from their villages:")), e);
+    }
+    return result;
+  };
+
   registerBridge?.({
     sendPrompt: async (paneId, prompt, opts) => {
       await sendPlainPrompt(paneId, prompt, {
@@ -1227,6 +1247,19 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
     stopAgent: async (paneId) => {
       await stopAgentPane(paneId);
       refresh();
+    },
+    closePane: async (paneId) => {
+      const { snap } = await readSnap(true);
+      const pane = snap.panes.find((p) => p.pane_id === paneId);
+      if (!pane) return { closed: false };
+      const wsPanes = pane.workspace_id ? snap.panes.filter((p) => p.workspace_id === pane.workspace_id) : [];
+      const scope: "pane" | "workspace" = pane.workspace_id && wsPanes.length === 1 ? "workspace" : "pane";
+      const targetId = scope === "workspace" ? pane.workspace_id : paneId;
+      // 워크트리 디렉터리 삭제(removeWorktree)와 묶음 닫기(group)는 절대 실행하지 않는다.
+      await closeAndNotify(snap, scope, targetId, { group: false, removeWorktree: false, force: false });
+      invalidateSnapCache();
+      refresh();
+      return { closed: true, scope };
     },
     spawnAgent: async (opts) => {
       const dir = await directory(opts.repoPath);
@@ -1873,15 +1906,8 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
       const group = body.group === true;
       const removeWorktree = body.removeWorktree === true;
       // 닫고 나면 무엇이 들어 있었는지 알 수 없다. 방금 열린 pane 도 빠지지 않게 캐시를 거치지 않고 읽는다.
-      const doomed = closingPanes(await needSnap(kind, id, true), kind, id, group && !removeWorktree);
-      const result = await herdrClose(kind, id, { group, removeWorktree, force: body.force === true });
-      try {
-        await panesClosed?.(doomed);
-      } catch (e) {
-        // 이미 닫혔다. 명단을 못 고쳤다고 닫기가 실패한 것으로 알리지 않는다.
-        console.error(say(L("닫은 주민을 마을에서 빼지 못했습니다:", "Could not remove closed residents from their villages:")), e);
-      }
-      return result;
+      const snap = await needSnap(kind, id, true);
+      return closeAndNotify(snap, kind, id, { group, removeWorktree, force: body.force === true });
     }),
 
     // ── 폼에 쓰는 읽기 전용 목록 ─────────────────────────────────────────────────────────────────

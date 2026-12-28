@@ -980,6 +980,7 @@ const listen = (at: number) =>
       bridge: {
         sendPrompt: (paneId, prompt, opts) => controlBridge!.sendPrompt(paneId, prompt, opts),
         stopAgent: (paneId) => controlBridge!.stopAgent(paneId),
+        closePane: (paneId) => controlBridge!.closePane!(paneId),
         spawnAgent: (opts) => controlBridge!.spawnAgent(opts),
       },
       readonly: READONLY,

@@ -63,6 +63,8 @@ export interface ControlBridge {
   sendPrompt(paneId: string, prompt: string, opts?: { booting?: boolean; naturalLanguage?: boolean }): Promise<void>;
   /** 작업 중인 에이전트 pane 의 현재 턴을 멈춘다(blocked/asking 이면 거절). */
   stopAgent(paneId: string): Promise<void>;
+  /** 완료·대기 상태의 워커 패인을 닫는다(단독 워크스페이스면 워크스페이스 닫기, 다중 패인이면 해당 패인만 닫기, 워크트리 미삭제). */
+  closePane?(paneId: string): Promise<{ closed: boolean; scope?: "pane" | "workspace" }>;
   /** 지정 폴더(또는 워크트리)에 새 에이전트를 띄운다. */
   spawnAgent(opts: {
     repoPath: string;
@@ -675,7 +677,7 @@ export function buildCoordinatorBrief(
     lines.push(
       "",
       "## 코디네이터 전용 MCP 도구 (세션 전용 자동 연결됨)",
-      "- `project_overview` · `worker_read` · `worker_spawn` · `worker_send` · `worker_stop` · `memory_read` · `memory_append` 도구를 바로 호출할 수 있습니다.",
+      "- `project_overview` · `worker_read` · `worker_spawn` · `worker_send` · `worker_stop` · `worker_retire` · `memory_read` · `memory_append` 도구를 바로 호출할 수 있습니다.",
     );
   }
   lines.push(
@@ -686,10 +688,12 @@ export function buildCoordinatorBrief(
     `- 새 워커 띄우기: \`bun ${ctl} spawn --project ${project.id} --repo <경로> --kind <claude|codex|agy|sakana> [--worktree --branch <이름>] [--role <역할>] --prompt "<지시>"\``,
     `- 기존 워커에 지시 보내기: \`bun ${ctl} send --project ${project.id} --pane <paneId> --prompt "<지시>"\``,
     `- 워커 현재 턴 멈추기: \`bun ${ctl} stop --project ${project.id} --pane <paneId>\``,
+    `- 완료 주민 퇴장·닫기(개발자 승인 후, 워크트리 미삭제): \`bun ${ctl} retire --project ${project.id} --pane <paneId> [--close]\``,
     `- 프로젝트 메모리 읽기/추가: \`bun ${ctl} memory-read --project ${project.id}\` / \`bun ${ctl} memory-append --project ${project.id} --text "<결정사항>"\``,
     "",
     "## 운영 규칙",
     "- 권한 승인·플랜 승인·집/워크트리 삭제는 직접 시도하지 말고, 맥락과 추천안을 정리해 개발자에게 보고하세요.",
+    "- 완료된 주민의 퇴장·닫기(`retire`)도 반드시 개발자 승인을 받은 뒤에만 실행하세요(워크트리는 삭제되지 않습니다).",
     "- 중요한 교차 저장소 결정·API 계약·주의사항은 `memory-append`로 프로젝트 메모리(`MEMORY.md`)에 남겨 새 워커가 이어받게 하세요.",
     `- 공유 파일 경로: 지침 \`${docs.instructionsPath}\` · 메모리 \`${docs.memoryPath}\``,
   );
@@ -1378,6 +1382,43 @@ export function projectRoutes(deps: ProjectRouteDeps): Record<string, { GET?: Ha
       assertProjectWorker(project, paneId);
       await bridge.stopAgent(paneId);
       return { paneId };
+    }),
+    "/api/projects/ctl/retire": mutate(async (body) => {
+      const projectId = str(body, "project", 80) || str(body, "projectId", 80);
+      const paneId = str(body, "paneId", 120).trim() || str(body, "pane", 120).trim();
+      if (!paneId) throw new ProjectError(L("paneId 가 비어 있습니다.", "paneId is empty."), 400);
+      const close = body.close === true;
+      const project = store.need(projectId);
+      // 코디네이터 본인과 타 프로젝트·미소속 패인은 거절한다.
+      if (project.coordinatorPaneId === paneId) {
+        throw new ProjectError(L("마을 반장(코디네이터) 본인은 퇴장시킬 수 없습니다.", "The village coordinator cannot be retired."), 403, "not_project_worker");
+      }
+      assertProjectWorker(project, paneId);
+      const snap = (await fresh()) ?? (await world.snapshot(true));
+      const agent = snap.agents.find((a) => a.id === paneId);
+      if (agent && (agent.status === "working" || agent.status === "blocked")) {
+        throw new ProjectError(
+          agent.status === "working"
+            ? L("일하는 중인 주민은 퇴장시킬 수 없습니다. 작업이 끝난 뒤 다시 시도해 주세요.", "Cannot retire a working resident. Try again once the task finishes.")
+            : L("확인·승인을 기다리는 중인 주민은 퇴장시킬 수 없습니다.", "Cannot retire a resident waiting for confirmation or approval."),
+          409,
+          agent.status === "working" ? "worker_working" : "worker_blocked",
+        );
+      }
+      if (!close) {
+        const updated = await store.removeMember(project.id, paneId);
+        return { project: updated, paneId, closed: false };
+      }
+      const online = Boolean(agent) || (snap.panes ?? []).some((p) => p.id === paneId);
+      const closeResult = online && bridge.closePane ? await bridge.closePane(paneId) : { closed: false };
+      // closePane 내부의 panesClosed 가 이미 명단에서 뺐더라도 removeMember 는 멱등하게 최신 상태를 돌려준다.
+      const updated = await store.removeMember(project.id, paneId);
+      return {
+        project: updated,
+        paneId,
+        closed: closeResult.closed,
+        ...(closeResult.scope ? { scope: closeResult.scope } : {}),
+      };
     }),
     "/api/projects/ctl/memory": mutate(async (body) => {
       const projectId = str(body, "project", 80) || str(body, "projectId", 80);

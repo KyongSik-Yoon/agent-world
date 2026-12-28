@@ -197,8 +197,10 @@ describe("ProjectStore", () => {
       memory: "v2 스키마 확정",
     });
     const docs = await store.readDocs(p.id);
-    const coordBrief = buildCoordinatorBrief(p, docs, { ctlPath: "/abs/scripts/project-ctl.ts", initialGoal: "결제 흐름 정리" });
+    const coordBrief = buildCoordinatorBrief(p, docs, { ctlPath: "/abs/scripts/project-ctl.ts", initialGoal: "결제 흐름 정리", hasMcp: true });
     expect(coordBrief).toContain("bun /abs/scripts/project-ctl.ts overview");
+    expect(coordBrief).toContain("bun /abs/scripts/project-ctl.ts retire");
+    expect(coordBrief).toContain("worker_retire");
     expect(coordBrief).toContain("모든 변경에 테스트를 붙인다.");
     expect(coordBrief).toContain("v2 스키마 확정");
     expect(coordBrief).toContain("결제 흐름 정리");
@@ -665,6 +667,103 @@ describe("푸시 집계(suppressedWorkerDone) 및 Claude MCP 자동 주입", () 
     const toolNames = lines.find((l) => l.id === 2)?.result?.tools?.map((t) => t.name) ?? [];
     expect(toolNames).toContain("project_overview");
     expect(toolNames).toContain("worker_spawn");
+    expect(toolNames).toContain("worker_retire");
     expect(toolNames).toContain("memory_append");
+  });
+
+  test("POST /api/projects/ctl/retire 는 코디네이터·타 프로젝트(403)와 working·blocked(409)를 차단하고, 기본 퇴장·close 닫기·오프라인 정리를 처리한다", async () => {
+    const store = new ProjectStore({ dir: join(workDir, "state") });
+    const p1 = await store.create({ name: "마을1", repos: [repoA] });
+    const p2 = await store.create({ name: "마을2", repos: [repoB] });
+    await store.assignCoordinator(p1.id, "coord-1");
+    await store.addMembers(p1.id, [
+      { paneId: "w-working", role: "작업중" },
+      { paneId: "w-blocked", role: "대기중" },
+      { paneId: "w-done", role: "완료" },
+      { paneId: "w-idle", role: "유휴" },
+      { paneId: "w-unknown", role: "미상" },
+      { paneId: "w-offline", role: "오프라인" },
+    ]);
+    await store.addMembers(p2.id, [{ paneId: "w-other", role: "타마을" }]);
+
+    const closedPanes: string[] = [];
+    const bridge: ControlBridge = {
+      sendPrompt: async () => {},
+      stopAgent: async () => {},
+      spawnAgent: async () => ({ workspaceId: "ws-x", paneId: "p-x", name: "claude-x" }),
+      closePane: async (paneId) => {
+        closedPanes.push(paneId);
+        // closePane 내부 panesClosed 로 이미 명단에서 빠진 상황(멱등성)도 함께 검증한다.
+        await store.removePanes([paneId]);
+        return { closed: true, scope: paneId === "w-idle" ? "workspace" : "pane" };
+      },
+    };
+
+    const snap = makeSnapshot([
+      makeAgent("coord-1", "idle"),
+      makeAgent("w-working", "working"),
+      makeAgent("w-blocked", "blocked"),
+      makeAgent("w-done", "done"),
+      makeAgent("w-idle", "idle"),
+      makeAgent("w-unknown", "unknown"),
+      makeAgent("w-other", "done"),
+    ]);
+    const worldStub = {
+      has: async () => true,
+      snapshot: async () => snap,
+    } as unknown as World;
+
+    const routes = projectRoutes({
+      store,
+      world: worldStub,
+      bridge,
+      readonly: false,
+      guarded: (h) => h,
+      json: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+      refresh: () => {},
+      fresh: async () => snap,
+    });
+
+    const retire = (body: Record<string, unknown>) =>
+      routes["/api/projects/ctl/retire"]!.POST!(
+        new Request("http://127.0.0.1/api/projects/ctl/retire", { method: "POST", body: JSON.stringify(body) }),
+      );
+
+    // (1) 코디네이터 본인·타 프로젝트·미소속 패인은 403 거절
+    expect((await retire({ project: p1.id, paneId: "coord-1" })).status).toBe(403);
+    expect((await retire({ project: p1.id, paneId: "w-other" })).status).toBe(403);
+    expect((await retire({ project: p1.id, paneId: "w-stranger" })).status).toBe(403);
+
+    // (2) working·blocked 상태 주민은 409 거절
+    expect((await retire({ project: p1.id, paneId: "w-working" })).status).toBe(409);
+    expect((await retire({ project: p1.id, paneId: "w-blocked", close: true })).status).toBe(409);
+    expect(closedPanes).toEqual([]);
+
+    // (3) 기본 retire(close: false) 는 closePane 호출 없이 명단에서만 제거
+    const rDone = await retire({ project: p1.id, paneId: "w-done" });
+    expect(rDone.status).toBe(200);
+    expect(await rDone.json()).toMatchObject({ ok: true, paneId: "w-done", closed: false });
+    expect(closedPanes).toEqual([]);
+    expect(store.get(p1.id)?.members.some((m) => m.paneId === "w-done")).toBe(false);
+
+    // (4a) close: true (온라인 idle → workspace scope, 멱등 제거)
+    const rIdle = await retire({ project: p1.id, paneId: "w-idle", close: true });
+    expect(rIdle.status).toBe(200);
+    expect(await rIdle.json()).toMatchObject({ ok: true, paneId: "w-idle", closed: true, scope: "workspace" });
+    expect(closedPanes).toEqual(["w-idle"]);
+    expect(store.get(p1.id)?.members.some((m) => m.paneId === "w-idle")).toBe(false);
+
+    // (4b) close: true (온라인 unknown → pane scope)
+    const rUnknown = await retire({ project: p1.id, paneId: "w-unknown", close: true });
+    expect(rUnknown.status).toBe(200);
+    expect(await rUnknown.json()).toMatchObject({ ok: true, paneId: "w-unknown", closed: true, scope: "pane" });
+    expect(closedPanes).toEqual(["w-idle", "w-unknown"]);
+
+    // (4c) close: true (오프라인 → closePane 미호출, 명단만 멱등 제거, closed: false)
+    const rOffline = await retire({ project: p1.id, paneId: "w-offline", close: true });
+    expect(rOffline.status).toBe(200);
+    expect(await rOffline.json()).toMatchObject({ ok: true, paneId: "w-offline", closed: false });
+    expect(closedPanes).toEqual(["w-idle", "w-unknown"]);
+    expect(store.get(p1.id)?.members.some((m) => m.paneId === "w-offline")).toBe(false);
   });
 });

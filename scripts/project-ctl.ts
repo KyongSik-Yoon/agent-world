@@ -15,6 +15,7 @@ function usage(): never {
                 [--worktree] [--branch <이름>] [--base <브랜치>] [--role <역할>] [--label <집이름>] --prompt "<지시>"
   send          --project <id> --pane <paneId> --prompt "<지시>"
   stop          --project <id> --pane <paneId>
+  retire        --project <id> --pane <paneId> [--close]
   instructions  --project <id>
   memory-read   --project <id>
   memory-append --project <id> --text "<기록>"
@@ -150,6 +151,16 @@ switch (cmd) {
   case "stop": {
     const paneId = needFlag(flags, "pane", "paneId");
     const data = await request("POST", "/api/projects/ctl/stop", { project, paneId });
+    console.log(JSON.stringify(data, null, 2));
+    break;
+  }
+  case "retire": {
+    const paneId = needFlag(flags, "pane", "paneId");
+    const data = await request("POST", "/api/projects/ctl/retire", {
+      project,
+      paneId,
+      ...(flags.close === true ? { close: true } : {}),
+    });
     console.log(JSON.stringify(data, null, 2));
     break;
   }

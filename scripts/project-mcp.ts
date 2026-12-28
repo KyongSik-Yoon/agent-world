@@ -85,6 +85,19 @@ const TOOLS = [
     },
   },
   {
+    name: "worker_retire",
+    description: "개발자 승인 후 완료·대기·종료 상태의 소속 워커를 명단에서 퇴장시키고, close=true 면 패인(단독 워크스페이스면 워크스페이스)까지 닫습니다. working/blocked 워커는 거절되며 워크트리는 삭제하지 않습니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "프로젝트 ID (생략 시 기본 프로젝트)" },
+        paneId: { type: "string", description: "대상 워커 paneId" },
+        close: { type: "boolean", description: "true 면 온라인 패인/단독 워크스페이스까지 닫음 (기본 false, 워크트리 미삭제)" },
+      },
+      required: ["paneId"],
+    },
+  },
+  {
     name: "memory_read",
     description: "프로젝트 공유 메모리(MEMORY.md)와 지침(INSTRUCTIONS.md) 전문을 읽습니다.",
     inputSchema: {
@@ -183,6 +196,16 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<st
       const paneId = String(args.paneId ?? "").trim();
       if (!paneId) throw new Error("paneId 가 필요합니다.");
       const data = await apiCall("POST", "/api/projects/ctl/stop", { project, paneId });
+      return JSON.stringify(data, null, 2);
+    }
+    case "worker_retire": {
+      const paneId = String(args.paneId ?? "").trim();
+      if (!paneId) throw new Error("paneId 가 필요합니다.");
+      const data = await apiCall("POST", "/api/projects/ctl/retire", {
+        project,
+        paneId,
+        ...(args.close === true ? { close: true } : {}),
+      });
       return JSON.stringify(data, null, 2);
     }
     case "memory_read": {

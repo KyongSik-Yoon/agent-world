@@ -2151,3 +2151,80 @@ describe("Claude 입력창 안전 전송(오버플로우·사전 점검·선두 
     expect(calls.some((c) => c.method === "pane.send_input" && Array.isArray(c.params.keys) && c.params.keys.includes("enter"))).toBe(true);
   });
 });
+
+describe("ControlBridge.closePane 및 /api/projects/ctl/retire 닫기 통합", () => {
+  test("단독 워크스페이스 닫기·다중 패인 중 해당 패인만 닫기·오프라인 처리를 워크트리 삭제 없이 수행한다", async () => {
+    const wt = (linked: boolean) => ({ repo_key: "repo", repo_root: "/tmp/repo", is_linked_worktree: linked });
+    const panes = [
+      { pane_id: "p-solo", workspace_id: "ws-solo", tab_id: "t-solo" },
+      { pane_id: "p-multi-1", workspace_id: "ws-multi", tab_id: "t-m1" },
+      { pane_id: "p-multi-2", workspace_id: "ws-multi", tab_id: "t-m2" },
+    ];
+    const { calls } = await startMockHerdr((method) => {
+      if (method === "session.snapshot") {
+        return {
+          result: {
+            snapshot: {
+              workspaces: [
+                { workspace_id: "ws-solo", number: 1, label: "worker-wt", worktree: wt(true) },
+                { workspace_id: "ws-multi", number: 2, label: "shared", worktree: wt(false) },
+              ],
+              tabs: [
+                { tab_id: "t-solo", workspace_id: "ws-solo" },
+                { tab_id: "t-m1", workspace_id: "ws-multi" },
+                { tab_id: "t-m2", workspace_id: "ws-multi" },
+              ],
+              panes,
+              agents: panes.map((p) => ({ ...p, agent: "claude", agent_status: "idle" })),
+            },
+          },
+        };
+      }
+      return { result: {} };
+    });
+
+    const tmp = await mkdtemp(join(tmpdir(), "aw-retire-bridge-"));
+    const repo = join(tmp, "repo");
+    await mkdir(repo);
+    cleanups.push(() => rm(tmp, { recursive: true, force: true }));
+    const store = new ProjectStore({ dir: join(tmp, "state") });
+    const proj = await store.create({ name: "퇴장 마을", repos: [repo] });
+    await store.addMembers(proj.id, [
+      { paneId: "p-solo", role: "단독별채" },
+      { paneId: "p-multi-1", role: "공유패인1" },
+      { paneId: "p-multi-2", role: "공유패인2" },
+      { paneId: "p-offline", role: "오프라인" },
+    ]);
+
+    let bridge!: ControlBridge;
+    const removedBatches: string[][] = [];
+    makeRoutes({}, {
+      registerBridge: (b) => (bridge = b),
+      panesClosed: async (ids) => {
+        removedBatches.push(ids);
+        await store.removePanes(ids);
+      },
+    });
+
+    // 1) 단독 워크스페이스 패인 -> workspace.close (워크트리 삭제/그룹 닫기 금지) + panesClosed 호출
+    expect(await bridge.closePane!("p-solo")).toEqual({ closed: true, scope: "workspace" });
+    expect(calls.find((c) => c.method === "workspace.close")?.params).toEqual({ workspace_id: "ws-solo" });
+    expect(calls.some((c) => c.method === "worktree.remove")).toBe(false);
+    expect(removedBatches).toEqual([["p-solo"]]);
+    expect(store.get(proj.id)?.members.some((m) => m.paneId === "p-solo")).toBe(false);
+
+    // 2) 다중 패인 워크스페이스 -> pane.close 로 해당 패인만 닫고 형제 패인은 유지
+    calls.length = 0;
+    expect(await bridge.closePane!("p-multi-1")).toEqual({ closed: true, scope: "pane" });
+    expect(calls.find((c) => c.method === "pane.close")?.params).toEqual({ pane_id: "p-multi-1" });
+    expect(calls.some((c) => c.method === "workspace.close" || c.method === "worktree.remove")).toBe(false);
+    expect(removedBatches).toEqual([["p-solo"], ["p-multi-1"]]);
+    expect(store.get(proj.id)?.members.some((m) => m.paneId === "p-multi-1")).toBe(false);
+    expect(store.get(proj.id)?.members.some((m) => m.paneId === "p-multi-2")).toBe(true);
+
+    // 3) 오프라인 패인 -> herdr 닫기 호출 없이 { closed: false } 반환
+    calls.length = 0;
+    expect(await bridge.closePane!("p-offline")).toEqual({ closed: false });
+    expect(calls.some((c) => c.method === "pane.close" || c.method === "workspace.close" || c.method === "worktree.remove")).toBe(false);
+  });
+});
