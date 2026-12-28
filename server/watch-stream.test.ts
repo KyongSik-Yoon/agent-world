@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, WorldSnapshot } from "../shared/types.ts";
-import { diffSnapshotRest, FullStreamTracker, parseStreamMode, projectWatchAgent, sameWatchAgent, WatchStreamTracker } from "./watch-stream.ts";
+import { buildProjectRoleMap, diffSnapshotRest, FullStreamTracker, parseStreamMode, projectWatchAgent, sameWatchAgent, WatchStreamTracker } from "./watch-stream.ts";
 import { sameAgentView, sameValue } from "./world.ts";
 
 function makeAgent(overrides: Partial<AgentView> = {}): AgentView {
@@ -204,6 +204,70 @@ describe("경량 보고 SSE 스트림(mode=watch)", () => {
     const b = projectWatchAgent(makeAgent({ status: "done", logUpdatedAt: 200 }));
     expect(sameWatchAgent(a, b)).toBe(true);
     expect(sameWatchAgent(a, projectWatchAgent(makeAgent({ status: "done", title: "변경됨" })))).toBe(false);
+    expect(sameWatchAgent(a, projectWatchAgent(makeAgent({ status: "done" }), undefined, "worker"))).toBe(false);
+  });
+
+  test("프로젝트 반장(leader)·워커(worker)·단독(생략) 역할을 경량 투영하고 역할 변경 시에만 패치를 발행한다", () => {
+    const tracker = new WatchStreamTracker();
+    const agents = [
+      makeAgent({ id: "w1:leader", name: "lead-1" }),
+      makeAgent({ id: "w1:worker", name: "work-1" }),
+      makeAgent({ id: "w1:solo", name: "solo-1" }),
+    ];
+    const projects: NonNullable<WorldSnapshot["projects"]> = [
+      {
+        id: "p1",
+        name: "마을 A",
+        repos: [{ path: "/tmp/repo-a", label: "a" }],
+        coordinatorPaneId: "w1:leader",
+        // 같은 paneId 가 코디네이터와 멤버에 중복돼도 leader 가 우선해야 한다.
+        members: [
+          { paneId: "w1:leader", role: "중복", joinedAt: 1 },
+          { paneId: "w1:worker", role: "백엔드", joinedAt: 1 },
+        ],
+        autoReport: true,
+        quietWorkerPush: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    expect(buildProjectRoleMap(undefined)).toBeNull();
+    expect(buildProjectRoleMap([])).toBeNull();
+    const roleMap = buildProjectRoleMap(projects)!;
+    expect(roleMap.get("w1:leader")).toBe("leader");
+    expect(roleMap.get("w1:worker")).toBe("worker");
+    expect(roleMap.get("w1:solo")).toBeUndefined();
+
+    // 1) 초기 스냅샷: 반장=leader, 워커=worker, 단독=필드 생략
+    const init = tracker.diff(makeSnapshot(agents, 1_000, { projects }), false);
+    expect(init.snapshot.agents.map((a) => [a.id, a.projectRole])).toEqual([
+      ["w1:leader", "leader"],
+      ["w1:worker", "worker"],
+      ["w1:solo", undefined],
+    ]);
+    expect("projectRole" in init.snapshot.agents[2]!).toBe(false);
+
+    // 2) 같은 불변 projects 참조로 유휴 틱 → dirty=false, 패치 0건
+    const idle = tracker.diff(makeSnapshot(agents, 2_000, { projects }), true, false);
+    expect(idle.dirty).toBe(false);
+    expect(idle.patch.agents).toEqual([]);
+
+    // 3) 워커가 반장으로 승격되고 기존 반장이 탈퇴 → 역할이 바뀐 2건만 패치에 실린다.
+    const promoted: NonNullable<WorldSnapshot["projects"]> = [
+      {
+        ...projects[0]!,
+        coordinatorPaneId: "w1:worker",
+        members: [],
+        updatedAt: 3,
+      },
+    ];
+    const changed = tracker.diff(makeSnapshot(agents, 3_000, { projects: promoted }), true, false);
+    expect(changed.dirty).toBe(true);
+    expect(changed.patch.agents.map((a) => [a.id, a.projectRole])).toEqual([
+      ["w1:leader", undefined],
+      ["w1:worker", "leader"],
+    ]);
   });
 });
 

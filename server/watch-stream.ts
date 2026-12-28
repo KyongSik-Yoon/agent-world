@@ -1,4 +1,4 @@
-import type { Activity, AgentStatus, AgentView, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
+import type { Activity, AgentStatus, AgentView, ProjectSummary, SnapshotPatch, WorldSnapshot } from "../shared/types.ts";
 import { sameAgentView, sameValue } from "./world.ts";
 
 export type StreamMode = "full" | "watch";
@@ -147,6 +147,9 @@ export class FullStreamTracker {
   }
 }
 
+/** 자비스 보고 모드(`mode=watch`)에 내려보내는 프로젝트 소속 역할(단독 세션은 생략). */
+export type WatchProjectRole = "leader" | "worker";
+
 /**
  * 자비스 보고 모드(`mode=watch`) 클라이언트에 내려보내는 경량 에이전트 뷰.
  * 알림 판정(`Announcer`)과 HUD 세션 목록(`HudSessionStore`)이 실제로 사용하는 최소 필드만 유지해
@@ -158,6 +161,8 @@ export interface WatchAgentView {
   workspaceLabel: string;
   title: string;
   status: AgentStatus;
+  /** 프로젝트 반장(`leader`) 또는 소속 워커(`worker`). 프로젝트에 속하지 않은 단독 세션은 생략한다. */
+  projectRole?: WatchProjectRole;
   compacted?: boolean;
   summarized?: boolean;
   lastReply?: string;
@@ -222,11 +227,40 @@ function cloneAsk(ask: AgentView["ask"]): AgentView["ask"] {
 }
 
 /**
+ * 스냅샷의 `projects` 목록에서 에이전트별 프로젝트 역할(`leader`·`worker`) 맵을 만든다.
+ * 프로젝트가 없으면 `null` 을 돌려줘 평소 틱에 추가 할당을 만들지 않으며,
+ * 같은 paneId 가 코디네이터와 멤버에 중복돼 있더라도 `leader` 를 우선한다.
+ */
+export function buildProjectRoleMap(projects?: readonly ProjectSummary[]): Map<string, WatchProjectRole> | null {
+  if (!projects || projects.length === 0) return null;
+  let roles: Map<string, WatchProjectRole> | null = null;
+  for (let i = 0; i < projects.length; i += 1) {
+    const p = projects[i]!;
+    const coord = p.coordinatorPaneId;
+    if (coord) {
+      roles ??= new Map<string, WatchProjectRole>();
+      roles.set(coord, "leader");
+    }
+    for (let j = 0; j < p.members.length; j += 1) {
+      const memberId = p.members[j]!.paneId;
+      if (!memberId) continue;
+      roles ??= new Map<string, WatchProjectRole>();
+      if (roles.get(memberId) !== "leader") roles.set(memberId, "worker");
+    }
+  }
+  return roles;
+}
+
+/**
  * 전체 `AgentView` 를 보고 모드 전용 경량 뷰로 투영한다.
  * - `working`·`blocked` 상태에서는 직전 확정 응답(`prev`)을 유지해 중간 텍스트나 로그 mtime 갱신으로 패치가 쏟아지지 않게 한다.
  * - `done`·`idle`·`unknown` 상태에서는 최신 확정 응답(`lastReply`, `lastTextAt`, `lastCompact`, `compacted`, `summarized`)을 반영한다.
  */
-export function projectWatchAgent(agent: AgentView, prev?: WatchAgentView): WatchAgentView {
+export function projectWatchAgent(
+  agent: AgentView,
+  prev?: WatchAgentView,
+  projectRole?: WatchProjectRole,
+): WatchAgentView {
   const out: WatchAgentView = {
     id: agent.id,
     workspaceLabel: agent.workspaceLabel,
@@ -234,6 +268,7 @@ export function projectWatchAgent(agent: AgentView, prev?: WatchAgentView): Watc
     status: agent.status,
   };
   if (agent.name) out.name = agent.name;
+  if (projectRole) out.projectRole = projectRole;
 
   if (agent.status === "working") {
     const reply = prev !== undefined ? prev.lastReply : agent.lastReply;
@@ -275,6 +310,7 @@ export function sameWatchAgent(a: WatchAgentView, b: WatchAgentView): boolean {
     a.workspaceLabel !== b.workspaceLabel ||
     a.title !== b.title ||
     a.status !== b.status ||
+    a.projectRole !== b.projectRole ||
     a.compacted !== b.compacted ||
     a.summarized !== b.summarized ||
     a.lastReply !== b.lastReply ||
@@ -293,6 +329,8 @@ export function sameWatchAgent(a: WatchAgentView, b: WatchAgentView): boolean {
 export class WatchStreamTracker {
   private sent = new Map<string, WatchAgentView>();
   private sentOrder = "";
+  private lastProjectsRef: readonly ProjectSummary[] | undefined;
+  private cachedRoles: Map<string, WatchProjectRole> | null = null;
 
   get hasBaseline(): boolean {
     return this.sentOrder !== "" || this.sent.size > 0;
@@ -301,6 +339,16 @@ export class WatchStreamTracker {
   clear(): void {
     this.sent.clear();
     this.sentOrder = "";
+    this.lastProjectsRef = undefined;
+    this.cachedRoles = null;
+  }
+
+  /** 불변 `projects` 참조가 바뀌었을 때만 역할 맵을 갱신해 유휴 틱에서 추가 할당을 만들지 않는다. */
+  private rolesFor(projects: readonly ProjectSummary[] | undefined): Map<string, WatchProjectRole> | null {
+    if (projects === this.lastProjectsRef) return this.cachedRoles;
+    this.lastProjectsRef = projects;
+    this.cachedRoles = buildProjectRoleMap(projects);
+    return this.cachedRoles;
   }
 
   /** 신규 `mode=watch` 클라이언트에 즉시 내려줄 경량 전체 스냅샷을 만들고 기준 캐시가 비어 있으면 초기화한다. */
@@ -308,10 +356,11 @@ export class WatchStreamTracker {
     const order = new Array<string>(full.agents.length);
     const agents = new Array<WatchAgentView>(full.agents.length);
     const next = new Map<string, WatchAgentView>();
+    const roles = this.rolesFor(full.projects);
     for (let i = 0; i < full.agents.length; i += 1) {
       const agent = full.agents[i]!;
       const prev = this.sent.get(agent.id);
-      const projected = projectWatchAgent(agent, prev);
+      const projected = projectWatchAgent(agent, prev, roles?.get(agent.id));
       order[i] = agent.id;
       agents[i] = projected;
       next.set(agent.id, projected);
@@ -356,11 +405,12 @@ export class WatchStreamTracker {
     const projectedAll = buildSnapshot ? new Array<WatchAgentView>(full.agents.length) : undefined;
     const changed: WatchAgentView[] = [];
     const next = new Map<string, WatchAgentView>();
+    const roles = this.rolesFor(full.projects);
 
     for (let i = 0; i < full.agents.length; i += 1) {
       const agent = full.agents[i]!;
       const prev = this.sent.get(agent.id);
-      const projected = projectWatchAgent(agent, prev);
+      const projected = projectWatchAgent(agent, prev, roles?.get(agent.id));
       order[i] = agent.id;
       if (projectedAll) projectedAll[i] = projected;
       next.set(agent.id, projected);
