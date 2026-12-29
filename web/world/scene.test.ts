@@ -316,4 +316,31 @@ describe("WorldScene 숨겨진 장면 sync 보류 및 복귀 정합성", () => {
       expect(actors.get("a1")!.muted).toBe(false);
       expect(actors.get("a2")!.muted).toBe(false);
     }));
+
+  test("sync() 가 working·blocked 상태 변화를 추적해 정적 대기에서 작업 중으로 바뀔 때 장면을 깨운다", () =>
+    withSceneHarness(({ scene, counts }) => {
+      const internal = scene as unknown as {
+        hasWorking: boolean;
+        deepAmbient: boolean;
+        timer: unknown;
+        wake: () => void;
+      };
+      let woke = 0;
+      const origWake = internal.wake.bind(scene);
+      internal.wake = () => {
+        woke += 1;
+        origWake();
+      };
+
+      scene.sync(makeSnapshot([makeAgent("a1", { status: "idle" })], 1000));
+      expect(internal.hasWorking).toBe(false);
+      expect(woke).toBe(0);
+
+      // 완전 정적 대기(deepAmbient) 상태에서 작업 중 에이전트가 생기면 즉시 wake() 로 깨어난다.
+      internal.deepAmbient = true;
+      scene.sync(makeSnapshot([makeAgent("a1", { status: "working" })], 2000));
+      expect(internal.hasWorking).toBe(true);
+      expect(woke).toBe(1);
+      expect(counts.signal).toBe(2);
+    }));
 });

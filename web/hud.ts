@@ -358,9 +358,9 @@ export class Hud {
   private veiled = false;
   private ageTimer: ReturnType<typeof setInterval> | undefined;
 
-  /** 화면이 가려지거나 큰 읽기 창에 덮인 동안에는 15초 타이머 자체를 멈춰 모바일 깨어남을 없앤다. */
+  /** 화면이 가려지거나 큰 읽기 창에 덮이거나, 목록·상태 창이 모두 닫혀 갱신할 시간 문구가 없는 동안에는 15초 타이머를 멈춘다. */
   private syncAgeTimer(): void {
-    const want = !document.hidden && !this.veiled;
+    const want = !document.hidden && !this.veiled && (this.rosterVisible || this.selectedId !== null);
     if (want && this.ageTimer === undefined) {
       this.ageTimer = setInterval(() => this.refreshAges(), 15_000);
     } else if (!want && this.ageTimer !== undefined) {
@@ -377,6 +377,7 @@ export class Hud {
   setRosterVisible(visible: boolean): void {
     if (visible === this.rosterVisible) return;
     this.rosterVisible = visible;
+    this.syncAgeTimer();
     if (!visible || !this.snapshot) return;
     if (this.rosterDirty) {
       this.rosterDirty = false;
@@ -479,6 +480,7 @@ export class Hud {
 
   select(id: string | null, scrollTop?: number): void {
     this.selectedId = id;
+    this.syncAgeTimer();
     this.panel.prepareScroll(scrollTop);
     // 눌러서 고른 줄에는 초점이 남는다. 키로(J/K·Alt+숫자·N) 다른 주민으로 옮기면 그 줄에 초점 테두리가 잔영처럼 남으므로 거둔다.
     const held = document.activeElement;

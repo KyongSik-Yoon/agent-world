@@ -902,6 +902,10 @@ async function reloadIfUpdated(): Promise<void> {
   tryReload();
 }
 
+/** 모바일(터치 기기) 포그라운드 유휴 시 SSE keepalive 간격(초). 60초 프록시·NAT 타임아웃보다 여유 있게 45초로 둔다. */
+const MOBILE_KEEPALIVE_S = 45;
+const touchDevice = matchMedia("(pointer: coarse)");
+
 /** 지금 열려 있는 상태 연결. 닫아 둔 동안에는 없다. */
 let stream: EventSource | undefined;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -909,7 +913,8 @@ let retryTimer: ReturnType<typeof setTimeout> | undefined;
 function connect(): void {
   clearTimeout(retryTimer);
   stream?.close();
-  const events = new EventSource(withKey("/api/events"));
+  const eventsPath = touchDevice.matches ? `/api/events?keepalive=${MOBILE_KEEPALIVE_S}` : "/api/events";
+  const events = new EventSource(withKey(eventsPath));
   stream = events;
   /** 이 연결로 받은 최신 상태. 서버는 전체를 한 번 보낸 뒤로 달라진 것만 보낸다. */
   let current: WorldSnapshot | undefined;
@@ -974,13 +979,19 @@ function parkStream(): void {
   parked = true;
 }
 
-// 알림을 껐거나 푸시 구독이 있는 탭은 화면이 가려지면 연결을 닫는다. 열어 두면 주머니 속 휴대폰이 15초마다 깨어나고,
-// 서버는 보는 사람이 있는 줄 알고 1초마다 상태를 만든다. 푸시 없이 알림만 켠 탭은 알림을 놓치지 않게 연결을 유지하되
-// 시각 동기화만 보류했다가 화면으로 돌아올 때 최신 스냅샷을 한 번에 반영한다.
+// 알림을 껐거나 푸시 구독이 있거나 모바일 터치 기기(브라우저가 백그라운드 `new Notification` 을 막음)는
+// 화면이 가려지면 연결을 닫는다. 열어 두면 주머니 속 휴대폰이 keepalive 마다 깨어나고, 서버는 보는 사람이 있는 줄 알고
+// 1초마다 상태를 만든다. 푸시 없이 알림만 켠 데스크톱 탭은 알림을 놓치지 않게 연결을 유지하되 시각 동기화만 보류한다.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
-    if (!notify || pushed) parkStream();
+    if (!notify || pushed || touchDevice.matches) parkStream();
     return;
+  }
+  if (notify && pushable && !pushed) {
+    void subscribePush().then((ok) => {
+      pushed = ok && notify;
+      if (pushed && document.visibilityState === "hidden") parkStream();
+    });
   }
   if (parked) {
     parked = false;
@@ -1345,7 +1356,7 @@ void hasAccess().then((ok) => {
   }
   void loadTermTheme();
   void serverBuild().then((build) => (loadedBuild = build));
-  if (document.visibilityState === "hidden" && (!notify || pushed)) parked = true;
+  if (document.visibilityState === "hidden" && (!notify || pushed || touchDevice.matches)) parked = true;
   else connect();
 });
 

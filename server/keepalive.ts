@@ -6,15 +6,15 @@ export const MIN_KEEPALIVE_MS = 5_000;
 export const MAX_KEEPALIVE_MS = 120_000;
 
 /**
- * `/api/events?keepalive=<초>` 쿼리 값을 밀리초로 해석한다.
- * 없거나 숫자가 아니면 기본값([DEFAULT_KEEPALIVE_MS])을 쓰고, 범위 밖이면 [MIN_KEEPALIVE_MS]..[MAX_KEEPALIVE_MS]로 자른다.
+ * SSE `?keepalive=<초>` 쿼리 값을 밀리초로 해석한다.
+ * 없거나 숫자가 아니면 [fallbackMs](기본 [DEFAULT_KEEPALIVE_MS])를 쓰고, 범위 밖이면 [MIN_KEEPALIVE_MS]..[MAX_KEEPALIVE_MS]로 자른다.
  */
-export function parseKeepaliveMs(raw: string | null | undefined): number {
-  if (!raw) return DEFAULT_KEEPALIVE_MS;
+export function parseKeepaliveMs(raw: string | null | undefined, fallbackMs = DEFAULT_KEEPALIVE_MS): number {
+  if (!raw) return fallbackMs;
   const trimmed = raw.trim();
-  if (!trimmed) return DEFAULT_KEEPALIVE_MS;
+  if (!trimmed) return fallbackMs;
   const sec = Number(trimmed);
-  if (!Number.isFinite(sec) || sec <= 0) return DEFAULT_KEEPALIVE_MS;
+  if (!Number.isFinite(sec) || sec <= 0) return fallbackMs;
   const ms = Math.round(sec * 1_000);
   return Math.min(MAX_KEEPALIVE_MS, Math.max(MIN_KEEPALIVE_MS, ms));
 }

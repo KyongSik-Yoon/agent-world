@@ -155,6 +155,8 @@ function apply(ops: AllOp[]): void {
 
 // ── 스트림 ─────────────────────────────────────────────────────────
 // EventSource 는 본문을 실을 수 없어(열쇠를 주소에 적게 된다) fetch 로 읽는다.
+const MOBILE_KEEPALIVE_S = 45;
+const touchDevice = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : { matches: false };
 let stream: AbortController | undefined;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 /** 화면이 가려져 연결을 닫아 두었다. */
@@ -200,7 +202,8 @@ async function connect(): Promise<void> {
   sent = { ...keys };
   if (handed) for (const id of handed.ids) sent[id] = handed.key;
   try {
-    const res = await fetch("/api/all/events", { method: "POST", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify({ keys: sent }), signal: mine.signal });
+    const eventsUrl = touchDevice.matches ? `/api/all/events?keepalive=${MOBILE_KEEPALIVE_S}` : "/api/all/events";
+    const res = await fetch(eventsUrl, { method: "POST", headers: { ...headers(), "content-type": "application/json" }, body: JSON.stringify({ keys: sent }), signal: mine.signal });
     if (res.status === 401) {
       if (stream === mine) stream = undefined;
       // 창을 닫아도 다시 열 길이 남게, 창 뒤에 단추를 먼저 띄워 둔다.

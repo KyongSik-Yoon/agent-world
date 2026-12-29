@@ -45,6 +45,7 @@ import { ModelError, agyPresetLabel, codeModeFlags, modelCatalog, startFlags, sw
 import { clearSkippedCells } from "./termgap.ts";
 import { readTermImage } from "./termimage.ts";
 import { termTheme } from "./termtheme.ts";
+import { parseKeepaliveMs, shouldSendKeepalive } from "./keepalive.ts";
 import { askNotice } from "./push.ts";
 import type { ControlBridge } from "./projects.ts";
 import { L, asText, langOf, say, type Text } from "./text.ts";
@@ -376,6 +377,7 @@ interface Watcher {
 interface TermClient {
   live: boolean;
   liveMs: number;
+  keepaliveMs: number;
   last: string[] | undefined;
   sentAt: number;
   stalled: boolean;
@@ -513,7 +515,7 @@ class TermPoller implements Watcher {
       if (!client.sendRaw(sseFrame("lines", { set: diff.set }), now)) return;
     } else if (diff.kind === "shift") {
       if (!client.sendRaw(sseFrame("shift", { drop: diff.drop, keep: diff.keep, tail: diff.tail }), now)) return;
-    } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+    } else if (shouldSendKeepalive(client.sentAt, now, client.keepaliveMs)) {
       if (!client.keepalive(now)) return;
     }
     client.last = screen;
@@ -529,7 +531,7 @@ class TermPoller implements Watcher {
         if (!client.sendRaw(RESUMED_FRAME, now)) continue;
       }
       if (client.last === screen) {
-        if (now - client.sentAt > TERM_KEEPALIVE_MS) client.keepalive(now);
+        if (shouldSendKeepalive(client.sentAt, now, client.keepaliveMs)) client.keepalive(now);
       } else {
         this.deliverCustom(client, getScreenBytes, screen, now);
       }
@@ -598,7 +600,7 @@ class TermPoller implements Watcher {
             } else if (client.last === prev) {
               if (sharedDiff.kind !== "same") {
                 if (!client.sendRaw(getDeltaBytes(), now)) continue;
-              } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+              } else if (shouldSendKeepalive(client.sentAt, now, client.keepaliveMs)) {
                 if (!client.keepalive(now)) continue;
               }
               client.last = screen;
@@ -631,7 +633,7 @@ class TermPoller implements Watcher {
           client.stalled = true;
           stalledBytes ??= sseFrame("stalled", { error: errMsg });
           client.sendRaw(stalledBytes, now);
-        } else if (now - client.sentAt > TERM_KEEPALIVE_MS) {
+        } else if (shouldSendKeepalive(client.sentAt, now, client.keepaliveMs)) {
           client.keepalive(now);
         }
       }
@@ -1424,6 +1426,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
         // 전체 화면만 흐르는 출력을 촘촘히 따라간다. 종일 열려 있는 미리보기까지 그러면 herdr 를 쉬지 않고 읽게 된다.
         const live = url.searchParams.get("live") === "1";
         const liveMs = url.searchParams.get("calm") === "1" ? TERM_CALM_LIVE_MS : TERM_LIVE_MS;
+        const keepaliveMs = parseKeepaliveMs(url.searchParams.get("keepalive"), TERM_KEEPALIVE_MS);
         try {
           if (!(await world.hasPane(paneId))) return json({ error: say(NO_PANE, langOf(req)) }, 404);
         } catch (e) {
@@ -1461,6 +1464,7 @@ export function controlRoutes({ world, readonly, guarded, json, refresh, fresh, 
             client = {
               live,
               liveMs,
+              keepaliveMs,
               last: undefined,
               sentAt: Date.now(),
               stalled: false,

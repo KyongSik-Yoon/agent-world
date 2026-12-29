@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 import type { AgentView, WorldSnapshot } from "../../shared/types.ts";
-import { beat } from "../beat.ts";
+import { beat, setBeatNeeds } from "../beat.ts";
 import { t } from "../i18n.ts";
 import { Actor, PICK_LAYER } from "./actor.ts";
 import { Environment, type Theme } from "./environment.ts";
@@ -66,8 +66,14 @@ const AMBIENT_AFTER_MS = 20_000;
  * 끊겨 보이는 것과 맞바꾼 값이다(사용자 선택, 2026-11-22).
  */
 const AMBIENT_AFTER_TOUCH_MS = 5_000;
+/**
+ * 휴대폰에서 아무도 걷거나 일하지 않는 완전 정적 상태가 이만큼 이어지면 초당 1장(1000ms)으로 한 단계 더 낮춘다.
+ * 3D 섬을 띄워 둔 채 손대지 않는 동안 GPU·배터리 깨어남을 1/3 로 줄이며, 터치하거나 에이전트가 움직이면 즉시 깨어난다.
+ */
+const DEEP_AMBIENT_AFTER_TOUCH_MS = 30_000;
 const touchDevice = matchMedia("(pointer: coarse)");
 const AMBIENT_FRAME_MS = 333;
+const DEEP_AMBIENT_FRAME_MS = 1000;
 /** 한 장 사이에 흐르게 둘 시간의 상한(초). 곁눈질 화면의 간격보다 길어야 그 동안에도 캐릭터가 제 속도로 걷는다. */
 const MAX_STEP_S = 0.4;
 /** 고른 캐릭터가 가려졌을 때 돌아 볼 각도들(도). 덜 도는 쪽부터 본다. */
@@ -97,6 +103,8 @@ const FREE_TOP = 120;
 const SHADOW_MS = 65;
 /** 걷거나 활발히 움직이는 캐릭터가 하나도 없을 때(수면·정적 대기 + 수정만 회전)의 그림자 지도 갱신 간격. */
 const SHADOW_IDLE_MS = 200;
+/** 곁눈질 모드(초당 3장)에서 정적 대기일 때 그림자 지도 갱신 간격 — 매 프레임(333ms) 1024×1024 그림자 패스를 다시 그리지 않게 1초로 늦춘다. */
+const SHADOW_AMBIENT_IDLE_MS = 1000;
 /** 셸 단말기 이름표의 중심·크기 상수(매 프레임 배열 할당 방지). */
 const SHELL_CENTER: readonly [number, number] = [0.5, 0.5];
 const SHELL_SIZES: readonly Size[] = [[30, 16]];
@@ -139,8 +147,12 @@ export class WorldScene {
   private pendingHoverX = 0;
   private pendingHoverY = 0;
   private hasPendingHover = false;
-  /** 지금 곁눈질 화면(초당 3장)으로 그리는 중이다. */
+  /** 지금 곁눈질 화면(초당 3장 이하)으로 그리는 중이다. */
   private ambient = false;
+  /** 휴대폰 완전 정적 대기(초당 1장) 상태인지. */
+  private deepAmbient = false;
+  /** 현재 스냅샷에 working 상태 에이전트가 있는지. */
+  private hasWorking = false;
   private readonly probe = new THREE.Vector3();
   private readonly clock = new THREE.Clock();
   private layout: Layout = buildLayout([]);
@@ -515,9 +527,20 @@ export class WorldScene {
       }
     }
     if (labelsChanged) this.labelsDirty = 3;
-    const blocked = snapshot.agents.filter((a) => a.status === "blocked").length;
-    const done = snapshot.agents.filter((a) => a.status === "done").length;
+    let working = 0;
+    let blocked = 0;
+    let done = 0;
+    for (let i = 0; i < snapshot.agents.length; i += 1) {
+      const s = snapshot.agents[i]!.status;
+      if (s === "working") working += 1;
+      else if (s === "blocked") blocked += 1;
+      else if (s === "done") done += 1;
+    }
+    const prevWorking = this.hasWorking;
+    this.hasWorking = working > 0;
+    setBeatNeeds(this.hasWorking, blocked > 0);
     this.env.setSignal(blocked, done);
+    if ((this.hasWorking && !prevWorking) || (labelsChanged && this.deepAmbient)) this.wake();
   }
 
   /** 셸 pane 마다 집 앞에 단말기를 하나 세운다. 누르면 그 셸의 터미널을 본다. */
@@ -1005,6 +1028,7 @@ export class WorldScene {
     if (this.dialogOpen) return AMBIENT_FRAME_MS;
     if (this.flight !== null || now - this.lastInputAt < ACTIVE_MS || now < this.easeUntil) return 0;
     const quiet = now - Math.max(this.lastInputAt, this.lastSeenAt);
+    if (touchDevice.matches && !this.walking && !this.hasWorking && quiet > DEEP_AMBIENT_AFTER_TOUCH_MS) return DEEP_AMBIENT_FRAME_MS;
     return quiet > (touchDevice.matches ? AMBIENT_AFTER_TOUCH_MS : AMBIENT_AFTER_MS) || !document.hasFocus() ? AMBIENT_FRAME_MS : IDLE_FRAME_MS;
   }
 
@@ -1037,12 +1061,14 @@ export class WorldScene {
     this.frame();
     const now = performance.now();
     const pace = this.pace(now);
-    // 곁눈질 화면에서는 이름표가 비켜 서는 transition 을 끈다(스타일시트의 body[data-ambient]). 장면은 초당 3장으로 끊어
+    // 곁눈질 화면에서는 이름표가 비켜 서는 transition 을 끈다(스타일시트의 body[data-ambient]). 장면은 초당 3장 이하로 끊어
     // 그리는데 transition 은 0.18초 동안 화면 박자마다 한 장씩 내보내, 걷는 캐릭터의 이름표가 한 번 비켜 설 때마다 11장이 더 나갔다.
-    if ((pace === AMBIENT_FRAME_MS) !== this.ambient) {
-      this.ambient = !this.ambient;
+    const isAmbient = pace >= AMBIENT_FRAME_MS;
+    if (isAmbient !== this.ambient) {
+      this.ambient = isAmbient;
       document.body.toggleAttribute("data-ambient", this.ambient);
     }
+    this.deepAmbient = pace >= DEEP_AMBIENT_FRAME_MS;
     if (pace === 0 || pace === IDLE_FRAME_MS) {
       // 연달아 온 프레임 사이의 간격이 화면이 바뀌는 간격이다. 창을 다른 모니터로 옮기면 따라 바뀐다.
       if (chained && stamp !== undefined && this.lastStamp > 0) this.sampleRefresh(stamp - this.lastStamp);
@@ -1187,8 +1213,8 @@ export class WorldScene {
       this.camera.position.z += dz;
     }
     // 그림자 지도는 걷는 캐릭터가 있으면 매 프레임 다시 그린다 — 한 프레임만 늦어도 그림자가 발밑에서 앞뒤로 떨린다.
-    // 아무도 걷지 않으면 활동 자세가 있을 때는 SHADOW_MS, 모두 수면·대기 상태면 SHADOW_IDLE_MS 마다 갱신한다.
-    const shadowInterval = activeShadow ? SHADOW_MS : SHADOW_IDLE_MS;
+    // 아무도 걷지 않으면 활동 자세가 있을 때는 SHADOW_MS, 평소 정적 대기는 SHADOW_IDLE_MS, 곁눈질 정적 대기는 SHADOW_AMBIENT_IDLE_MS 마다 갱신한다.
+    const shadowInterval = activeShadow ? SHADOW_MS : this.ambient ? SHADOW_AMBIENT_IDLE_MS : SHADOW_IDLE_MS;
     if (this.walking || now - this.shadowAt >= shadowInterval) {
       this.renderer.shadowMap.needsUpdate = true;
       this.shadowAt = now;

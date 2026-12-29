@@ -8,12 +8,15 @@ import {
 } from "./keepalive";
 
 describe("SSE keepalive 간격 해석 및 전송 판정", () => {
-  test("값이 없거나 잘못되면 기본 15초를 돌려준다", () => {
+  test("값이 없거나 잘못되면 fallbackMs(기본 15초)를 돌려준다", () => {
     expect(parseKeepaliveMs(null)).toBe(DEFAULT_KEEPALIVE_MS);
     expect(parseKeepaliveMs("")).toBe(DEFAULT_KEEPALIVE_MS);
     expect(parseKeepaliveMs("abc")).toBe(DEFAULT_KEEPALIVE_MS);
     expect(parseKeepaliveMs("0")).toBe(DEFAULT_KEEPALIVE_MS);
     expect(parseKeepaliveMs("-10")).toBe(DEFAULT_KEEPALIVE_MS);
+    expect(parseKeepaliveMs(null, 12_000)).toBe(12_000);
+    expect(parseKeepaliveMs("bad", 12_000)).toBe(12_000);
+    expect(parseKeepaliveMs("45", 12_000)).toBe(45_000);
   });
 
   test("유효한 초 값은 밀리초로 바꾸고 허용 범위로 자른다", () => {

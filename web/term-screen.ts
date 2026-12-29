@@ -579,9 +579,12 @@ export class TermScreen {
       this.resetMessage(t("화면을 읽는 중…"));
       this.opening = opening ?? new SlowOpen(this.options.live === true);
     }
-    // 손가락으로 쓰는 기기(휴대폰·태블릿)는 흐르는 화면을 초당 4번까지만 받는다 — 배터리와 발열 때문이다(서버의 TERM_CALM_LIVE_MS).
-    const calm = this.options.live && matchMedia("(pointer: coarse)").matches ? "&calm=1" : "";
-    const source = new EventSource(withKey(`/api/term?pane=${encodeURIComponent(paneId)}&back=${back}${this.options.live ? "&live=1" : ""}${calm}${this.opening ? `&open=${this.opening.id}` : ""}`));
+    // 손가락으로 쓰는 기기(휴대폰·태블릿)는 흐르는 화면을 초당 4번까지만 받고(TERM_CALM_LIVE_MS),
+    // 조용한 터미널의 keepalive 간격도 45초로 늘려 무선 라디오 깨어남을 줄인다.
+    const coarse = matchMedia("(pointer: coarse)").matches;
+    const calm = this.options.live && coarse ? "&calm=1" : "";
+    const keepalive = coarse ? "&keepalive=45" : "";
+    const source = new EventSource(withKey(`/api/term?pane=${encodeURIComponent(paneId)}&back=${back}${this.options.live ? "&live=1" : ""}${calm}${keepalive}${this.opening ? `&open=${this.opening.id}` : ""}`));
     this.source = source;
     source.addEventListener("open", () => this.opening?.head());
     source.addEventListener("screen", (e) => {

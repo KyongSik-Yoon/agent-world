@@ -928,6 +928,24 @@ describe("Hud 마을 고르기 칸과 마을 열기 단추", () => {
       doc.dispatchVisibility();
       expect(calls).toBe(4);
       expect(internal.ageTimer).toBeDefined();
+
+      // 모바일에서 목록 서랍이 접히고 선택된 상태 창도 없으면(3D 메인만 노출) 15초 타이머를 멈춘다.
+      hud.setRosterVisible(false);
+      expect(internal.ageTimer).toBeUndefined();
+      jest.advanceTimersByTime(60_000);
+      expect(calls).toBe(4);
+
+      // 상태 창을 열면(select) 타이머가 다시 켜지고, 닫으면(select(null)) 다시 멈춘다.
+      hud.select("a1");
+      expect(internal.ageTimer).toBeDefined();
+      jest.advanceTimersByTime(15_000);
+      expect(calls).toBe(5);
+      hud.select(null);
+      expect(internal.ageTimer).toBeUndefined();
+
+      // 목록 서랍을 다시 펼치면 타이머가 재개된다.
+      hud.setRosterVisible(true);
+      expect(internal.ageTimer).toBeDefined();
     }));
 });
 

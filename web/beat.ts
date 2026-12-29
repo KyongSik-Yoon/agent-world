@@ -31,14 +31,37 @@ const SOLO_SLOP_MS = 16;
 const logoTick: Tick = { every: LOGO_STEP_MS, at: 0, count: 0, run: stepLogos };
 // 일하는 에이전트의 점과 대화상자 진행 막대: 0.6초마다 흐려졌다 돌아온다.
 const beatTick: Tick = { every: BEAT_MS, at: 0, count: 0, run: flip("data-beat") };
+// 확인이 필요한 에이전트의 점은 두 배로 빨리 깜빡이고, 말풍선은 0.45초마다 들썩인다.
+const quickTick: Tick = { every: 300, at: 0, count: 0, run: flip("data-beat-quick") };
+const nudgeTick: Tick = { every: 450, at: 0, count: 0, run: flip("data-beat-nudge") };
 
-const ticks: Tick[] = [
-  logoTick,
-  beatTick,
-  // 확인이 필요한 에이전트의 점은 두 배로 빨리 깜빡이고, 말풍선은 0.45초마다 들썩인다.
-  { every: 300, at: 0, count: 0, run: flip("data-beat-quick") },
-  { every: 450, at: 0, count: 0, run: flip("data-beat-nudge") },
-];
+const ticks: Tick[] = [logoTick, beatTick, quickTick, nudgeTick];
+
+/** 장면에 working / blocked 에이전트가 있는지 — 해당 대상이 없으면 body[data-beat*] 속성 토글을 건너뛰어 유휴 스타일 재계산을 없앤다. */
+let needWorking = false;
+let needBlocked = false;
+
+function resetTick(tick: Tick): void {
+  if (tick.count % 2 === 1) tick.run((tick.count = 0));
+}
+
+function tickNeeded(tick: Tick): boolean {
+  if (tick === beatTick) return needWorking || beatHolders > 0;
+  if (tick === quickTick || tick === nudgeTick) return needBlocked;
+  return true;
+}
+
+/** 현재 스냅샷의 working·blocked 유무를 알린다. 해당 상태가 사라지면 잔여 body 박자 속성을 즉시 내린다. */
+export function setBeatNeeds(working: boolean, blocked: boolean): void {
+  if (working === needWorking && blocked === needBlocked) return;
+  needWorking = working;
+  needBlocked = blocked;
+  if (!needWorking && beatHolders === 0) resetTick(beatTick);
+  if (!needBlocked) {
+    resetTick(quickTick);
+    resetTick(nudgeTick);
+  }
+}
 
 /**
  * 장면의 다음 프레임에 얹어 할 일들. 제 requestAnimationFrame 으로 그리면 장면이 쉬는 사이에 화면을 한 장 더 내보낸다 —
@@ -165,7 +188,10 @@ export function holdBeat(): () => void {
     if (released) return;
     released = true;
     beatHolders = Math.max(0, beatHolders - 1);
-    if (beatHolders === 0) scheduleSolo();
+    if (beatHolders === 0) {
+      if (!needWorking) resetTick(beatTick);
+      scheduleSolo();
+    }
   };
 }
 
@@ -208,10 +234,14 @@ export function setSolo(on: boolean, sceneCovered = on): void {
 export function beat(now: number, frameMs: number): void {
   flush();
   if (stillness.matches) {
-    for (const tick of ticks) if (tick.count % 2 === 1) tick.run((tick.count = 0));
+    for (const tick of ticks) resetTick(tick);
     return;
   }
   for (const tick of ticks) {
+    if (!tickNeeded(tick)) {
+      resetTick(tick);
+      continue;
+    }
     if (now - tick.at < tick.every - frameMs / 2) continue;
     tick.at = now;
     tick.run((tick.count += 1));

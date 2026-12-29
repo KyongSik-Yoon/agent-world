@@ -13,13 +13,14 @@ import { hostname } from "node:os";
 
 import { groupLots } from "../shared/lots.ts";
 import type { AllOp, DigestHouse, DigestStatus, WorldDigest, WorldSnapshot } from "../shared/types.ts";
+import { DEFAULT_KEEPALIVE_MS, shouldSendKeepalive } from "./keepalive.ts";
 
 /** 같은 박자에 온 변화는 한 번에 보낸다 — 여러 캐릭터가 같은 장을 나눠 쓰게. */
 const BEAT_MS = 200;
 /** 보는 화면이 없어진 뒤 월드와의 연결을 붙들어 두는 시간(새로 고침 사이에 끊었다 붙이지 않게). */
 const LINGER_MS = 10_000;
 const RETRY_MS = 3_000;
-const HEARTBEAT_MS = 15_000;
+const HEARTBEAT_CHECK_MS = 5_000;
 
 interface Target {
   id: string;
@@ -283,11 +284,13 @@ class Viewer {
   private readonly dirty = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
+  private lastSentAt = Date.now();
 
   constructor(
     private readonly controller: ReadableStreamDefaultController<Uint8Array>,
     sources: Array<Source | Target>,
     private readonly onClose: (viewer: Viewer) => void,
+    private readonly keepaliveMs = DEFAULT_KEEPALIVE_MS,
   ) {
     for (const s of sources) {
       const id = s instanceof Source ? s.target.id : s.id;
@@ -340,12 +343,17 @@ class Viewer {
     if (opsJson.length) this.sendBytes(encoder.encode(`data: [${opsJson.join(",")}]\n\n`));
   }
 
-  sendBytes(bytes: Uint8Array): void {
+  sendBytes(bytes: Uint8Array, now = Date.now()): void {
     try {
       this.controller.enqueue(bytes);
+      this.lastSentAt = now;
     } catch {
       this.close();
     }
+  }
+
+  maybeKeepalive(now: number): void {
+    if (shouldSendKeepalive(this.lastSentAt, now, this.keepaliveMs)) this.sendBytes(KEEPALIVE, now);
   }
 
   get isClosed(): boolean {
@@ -369,7 +377,7 @@ export interface Relay {
   /** 지금 전체 보기를 열어 둔 화면 수 — 있으면 제 월드도 매초 따라간다. */
   watching(): number;
   /** 화면 하나의 스트림. keys 는 그 화면이 가진 월드별 열쇠(출처 → 열쇠). */
-  stream(keys: Record<string, string>, signal: AbortSignal): Response;
+  stream(keys: Record<string, string>, signal: AbortSignal, keepaliveMs?: number): Response;
 }
 
 /** 중계를 겸하도록 설정돼 있으면 그 중계, 아니면 undefined. */
@@ -382,13 +390,14 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
   const remotes = new Map<string, Remote>();
   setInterval(() => {
     if (viewers.size === 0) return;
-    for (const viewer of viewers) viewer.sendBytes(KEEPALIVE);
-  }, HEARTBEAT_MS).unref();
+    const now = Date.now();
+    for (const viewer of viewers) viewer.maybeKeepalive(now);
+  }, HEARTBEAT_CHECK_MS).unref();
   return {
     targets,
     update: (snapshot) => local.update(snapshot),
     watching: () => viewers.size,
-    stream(keys, signal) {
+    stream(keys, signal, keepaliveMs = DEFAULT_KEEPALIVE_MS) {
       let viewer: Viewer | undefined;
       const onAbort = () => {
         signal.removeEventListener("abort", onAbort);
@@ -417,10 +426,15 @@ export function createRelay(spec: string | undefined = process.env.AGENT_WORLD_W
             sources.push(remote);
           }
           signal.addEventListener("abort", onAbort, { once: true });
-          viewer = new Viewer(controller, sources, (v) => {
-            viewers.delete(v);
-            signal.removeEventListener("abort", onAbort);
-          });
+          viewer = new Viewer(
+            controller,
+            sources,
+            (v) => {
+              viewers.delete(v);
+              signal.removeEventListener("abort", onAbort);
+            },
+            keepaliveMs,
+          );
           if (!viewer.isClosed) viewers.add(viewer);
         },
         cancel() {

@@ -628,9 +628,10 @@ const listen = (at: number) =>
     "/api/all/events": {
       POST: guarded(async (req) => {
         if (!relay) return json({ error: "not found" }, 404);
+        const keepaliveMs = parseKeepaliveMs(new URL(req.url).searchParams.get("keepalive"));
         const body = (await req.json().catch(() => null)) as { keys?: unknown } | null;
         const keys = body?.keys && typeof body.keys === "object" ? (body.keys as Record<string, string>) : {};
-        const res = relay.stream(keys, req.signal);
+        const res = relay.stream(keys, req.signal, keepaliveMs);
         void tick(true);
         return res;
       }),
