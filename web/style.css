@@ -2141,9 +2141,11 @@ body[data-theme="night"] .spec-top .orch-badge {
   cursor: pointer;
 }
 
-.log-search-toggle:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+@media (hover: hover) {
+  .log-search-toggle:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .log-search-toggle > .ico {
@@ -2222,8 +2224,10 @@ body[data-theme="night"] .spec-top .orch-badge {
   cursor: pointer;
 }
 
-.log-search-clear:hover {
-  color: var(--ink);
+@media (hover: hover) {
+  .log-search-clear:hover {
+    color: var(--ink);
+  }
 }
 
 .log-search-clear .ico {
@@ -2275,9 +2279,11 @@ body[data-theme="night"] .spec-top .orch-badge {
   height: 12px;
 }
 
-.log-chip:hover {
-  border-color: var(--ink-3);
-  color: var(--ink-2);
+@media (hover: hover) {
+  .log-chip:hover {
+    border-color: var(--ink-3);
+    color: var(--ink-2);
+  }
 }
 
 .log-chip.on {
@@ -2333,9 +2339,11 @@ body[data-theme="night"] .spec-top .orch-badge {
   cursor: pointer;
 }
 
-.log-foot button:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+@media (hover: hover) {
+  .log-foot button:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .log-foot.err {
@@ -2405,11 +2413,17 @@ body[data-theme="night"] .spec-top .orch-badge {
   border-radius: 6px;
 }
 
-/* 휠 스크롤 중에는 마우스 아래 행의 :hover 가 28px 마다 바뀌며 스크롤 레이어 전체를 리페인트하는 것을 막는다. */
-.d-body:not(.scrolling) .log > li.more:hover,
 .log > li.more:focus-visible {
   background: var(--soft);
   outline: none;
+}
+
+/* 터치 화면의 :hover 는 손을 뗀 뒤에도 남아 스크롤이 멈출 때마다 마지막으로 짚은 줄에 회색 띠가 되살아난다 — 마우스에서만.
+   휠 스크롤 중에는 마우스 아래 행의 :hover 가 28px 마다 바뀌며 스크롤 레이어 전체를 리페인트하는 것을 막는다. */
+@media (hover: hover) {
+  .d-body:not(.scrolling) .log > li.more:hover {
+    background: var(--soft);
+  }
 }
 
 .log > li.open {

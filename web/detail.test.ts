@@ -1876,4 +1876,88 @@ describe("DetailPanel 스트리밍 응답 클램프 캐시 및 복사 정합성"
       g.HTMLElement = prev.HTMLElement;
     }
   });
+
+  test("활동 로그 행의 :hover 는 (hover: hover) 에서만 적용되고, 터치 기기 스크롤에서는 scrolling 클래스를 토글하지 않는다", async () => {
+    const css = await Bun.file(new URL("./style.css", import.meta.url)).text();
+    expect(css).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.d-body:not\(\.scrolling\)\s*\.log\s*>\s*li\.more:hover\s*\{/);
+
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      window: g.window,
+      localStorage: g.localStorage,
+      fetch: g.fetch,
+      location: g.location,
+      ResizeObserver: g.ResizeObserver,
+      IntersectionObserver: g.IntersectionObserver,
+      matchMedia: g.matchMedia,
+      getComputedStyle: g.getComputedStyle,
+      addEventListener: g.addEventListener,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      HTMLElement: g.HTMLElement,
+    };
+
+    const run = async (hover: boolean): Promise<{ afterScroll: boolean; afterMove: boolean }> => {
+      const body = new MiniNode("body");
+      g.HTMLElement = MiniNode;
+      g.document = {
+        documentElement: { lang: "ko", style: { setProperty: () => {} }, classList: { toggle: () => false } },
+        head: new MiniNode("head"),
+        body,
+        hidden: false,
+        visibilityState: "visible",
+        activeElement: null,
+        createElement: (tag: string) => new MiniNode(tag),
+        createElementNS: (_ns: string, tag: string) => new MiniNode(tag),
+        createDocumentFragment: () => new MiniNode("#fragment"),
+        createTextNode: (text: string) => text,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelector: () => null,
+        hasFocus: () => true,
+      };
+      g.window = { getSelection: () => null, addEventListener: () => {}, removeEventListener: () => {} };
+      g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+      g.fetch = (async () => new Response(JSON.stringify({ files: [], skills: [] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      g.location = { hash: "", pathname: "/", search: "", reload: () => {} };
+      g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+      g.matchMedia = (q: string) => ({ matches: q === "(hover: hover)" ? hover : false, addEventListener: () => {}, removeEventListener: () => {} });
+      g.getComputedStyle = () => ({ lineHeight: "20px", paddingTop: "0px", paddingBottom: "0px" });
+      g.addEventListener = () => {};
+      g.requestAnimationFrame = () => 1;
+      g.cancelAnimationFrame = () => {};
+
+      const { DetailPanel } = await import("./detail.ts");
+      const root = new MiniNode("aside");
+      body.append(root);
+      const panel = new DetailPanel(root as unknown as HTMLElement, { act: () => {}, toast: () => {} });
+      const dBody = (panel as unknown as { body: MiniNode }).body;
+      dBody.dispatch("scroll");
+      const afterScroll = dBody.classList.contains("scrolling");
+      dBody.dispatch("pointermove");
+      const afterMove = dBody.classList.contains("scrolling");
+      return { afterScroll, afterMove };
+    };
+
+    try {
+      expect(await run(false)).toEqual({ afterScroll: false, afterMove: false });
+      expect(await run(true)).toEqual({ afterScroll: true, afterMove: false });
+    } finally {
+      g.document = prev.document;
+      g.window = prev.window;
+      g.localStorage = prev.localStorage;
+      g.fetch = prev.fetch;
+      g.location = prev.location;
+      g.ResizeObserver = prev.ResizeObserver;
+      g.IntersectionObserver = prev.IntersectionObserver;
+      g.matchMedia = prev.matchMedia;
+      g.getComputedStyle = prev.getComputedStyle;
+      g.addEventListener = prev.addEventListener;
+      g.requestAnimationFrame = prev.requestAnimationFrame;
+      g.cancelAnimationFrame = prev.cancelAnimationFrame;
+      g.HTMLElement = prev.HTMLElement;
+    }
+  });
 });

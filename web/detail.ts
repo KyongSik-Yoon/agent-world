@@ -463,10 +463,13 @@ export class DetailPanel {
   // ── 스크롤·타이핑 인터랙션 억제 ────────────────────────────────────────────────────────────
 
   /** 휠 스크롤 중 28px 마다 바뀌는 :hover 전체 리페인트를 막기 위해 잠시 scrolling 클래스를 단다. */
+  private readonly hoverCapable = typeof matchMedia === "function" ? matchMedia("(hover: hover)") : undefined;
   private scrolling = false;
   private scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
   private noteScrolling(): void {
+    // 터치 기기(hover: none)에는 :hover 규칙이 적용되지 않으므로 스크롤마다 클래스 토글·타이머를 돌리지 않는다.
+    if (this.hoverCapable && !this.hoverCapable.matches) return;
     if (!this.scrolling) {
       this.scrolling = true;
       this.body.classList.add("scrolling");
@@ -476,9 +479,9 @@ export class DetailPanel {
   }
 
   private endScrolling(): void {
+    if (!this.scrolling) return;
     clearTimeout(this.scrollTimer);
     this.scrollTimer = undefined;
-    if (!this.scrolling) return;
     this.scrolling = false;
     this.body.classList.remove("scrolling");
   }
