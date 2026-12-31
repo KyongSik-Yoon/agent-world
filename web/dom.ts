@@ -196,6 +196,8 @@ export interface ProseOptions {
   added?: ReadonlySet<number>;
   /** 이 글의 첫 줄이 통째로 본 글의 몇째 줄인지(0부터). 접는 글이나 인용의 안쪽을 그릴 때 쓴다. */
   from?: number;
+  /** 이 글은 앞부분만 잘라 온 것이다 — 맨 끝에서 닫힌 코드 상자는 다 쓴 것이 아닐 수 있다. */
+  cut?: boolean;
 }
 
 type Files = ProseOptions["files"];
@@ -294,10 +296,20 @@ export function codeCopyOf(btn: Element): string | undefined {
 }
 
 /**
- * 코드 상자. 코드로 알아본 것은 변경 읽기 창의 코드처럼 줄마다 그린다(번호 칸, 구문 색, 더함·뺌). 출력이나 나무 그림은 칸을 맞춰
- * 적은 글이라 적힌 그대로 두고 옆으로 민다. 누르는 일(복사, 파일 열기)은 main.ts 가 한 곳에서 받는다.
+ * 머메이드 상자를 그림으로 바꾸는 쪽(diagram.ts 의 diagramBox). 여기서 바로 부르면 글을 그리지 않는 전체 보기(/all)의 묶음에도 딸려
+ * 들어가므로 월드 화면(main.ts)이 꽂는다. 꽂지 않으면 코드 상자로만 그린다.
  */
-function codeBox(box: CodeBox, code: readonly string[], files: Files): { el: HTMLElement; rows: Array<{ el: HTMLElement; at: number }> } {
+let toDiagram: ((el: HTMLElement, src: string, turn: HTMLButtonElement, pic: HTMLElement) => void) | undefined;
+export function drawDiagramsWith(fn: typeof toDiagram): void {
+  toDiagram = fn;
+}
+
+/**
+ * 코드 상자. 코드로 알아본 것은 변경 읽기 창의 코드처럼 줄마다 그린다(번호 칸, 구문 색, 더함·뺌). 출력이나 나무 그림은 칸을 맞춰
+ * 적은 글이라 적힌 그대로 두고 옆으로 민다. 누르는 일(복사, 파일 열기)은 main.ts 가 한 곳에서 받는다. 다 쓴(whole) 머메이드 원문은
+ * 화면에 보일 때 그림으로 바뀐다(diagram.ts).
+ */
+function codeBox(box: CodeBox, code: readonly string[], files: Files, whole: boolean): { el: HTMLElement; rows: Array<{ el: HTMLElement; at: number }> } {
   const copy = h("button", { class: "code-copy", type: "button", title: t("이 코드를 클립보드에 복사합니다"), "aria-label": t("코드 복사"), "aria-pressed": "false" }, icon("copy"));
   const { file } = box;
   const lang = codeLang(box);
@@ -306,11 +318,15 @@ function codeBox(box: CodeBox, code: readonly string[], files: Files): { el: HTM
   // 파일 이름을 떼어 냈으면 머리에 적는다. 줄로 그리지 않는 상자의 글은 손대지 않는다 — 머리에 또 적지도 않는다.
   const named = file !== undefined && (file.at === undefined || !plain);
   const title = named ? [fileName(file, files, firstLine(box.rows)), file.rest ? h("span", { class: "code-say" }, file.rest) : null] : [h("span", { class: "code-lang" }, box.tag)];
-  const head = named || box.tag ? h("div", { class: "code-head" }, ...title, copy) : null;
+  const drawable = toDiagram && whole && plain && box.tag.toLowerCase() === "mermaid";
+  const turn = drawable ? h("button", { class: "mmd-turn", type: "button", hidden: "" }) : null;
+  const pic = drawable ? h("div", { class: "mmd-pic" }) : null;
+  const head = named || box.tag ? h("div", { class: "code-head" }, ...title, turn, copy) : null;
   const pre = h("pre", {}, h("code", {}, ...(plain ? [code.join("\n")] : drawn.map((d) => d.el))));
   const signed = drawn.some(({ row }) => row.k === "add" || row.k === "del");
-  const el = h("div", { class: ["code", head && "has-head", !plain && "rows", !plain && box.nums && "nums", signed && "signs"].filter(Boolean).join(" ") }, head, pre, head ? null : copy);
+  const el = h("div", { class: ["code", head && "has-head", !plain && "rows", !plain && box.nums && "nums", signed && "signs"].filter(Boolean).join(" ") }, head, pic, pre, head ? null : copy);
   if (!plain && box.nums) el.style.setProperty("--digits", String(Math.max(...box.rows.map((r) => String(Math.max(r.o ?? 0, r.n ?? 0)).length))));
+  if (turn && pic) toDiagram?.(el, code.join("\n"), turn, pic);
   copies.set(el, plain ? code.join("\n") : codeToCopy(box, code));
   return { el, rows: drawn.filter(({ row }) => row.k !== "hunk" && row.k !== "file").map(({ el: at, row }) => ({ el: at, at: row.at })) };
 }
@@ -595,7 +611,7 @@ export function prose(text: string, base?: number, options?: ProseOptions): Docu
     if (code) {
       const start = i;
       i = code.next;
-      const { el, rows } = codeBox(code.box, code.code, files);
+      const { el, rows } = codeBox(code.box, code.code, files, code.closed && !(options?.cut && i >= lines.length));
       // 줄마다 그린 상자는 줄 하나가 댓글의 단위다. 울타리 사이의 첫 줄(at 0)은 울타리 다음 줄이다.
       if (rows.length > 0) for (const { el: row, at } of rows) tag(row, start + 1 + at, start + 1 + at);
       else tag(el, start, i - 1);

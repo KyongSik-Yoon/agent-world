@@ -7,7 +7,8 @@ import { get, post, hasAccess, headers, serverBuild } from "./api.ts";
 import { Builder } from "./build.ts";
 import { CoverGate } from "./cover-gate.ts";
 import { type Action, workspaceKey } from "./detail.ts";
-import { STATUS_VAR, codeCopyOf, h, icon, store, stored } from "./dom.ts";
+import { diagramBox, repaintDiagrams } from "./diagram.ts";
+import { STATUS_VAR, codeCopyOf, drawDiagramsWith, h, icon, store, stored } from "./dom.ts";
 import { STATUS_LABEL, bubbleText, fileSize, inRepo, needsAttention } from "./format.ts";
 import { Hud } from "./hud.ts";
 import { lang, localizeStatic, t, setLang } from "./i18n.ts";
@@ -225,6 +226,8 @@ function openMr(agent: AgentView, id: number): void {
   if (diffReader.isOpen) planReader.close();
   diffReader.open(agent, { mr: id });
 }
+
+drawDiagramsWith(diagramBox);
 
 // 응답 글 안의 파일 이름과 MR·PR, 코드 블록의 복사 단추(dom.ts 의 prose). 상태 창·플랜·리뷰 어디에 그려졌든 여기서 받는다.
 const codeCopyTimers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
@@ -554,6 +557,7 @@ function applyTheme(): void {
   // 밝은 틈이 번쩍이는 쪽이 더 거슬린다. 낮으로 고른 때만 낮 색이다.
   manifestLink?.setAttribute("href", themeMode === "day" ? dayManifest : "./manifest-night.webmanifest");
   scene.setTheme(theme);
+  repaintDiagrams();
   themeBtn.replaceChildren(icon(themeMode === "auto" ? "auto" : themeMode === "day" ? "sun" : "moon"));
   const label = themeMode === "auto" ? t("테마: 기기를 따름 (T)") : themeMode === "day" ? t("테마: 낮 (T)") : t("테마: 밤 (T)");
   themeBtn.title = label;

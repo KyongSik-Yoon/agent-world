@@ -135,7 +135,7 @@ function loadUiFonts(): Promise<UiFonts> {
 }
 
 /** 받는 쪽이 읽을 수 있는 압축본을 고른다. 압축을 못 받는 쪽에는 plain 을 그대로 흘린다. */
-function packed(req: Request, body: Packed, plain: () => BodyInit): Response {
+export function packed(req: Request, body: Packed, plain: () => BodyInit): Response {
   if (req.headers.get("if-none-match") === body.headers.etag) return new Response(null, { status: 304, headers: body.headers });
   const accepts = req.headers.get("accept-encoding") ?? "";
   if (/\bbr\b/.test(accepts)) return new Response(body.br, { headers: { ...body.headers, "content-encoding": "br" } });

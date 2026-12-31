@@ -252,7 +252,7 @@ export class ReplySections {
     }
     made?.mark.nextElementSibling?.classList.remove("stuck");
     // 지시에는 파일 링크를 걸지 않는다 — 서버에 파일을 묻는 것은 마지막 응답뿐이다.
-    const drawn = isReply ? prose(renderText, undefined, { ...replyLinks(verified), repo: agent.repo }) : promptProse(renderText, { repo: agent?.repo });
+    const drawn = isReply ? prose(renderText, undefined, { ...replyLinks(verified), repo: agent.repo, cut: renderText !== displayText }) : promptProse(renderText, { repo: agent?.repo });
     const box = h("div", { class: long && !isOpen ? "prose clamp" : "prose" }, drawn);
     // 글 속의 파일·MR 을 누르면 이 표식으로 누구의 것인지 찾는다(main.ts).
     if (agent) box.dataset.fileAgent = agentId;

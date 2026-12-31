@@ -13,6 +13,7 @@ import { FILTER_KINDS, TOOL_CATEGORIES, type ActivityFilter, type ToolCategory }
 import type { ActivityKind, WorldSnapshot } from "../shared/types.ts";
 import { recoverAgySettings } from "./agymodel.ts";
 import { controlRoutes } from "./control.ts";
+import { diagramRoutes } from "./diagram.ts";
 import { fontRoutes } from "./fonts.ts";
 import { termFontRoutes } from "./termfont.ts";
 import { MAX_FILE_BYTES } from "./files.ts";
@@ -616,6 +617,7 @@ const listen = (at: number) =>
     ...app,
     ...fontRoutes(),
     ...termFontRoutes(),
+    ...diagramRoutes(),
     // 묻는 쪽이 준 값(n)에 열쇠로 답을 달아, 이 서버가 열쇠를 가진 진짜 Agent World 임을 보인다.
     "/api/identity": { GET: guarded((req) => json({ ...identity, build: pageBuild, all: ALL_URL ?? (relay ? "/all" : undefined), origins: ALL_URL ? ownOrigins() : undefined, proof: proofOf(KEY, new URL(req.url).searchParams.get("n") ?? "", identity.socket) })) },
     "/api/snapshot": {

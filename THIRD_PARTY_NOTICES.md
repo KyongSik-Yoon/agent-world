@@ -37,6 +37,11 @@ SOFTWARE.
 
 Installed as a dependency (`three`, MIT License, © 2010–2025 three.js authors) and bundled into the page at start-up.
 
+## Mermaid
+
+Installed as a dependency (`mermaid`, MIT License, © Knut Sveidqvist and Mermaid contributors) and bundled separately from the
+page; the browser fetches it only when a diagram is shown. Its own bundled material is listed in the package's `THIRD_PARTY_NOTICES`.
+
 ## Product names and marks
 
 The names and marks of the coding agents shown in the UI (Claude Code, Codex, Antigravity, Gemini, and others)

@@ -59,8 +59,8 @@ export const FENCE = /^(\s*)(`{3,}|~{3,})/;
 /** 그 울타리를 닫는 줄. */
 export const fenceEnd = (mark: string): RegExp => new RegExp(`^\\s*${mark[0]}{${mark.length},}\\s*$`);
 
-/** i 줄에서 열린 코드 상자와 그다음 줄의 차례. 울타리가 아니면 undefined. 닫는 줄이 없으면(쓰는 중) 끝까지 본다. */
-export function takeCode(lines: readonly string[], i: number): { box: CodeBox; code: string[]; next: number } | undefined {
+/** i 줄에서 열린 코드 상자와 그다음 줄의 차례. 울타리가 아니면 undefined. 닫는 줄이 없으면(쓰는 중) 끝까지 보고 closed 가 거짓이다. */
+export function takeCode(lines: readonly string[], i: number): { box: CodeBox; code: string[]; next: number; closed: boolean } | undefined {
   const open = FENCE.exec(lines[i]!);
   if (!open) return undefined;
   const end = fenceEnd(open[2]!);
@@ -69,7 +69,7 @@ export function takeCode(lines: readonly string[], i: number): { box: CodeBox; c
   // 목록 속에 들여 쓴 울타리면 속의 줄에서도 그만큼은 코드의 들여쓰기가 아니다.
   const pad = open[1] ? new RegExp(`^ {1,${open[1].length}}`) : undefined;
   const code = lines.slice(i + 1, to).map((l) => (pad ? l.replace(pad, "") : l));
-  return { box: readCode(lines[i]!.slice(open[0].length), code), code, next: Math.min(to + 1, lines.length) };
+  return { box: readCode(lines[i]!.slice(open[0].length), code), code, next: Math.min(to + 1, lines.length), closed: to < lines.length };
 }
 
 /** 글 속의 코드 상자들. line 은 울타리를 연 줄(1부터) — 화면이 그린 줄 번호(data-l)와 같은 셈이다. */

@@ -2007,6 +2007,42 @@ body[data-theme="night"] .spec-top .orch-badge {
 }
 .prose .code.has-head .code-copy { width: 28px; height: 24px; margin: 0; border-radius: 5px; }
 .prose .code-copy[data-copied="1"] { color: var(--done); }
+
+/* 머메이드 상자(web/diagram.ts). 그리기 전과 그리지 못한 것은 여느 코드 상자 그대로다. 그림은 제 크기로 두되 자리가 모자라면 3/4 까지만
+   줄이고, 그래도 넘치면 상자 안에서 옆으로 민다. */
+.prose .mmd-turn {
+  flex: none;
+  height: 24px;
+  margin: 0 0 0 auto;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--accent);
+  font: 600 11.5px/1 var(--font);
+  cursor: pointer;
+}
+.prose .mmd-turn[hidden] { display: none; }
+.prose .mmd-turn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) {
+  .prose .mmd-turn:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+}
+.prose .mmd-pic {
+  padding: 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--code-scroll) transparent;
+}
+.prose .mmd-pic img {
+  display: block;
+  width: clamp(calc(var(--w) * 0.75), 100%, var(--w));
+  max-width: none;
+  height: auto;
+  margin: 0 auto;
+}
+.prose .code:not([data-view="pic"]) > .mmd-pic,
+.prose .code[data-view="pic"] > pre { display: none; }
 .prose .code-copy .ico { width: 14px; height: 14px; }
 
 .prose blockquote {
