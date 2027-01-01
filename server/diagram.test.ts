@@ -143,6 +143,10 @@ test("가진 것과 같으면 304 로 답한다", async () => {
   const etag = (await get(ENTRY)).headers.get("etag")!;
   const r = await get(ENTRY, "br", { "if-none-match": etag });
   expect([r.status, r.headers.get("cache-control"), await r.text()]).toEqual([304, "no-cache", ""]);
+  // 파일은 들춰 보지 않는다.
+  rmSync(only(), { recursive: true });
+  expect((await get(ENTRY, "br", { "if-none-match": etag })).status).toBe(304);
+  expect(bundled).toBe(1);
 });
 
 test("모르는 이름과 폴더 밖은 404 다", async () => {

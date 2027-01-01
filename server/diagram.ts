@@ -128,11 +128,26 @@ export function diagramRoutes(tools: DiagramTools = TOOLS): Record<string, { GET
       etag: `"${part.hash}"`,
       vary: "accept-encoding",
     };
-    const path = join(bundle.dir, name);
-    const [raw, br, gz] = [Bun.file(path), Bun.file(`${path}.br`), Bun.file(`${path}.gz`)];
-    // 없는 파일의 크기는 0 이다.
-    if (raw.size !== part.raw || br.size !== part.br || gz.size !== part.gz) throw new Error(`broken part: ${name}`);
-    return packed(req, { br, gz, headers }, () => raw);
+    // 내주기로 고른 파일 하나만 들춰 본다. 떠 있는 동안에도 폴더가 지워질 수 있고(다른 판의 서버가 치운다), 그대로 내주면 500 이 된다.
+    const file = (kind: "raw" | "br" | "gz"): Blob => {
+      const found = Bun.file(join(bundle.dir, kind === "raw" ? name : `${name}.${kind}`));
+      // 없는 파일의 크기는 0 이다.
+      if (found.size !== part[kind]) throw new Error(`broken part: ${name} ${kind}`);
+      return found;
+    };
+    return packed(
+      req,
+      {
+        headers,
+        get br() {
+          return file("br");
+        },
+        get gz() {
+          return file("gz");
+        },
+      },
+      () => file("raw"),
+    );
   };
 
   return {
