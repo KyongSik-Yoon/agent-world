@@ -152,7 +152,8 @@ export function repaintDiagrams(): void {
 
 // ── 보이는지 보기 ────────────────────────────────────────────────────
 
-const waiting = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('[data-mmd="wait"]')];
+const WAITING = '[data-mmd="wait"]';
+const waiting = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>(WAITING)];
 
 let looking = false;
 let again = false;
@@ -160,8 +161,10 @@ let listening = false;
 const MOVES = ["scroll", "click", "keydown", "toggle", "resize"] as const;
 /** 글 칸에 친 글자는 화면을 움직이지 않는다(터미널도 숨은 textarea 로 받는다). 글을 치던 중에도 듣는 Alt+숫자(주민 바꾸기)는 본다. */
 const typed = (e: Event): boolean => e.type === "keydown" && !(e as KeyboardEvent).altKey && ((e.target as Partial<Element> | null)?.matches?.("input, textarea, select, [contenteditable]") ?? false);
+/** 기다리는 상자를 품지 않은 것의 스크롤은 상자를 옮기지 않는다. 출력이 흐르는 터미널은 사람이 손대지 않아도 쉬지 않고 스크롤된다. */
+const apart = (e: Event): boolean => e.type === "scroll" && (e.target as Partial<ParentNode> | null)?.querySelector?.(WAITING) === null;
 const moved = (e: Event): void => {
-  if (!typed(e)) look(LOOK_MS);
+  if (!typed(e) && !apart(e)) look(LOOK_MS);
 };
 
 function listen(on: boolean): void {

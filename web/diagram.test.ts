@@ -162,6 +162,19 @@ describe("머메이드 상자", () => {
     expect(looked).toBe(1);
   });
 
+  test("상자를 품지 않은 것(출력이 흐르는 터미널)의 스크롤로는 다시 보지 않고, 품은 것의 스크롤로는 본다", async () => {
+    visible = () => false;
+    const [el] = put(fence("graph LR"));
+    await settle();
+    visible = () => true;
+    for (let i = 0; i < 5; i += 1) fire("scroll", { querySelector: () => null });
+    await Bun.sleep(150);
+    expect([looked, el.dataset.mmd]).toEqual([1, "wait"]);
+    fire("scroll", { querySelector: (q: string) => (q === '[data-mmd="wait"]' ? el : null) });
+    await Bun.sleep(150);
+    expect([looked, el.dataset.mmd]).toEqual([2, "drawn"]);
+  });
+
   test.each([
     ["글 칸 밖의 단축키", { matches: () => false }, {}],
     ["문서에 바로 온 키", {}, {}],
