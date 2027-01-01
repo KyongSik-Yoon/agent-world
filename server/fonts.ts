@@ -134,13 +134,20 @@ function loadUiFonts(): Promise<UiFonts> {
   return uiFonts;
 }
 
-/** 받는 쪽이 읽을 수 있는 압축본을 고른다. 압축을 못 받는 쪽에는 plain 을 그대로 흘린다. */
-export function packed(req: Request, body: Packed, plain: () => BodyInit): Response {
-  if (req.headers.get("if-none-match") === body.headers.etag) return new Response(null, { status: 304, headers: body.headers });
+export type Encoding = "br" | "gzip";
+
+/** 받는 쪽이 읽을 수 있는 압축. 둘 다 되면 br, 못 읽으면 undefined. */
+export function encodingOf(req: Request): Encoding | undefined {
   const accepts = req.headers.get("accept-encoding") ?? "";
-  if (/\bbr\b/.test(accepts)) return new Response(body.br, { headers: { ...body.headers, "content-encoding": "br" } });
-  if (/\bgzip\b/.test(accepts)) return new Response(body.gz, { headers: { ...body.headers, "content-encoding": "gzip" } });
-  return new Response(plain(), { headers: body.headers });
+  return /\bbr\b/.test(accepts) ? "br" : /\bgzip\b/.test(accepts) ? "gzip" : undefined;
+}
+
+/** 받는 쪽이 읽을 수 있는 압축본을 고른다. 압축을 못 받는 쪽에는 plain 을 그대로 흘린다. */
+function packed(req: Request, body: Packed, plain: () => BodyInit): Response {
+  if (req.headers.get("if-none-match") === body.headers.etag) return new Response(null, { status: 304, headers: body.headers });
+  const encoding = encodingOf(req);
+  if (!encoding) return new Response(plain(), { headers: body.headers });
+  return new Response(encoding === "br" ? body.br : body.gz, { headers: { ...body.headers, "content-encoding": encoding } });
 }
 
 /** /font/nerd, /font/symbols, /font/mono, /font/ui.css, /font/f/* — 비밀이 아니므로 열쇠를 요구하지 않는다(CSS 가 부르는 주소에는 열쇠를 실을 수 없다). */
