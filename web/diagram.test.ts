@@ -213,6 +213,7 @@ describe("머메이드 상자", () => {
   test.each([
     ["크롬", new TypeError("Failed to fetch dynamically imported module: /diagram/x.js")],
     ["사파리", new TypeError("Importing a module script failed.")],
+    ["사파리 오프라인", new TypeError("Load failed")],
     ["파이어폭스", new TypeError("error loading dynamically imported module: /diagram/x.js")],
     ["mermaid 가 감싼 것", Object.assign(new Error("Failed to fetch dynamically imported module: /diagram/x.js", { cause: new TypeError("Failed to fetch dynamically imported module: /diagram/x.js") }), { name: "MermaidError" })],
   ])("그리개를 받지 못한 것은 틀린 원문으로 적지 않고, 쉬는 동안 다시 받지 않는다: %s", async (_, failure) => {

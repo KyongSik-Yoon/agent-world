@@ -229,7 +229,7 @@ function fetchDrawer(): Promise<typeof Drawer> {
 
 /** 원문이 틀린 것이 아니라 그리개의 조각을 못 받은 것(끊긴 인터넷, 새 판으로 바뀐 서버). mermaid 는 이것도 제 오류로 감싸 던져 속(cause)까지 본다. */
 function unreached(e: unknown): boolean {
-  for (let at = e; at instanceof Error; at = at.cause) if (at instanceof TypeError && /import|module|fetch/i.test(at.message)) return true;
+  for (let at = e; at instanceof Error; at = at.cause) if (at instanceof TypeError && /import|module|fetch|load failed/i.test(at.message)) return true;
   return false;
 }
 
