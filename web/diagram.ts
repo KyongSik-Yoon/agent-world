@@ -158,7 +158,11 @@ let looking = false;
 let again = false;
 let listening = false;
 const MOVES = ["scroll", "click", "keydown", "toggle", "resize"] as const;
-const moved = (): void => look(LOOK_MS);
+/** 글 칸에 친 글자는 화면을 움직이지 않는다(터미널도 숨은 textarea 로 받는다). 글을 치던 중에도 듣는 Alt+숫자(주민 바꾸기)는 본다. */
+const typed = (e: Event): boolean => e.type === "keydown" && !(e as KeyboardEvent).altKey && ((e.target as Partial<Element> | null)?.matches?.("input, textarea, select, [contenteditable]") ?? false);
+const moved = (e: Event): void => {
+  if (!typed(e)) look(LOOK_MS);
+};
 
 function listen(on: boolean): void {
   if (listening === on) return;
@@ -206,11 +210,25 @@ let busy = false;
 let restUntil = 0;
 let drawer: Promise<typeof Drawer> | undefined;
 
-/** 묶는 쪽이 따라 들어오지 않게 주소를 그때 만든다. */
-const fetchDrawer = (): Promise<typeof Drawer> => import(new URL("/diagram/mermaid-draw.js", location.href).href) as Promise<typeof Drawer>;
+/** 받지 못해 다시 받는 회차. */
+let round = 0;
+let load = (url: string): Promise<typeof Drawer> => import(url) as Promise<typeof Drawer>;
 
-/** 원문이 틀린 것이 아니라 그리개의 조각을 못 받은 것(끊긴 인터넷, 새 판으로 바뀐 서버). */
-const unreached = (e: unknown): boolean => e instanceof TypeError && /import|module|fetch/i.test(e.message);
+/**
+ * 묶는 쪽이 따라 들어오지 않게 주소를 그때 만든다. 브라우저는 한 번 읽은 모듈을 주소로 기억해, 서버가 새 판으로 바뀐 뒤에도 같은 주소로는
+ * 이제 없는 조각을 부르는 옛 첫 파일이 돌아온다. 그래서 다시 받을 때는 주소에 회차를 붙인다.
+ */
+function fetchDrawer(): Promise<typeof Drawer> {
+  const url = new URL("/diagram/mermaid-draw.js", location.href);
+  if (round > 0) url.searchParams.set("r", String(round));
+  return load(url.href);
+}
+
+/** 원문이 틀린 것이 아니라 그리개의 조각을 못 받은 것(끊긴 인터넷, 새 판으로 바뀐 서버). mermaid 는 이것도 제 오류로 감싸 던져 속(cause)까지 본다. */
+function unreached(e: unknown): boolean {
+  for (let at = e; at instanceof Error; at = at.cause) if (at instanceof TypeError && /import|module|fetch/i.test(at.message)) return true;
+  return false;
+}
 
 async function drain(): Promise<void> {
   if (busy || Date.now() < restUntil) return;
@@ -223,6 +241,7 @@ async function drain(): Promise<void> {
   } catch {
     // 받지 못했다. 상자는 코드로 둔 채, 쉬었다가 화면이 움직일 때 다시 받는다.
     drawer = undefined;
+    round += 1;
     queue.clear();
     restUntil = Date.now() + RETRY_MS;
   } finally {
@@ -257,11 +276,12 @@ async function drawOne(src: string): Promise<void> {
 }
 
 /** 시험에서만 쓴다: 그리개를 바꿔 끼우고 처음 상태로 되돌린다. */
-export function resetDiagrams(fake?: typeof Drawer): void {
+export function resetDiagrams(fake?: typeof load): void {
   pictures.clear();
   asCode.clear();
   queue.clear();
-  restUntil = 0;
+  restUntil = round = 0;
   listen(false);
-  drawer = fake && Promise.resolve(fake);
+  drawer = undefined;
+  if (fake) load = fake;
 }

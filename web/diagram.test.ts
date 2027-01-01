@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { diagramBox, repaintDiagrams, resetDiagrams } from "./diagram.ts";
 import { drawDiagramsWith, prose } from "./dom.ts";
 
@@ -15,6 +15,10 @@ let complete = true;
 let watching = 0;
 let looked = 0;
 let heard: string[] = [];
+/** window 에 걸린 것을 부른다. */
+let fire: (type: string, target?: object, more?: object) => void = () => {};
+/** 그리개를 받은 주소. */
+let loaded: string[] = [];
 /** 앞 시험이 버린 상자는 뒤늦게 치워진다. 그 주소와 섞이지 않게 번호를 이어 매긴다. */
 let serial = 0;
 let madeUrls: string[] = [];
@@ -44,6 +48,7 @@ beforeEach(() => {
   complete = true;
   watching = looked = 0;
   heard = [];
+  loaded = [];
   madeUrls = [];
   revoked = [];
   calls = [];
@@ -57,7 +62,10 @@ beforeEach(() => {
     createTextNode: (s: string) => s,
     querySelectorAll: (q: string) => page.filter((el) => el.dataset.mmd === /="(\w+)"/.exec(q)![1]),
   };
-  g.window = { addEventListener: (type: string) => void heard.push(type), removeEventListener: (type: string) => void (heard = heard.filter((t) => t !== type)) };
+  const ears = new Map<string, (e: object) => void>();
+  fire = (type, target = {}, more = {}) => heard.includes(type) && ears.get(type)!({ type, target, ...more });
+  g.location = { href: "http://x/" };
+  g.window = { addEventListener: (type: string, fn: (e: object) => void) => (ears.set(type, fn), void heard.push(type)), removeEventListener: (type: string) => void (heard = heard.filter((t) => t !== type)) };
   g.IntersectionObserver = class {
     seen: any[] = [];
     constructor(readonly tell: (seen: any[]) => void) {
@@ -77,12 +85,16 @@ beforeEach(() => {
     return madeUrls.at(-1)!;
   };
   URL.revokeObjectURL = (u) => void revoked.push(u);
-  resetDiagrams({ draw: (src, theme) => (calls.push(`${theme}:${src}`), answer(src, theme)) });
+  resetDiagrams(async (url) => {
+    loaded.push(url);
+    return { draw: (src, theme) => (calls.push(`${theme}:${src}`), answer(src, theme)) };
+  });
   drawDiagramsWith(diagramBox);
 });
 
 afterEach(async () => {
   // 남은 상자가 다음 시험의 눈에 띄지 않게 다 치우고 끝낸다.
+  setSystemTime();
   page = [];
   await settle();
   drawDiagramsWith(undefined);
@@ -140,6 +152,30 @@ describe("머메이드 상자", () => {
     expect(looked).toBe(1);
   });
 
+  test("기다리는 상자가 있어도 글 칸과 터미널에 치는 글자로는 다시 보지 않는다", async () => {
+    visible = () => false;
+    put(fence("graph LR"));
+    await settle();
+    const field = { matches: (q: string) => q.split(", ").includes("textarea") };
+    for (let i = 0; i < 5; i += 1) fire("keydown", field);
+    await Bun.sleep(150);
+    expect(looked).toBe(1);
+  });
+
+  test.each([
+    ["글 칸 밖의 단축키", { matches: () => false }, {}],
+    ["문서에 바로 온 키", {}, {}],
+    ["글을 치던 중의 Alt+숫자", { matches: () => true }, { altKey: true }],
+  ])("누르기·스크롤 없이 키로만 펴져도 그린다: %s", async (_, target, more) => {
+    visible = () => false;
+    const [el] = put(fence("graph LR"));
+    await settle();
+    visible = () => true;
+    fire("keydown", target, more);
+    await Bun.sleep(150);
+    expect([looked, el.dataset.mmd]).toEqual([2, "drawn"]);
+  });
+
   test("덜 쓴 것(안 닫힌 울타리, 잘린 글의 끝)과 다른 언어는 머메이드 상자로 만들지 않는다", async () => {
     const [open] = put("```mermaid\ngraph TD");
     const [cut] = put(fence("graph TD"), { cut: true });
@@ -161,9 +197,14 @@ describe("머메이드 상자", () => {
     expect([next.dataset.mmd, calls.length]).toEqual(["plain", 1]);
   });
 
-  test("그리개를 받지 못한 것은 틀린 원문으로 적지 않고, 쉬는 동안 다시 받지 않는다", async () => {
+  test.each([
+    ["크롬", new TypeError("Failed to fetch dynamically imported module: /diagram/x.js")],
+    ["사파리", new TypeError("Importing a module script failed.")],
+    ["파이어폭스", new TypeError("error loading dynamically imported module: /diagram/x.js")],
+    ["mermaid 가 감싼 것", Object.assign(new Error("Failed to fetch dynamically imported module: /diagram/x.js", { cause: new TypeError("Failed to fetch dynamically imported module: /diagram/x.js") }), { name: "MermaidError" })],
+  ])("그리개를 받지 못한 것은 틀린 원문으로 적지 않고, 쉬는 동안 다시 받지 않는다: %s", async (_, failure) => {
     answer = async () => {
-      throw new TypeError("Failed to fetch dynamically imported module: /diagram/x.js");
+      throw failure;
     };
     const [el] = put(fence("graph A"));
     await settle();
@@ -171,6 +212,13 @@ describe("머메이드 상자", () => {
     put(fence("graph B"));
     await settle();
     expect(calls.length).toBe(1);
+    // 쉬고 나면 다시 받는데, 브라우저가 기억하는 옛 첫 파일이 돌아오지 않게 주소가 다르다.
+    answer = async () => ({ svg: "<svg/>", width: 1, height: 1 });
+    setSystemTime(Date.now() + 31_000);
+    fire("click");
+    await Bun.sleep(150);
+    expect(el.dataset.mmd).toBe("drawn");
+    expect(loaded).toEqual(["http://x/diagram/mermaid-draw.js", "http://x/diagram/mermaid-draw.js?r=1"]);
   });
 
   test("같은 원문은 한 번만 그리고, 다시 그린 글에는 같은 주소를 바로 건다", async () => {

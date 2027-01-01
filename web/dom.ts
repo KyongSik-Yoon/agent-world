@@ -322,12 +322,13 @@ function codeBox(box: CodeBox, code: readonly string[], files: Files, whole: boo
   const turn = drawable ? h("button", { class: "mmd-turn", type: "button", hidden: "" }) : null;
   const pic = drawable ? h("div", { class: "mmd-pic" }) : null;
   const head = named || box.tag ? h("div", { class: "code-head" }, ...title, turn, copy) : null;
-  const pre = h("pre", {}, h("code", {}, ...(plain ? [code.join("\n")] : drawn.map((d) => d.el))));
+  const text = plain ? code.join("\n") : "";
+  const pre = h("pre", {}, h("code", {}, ...(plain ? [text] : drawn.map((d) => d.el))));
   const signed = drawn.some(({ row }) => row.k === "add" || row.k === "del");
   const el = h("div", { class: ["code", head && "has-head", !plain && "rows", !plain && box.nums && "nums", signed && "signs"].filter(Boolean).join(" ") }, head, pic, pre, head ? null : copy);
   if (!plain && box.nums) el.style.setProperty("--digits", String(Math.max(...box.rows.map((r) => String(Math.max(r.o ?? 0, r.n ?? 0)).length))));
-  if (turn && pic) toDiagram?.(el, code.join("\n"), turn, pic);
-  copies.set(el, plain ? code.join("\n") : codeToCopy(box, code));
+  if (turn && pic) toDiagram?.(el, text, turn, pic);
+  copies.set(el, plain ? text : codeToCopy(box, code));
   return { el, rows: drawn.filter(({ row }) => row.k !== "hunk" && row.k !== "file").map(({ el: at, row }) => ({ el: at, at: row.at })) };
 }
 

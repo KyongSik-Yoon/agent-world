@@ -29,6 +29,8 @@ let made = 0;
 export async function draw(src: string, theme: DiagramTheme): Promise<Drawn> {
   made += 1;
   const { svg, width, height } = await mermaid.render(`d${made}`, src, { config: { theme: theme === "night" ? "dark" : "default" } });
-  // 폭이 100% 로 적혀 나온다. <img> 는 그림의 제 크기를 여기서 읽으므로 px 로 적어 준다.
-  return { svg: svg.replace(' width="100%"', ` width="${Math.ceil(width)}" height="${Math.ceil(height)}"`), width: Math.ceil(width), height: Math.ceil(height) };
+  const [w, h] = [Math.ceil(width), Math.ceil(height)];
+  // 폭이 100% 로 적혀 나온다. <img> 는 그림의 제 크기를 여기서 읽으므로 px 로 적어 준다. 원문의 지시문이 useMaxWidth 를 끄면 이미
+  // px 이므로, 그림 속의 다른 것을 고치지 않게 맨 앞의 <svg> 안에서만 바꾼다.
+  return { svg: svg.replace(/^<svg\b[^>]*>/, (tag) => tag.replace(' width="100%"', ` width="${w}" height="${h}"`)), width: w, height: h };
 }
