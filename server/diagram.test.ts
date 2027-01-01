@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
+import { pack } from "./diagram-pack.ts";
 import { diagramRoutes, TOOLS, type DiagramTools } from "./diagram.ts";
 
 const ENTRY = "mermaid-draw.js";
@@ -15,19 +16,15 @@ afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 let n = 0;
 let root = "";
-/** 묶은 횟수와, 압축을 부른 차례. */
+/** 묶은 횟수. */
 let bundled = 0;
-let squeezed: string[] = [];
 
 const tools = (over: Partial<DiagramTools> = {}): DiagramTools => ({
   root: () => root,
   bundle: async (out) => {
     bundled += 1;
     for (const [name, text] of Object.entries(FILES)) writeFileSync(join(out, name), text);
-  },
-  compress: {
-    br: async (raw) => (squeezed.push("br"), await Bun.sleep(5), raw),
-    gzip: async (raw) => (squeezed.push("gzip"), await Bun.sleep(5), raw),
+    pack(out);
   },
   ...over,
 });
@@ -38,13 +35,19 @@ function start(over?: Partial<DiagramTools>) {
   return (name: string, encoding = "", headers: Record<string, string> = {}) => GET(new Request(`http://x/diagram/${name}`, { headers: { "accept-encoding": encoding, ...headers } }));
 }
 
+/** 압축을 푼 글. */
+async function plain(r: Response): Promise<string> {
+  const body = new Uint8Array(await r.arrayBuffer());
+  const how = r.headers.get("content-encoding");
+  return Buffer.from(how === "br" ? brotliDecompressSync(body) : how === "gzip" ? gunzipSync(body) : body).toString();
+}
+
 const editions = () => readdirSync(root).filter((f) => !f.startsWith(".tmp-"));
 const only = () => join(root, editions()[0]!);
 
 beforeEach(() => {
   root = join(base, String((n += 1)));
   bundled = 0;
-  squeezed = [];
 });
 
 describe("묶은 그리개를 다시 쓴다", () => {
@@ -71,16 +74,19 @@ describe("묶은 그리개를 다시 쓴다", () => {
   test.each([
     ["목록이 잘렸다", (dir: string) => writeFileSync(join(dir, "index.json"), '{"mermaid-dr')],
     ["목록이 비었다", (dir: string) => writeFileSync(join(dir, "index.json"), "{}")],
-    ["목록이 폴더 밖을 가리킨다", (dir: string) => writeFileSync(join(dir, "index.json"), JSON.stringify({ [ENTRY]: "1", "../../key": "1" }))],
+    ["목록이 폴더 밖을 가리킨다", (dir: string) => writeFileSync(join(dir, "index.json"), JSON.stringify({ [ENTRY]: { hash: "1", raw: 1, br: 1, gz: 1 }, "../../key": { hash: "1", raw: 1, br: 1, gz: 1 } }))],
     ["조각이 잘렸다", (dir: string) => writeFileSync(join(dir, CHUNK), "expo")],
     ["조각이 사라졌다", (dir: string) => rmSync(join(dir, CHUNK))],
+    ["압축본이 잘렸다", (dir: string) => writeFileSync(join(dir, `${CHUNK}.br`), "")],
+    ["압축본이 사라졌다", (dir: string) => rmSync(join(dir, `${CHUNK}.gz`))],
+    ["목록의 내용이 다른 꼴이다", (dir: string) => writeFileSync(join(dir, "index.json"), JSON.stringify({ [ENTRY]: null, [CHUNK]: "1" }))],
   ])("깨진 폴더는 다시 묶는다: %s", async (_, spoil) => {
     await start()(ENTRY);
     spoil(only());
     const get = start();
     // 함께 실패한 요청들도 한 번만 묶는다.
     const got = await Promise.all([get(CHUNK), get(CHUNK, "br"), get(CHUNK, "gzip")]);
-    expect(await Promise.all(got.map((r) => r.text()))).toEqual([FILES[CHUNK]!, FILES[CHUNK]!, FILES[CHUNK]!]);
+    expect(await Promise.all(got.map(plain))).toEqual([FILES[CHUNK]!, FILES[CHUNK]!, FILES[CHUNK]!]);
     expect(bundled).toBe(2);
     expect((await start()(CHUNK)).status).toBe(200);
     expect(bundled).toBe(2);
@@ -121,44 +127,36 @@ describe("묶은 그리개를 다시 쓴다", () => {
   });
 });
 
-describe("달라는 압축만 한 번 만든다", () => {
-  test("br 을 받는 쪽에는 gz 를 만들지 않는다", async () => {
-    const get = start();
-    expect((await get(CHUNK, "gzip, deflate, br")).headers.get("content-encoding")).toBe("br");
-    expect(squeezed).toEqual(["br"]);
-    expect((await get(CHUNK, "gzip")).headers.get("content-encoding")).toBe("gzip");
-    expect((await get(CHUNK)).headers.get("content-encoding")).toBeNull();
-    expect(squeezed).toEqual(["br", "gzip"]);
-  });
+test.each([
+  ["gzip, deflate, br, zstd", "br"],
+  ["gzip", "gzip"],
+  ["", null],
+])("받는 쪽이 읽는 것으로 내준다: '%s'", async (accepts, sent) => {
+  const r = await start()(CHUNK, accepts);
+  expect(r.headers.get("content-encoding")).toBe(sent);
+  expect([r.headers.get("content-type"), r.headers.get("cache-control"), r.headers.get("vary")]).toEqual(["text/javascript; charset=utf-8", "public, max-age=31536000, immutable", "accept-encoding"]);
+  expect(await plain(r)).toBe(FILES[CHUNK]!);
+});
 
-  test("같은 조각을 동시에 달라고 해도, 나중에 또 달라고 해도 한 번만 압축한다", async () => {
-    const get = start();
-    await Promise.all(Array.from({ length: 8 }, () => get(CHUNK, "br")));
-    await get(CHUNK, "br");
-    expect(squeezed).toEqual(["br"]);
-  });
-
-  test("가진 것과 같으면 압축하지 않고 304 로 답한다", async () => {
-    const get = start();
-    const etag = (await get(ENTRY)).headers.get("etag")!;
-    const r = await get(ENTRY, "br", { "if-none-match": etag });
-    expect([r.status, r.headers.get("cache-control")]).toEqual([304, "no-cache"]);
-    expect(squeezed).toEqual([]);
-  });
+test("가진 것과 같으면 304 로 답한다", async () => {
+  const get = start();
+  const etag = (await get(ENTRY)).headers.get("etag")!;
+  const r = await get(ENTRY, "br", { "if-none-match": etag });
+  expect([r.status, r.headers.get("cache-control"), await r.text()]).toEqual([304, "no-cache", ""]);
 });
 
 test("모르는 이름과 폴더 밖은 404 다", async () => {
   const get = start();
   await get(ENTRY);
   writeFileSync(join(root, "secret.js"), "비밀");
-  for (const name of ["", "nope.js", "index.json", "../secret.js", "%2e%2e/secret.js", "..%2fsecret.js", "..%5csecret.js", "__proto__"]) expect([name, (await get(name)).status]).toEqual([name, 404]);
+  for (const name of ["", "nope.js", "index.json", `${CHUNK}.br`, "../secret.js", "%2e%2e/secret.js", "..%2fsecret.js", "..%5csecret.js", "__proto__"]) expect([name, (await get(name)).status]).toEqual([name, 404]);
 });
 
-test("진짜로 묶고 압축한 것도 풀면 묶은 그대로다", async () => {
-  const get = start({ bundle: TOOLS.bundle, compress: TOOLS.compress });
-  const [br, gz] = await Promise.all([get(ENTRY, "br"), get(ENTRY, "gzip")]);
-  const raw = readFileSync(join(only(), ENTRY));
-  expect(Buffer.compare(brotliDecompressSync(await br.arrayBuffer()), raw)).toBe(0);
-  expect(Buffer.compare(gunzipSync(await gz.arrayBuffer()), raw)).toBe(0);
+test("진짜로 묶은 것도 압축을 풀면 원본 그대로다", async () => {
+  const get = start({ bundle: TOOLS.bundle });
+  const [raw, br, gz] = await Promise.all([get(ENTRY), get(ENTRY, "br"), get(ENTRY, "gzip")]);
+  const text = await plain(raw);
+  expect(text.length).toBeGreaterThan(10_000);
+  expect([(await plain(br)) === text, (await plain(gz)) === text]).toEqual([true, true]);
   expect(Object.keys(JSON.parse(readFileSync(join(only(), "index.json"), "utf8"))).length).toBeGreaterThan(100);
 });
