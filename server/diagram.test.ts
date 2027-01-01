@@ -79,7 +79,6 @@ describe("묶은 그리개를 다시 쓴다", () => {
     ["조각이 사라졌다", (dir: string) => rmSync(join(dir, CHUNK))],
     ["압축본이 잘렸다", (dir: string) => writeFileSync(join(dir, `${CHUNK}.br`), "")],
     ["압축본이 사라졌다", (dir: string) => rmSync(join(dir, `${CHUNK}.gz`))],
-    ["목록의 내용이 다른 꼴이다", (dir: string) => writeFileSync(join(dir, "index.json"), JSON.stringify({ [ENTRY]: null, [CHUNK]: "1" }))],
   ])("깨진 폴더는 다시 묶는다: %s", async (_, spoil) => {
     await start()(ENTRY);
     spoil(only());
@@ -90,6 +89,22 @@ describe("묶은 그리개를 다시 쓴다", () => {
     expect(bundled).toBe(2);
     expect((await start()(CHUNK)).status).toBe(200);
     expect(bundled).toBe(2);
+  });
+
+  test.each([
+    ["값이 없다", null],
+    ["값이 글자다", "1"],
+    ["해시가 없다", { raw: 1, br: 1, gz: 1 }],
+    ["크기가 글자다", { hash: "1", raw: "1", br: 1, gz: 1 }],
+    ["압축본의 크기가 없다", { hash: "1", raw: 1, br: 1 }],
+  ])("목록의 내용이 다른 꼴이면 무엇을 먼저 달라고 하든 다시 묶는다: %s", async (_, part) => {
+    await start()(ENTRY);
+    for (const [i, name] of [ENTRY, CHUNK].entries()) {
+      writeFileSync(join(only(), "index.json"), JSON.stringify({ [ENTRY]: part, [CHUNK]: part }));
+      const got = await start()(name);
+      expect([got.status, await got.text()]).toEqual([200, FILES[name]!]);
+      expect(bundled).toBe(2 + i);
+    }
   });
 
   test("두 서버가 동시에 묶어도 둘 다 내주고 폴더는 하나만 남는다", async () => {

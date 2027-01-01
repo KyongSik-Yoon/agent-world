@@ -52,11 +52,16 @@ async function editionOf(): Promise<string> {
   return `${version}-${hash.slice(0, 16)}`;
 }
 
+const isPart = (v: unknown): v is PartInfo => {
+  const part = v as Partial<PartInfo> | null;
+  return typeof part?.hash === "string" && [part.raw, part.br, part.gz].every((size) => typeof size === "number");
+};
+
 /** 묶어 둔 폴더를 연다. 없거나 목록이 깨졌으면 던진다. 조각이 성한지는 내줄 때 크기로 본다. */
 async function openBundle(dir: string): Promise<Bundle> {
   const parts = new Map(Object.entries(JSON.parse(await readFile(join(dir, INDEX), "utf8")) as Record<string, PartInfo>));
-  // 이름은 그대로 파일 경로가 된다. 이 폴더 안의 조각 이름이 아니면 목록을 믿지 않는다.
-  for (const name of parts.keys()) if (!/^\w[\w.-]*\.js$/.test(name)) throw new Error(`bad index: ${name}`);
+  // 이름은 그대로 파일 경로가 된다. 이 폴더 안의 조각 이름이 아니거나 값이 다른 꼴이면 목록을 믿지 않는다.
+  for (const [name, part] of parts) if (!/^\w[\w.-]*\.js$/.test(name) || !isPart(part)) throw new Error(`bad index: ${name}`);
   if (!parts.has(ENTRY)) throw new Error("bad index: no entry");
   return { dir, parts };
 }
